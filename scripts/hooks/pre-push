@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+GIT_DIR="$(git rev-parse --git-dir)"
+[[ "$GIT_DIR" = /* ]] || GIT_DIR="$ROOT/$GIT_DIR"
+STAMP="$GIT_DIR/doclint-check-stamp.json"
+ZERO="0000000000000000000000000000000000000000"
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ "$local_sha" == "$ZERO" ]] && continue
+
+  if [[ -n "${CHECKPOINT_REASON:-}" ]]; then
+    if [[ "$remote_ref" == "refs/heads/main" ]]; then
+      echo "pre-push: CHECKPOINT_REASON is forbidden on main." >&2
+      exit 1
+    fi
+    echo "pre-push: WIP checkpoint override logged on $remote_ref ($CHECKPOINT_REASON)" >&2
+    continue
+  fi
+
+  tree_sha="$(git rev-parse "${local_sha}^{tree}")"
+  if [[ ! -f "$STAMP" ]]; then
+    echo "pre-push: missing pass stamp ($STAMP)." >&2
+    echo "  remedy: run 'python3 scripts/check.py' on a clean tree, then push again." >&2
+    exit 1
+  fi
+
+  python3 - "$ROOT" "$STAMP" "$tree_sha" "$local_sha" << 'PY'
+import json, subprocess, sys
+from pathlib import Path
+
+root, stamp_path, tree_sha, local_sha = sys.argv[1:5]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(root) / "scripts"))
+from check import is_doc_only_path
+
+stamp = json.loads(open(stamp_path, encoding="utf-8").read())
+if stamp.get("tree") != tree_sha:
+    print(f"pre-push: stamp tree {stamp.get('tree', '')[:12]} does not match pushed tree {tree_sha[:12]}.", file=sys.stderr)
+    print("  remedy: run 'python3 scripts/check.py' on the committed tree, then push again.", file=sys.stderr)
+    sys.exit(1)
+mb = subprocess.run(["git", "merge-base", local_sha, "origin/main"], text=True, capture_output=True)
+if mb.returncode == 0 and mb.stdout.strip():
+    changed = subprocess.run(["git", "diff", "--name-only", f"{mb.stdout.strip()}...{local_sha}"], text=True, capture_output=True).stdout.splitlines()
+    needs_full = any(not is_doc_only_path(p) for p in changed if p)
+    if needs_full and stamp.get("mode") != "full":
+        print("pre-push: non-doc files changed, but pass stamp is docs-only.", file=sys.stderr)
+        print("  remedy: run 'python3 scripts/check.py --full', then push again.", file=sys.stderr)
+        sys.exit(1)
+PY
+done

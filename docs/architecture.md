@@ -1,0 +1,97 @@
+# Architecture & v0.1 Design
+
+`doclint` (https://doclint.dev, MIT) is a single-binary, agent-first Rust linter and typechecker for Markdown code repositories and Obsidian knowledge vaults. It is designed to be **fast** (millisecond deterministic checks), **simple**, and **effortlessly customizable by AI agents** through a clean, self-describing `doclint.toml`.
+
+## Design Principles
+
+1. **100% generic OSS core:** Zero repo-specific or vault-specific logic in Rust code. Universal Markdown/link/frontmatter/structure checks are built-in; domain conventions are declared in `doclint.toml` via small composable primitives.
+2. **Model data accurately first:** Every rule, config policy, workspace index, link occurrence, semantic outcome, and diagnostic is modeled as a typed value so the logic acting on it stays flat, simple, and free of stringly-typed glue.
+3. **Compiler-grade feedback for agents:** Every diagnostic carries `(code, severity, file, position, message, remedy, identity)` with exact 1-line fixes and candidate suggestions. Collect-all in one pass (broken frontmatter never suppresses body checks).
+4. **Self-describing & introspectable:** Agents configure `doclint` from `doclint schema [section]` (human/agent-readable with 3-line TOML examples + `--format json`), `doclint rules`, `doclint init`, and `--explain` / `--list-files`.
+5. **Content rules, never line-count caps:** Enforce structural, semantic, and scoping invariants (`live` / `archive` / `frozen`), never arbitrary line-count ceilings.
+6. **Zero-ceremony adoption on legacy repos:** Zero-config defaults work out of the box; `--diff-base <merge-base>` and item-identity baselines (`code|file|identity`, never line numbers) let existing repos enforce zero new regressions immediately.
+
+## Three-Tier Engine
+
+| Tier | Role | Latency / Cost | Default |
+| --- | --- | --- | --- |
+| **Tier 1** | Single-doc AST, per-field frontmatter schemas, structure, patterns & vocabulary | `< 15 ms`, `$0`, offline | On |
+| **Tier 2** | Whole-corpus link/anchor/wikilink graph, mapped `file://` roots, repo paths, registries, generated blocks, typed facts, frozen scopes | `< 100 ms`, `$0`, offline | On |
+| **Tier 3** | Calibrated binary (`noul`) decision-model semantic checks (`--semantic` / `lint-rubric`) | `~400 ms` remote or `~8 ms` local GPU, cached `$0` on replay | Opt-in |
+
+## Core Data Model
+
+Keep dependencies lean (`pulldown-cmark`, `ignore`, `rayon`, `regex`, `globset`, `serde`, `serde_json`, `toml`, `saphyr`, `sha2`, `strsim`, `clap`, `ureq` with rustls, `unicode-normalization`, `html-escape` — no `tokio`, no OpenSSL) so incremental `cargo check` stays fast and release binaries stay small and standalone.
+
+### 1. Single-Source Enum Vocabularies
+- Exhaustive, zero-dependency declarations for `SluggerDialect` (`gfm`, `toc`), `DocScope` (`live`, `archive`, `frozen`), `Severity` (`error`, `warning`), `SemanticMode` (`doc`, `diff`, `linked_pair`, `shared_entity_pair`, `claim_citation`), and `FrontmatterType` (`string`, `int`, `float`, `number`, `bool`, `list`, `map`, `date`).
+- Serde spellings, display strings, `doclint schema` text, and JSON Schema all derive from the same variant table.
+
+### 2. Typed `CompiledPolicy` (`doclint.toml`)
+- `CompiledPolicy::compile` is the **sole** config validation path (used by all commands, including `doclint models`). Rules and checkers never read raw deserialized `Config` or compile regexes/globsets at run time.
+- **`[settings]` compiled once:** Safe default ignores (`.git/**`, `node_modules/**`, `target/**`, `.venv/**`, `.venv-ci/**`, `dist/**`, `build/**`, `__pycache__/**`), `extend_ignore` (appends) vs explicit `ignore` (overrides), `ignore_set`, `dir_prune_set`, `include_set`, `external_schemes`, `reserved_heading_ids`, normalized `root_link_base`, and `file_url_roots`.
+- **Compile-time selector resolution:** `select` and `ignore_rules` (global and per-kind) share one resolver supporting `"ALL"`, exact rule IDs, and prefixes matching at least one built-in or configured custom rule. Empty or zero-match selectors fail at config load. Global `select` distinguishes unset (`None`, default-enabled rules) from explicit `Some(RuleSet)`. No redundant link-toggle booleans (`allow_wikilinks` / `disallow_absolute_links` are not included — use `ignore_rules`).
+- **Document kinds (`[[kinds]]`):** Glob → `scope` (`live` | `archive` | `frozen`), `required_headings`, `required_phrases`, per-kind `select`/`ignore_rules`, and per-field frontmatter schema:
+  - `[kinds.frontmatter]` owns schema-level `required_block`, `allow_unknown` (default `true`; set `false` for closed-world `FMT003` unknown-key warnings), `conditionals`, `dir_date_matches`, and compiled `filename_pattern`.
+  - `[kinds.frontmatter.fields.<name>]` holds every per-field constraint in one place (`required`, `type: FrontmatterType`, `enum`, `aliases`, `csv`, compiled `pattern`, `deprecated`). Deprecated fields are excluded from typo suggestions; contradictory specs (`deprecated` + `required`, `csv` + non-string `type`) fail at compile time.
+- **Typed custom rules (`[[rules.*]]`):** Each rule family compiles into one struct owning its id, severity, file matcher, and precompiled regexes/globs (no parallel arrays, no `rule_idx`).
+  - `[[rules.pattern]]`: AST-aware regex ban or requirement; granular `exclude_code_blocks` (default `true`), `exclude_inline_code` (default `true`), `exclude_urls` (default `true`).
+  - `[[rules.vocabulary]]`: Inline `{ prefer, avoid }` entries (compiled once) or lazy `from_markdown` glossary (`**Term**: ... _Avoid_: ...`), `skip`, preferred-phrase guarding, plus `exclude_code_blocks` (default `true`) and `exclude_inline_code` (default `true`).
+  - `[[rules.path_refs]]`: Inline backticked repo paths, optional `prefix_roots` monorepo shorthand table (longest matching prefix wins, root-escape rejected), `check_dirs`, `fenced_flags`, placeholder filtering, and single-pass batched `git check-ignore --stdin -z`.
+  - `[[rules.registry]]`: Bidirectional parity between a filesystem glob and links (or stems via `match_by_stem`) in a Markdown index doc.
+  - `[[rules.generated]]`: Marker-bounded generated section presence, non-emptiness, and percent-decoded `source_glob` completeness.
+  - `[[rules.facts]]`: Compiles into a non-empty list of typed checks (`ForeignKey`, `RequireLinks`, `ForbidTargetFrontmatter { fields, replacement_field }`, `ForbidLinksTo`, `RequireInboundFrom`, `DateOrder`, `DateWithinLinked`), each declaring whether it needs outbound links, target frontmatter, or inbound linkers. Setting `target_replacement_field` without `forbid_target_frontmatter` or declaring zero checks fails at compile time.
+  - `[[rules.semantic]]`: Compiles into a mode-tagged enum owning only the globs that mode uses; misplaced mode globs fail at compile time.
+
+### 3. Rule Registry as Values (`BuiltinRule` / `RuleId`)
+- `BUILTIN_RULES` owns each built-in rule's `BuiltinRule` ID, tier, required `DocScope` (`Live`, or `Frozen` for `FRZ001`), default enablement, default severity, summary, and applicability predicate. Checkers take severity from the registry.
+- One shared per-path applicability query replaces repeated `scope == Live && enabled && matches` checks.
+- One 3-state summary enum (`On`, `Conditional { detail }`, `Off { reason }`) is shared by `doclint rules` and `--explain` so an active rule can never carry a `disabled_reason`.
+- `--explain` includes a `kinds:` scope breakdown (matched counts per kind + unclassified) and keeps per-rule text compact by default, expanding full per-rule file lists only with `--explain --list-files`.
+
+### 4. Staged Workspace Loader & Parse-Once Link Graph
+- **Staged loader** shared by `check` and `lint-rubric`: `Selection` (targets, changed files, frozen changed paths, single-owner `--file` scoping) → `PathIndex` (normalized `RepoPath` keys, file set, stem/name maps, disk/directory existence checks, wikilink resolution) → `LoadedDocs` (parallel target parse + command-specific lazy extra-doc parse). `--list-files` without `--explain` stops before parsing.
+- **Markdown & Frontmatter parser (`src/markdown/`):** `pulldown-cmark` AST with UTF-8 `LineIndex`, collect-all YAML 1.2 frontmatter (`saphyr`, each top-level entry storing `(value, line)`), `gfm` and `toc` heading sluggers, HTML `<a id|name>` anchors, Obsidian `[[wikilinks]]`/`![[embeds]]`/`^block-ids`, `STR005` unclosed fenced code tracking, `claim_units`, and byte spans on parsed links/wikilinks.
+- **Parse-once, resolve-once link occurrences (`LinkOccurrence`):** Link destinations are split/decoded once and resolved once per parsed document against `(&PathIndex, &CompiledPolicy)` into typed occurrences carrying origin (`BodyLink`, `BodyWikilink`, `FrontmatterWikilink`), position + byte span, link kind (`Link`, `Image`, `Wikilink`, `Embed`), and typed outcome (ordered wikilink candidates, unresolved wikilink target, missing repo target with decoded path, escapes root, mapped or unmounted `file:` URL with orthogonal unencoded-space check and deferred external mount `stat` in `LNK001`). Autolink `<file:///...>` is classified before skipping autolinks. All link rules, preloaders, registry, generated blocks (filtered by byte span without reparsing), facts, and semantic context builders read stored occurrences.
+
+### 5. Built-In Rules, Typed Outcomes & Diagnostics
+- **Links (`LNK*`):** `LNK001` broken relative/mapped-file link (moved-file or fuzzy remedy), `LNK002` broken `#anchor` (always reports nearest candidates or anchor count/sample + unclosed-fence hint), `LNK003` disallowed absolute local link, `LNK004` broken Obsidian `[[wikilink]]`/`![[embed]]`/`#heading`/`#^block-id`.
+- **Structure (`STR*`):** `STR001` duplicate custom heading ID or reserved layout ID collision, `STR002` empty ghost heading, `STR003` raw HTML (opt-in), `STR004` body H1 (opt-in), `STR005` unclosed fenced code block at EOF (default on).
+- **Frontmatter & Kinds (`FMT*`, `KND*`, `FRZ*`):** `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`.
+- **Typed `Finding`, `Position`, & `FindingIdentity`:** Named/builder construction (no positional string soup); `Position::Document` omits `:line:col` in text and omits `line`/`col` in JSON; `FindingIdentity` enum encodes unambiguously at the baseline boundary with one deterministic ordering shared by reports and occurrence-counted baselines.
+- **Typed `Verdict` & `SemanticOutcome`:** `Verdict` (`Pass`, `Warn`, `Fail`, `Incomplete`) drives text, JSON, and exit codes (`0` pass, `1` error or warning under `--deny-warnings`, `2` warn, `75` incomplete Tier 3). `SemanticOutcome` (`Complete` vs `Incomplete { reason, detail, billing_uncertain }`) shared by `CheckReport` and `RubricReport`.
+
+### 6. Tier 3 — Calibrated Decision-Model Engine (`--semantic`, `lint-rubric`, `models`)
+- Talks to OpenRouter `/api/alpha/decisions` or local loopback `http://127.0.0.1` / `localhost` / `[::1]` servers.
+- Binary specific-defect `noul` predicates with contrastive `criteria = { true = "...", false = "..." }`.
+- Five deterministic context modes: `doc`, `diff`, `linked_pair`, `shared_entity_pair`, and paragraph/bullet-level `claim_citation`.
+- Hard safety, privacy & cost guardrails: non-subscription model blocklist, `provider.data_collection = "deny"` on remote endpoints, HTTPS-only remote URLs, origin-scoped API keys (never sent to loopback), loopback proxy bypass, `max_redirects(0)`, zero retries on paid inference POSTs, secret redaction, split `inference_sha256` JSONL cache with torn-tail recovery, catalog-priced hard `--max-cost` cap, and fail-closed exit `75`.
+
+## Module Map
+
+Keep modules focused by domain (avoid multi-thousand-line catch-alls):
+- `src/config/` — raw TOML config, single-source enums, `CompiledPolicy`, selector resolution.
+- `src/schema.rs` — single-source `doclint schema` text & JSON Schema output.
+- `src/markdown/` — `LineIndex`, YAML frontmatter extraction, AST/link/wikilink/fence/claim-unit parser, sluggers.
+- `src/workspace.rs` — `RepoPath`, `Selection`, `PathIndex`, staged loader, `LinkOccurrence` resolution.
+- `src/git.rs` — batched `git check-ignore`, `changed_files_since`, unified diff hunks.
+- `src/diagnostic.rs` & `src/baseline.rs` — `Finding`, `Position`, `FindingIdentity`, `Verdict`, `SemanticOutcome`, `CheckReport`, occurrence-counted baselines.
+- `src/rules/` — `BuiltinRule`/`RuleId` registry (`mod.rs`), `structure.rs`, `links.rs`, `frontmatter.rs`, and `custom/{mod,pattern,vocabulary,path_refs,registry,generated,facts}.rs`.
+- `src/semantic/` — `cache.rs`, `client.rs`, `mod.rs`.
+- `src/lib.rs` & `src/main.rs` — library entrypoints (`run`, `run_lint_rubric`) and thin CLI layer.
+
+## Distribution & Packaging Goal
+
+Single-command, pin-able distribution across ecosystems:
+- Prebuilt standalone release archives on GitHub Releases + `cargo-binstall` metadata:
+  - **Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`):** static musl ELF binaries.
+  - **macOS (`aarch64-apple-darwin`):** standalone arm64 Mach-O linked only against Apple system libraries.
+  - **Windows (`x86_64-pc-windows-msvc`):** standalone PE binary with static CRT (`+crt-static`).
+- Published packages for **crates.io**, **PyPI** (PEP 427 binary wheels / `uvx doclint`), and **npm** (platform `optionalDependencies` wrapper / `npx doclint`).
+
+## Explicit Non-Goals
+
+- Not a static site generator or HTML renderer.
+- Not a Markdown whitespace formatter (leave formatting to `oxfmt`/`prettier`).
+- Not a line-count cap enforcer.
+- Not a holistic LLM prose grader or code-AST linter.
