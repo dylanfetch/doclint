@@ -41,6 +41,9 @@ impl Slugger {
     /// Returns the next unique slug for `heading_text`.
     pub fn slug(&mut self, heading_text: &str) -> String {
         let base = slugify(heading_text, self.dialect);
+        if base.is_empty() {
+            return base;
+        }
         let mut candidate = base.clone();
         while self.issued.contains_key(&candidate) {
             let count = self.issued.entry(base.clone()).or_default();

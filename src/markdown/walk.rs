@@ -159,12 +159,14 @@ impl Walk<'_> {
     /// Image alt text is not visible text. Any event other than plain text ends
     /// the current literal run, which is what a `{#id}` marker must sit in.
     fn collect_heading_text(&mut self, event: &Event<'_>, range: &Range<usize>) {
-        let in_image = self.image_depth > 0;
+        if self.image_depth > 0 {
+            return;
+        }
         let Some(heading) = &mut self.heading else {
             return;
         };
         match event {
-            Event::Text(text) if !in_image => {
+            Event::Text(text) => {
                 heading.text.push_str(text);
                 let run_start = heading
                     .literal
@@ -190,7 +192,12 @@ impl Walk<'_> {
         };
         let literal_source = open
             .literal
-            .and_then(|run| self.source.get(run))
+            .and_then(|run| {
+                // An escaped leading punctuation event starts after its backslash.
+                let prefix = self.source.get(..run.start)?;
+                let start = prefix.trim_end_matches('\\').len();
+                self.source.get(start..run.end)
+            })
             .unwrap_or_default();
         let (text, custom_id) = anchors::split_custom_id(&open.text, literal_source);
         let is_ghost = anchors::is_ghost_heading(text, open.has_image);

@@ -17,7 +17,7 @@ fn headings_expose_visible_text_slugs_and_custom_ids() {
                   Setext\nheading\n---\n\n\
                   ### Install {#setup}\n\n\
                   ## Install\n\n\
-                  #### ![logo](l.png) Brand <b>bold</b>\n\n\
+                  #### ![logo `alt`](l.png) Brand <b>bold</b>\n\n\
                   ## Use `{#not-an-id}`\n\n\
                   ## Escaped \\{#not-an-id}\n\n\
                   ## Closed *em* {#closed} ##\n";
@@ -63,6 +63,13 @@ fn headings_expose_visible_text_slugs_and_custom_ids() {
 }
 
 #[test]
+fn leading_escape_does_not_create_a_custom_id() {
+    let doc = parse(r"# \{#visible}");
+    assert_eq!(doc.headings[0].text, "{#visible}");
+    assert_eq!(doc.headings[0].custom_id, None);
+}
+
+#[test]
 fn slugger_dialect_is_applied_per_document() {
     let source = "## A - B\n\n## A - B\n";
     let toc = ParsedDoc::parse(source, SluggerDialect::Toc);
@@ -78,8 +85,7 @@ fn slugger_dialect_is_applied_per_document() {
 
 #[test]
 fn ghost_headings_are_flagged_and_declare_no_slug() {
-    let source =
-        "## \n\n### <a id=\"only-anchor\"></a>\n\n## {#bare-id}\n\n## ![](img.png)\n\n## Real\n";
+    let source = "## \n\n### <a id=\"only-anchor\"></a>\n\n## {#bare-id}\n\n## ![](img.png)\n\n## ![](second.png)\n\n## Real\n";
     let doc = parse(source);
     let seen: Vec<_> = doc
         .headings
@@ -99,7 +105,8 @@ fn ghost_headings_are_flagged_and_declare_no_slug() {
             (3, true, None),
             (5, true, None),
             (7, false, None),
-            (9, false, Some("real")),
+            (9, false, None),
+            (11, false, Some("real")),
         ]
     );
 }
@@ -346,7 +353,7 @@ fn claim_units_split_paragraphs_and_list_items_once_each() {
                   > quoted claim\n\n\
                   # Heading is not a claim\n\n\
                   ```\ncode is not a claim\n```\n\n\
-                  - \n\nLast paragraph.\n";
+                  - \n\nLast paragraph.\n\n1.\n";
     let doc = parse(source);
     let (paragraph, item) = (ClaimUnitKind::Paragraph, ClaimUnitKind::ListItem);
     let seen: Vec<_> = doc

@@ -82,10 +82,16 @@ impl ClaimTracker {
         self.units
             .into_iter()
             .map(|(kind, range)| (kind, trim_range_end(source, range)))
-            .filter(|(_, range)| {
-                source
-                    .get(range.clone())
-                    .is_some_and(|text| text.contains(char::is_alphanumeric))
+            .filter(|(kind, range)| {
+                let text = source.get(range.clone()).unwrap_or_default();
+                // The number in an empty ordered item is part of its marker.
+                let prose = match kind {
+                    ClaimUnitKind::Paragraph => text,
+                    ClaimUnitKind::ListItem => {
+                        text.trim_start_matches(|ch: char| ch.is_ascii_digit())
+                    }
+                };
+                prose.contains(char::is_alphanumeric)
             })
             .map(|(kind, range)| ClaimUnit {
                 kind,
