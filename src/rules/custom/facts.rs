@@ -59,6 +59,7 @@ pub(super) fn check(
                 facts.forbid_target_frontmatter(fields, replacement, &mut reports);
             }
             FactCheck::ForbidLinksTo { targets } => facts.forbid_links_to(targets, &mut reports),
+            FactCheck::AllowLinksTo { targets } => facts.allow_links_to(targets, &mut reports),
             FactCheck::RequireInboundFrom { sources } => {
                 facts.require_inbound_from(sources, &mut reports);
             }
@@ -215,6 +216,25 @@ impl Facts<'_> {
                     identity: edge("forbid_links_to", target.as_str()),
                     message: format!("links to `{target}`, which matches the forbidden {globs}"),
                     remedy: format!("remove the link, or link to a document outside {globs}"),
+                });
+            }
+        }
+    }
+
+    /// Every link to another existing file must lead to one matching `targets`.
+    ///
+    /// Each offending occurrence is reported where it is written. The check demands no
+    /// link at all, and a link that resolves to no other file — to this document, to a
+    /// missing file, or to an external URL — is not its concern.
+    fn allow_links_to(&self, targets: &GlobList, reports: &mut Vec<Report>) {
+        let globs = code_list(targets.patterns());
+        for &(link, target) in &self.linked {
+            if !targets.is_match(target) {
+                reports.push(Report {
+                    position: link.position(),
+                    identity: edge("allow_links_to", target.as_str()),
+                    message: format!("links to `{target}`, which is outside the allowed {globs}"),
+                    remedy: format!("remove the link, or link to a file matching {globs}"),
                 });
             }
         }

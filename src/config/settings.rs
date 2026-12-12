@@ -28,6 +28,13 @@ pub const DEFAULT_IGNORE: &[&str] = &[
     ".trash/**",
 ];
 
+/// Directory names that hold Git internals or installed dependencies wherever they sit.
+///
+/// A file below one is never a place a missing file "moved to", so remedies skip them at
+/// any depth, even when `settings.ignore` replaces [`DEFAULT_IGNORE`], which lists the
+/// same names at the lint root.
+pub const UNSUGGESTED_DIRS: &[&str] = &[".git", "node_modules"];
+
 /// URL schemes treated as external links when `settings.external_schemes` is unset.
 pub const DEFAULT_EXTERNAL_SCHEMES: &[&str] = &["ftp", "http", "https", "mailto", "tel"];
 
@@ -346,6 +353,13 @@ mod tests {
         let settings = compile_for_test("").expect("zero config").settings;
         assert_eq!(settings.include_set.patterns(), DEFAULT_INCLUDE);
         assert_eq!(settings.ignore_set.patterns(), DEFAULT_IGNORE);
+        // The names remedies never suggest are the ones ignored by default at the root.
+        for dir in UNSUGGESTED_DIRS {
+            assert!(
+                DEFAULT_IGNORE.contains(&format!("{dir}/**").as_str()),
+                "{dir}"
+            );
+        }
         assert_eq!(settings.slugger, SluggerDialect::Gfm);
         assert!(
             settings

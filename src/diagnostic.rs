@@ -397,6 +397,11 @@ pub enum FindingIdentity {
     Heading(String),
     /// Frontmatter field key (`FMT002`–`FMT005`).
     FrontmatterField(String),
+    /// Frontmatter date field compared with the date a file name starts with (`FMT005`).
+    ///
+    /// Kept apart from [`FindingIdentity::FrontmatterField`], which the directory date
+    /// check uses, so a baseline that accepts one never hides the other.
+    FilenameDate(String),
     /// Matched text for pattern, vocabulary, phrase, or raw-HTML rules.
     TextMatch(String),
     /// Inline backticked repository path reference (`path_refs`).
@@ -434,6 +439,7 @@ impl FindingIdentity {
             Self::LinkTarget(target) => format!("link:{}", encode_component(target)),
             Self::Heading(heading) => format!("heading:{}", encode_component(heading)),
             Self::FrontmatterField(field) => format!("frontmatter:{}", encode_component(field)),
+            Self::FilenameDate(field) => format!("filename_date:{}", encode_component(field)),
             Self::TextMatch(text) => format!("match:{}", encode_component(text)),
             Self::PathRef(path) => format!("path_ref:{}", encode_component(path)),
             Self::RegistryEntry(entry) => format!("registry:{}", encode_component(entry)),
@@ -470,6 +476,7 @@ impl FindingIdentity {
             ("link", [target]) => Ok(Self::LinkTarget(decode_component(target)?)),
             ("heading", [heading]) => Ok(Self::Heading(decode_component(heading)?)),
             ("frontmatter", [field]) => Ok(Self::FrontmatterField(decode_component(field)?)),
+            ("filename_date", [field]) => Ok(Self::FilenameDate(decode_component(field)?)),
             ("match", [text]) => Ok(Self::TextMatch(decode_component(text)?)),
             ("path_ref", [path]) => Ok(Self::PathRef(decode_component(path)?)),
             ("registry", [entry]) => Ok(Self::RegistryEntry(decode_component(entry)?)),
@@ -495,8 +502,8 @@ impl FindingIdentity {
                 })
             }
             (
-                "doc" | "link" | "heading" | "frontmatter" | "match" | "path_ref" | "registry"
-                | "generated" | "fact" | "semantic",
+                "doc" | "link" | "heading" | "frontmatter" | "filename_date" | "match" | "path_ref"
+                | "registry" | "generated" | "fact" | "semantic",
                 _,
             ) => Err(IdentityParseError::WrongArity),
             (unknown, _) => Err(IdentityParseError::UnknownTag(unknown.to_owned())),
@@ -1660,6 +1667,8 @@ mod tests {
             FindingIdentity::LinkTarget("a|b:c%3A%25\n\r\0".to_owned()),
             FindingIdentity::Heading("docs/a.md".to_owned()),
             FindingIdentity::FrontmatterField("docs/a.md".to_owned()),
+            FindingIdentity::FilenameDate("docs/a.md".to_owned()),
+            FindingIdentity::FilenameDate("date:published".to_owned()),
             FindingIdentity::TextMatch("docs/a.md".to_owned()),
             FindingIdentity::PathRef("docs/a.md".to_owned()),
             FindingIdentity::RegistryEntry("docs/a.md".to_owned()),
@@ -1735,6 +1744,10 @@ mod tests {
         );
         assert_eq!(
             FindingIdentity::parse_canonical("fact:only_one"),
+            Err(IdentityParseError::WrongArity)
+        );
+        assert_eq!(
+            FindingIdentity::parse_canonical("filename_date:a:b"),
             Err(IdentityParseError::WrongArity)
         );
         assert_eq!(

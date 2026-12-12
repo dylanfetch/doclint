@@ -300,8 +300,10 @@ pub struct RegistryRule {
     pub header: RuleHeader,
     /// Markdown index document that must list every source file.
     pub index: RepoPath,
-    /// Files the index must list, and may only list.
+    /// Files the index must list, unless `exclude` matches them.
     pub sources: GlobList,
+    /// Files matching `sources` that the index need not list.
+    pub exclude: GlobList,
     /// Compare file stems instead of link targets.
     pub match_by_stem: bool,
 }
@@ -315,8 +317,16 @@ impl RegistryRule {
                 std::slice::from_ref(&raw.source_glob),
                 &format!("{context}.source_glob"),
             )?,
+            exclude: GlobList::compile(&raw.exclude, &format!("{context}.exclude"))?,
             match_by_stem: raw.match_by_stem,
         })
+    }
+
+    /// Returns `true` when `path` is a file the index must list: one `source_glob`
+    /// matches and `exclude` does not. The one predicate of what the index owes a link
+    /// and of which changed path makes the rule run under `--diff-base`.
+    pub fn is_source(&self, path: &RepoPath) -> bool {
+        self.sources.is_match(path) && !self.exclude.is_match(path)
     }
 }
 
@@ -463,7 +473,13 @@ impl CustomRule {
                 conditions.push("requires --semantic and --diff-base".to_owned());
             }
             Self::Semantic(_) => conditions.push("requires --semantic".to_owned()),
-            Self::Registry(rule) => conditions.push(format!("index: {}", rule.index)),
+            Self::Registry(rule) => {
+                conditions.push(format!("index: {}", rule.index));
+                if !rule.exclude.is_empty() {
+                    let excluded = rule.exclude.patterns().join(", ");
+                    conditions.push(format!("exclude: {excluded}"));
+                }
+            }
             _ => {}
         }
         conditions.extend(self.docs().and_then(DocMatcher::restriction));
@@ -671,7 +687,8 @@ mod tests {
         );
 
         let registry = only_rule(
-            "[[rules.registry]]\nid = 'adr-index'\nindex = 'docs/adr/README.md'\nsource_glob = 'docs/adr/*.md'\nmatch_by_stem = true",
+            "[[rules.registry]]\nid = 'adr-index'\nindex = 'docs/adr/README.md'\nsource_glob = 'docs/adr/*.md'\n\
+             exclude = ['./docs/adr/0000-*.md']\nmatch_by_stem = true",
         );
         assert!(registry.applies_to(&path("docs/adr/README.md")));
         assert!(!registry.applies_to(&path("docs/adr/0001.md")));
@@ -680,6 +697,10 @@ mod tests {
             panic!("expected a registry rule");
         };
         assert!(rule.match_by_stem && rule.sources.is_match(&path("docs/adr/0001.md")));
+        // A source is what the glob matches minus the exclusions.
+        assert!(rule.is_source(&path("docs/adr/0001.md")));
+        assert!(!rule.is_source(&path("docs/adr/0000-template.md")));
+        assert!(!rule.is_source(&path("docs/guide.md")));
 
         let CustomRule::Generated(generated) = only_rule(
             "[[rules.generated]]\nid = 'toc'\nfiles = ['README.md']\nstart_marker = '<!-- toc:start -->'\n\
@@ -770,6 +791,10 @@ mod tests {
             (
                 "[[rules.registry]]\nid = 'r'\nindex = 'i.md'\nsource_glob = '*.md'\nfiles = ['a']",
                 "unknown field `files`",
+            ),
+            (
+                "[[rules.registry]]\nid = 'r'\nindex = 'i.md'\nsource_glob = '*.md'\nexclude = ['a/[b.md']",
+                "(`r`).exclude: invalid glob",
             ),
             (
                 "[[rules.generated]]\nid = 'g'\nfiles = ['a.md']\nstart_marker = '<!-- g -->'\nend_marker = '<!-- g -->'",

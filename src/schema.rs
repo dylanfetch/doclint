@@ -343,10 +343,18 @@ required_headings = ["Decision"]
 [kinds.frontmatter]
 required_block = true
 conditionals = [{ field = "status", equals = ["superseded"], require = ["superseded_by"] }]
+# `docs/adr/2024-03-01-use-rust.md` must set `date: 2024-03-01`.
+filename_date_matches = "date"
 
 [kinds.frontmatter.fields.status]
 required = true
-enum = ["proposed", "accepted", "superseded"]"#;
+enum = ["proposed", "accepted", "superseded"]
+
+# Reported as a warning while existing documents catch up.
+[kinds.frontmatter.fields.date]
+required = true
+type = "date"
+severity = "warning""#;
     vec![
         Section {
             name: "kinds",
@@ -373,6 +381,7 @@ enum = ["proposed", "accepted", "superseded"]"#;
                 optional("allow_unknown", Type::Bool, "true", "Accept keys without a field spec; `false` reports them as `FMT003`."),
                 optional("filename_pattern", Type::Regex, "", "Pattern the whole file name must match (`FMT005`)."),
                 optional("dir_date_matches", Type::Text, "", "Date field that must equal the parent directory's `YYYY-MM-DD` prefix (`FMT005`)."),
+                optional("filename_date_matches", Type::Text, "", "Date field that must equal the file name's `YYYY-MM-DD` prefix (`FMT005`). A document without the field is not compared."),
                 optional("conditionals", Type::Tables("kinds.frontmatter.conditionals"), "[]", "Requirements that depend on another field's value."),
                 optional("fields", Type::TableMap("kinds.frontmatter.fields"), "{}", "Per-field constraints keyed by field name."),
             ],
@@ -381,7 +390,7 @@ enum = ["proposed", "accepted", "superseded"]"#;
         Section {
             name: "kinds.frontmatter.fields",
             header: "[kinds.frontmatter.fields.<name>]",
-            summary: "Constraints of one frontmatter field (`FMT002`, `FMT004`).",
+            summary: "Constraints of one frontmatter field (`FMT002`, `FMT004`, and the `FMT005` date checks).",
             fields: vec![
                 optional("required", Type::Bool, "false", "The field must be present. Contradicts `deprecated`."),
                 optional("type", vocabulary(FrontmatterType::VARIANTS, FrontmatterType::json_schema()), "", "Expected YAML type. Unset accepts any type."),
@@ -390,6 +399,7 @@ enum = ["proposed", "accepted", "superseded"]"#;
                 optional("csv", Type::Bool, "false", "The value is a comma-separated string validated item by item. Needs a string `type`."),
                 optional("pattern", Type::Regex, "", "Pattern the whole value must match."),
                 optional("deprecated", Type::Bool, "false", "Report any use of the field."),
+                optional("severity", vocabulary(Severity::VARIANTS, Severity::json_schema()), "", "Severity of every finding about this field: `FMT002`, `FMT004`, and an `FMT005` date mismatch. Unset keeps each rule's default, so a schema can be adopted field by field."),
             ],
             example: EXAMPLE,
         },
@@ -469,7 +479,7 @@ remedy = "Resolve the TODO or move it to an issue.""#,
         Section {
             name: "rules.vocabulary",
             header: "[[rules.vocabulary]]",
-            summary: "Flags avoided spellings and suggests the preferred term. The exact preferred spelling, text inside it, and URLs are never flagged. Declare inline `terms` or a `from_markdown` glossary, not both.",
+            summary: "Flags avoided spellings and suggests the preferred term. Never flagged: the exact preferred spelling and text inside it, URLs with or without a scheme (`example.com/org/repo`), and a term that is one hyphen-joined part of an identifier (`tool-5-upgrade`). Declare inline `terms` or a `from_markdown` glossary, not both.",
             fields: doc_rule_fields(vec![
                 optional("terms", Type::Tables("rules.vocabulary.terms"), "[]", "Inline terms."),
                 optional("from_markdown", Type::RepoPath, "", "Glossary document read when the rule runs. Each `**Term**:` line followed by `_Avoid_: spelling, spelling` adds a term. The glossary itself is not checked."),
@@ -482,7 +492,7 @@ remedy = "Resolve the TODO or move it to an issue.""#,
         Section {
             name: "rules.vocabulary.terms",
             header: "terms = [{ ... }]",
-            summary: "One preferred term and the spellings it replaces, matched case-insensitively as whole terms.",
+            summary: "One preferred term and the spellings it replaces, matched case-insensitively as whole terms. A spelling may contain a hyphen of its own, such as `e-mail`.",
             fields: vec![
                 required("prefer", Type::Text, "Preferred spelling."),
                 required("avoid", Type::Texts, "Spellings to avoid."),
@@ -498,6 +508,7 @@ fn corpus_rule_sections() -> Vec<Section> {
     registry.extend([
         required("index", Type::RepoPath, "Markdown index document."),
         required("source_glob", Type::Glob, "Files the index must link, other than the index itself."),
+        optional("exclude", Type::Globs, "[]", "Files matching `source_glob` that the index need not link. A change to one does not run the rule under `--diff-base`."),
         optional("match_by_stem", Type::Bool, "false", "Compare file stems instead of paths, so a link to a file of the same stem elsewhere lists a source."),
     ]);
     let mut generated = header_fields();
@@ -512,10 +523,10 @@ fn corpus_rule_sections() -> Vec<Section> {
         Section {
             name: "rules.path_refs",
             header: "[[rules.path_refs]]",
-            summary: "Backticked repository paths must exist. A path is written from the lint root with at least one `/`; placeholders, globs, URLs, commands, and paths Git ignores are skipped.",
+            summary: "Backticked repository paths must exist. A path is written from the lint root with at least one `/`; placeholders, globs, URLs, commands, and paths Git ignores are skipped. A missing file's remedy names where it may have moved: files of the same name, those sharing the most trailing directories first, never one that Git ignores or that sits below `.git` or `node_modules`.",
             fields: doc_rule_fields(vec![
                 optional("prefix_roots", Type::TextMap, "{}", "Shorthand prefix mapped to a repository directory. The longest matching prefix wins, and `..` may not leave the directory."),
-                optional("check_dirs", Type::Bool, "false", "Also check paths that may name directories: those without a file extension or with a trailing `/`."),
+                optional("check_dirs", Type::Bool, "false", "Also check paths that may name directories. A trailing `/`, a leading `./`, or a `prefix_roots` shorthand always marks one. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not references."),
                 optional("fenced_flags", Type::Texts, "[]", "Fence info-string words whose code blocks are scanned word by word for paths too."),
             ]),
             example: r#"[[rules.path_refs]]
@@ -528,13 +539,14 @@ check_dirs = true
         Section {
             name: "rules.registry",
             header: "[[rules.registry]]",
-            summary: "Every file matching `source_glob` is linked from the body of `index`, and every file link there leads to an existing file. Runs when `index` is a lint target.",
+            summary: "Every file matching `source_glob` is linked from the body of `index`, and every file link there leads to an existing file. Runs once on `index` when it is a lint target and, under `--diff-base`, also when it did not change but a file matching `source_glob` was added, edited, deleted, or renamed.",
             fields: registry,
             example: r#"[[rules.registry]]
 id = "adr-index"
 description = "Every ADR is listed in the ADR index"
 index = "docs/adr/README.md"
-source_glob = "docs/adr/[0-9]*.md""#,
+source_glob = "docs/adr/*.md"
+exclude = ["docs/adr/0000-template.md"]"#,
         },
         Section {
             name: "rules.generated",
@@ -560,18 +572,24 @@ forbid_target_frontmatter = { status = ["superseded"] }
 target_replacement_field = "superseded_by"
 date_order = ["created", "updated"]
 foreign_key = { field = "owner", targets = ["people/*.md"] }
-date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "starts", end = "ends" }"#;
+date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "starts", end = "ends" }
+
+[[rules.facts]]
+id = "hub-links"
+files = ["docs/hub.md"]
+allow_links_to = ["docs/adr/*.md", "people/*.md"]"#;
     vec![
         Section {
             name: "rules.facts",
             header: "[[rules.facts]]",
-            summary: "Typed cross-document checks. Each check key below adds one check; a rule needs at least one. A document's links to itself never count.",
+            summary: "Typed cross-document checks. Each check key below adds one check, and checks run and are summarized in the order listed here; a rule needs at least one. A document's links to itself never count.",
             fields: doc_rule_fields(vec![
                 optional("foreign_key", Type::Table("rules.facts.foreign_key"), "", "Wikilinks in a frontmatter field must resolve to matching documents."),
                 optional("require_links_to", Type::Globs, "", "The document must link to at least one matching document."),
-                optional("forbid_links_to", Type::Globs, "", "The document must not link to any matching document."),
                 optional("forbid_target_frontmatter", Type::TextListMap, "", "The document must not link to targets whose frontmatter field has one of the listed values."),
                 optional("target_replacement_field", Type::Text, "", "Target field naming the replacement to suggest. Needs `forbid_target_frontmatter`."),
+                optional("forbid_links_to", Type::Globs, "", "The document must not link to any matching document."),
+                optional("allow_links_to", Type::Globs, "", "Every link to another file must lead to a matching one, so a hub names its allowed targets instead of every forbidden file. It requires no link, and external URLs and broken links are not its concern."),
                 optional("require_inbound_from", Type::Globs, "", "The document must be linked from at least one matching document."),
                 optional("date_order", Type::Texts, "", "Two or more date fields that must not decrease in the listed order; absent or invalid dates are skipped."),
                 optional("date_within_linked", Type::Table("rules.facts.date_within_linked"), "", "A date field must fall within a linked document's date range."),
@@ -653,6 +671,46 @@ mod tests {
     }
 
     #[test]
+    fn facts_checks_are_documented_in_the_order_they_run() {
+        use crate::config::{CustomRule, FactCheck};
+
+        let policy = compile_for_test(
+            "[[rules.facts]]\nid = 'all'\n\
+             date_within_linked = { field = 'd', targets = ['a/**'], start = 's', end = 'e' }\n\
+             date_order = ['a', 'b']\nrequire_inbound_from = ['a/**']\nallow_links_to = ['a/**']\n\
+             forbid_links_to = ['b/**']\nforbid_target_frontmatter = { status = ['x'] }\n\
+             require_links_to = ['a/**']\nforeign_key = { field = 'f', targets = ['a/**'] }\n",
+        )
+        .expect("compile");
+        let CustomRule::Facts(rule) = &policy.custom_rules[0] else {
+            panic!("expected a facts rule");
+        };
+        let run: Vec<&str> = rule
+            .checks
+            .iter()
+            .map(|check| match check {
+                FactCheck::ForeignKey { .. } => "foreign_key",
+                FactCheck::RequireLinks { .. } => "require_links_to",
+                FactCheck::ForbidTargetFrontmatter { .. } => "forbid_target_frontmatter",
+                FactCheck::ForbidLinksTo { .. } => "forbid_links_to",
+                FactCheck::AllowLinksTo { .. } => "allow_links_to",
+                FactCheck::RequireInboundFrom { .. } => "require_inbound_from",
+                FactCheck::DateOrder { .. } => "date_order",
+                FactCheck::DateWithinLinked { .. } => "date_within_linked",
+            })
+            .collect();
+        let sections = sections();
+        let facts = find(&sections, "rules.facts").expect("facts section");
+        let documented: Vec<&str> = facts
+            .fields
+            .iter()
+            .map(|field| field.name)
+            .filter(|name| run.contains(name))
+            .collect();
+        assert_eq!(documented, run);
+    }
+
+    #[test]
     fn every_example_compiles_and_nested_sections_resolve() {
         let sections = sections();
         for section in &sections {
@@ -723,6 +781,23 @@ mod tests {
             );
         }
 
+        // Each family describes its own keys with their types.
+        for (section, line) in [
+            ("rules.registry", "  exclude  (list of globs; default [])"),
+            ("rules.facts", "  allow_links_to  (list of globs; optional)"),
+            (
+                "kinds.frontmatter",
+                "  filename_date_matches  (string; optional)",
+            ),
+            (
+                "kinds.frontmatter.fields",
+                "  severity  (error | warning; optional)",
+            ),
+        ] {
+            let text = render_text(Some(section)).expect("section");
+            assert!(text.contains(line), "`{line}` in:\n{text}");
+        }
+
         let kinds = render_text(Some("kinds")).expect("kinds");
         assert!(kinds.contains("  name  (string; required)"));
         assert!(kinds.contains("  frontmatter  (table, see `kinds.frontmatter`; optional)"));
@@ -766,6 +841,12 @@ mod tests {
             json!(FrontmatterType::NAMES)
         );
         assert_eq!(field["additionalProperties"], false);
+        assert_eq!(
+            field["properties"]["severity"]["enum"],
+            json!(Severity::NAMES)
+        );
+        let frontmatter = &kind["properties"]["frontmatter"]["properties"];
+        assert_eq!(frontmatter["filename_date_matches"]["type"], "string");
 
         let rules = &root["properties"]["rules"]["properties"];
         let pattern = &rules["pattern"]["items"];
@@ -776,6 +857,11 @@ mod tests {
         );
         assert_eq!(pattern["properties"]["pattern"]["format"], "regex");
         assert_eq!(pattern["properties"]["description"]["type"], "string");
+        for (family, key) in [("registry", "exclude"), ("facts", "allow_links_to")] {
+            let globs = &rules[family]["items"]["properties"][key];
+            assert_eq!(globs["type"], "array", "{family}.{key}");
+            assert_eq!(globs["items"]["type"], "string", "{family}.{key}");
+        }
         assert_eq!(settings["baseline"]["type"], "string");
         let semantic = &rules["semantic"]["items"];
         assert_eq!(

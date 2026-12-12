@@ -3,7 +3,7 @@
 use std::io;
 use std::ops::Range;
 
-use super::pattern::{SearchText, Skip};
+use super::pattern::{SearchText, Skip, UrlSkip};
 use super::{Report, finding, prose_lines};
 use crate::CheckError;
 use crate::config::{ConfigError, VocabEntry, VocabularyRule, VocabularySource};
@@ -13,10 +13,12 @@ use crate::workspace::{LoadedDocs, WorkspaceError};
 
 /// Reports every avoided spelling of `entries` in the searched body.
 ///
-/// Three things are never findings: a term listed in the rule's `skip`, text inside an
+/// Four things are never findings: a term listed in the rule's `skip`, text inside an
 /// exact preferred spelling (which covers both a case-only match of the preferred term
-/// and a preferred phrase that contains an avoided word), and a spelling inside a longer
-/// avoided spelling of another entry.
+/// and a preferred phrase that contains an avoided word), a spelling inside a longer
+/// avoided spelling of another entry, and a spelling that is one component of a
+/// hyphen-joined identifier such as `tool-5-upgrade`. URLs are never searched, with or
+/// without a scheme.
 pub(super) fn check(
     ctx: &DocContext<'_>,
     rule: &VocabularyRule,
@@ -30,21 +32,22 @@ pub(super) fn check(
     let skip = Skip {
         code_blocks: rule.exclude_code_blocks,
         inline_code: rule.exclude_inline_code,
-        urls: true,
+        urls: UrlSkip::UrlsAndDomainPaths,
     };
     let text = SearchText::new(ctx.doc, skip);
+    let body = text.body();
     let skipped = |term: &str| rule.skip.contains(&term.to_lowercase());
     let mut hits: Vec<(Range<usize>, &VocabEntry)> = Vec::new();
     for entry in entries.iter().filter(|entry| !skipped(&entry.prefer)) {
         let matches = text.matches(&entry.matcher);
-        let enforced = matches.filter(|found| !skipped(found.as_str()));
+        let enforced =
+            matches.filter(|found| !skipped(found.as_str()) && !is_slug_part(body, &found.range()));
         hits.extend(enforced.map(|found| (found.range(), entry)));
     }
     if hits.is_empty() {
         return;
     }
 
-    let body = text.body();
     let preferred: Vec<Range<usize>> = entries
         .iter()
         .flat_map(|entry| body.match_indices(entry.prefer.as_str()))
@@ -70,6 +73,20 @@ pub(super) fn check(
         };
         findings.push(finding(&rule.header, ctx.path, report));
     }
+}
+
+/// `true` when the text at `range` is joined by an ASCII hyphen, on either side, to
+/// another letter, digit, or underscore: one component of an identifier such as
+/// `tool-5-upgrade`, not a term of its own. A configured spelling that contains the
+/// hyphen (`e-mail`) is matched whole, so its inner hyphen joins nothing.
+fn is_slug_part(body: &str, range: &Range<usize>) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut before = body.get(..range.start).unwrap_or_default().chars().rev();
+    let mut after = body.get(range.end..).unwrap_or_default().chars();
+    let joined = |next: &mut dyn Iterator<Item = char>| {
+        next.next() == Some('-') && next.next().is_some_and(is_word)
+    };
+    joined(&mut before) || joined(&mut after)
 }
 
 /// Compiles the entries of the loaded glossary at `path`.

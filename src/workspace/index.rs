@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::WorkspaceError;
+use crate::config::UNSUGGESTED_DIRS;
 use crate::diagnostic::{RepoPath, RepoPathError};
 use crate::git::is_absent;
 
@@ -73,10 +74,20 @@ impl PathIndex {
         &self.files
     }
 
-    /// Indexed files named `name`, sorted: where a file missing at a linked path may
-    /// have moved to.
-    pub fn files_named(&self, name: &str) -> &[RepoPath] {
-        self.by_name.get(name).map_or(&[], Vec::as_slice)
+    /// Indexed files a remedy may suggest, sorted: every file that is not below a
+    /// directory named in [`UNSUGGESTED_DIRS`].
+    ///
+    /// This narrows suggestions only. Such a file stays indexed, so it still exists as a
+    /// link target and still resolves a wikilink.
+    pub fn remedy_files(&self) -> impl Iterator<Item = &RepoPath> {
+        self.files.iter().filter(|path| is_suggestable(path))
+    }
+
+    /// The [`PathIndex::remedy_files`] named `name`, sorted: where a file missing at a
+    /// referenced path may have moved to.
+    pub fn remedy_files_named(&self, name: &str) -> impl Iterator<Item = &RepoPath> {
+        let named = self.by_name.get(name).map_or(&[][..], Vec::as_slice);
+        named.iter().filter(|path| is_suggestable(path))
     }
 
     /// What `path` names, consulting the disk for anything outside the indexed files.
@@ -155,6 +166,13 @@ impl PathIndex {
             WikiMatch::Candidates(candidates)
         }
     }
+}
+
+/// `false` for a file below a directory that holds Git internals or installed
+/// dependencies, at any depth. A file that merely has such a name is suggestable.
+fn is_suggestable(path: &RepoPath) -> bool {
+    let mut dirs = path.as_str().rsplit('/').skip(1);
+    !dirs.any(|dir| UNSUGGESTED_DIRS.contains(&dir))
 }
 
 /// `true` for a `.md` file, the only kind an extensionless wikilink can name.

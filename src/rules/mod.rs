@@ -260,7 +260,7 @@ define_builtin_rules! {
         scope: DocScope::Live,
         default_enabled: true,
         severity: Severity::Error,
-        summary: "Missing required frontmatter field or schema validation mismatch",
+        summary: "Missing required frontmatter field or schema validation mismatch; a field's own severity applies when set",
     },
     /// Unknown frontmatter key when `allow_unknown = false`.
     Fmt003 => {
@@ -278,16 +278,17 @@ define_builtin_rules! {
         scope: DocScope::Live,
         default_enabled: true,
         severity: Severity::Warning,
-        summary: "Deprecated or alias frontmatter field name used",
+        summary: "Deprecated or alias frontmatter field name used; a field's own severity applies when set",
     },
-    /// Directory date prefix (`dir_date_matches`) or `filename_pattern` mismatch.
+    /// Directory date prefix (`dir_date_matches`), file name date prefix
+    /// (`filename_date_matches`), or `filename_pattern` mismatch.
     Fmt005 => {
         code: "FMT005",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
         default_enabled: true,
         severity: Severity::Error,
-        summary: "Directory date prefix or filename pattern mismatch",
+        summary: "Directory or file name date prefix mismatch, or filename pattern mismatch; a date field's own severity applies when set",
     },
     /// Missing required heading declared on a document kind.
     Knd001 => {
@@ -705,9 +706,9 @@ const MAX_SUGGESTIONS: usize = 3;
 /// Jaro–Winkler similarity below which a candidate is not worth suggesting.
 const MIN_SIMILARITY: f64 = 0.8;
 
-/// Up to [`MAX_SUGGESTIONS`] of `candidates` whose text is close to `wanted`, closest
-/// first. Case is ignored and ties keep candidate order, so sorted input ranks stably.
-fn nearest<'a, T>(wanted: &str, candidates: impl IntoIterator<Item = (&'a str, T)>) -> Vec<T> {
+/// Every one of `candidates` whose text is close to `wanted`, closest first. Case is
+/// ignored and ties keep candidate order, so sorted input ranks stably.
+fn similar<'a, T>(wanted: &str, candidates: impl IntoIterator<Item = (&'a str, T)>) -> Vec<T> {
     let wanted = wanted.to_lowercase();
     let mut scored: Vec<(f64, T)> = candidates
         .into_iter()
@@ -715,8 +716,14 @@ fn nearest<'a, T>(wanted: &str, candidates: impl IntoIterator<Item = (&'a str, T
         .filter(|(score, _)| *score >= MIN_SIMILARITY)
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scored.truncate(MAX_SUGGESTIONS);
     scored.into_iter().map(|(_, item)| item).collect()
+}
+
+/// The first [`MAX_SUGGESTIONS`] of [`similar`]: what one remedy lists.
+fn nearest<'a, T>(wanted: &str, candidates: impl IntoIterator<Item = (&'a str, T)>) -> Vec<T> {
+    let mut close = similar(wanted, candidates);
+    close.truncate(MAX_SUGGESTIONS);
+    close
 }
 
 /// Formats items as a comma-separated list of inline code spans.

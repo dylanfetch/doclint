@@ -18,8 +18,20 @@ pub(super) struct Skip {
     pub code_blocks: bool,
     /// Inline code spans.
     pub inline_code: bool,
-    /// Link destinations, wikilink targets, and bare URLs. Link text stays searchable.
-    pub urls: bool,
+    /// Which addresses are skipped. Link text stays searchable either way.
+    pub urls: UrlSkip,
+}
+
+/// How much address-like text a rule leaves unsearched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UrlSkip {
+    /// Nothing: addresses are searched like any other text.
+    None,
+    /// Link destinations, wikilink targets, and bare `scheme://` URLs.
+    Urls,
+    /// Everything [`UrlSkip::Urls`] skips, plus references written without a scheme,
+    /// such as `example.com/org/repo`.
+    UrlsAndDomainPaths,
 }
 
 /// The body of one document together with the ranges a text rule skips.
@@ -50,7 +62,7 @@ impl<'a> SearchText<'a> {
         if skip.inline_code {
             ranges.extend(parsed.inline_code.iter().map(|code| code.bytes.clone()));
         }
-        if skip.urls {
+        if skip.urls != UrlSkip::None {
             ranges.extend(parsed.link_destinations.iter().cloned());
             let targets = parsed.wikilinks.iter().filter_map(|link| {
                 let written = link.span.slice(&doc.source);
@@ -60,6 +72,10 @@ impl<'a> SearchText<'a> {
             });
             ranges.extend(targets);
             ranges.extend(bare_urls(body).map(|url| body_start + url.start..body_start + url.end));
+        }
+        if skip.urls == UrlSkip::UrlsAndDomainPaths {
+            let paths = domain_paths(body);
+            ranges.extend(paths.map(|path| body_start + path.start..body_start + path.end));
         }
 
         ranges.sort_by_key(|range| range.start);
@@ -137,12 +153,63 @@ fn bare_urls(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
             return None;
         }
         let rest = text.get(colon..)?;
-        let ends = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`');
-        let url = rest.find(ends).map_or(rest, |end| &rest[..end]);
-        let url =
-            url.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '*', '_']);
+        let url = address(rest, |_| false);
         Some(colon - scheme.len()..colon + url.len())
     })
+}
+
+/// The address `rest` starts with: everything up to whitespace, a character that cannot
+/// be written in a bare address, or one that `also_ends` it, without trailing
+/// punctuation.
+fn address(rest: &str, also_ends: impl Fn(char) -> bool) -> &str {
+    let ends = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`') || also_ends(c);
+    let address = rest.find(ends).map_or(rest, |end| &rest[..end]);
+    address.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '*', '_'])
+}
+
+/// Byte ranges of the references in `text` that are written without a scheme, such as
+/// `example.com/org/repo`: a host name, a `/`, and a path, without trailing punctuation.
+///
+/// The host is two or more dot-separated labels of ASCII letters, digits, and inner
+/// hyphens, the last of which is at least two letters. `v1.2/term` and `e.g./term`
+/// therefore stay searchable, and so does a name that is itself a path segment
+/// (`docs/guide.md/x`). A path ends where a bare URL does, and also at `|` and `]`, so
+/// the next table cell and a wikilink alias are not swallowed.
+fn domain_paths(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let is_host_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+    let mut searched = 0;
+    std::iter::from_fn(move || {
+        while let Some(found) = text.get(searched..)?.find('/') {
+            let slash = searched + found;
+            searched = slash + 1;
+            let before = text.get(..slash)?;
+            let host_start = before.trim_end_matches(is_host_char).len();
+            if before.get(..host_start)?.ends_with('/') {
+                continue;
+            }
+            let host = before.get(host_start..)?.trim_start_matches(['.', '-']);
+            let path = address(text.get(slash + 1..)?, |c| matches!(c, '|' | ']'));
+            if is_host_name(host) && !path.is_empty() {
+                searched = slash + 1 + path.len();
+                return Some(slash - host.len()..searched);
+            }
+        }
+        None
+    })
+}
+
+/// `true` for a DNS-style host name whose last label is alphabetic, like a top-level
+/// domain: `example.com` and `docs.example.co`, but not `v1.2`, `e.g.`, or `localhost`.
+fn is_host_name(host: &str) -> bool {
+    let is_label = |label: &str| {
+        let hyphenated = label.starts_with('-') || label.ends_with('-');
+        !label.is_empty() && !hyphenated
+    };
+    let Some((_, top_level)) = host.rsplit_once('.') else {
+        return false;
+    };
+    let alphabetic = top_level.len() >= 2 && top_level.bytes().all(|b| b.is_ascii_alphabetic());
+    alphabetic && host.split('.').all(is_label)
 }
 
 /// Reports every match of a banned pattern, or one finding for a required pattern that
@@ -151,7 +218,11 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec
     let skip = Skip {
         code_blocks: rule.exclude_code_blocks,
         inline_code: rule.exclude_inline_code,
-        urls: rule.exclude_urls,
+        urls: if rule.exclude_urls {
+            UrlSkip::Urls
+        } else {
+            UrlSkip::None
+        },
     };
     let text = SearchText::new(ctx.doc, skip);
     let pattern = rule.regex.as_str();
@@ -198,5 +269,44 @@ mod tests {
             urls,
             ["https://example.com/a_(b", "git+ssh://host/x", "http://y"]
         );
+    }
+
+    #[test]
+    fn domain_paths_need_a_host_with_a_top_level_domain_and_a_path() {
+        let found = |text: &'static str| -> Vec<&'static str> {
+            domain_paths(text).map(|range| &text[range]).collect()
+        };
+        assert_eq!(
+            found("See example.com/org/repo, (docs.my-site.io/a_b). Or .example.org/x!\n"),
+            [
+                "example.com/org/repo",
+                "docs.my-site.io/a_b",
+                "example.org/x"
+            ]
+        );
+        // A table cell and a wikilink alias end the path; what follows stays searchable.
+        assert_eq!(
+            found("|example.com/a/b|term| [[example.com/c/d|term]] [example.com/e] term\n"),
+            ["example.com/a/b", "example.com/c/d", "example.com/e"]
+        );
+        // No host: a version, an abbreviation, a one-letter or numeric last label, a
+        // single label, a hyphen at a label edge, a path segment, and a missing path.
+        for text in [
+            "v1.2/term",
+            "e.g./term",
+            "i.e/term",
+            "10.0.0.1/term",
+            "localhost/term",
+            "bad-.com/term",
+            "a..com/term",
+            "docs/guide.md/term",
+            "example.com/ term",
+            "example.com/.",
+            "and/or",
+        ] {
+            assert_eq!(found(text), [""; 0], "`{text}`");
+        }
+        // A URL with a scheme is a bare URL, not a second span from its host on.
+        assert_eq!(found("https://example.com/a/b"), [""; 0]);
     }
 }

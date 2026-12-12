@@ -465,6 +465,83 @@ aliases = ['when']
 }
 
 #[test]
+fn naming_rule_compares_file_name_dates_independently_of_directory_dates() {
+    let config = |extra: &str| {
+        format!(
+            "[[kinds]]\nname = 'log'\nfiles = ['log/**']\n[kinds.frontmatter]\n\
+             filename_date_matches = 'date'\n{extra}\n\
+             [kinds.frontmatter.fields.date]\naliases = ['when']\n"
+        )
+    };
+    let tree = TempTree::new("rules-filename-dates");
+    for (file, date) in [
+        ("log/2024-03-01-launch.md", "when: 2024-03-02"),
+        ("log/2024-03-05-list.md", "date: [2024]"),
+        ("log/notes.md", "date: 2024-03-01"),
+        ("log/2024-02-30-x.md", "date: 2024-03-01"),
+        // Ten bytes into this name is the middle of `é`.
+        ("log/2024-03-0é.md", "date: 2024-03-01"),
+        ("log/draft.md", "date: soon"),
+    ] {
+        tree.write(file, format!("---\n{date}\n---\n"));
+    }
+    let finding =
+        |file: &str, remedy: &str| format!("FMT005 log/{file}:2:1 filename_date:date => {remedy}");
+    let rename = |file: &str, renamed: &str| {
+        let remedy = format!("rename the file to start with its `date` date, such as `{renamed}`");
+        finding(file, &remedy)
+    };
+    // A date that differs is fixed in the field; a name without a real date is renamed,
+    // replacing a prefix that only looks like one.
+    assert_eq!(
+        lint(&tree, &config("")),
+        [
+            rename("2024-02-30-x.md", "2024-03-01-x.md"),
+            "FMT004 log/2024-03-01-launch.md:2:1 frontmatter:when => rename `when` to `date`"
+                .to_owned(),
+            finding("2024-03-01-launch.md", "set `when: 2024-03-01`"),
+            finding("2024-03-05-list.md", "set `date: 2024-03-05`"),
+            rename("2024-03-0é.md", "2024-03-01-2024-03-0é.md"),
+            rename("draft.md", "YYYY-MM-DD-draft.md"),
+            rename("notes.md", "2024-03-01-notes.md"),
+        ]
+    );
+
+    // Both checks read the same field and report apart: here the directory agrees with
+    // the field in one document and the file name in the other.
+    let both = TempTree::new("rules-both-dates");
+    both.write(
+        "log/2024-03-01-launch/2024-03-02-notes.md",
+        "---\ndate: 2024-03-01\n---\n",
+    );
+    both.write(
+        "log/2024-03-01-launch/2024-03-03-recap.md",
+        "---\ndate: 2024-03-03\n---\n",
+    );
+    both.write(
+        "log/2024-03-01-launch/2024-03-04-plan.md",
+        "---\ndate: 2024-03-09\n---\n",
+    );
+    assert_eq!(
+        lint(&both, &config("dir_date_matches = 'date'")),
+        [
+            "FMT005 log/2024-03-01-launch/2024-03-02-notes.md:2:1 filename_date:date => set `date: 2024-03-02`",
+            "FMT005 log/2024-03-01-launch/2024-03-03-recap.md:2:1 frontmatter:date => set `date: 2024-03-01`",
+            "FMT005 log/2024-03-01-launch/2024-03-04-plan.md:2:1 frontmatter:date => set `date: 2024-03-01`",
+            "FMT005 log/2024-03-01-launch/2024-03-04-plan.md:2:1 filename_date:date => set `date: 2024-03-04`",
+        ]
+    );
+
+    let clean = TempTree::new("rules-filename-dates-clean");
+    clean.write("log/2024-03-01-launch.md", "---\ndate: 2024-03-01\n---\n");
+    // A document without the date, or with a bare `date:`, has nothing to compare.
+    clean.write("log/no-date.md", "Body.\n");
+    clean.write("log/unset.md", "---\ndate:\n---\n");
+    clean.write("elsewhere/any.md", "---\ndate: 1999-01-01\n---\n");
+    assert_eq!(lint(&clean, &config("")), NONE);
+}
+
+#[test]
 fn kind_rules_require_headings_and_phrases_in_live_kinds_only() {
     let kind = |name: &str, extra: &str| {
         format!(
@@ -691,6 +768,66 @@ fn vocabulary_rules_flag_avoided_spellings_but_not_preferred_text() {
 }
 
 #[test]
+fn vocabulary_rules_skip_schemeless_addresses_and_parts_of_hyphenated_slugs() {
+    let config = format!(
+        "{NO_LINK_RULES}\n[[rules.vocabulary]]\nid = 'terms'\nfiles = ['seeded.md']\n\
+         terms = [\n  {{ prefer = 'repository', avoid = ['repo'] }},\n  \
+         {{ prefer = 'email', avoid = ['e-mail'] }},\n  {{ prefer = 'utility', avoid = ['tool'] }},\n]\n\n\
+         [[rules.vocabulary]]\nid = 'glossary'\nfrom_markdown = 'glossary.md'\nfiles = ['listed.md']\n\n\
+         [[rules.pattern]]\nid = 'no-repo'\npattern = '\\brepo\\b'\nfiles = ['pattern.md']\n"
+    );
+    let tree = TempTree::new("rules-vocabulary-addresses");
+    tree.write("glossary.md", "**repository**: A store. _Avoid_: repo\n");
+    // An address without a scheme is skipped up to the end of its path, which a table
+    // cell and a wikilink alias end. A version or an abbreviation is no host. A term
+    // that is one hyphen-joined part of a slug is not a term of its own, while a
+    // configured spelling with a hyphen of its own is matched whole.
+    tree.write(
+        "seeded.md",
+        "See example.com/org/repo and github.com/org/repo-tools.\n\
+         | example.com/a/repo|repo |\n\
+         [[example.com/a/repo|repo]] and [repo](https://example.com/x)\n\
+         In v1.2/repo and e.g./repo the term stands.\n\
+         Slugs: tool-5-upgrade, my-repo, repo-sync, and repo_tool-x.\n\
+         Positives: repo, (repo). \"tool\"; an e-mail and a tool - really.\n",
+    );
+    tree.write("listed.md", "example.com/org/repo, my-repo, and a repo.\n");
+    // A pattern rule keeps its own notion of a URL: only `scheme://` is skipped.
+    tree.write(
+        "pattern.md",
+        "See example.com/org/repo and https://example.com/repo.\n",
+    );
+    let hit = |at: &str, written: &str, prefer: &str| {
+        format!("terms seeded.md:{at} match:{written} => write `{prefer}`")
+    };
+    assert_eq!(
+        lint(&tree, &config),
+        [
+            "glossary listed.md:1:38 match:repo => write `repository`".to_owned(),
+            "no-repo pattern.md:1:21 match:repo => remove or rewrite `repo`".to_owned(),
+            hit("2:22", "repo", "repository"),
+            hit("3:22", "repo", "repository"),
+            hit("3:34", "repo", "repository"),
+            hit("4:9", "repo", "repository"),
+            hit("4:23", "repo", "repository"),
+            hit("6:12", "repo", "repository"),
+            hit("6:19", "repo", "repository"),
+            hit("6:27", "tool", "utility"),
+            hit("6:37", "e-mail", "email"),
+            hit("6:50", "tool", "utility"),
+        ]
+    );
+
+    tree.write(
+        "seeded.md",
+        "See example.com/org/repo, tool-5-upgrade, and the repository utility.\n",
+    );
+    tree.write("listed.md", "example.com/org/repo and my-repo.\n");
+    tree.write("pattern.md", "See https://example.com/repo.\n");
+    assert_eq!(lint(&tree, &config), NONE);
+}
+
+#[test]
 fn vocabulary_glossaries_are_read_lazily_and_validated() {
     let config = "[[rules.vocabulary]]\nid = 'glossary'\nfrom_markdown = 'glossary.md'\nfiles = ['docs/**', 'glossary.md']\n";
     let tree = TempTree::new("rules-glossary");
@@ -855,6 +992,103 @@ fn path_ref_rules_flag_missing_paths_unless_git_ignores_them() {
     assert_eq!(lint(&tree, PATH_REFS), NONE);
 }
 
+/// Tree where every missing reference has somewhere it could have moved to: `generated/`
+/// is in `.gitignore`, `vendor/` is ignored by the settings, and one `node_modules`
+/// directory sits below a package.
+fn moved_files_tree(tree: TempTree) -> TempTree {
+    tree.write(".gitignore", "generated/\n");
+    for file in [
+        "a/tsconfig.json",
+        "b/tsconfig.json",
+        "c/tsconfig.json",
+        "packages/x/control/tsconfig.json",
+        "packages/x/node_modules/dep/control/tsconfig.json",
+        "generated/control/tsconfig.json",
+        "vendor/control/tsconfig.json",
+        "src/app.rs",
+        "src/sub/x.rs",
+        "generated/apq.rs",
+        "generated/only.txt",
+    ] {
+        tree.write(file, "");
+    }
+    tree.write(
+        "docs/guide.md",
+        "Moved `control/tsconfig.json`, typo `src/ap.rs`, gone `docs/only.txt`.\n\
+         Dirs `src/sub`, `src/missing`, `@app/widgets`.\n\
+         Noise `N/A` `origin/main` `org/repo` `text/html` `@org/pkg`.\n\
+         [moved](control/tsconfig.json)\n",
+    );
+    tree
+}
+
+#[test]
+fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
+    let config = format!("[settings]\nextend_ignore = ['vendor/**']\n\n{PATH_REFS}");
+    let moved = |places: &str, reference: &str| {
+        format!("`tsconfig.json` exists at {places}; update the {reference} to point there")
+    };
+    let create = |path: &str| format!("fix the reference path, or create `{path}`");
+    let expect = |tsconfig: &str, typo: &str, only: &str| {
+        let finding = |at: &str, written: &str, remedy: &str| {
+            format!("paths docs/guide.md:{at} path_ref:{written} => {remedy}")
+        };
+        // A link never asks Git, so it still names the Git-ignored copy; neither rule
+        // suggests a file below `node_modules` or one the settings ignore.
+        let link = moved(
+            "`generated/control/tsconfig.json`, `packages/x/control/tsconfig.json`, `a/tsconfig.json`",
+            "link",
+        );
+        [
+            finding("1:7", "control/tsconfig.json", tsconfig),
+            finding("1:37", "src/ap.rs", typo),
+            finding("1:55", "docs/only.txt", only),
+            finding("2:17", "src/missing", &create("src/missing")),
+            finding("2:32", "@app/widgets", &create("packages/app/src/widgets")),
+            format!("LNK001 docs/guide.md:4:1 link:control/tsconfig.json => {link}"),
+        ]
+    };
+
+    // The copy that shares `control/` comes first although three paths sort before it,
+    // and equally close copies keep path order. A Git-ignored file is never suggested:
+    // the next name match, the next similar name, or the plain fix takes its place. A
+    // bare `a/b` is checked only below an existing directory, so `src/missing` is a
+    // finding while `N/A` and `origin/main` are not.
+    let tree = moved_files_tree(TempTree::repo("rules-path-remedies"));
+    assert_eq!(
+        lint(&tree, &config),
+        expect(
+            &moved(
+                "`packages/x/control/tsconfig.json`, `a/tsconfig.json`, `b/tsconfig.json`",
+                "reference"
+            ),
+            "did you mean `src/app.rs`?",
+            &create("docs/only.txt"),
+        )
+    );
+
+    // Outside a Git work tree nothing is Git-ignored, so those candidates stand.
+    let plain = moved_files_tree(TempTree::new("rules-path-remedies-plain"));
+    assert_eq!(
+        lint(&plain, &config),
+        expect(
+            &moved(
+                "`generated/control/tsconfig.json`, `packages/x/control/tsconfig.json`, `a/tsconfig.json`",
+                "reference"
+            ),
+            "did you mean `generated/apq.rs`, `src/app.rs`?",
+            "`only.txt` exists at `generated/only.txt`; update the reference to point there",
+        )
+    );
+
+    tree.write(
+        "docs/guide.md",
+        "`packages/x/control/tsconfig.json` `src/app.rs` `src/sub` `./src/sub/` `generated/gone` `N/A`\n\
+         [moved](../packages/x/control/tsconfig.json)\n",
+    );
+    assert_eq!(lint(&tree, &config), NONE);
+}
+
 #[test]
 fn registry_rules_compare_index_links_with_source_files() {
     let config = |extra: &str| {
@@ -919,6 +1153,124 @@ fn registry_rules_compare_index_links_with_source_files() {
     );
     assert_eq!(lint(&tree, &config("")), NONE);
     assert_eq!(lint(&tree, &config("match_by_stem = true")), NONE);
+}
+
+#[test]
+fn registry_exclusions_lift_the_duty_to_list_but_not_broken_entries() {
+    let config = "[settings]\nignore_rules = ['LNK']\n\n\
+                  [[rules.registry]]\nid = 'adr-index'\nindex = 'adr/README.md'\n\
+                  source_glob = 'adr/*.md'\nexclude = ['adr/0000-*.md', 'adr/drafts/**']\n";
+    let tree = TempTree::new("rules-registry-exclude");
+    for file in [
+        "adr/0000-template.md",
+        "adr/0001-first.md",
+        "adr/0002-second.md",
+    ] {
+        tree.write(file, "");
+    }
+    // The template is not owed a link, yet an entry for a missing excluded file is as
+    // broken as any other.
+    tree.write(
+        "adr/README.md",
+        "[First](0001-first.md) [Old template](0000-old.md)\n",
+    );
+    assert_eq!(
+        lint(&tree, config),
+        [
+            "adr-index adr/README.md registry:adr/0002-second.md => add a link to `0002-second.md`, or remove the file",
+            "adr-index adr/README.md:1:24 registry:0000-old.md => point the entry at an existing file, or remove it",
+        ]
+    );
+    // Listing an excluded file anyway is allowed.
+    tree.write(
+        "adr/README.md",
+        "[First](0001-first.md) [Second](0002-second.md) [Template](0000-template.md)\n",
+    );
+    assert_eq!(lint(&tree, config), NONE);
+}
+
+#[test]
+fn registry_rules_check_an_unchanged_index_when_a_source_changed() {
+    let config = "[[rules.registry]]\nid = 'adr-index'\nindex = 'adr/README.md'\n\
+                  source_glob = 'adr/0*.md'\nexclude = ['adr/0000-template.md']\n\n\
+                  [[rules.registry]]\nid = 'diagrams'\nindex = 'adr/README.md'\n\
+                  source_glob = 'adr/img/*.svg'\n";
+    let diff = |tree: &TempTree| try_lint(tree, config, Some("HEAD")).expect("lint");
+    let unlisted = |rule: &str, source: &str, link: &str| {
+        format!(
+            "{rule} adr/README.md registry:{source} => add a link to `{link}`, or remove the file"
+        )
+    };
+    let stale = |rule: &str, at: &str, entry: &str| {
+        format!(
+            "{rule} adr/README.md:{at} registry:{entry} => point the entry at an existing file, or remove it"
+        )
+    };
+    let tree = TempTree::repo("rules-registry-diff");
+    // The index carries a broken link that is no entry of the changed kind: as long as
+    // the index is not a lint target, only a selected registry rule may report on it.
+    tree.write("adr/README.md", "[First](0001-first.md) [gone](gone.md)\n");
+    tree.write("adr/0001-first.md", "Fine.\n");
+    tree.write("adr/0000-template.md", "Fine.\n");
+    tree.write("notes.md", "Fine.\n");
+    tree.commit_all("base");
+    assert_eq!(diff(&tree), NONE);
+
+    // An excluded source and an unrelated document select no rule.
+    tree.write("adr/0000-template.md", "Edited.\n");
+    tree.write("notes.md", "Edited.\n");
+    assert_eq!(diff(&tree), NONE);
+
+    // A new document that the unchanged index does not list: the rule checks the whole
+    // index once, and no other rule reports on it.
+    tree.write("adr/0002-second.md", "Fine.\n");
+    let adr_gone = stale("adr-index", "1:24", "gone.md");
+    assert_eq!(
+        diff(&tree),
+        [
+            unlisted("adr-index", "adr/0002-second.md", "0002-second.md"),
+            adr_gone.clone(),
+        ]
+    );
+
+    // A source that is no document selects its own rule; rules sharing an index stay
+    // independent, so each reports the broken entry under its own ID.
+    tree.write("adr/img/flow.svg", "<svg/>");
+    assert_eq!(
+        diff(&tree),
+        [
+            unlisted("adr-index", "adr/0002-second.md", "0002-second.md"),
+            unlisted("diagrams", "adr/img/flow.svg", "img/flow.svg"),
+            adr_gone,
+            stale("diagrams", "1:24", "gone.md"),
+        ]
+    );
+
+    // Both sides changed: the index is now a target, so the link rule sees it as well,
+    // and each registry rule still runs exactly once.
+    tree.write(
+        "adr/README.md",
+        "[First](0001-first.md) [Second](0002-second.md) ![Flow](img/flow.svg) [gone](gone.md)\n",
+    );
+    assert_eq!(
+        diff(&tree),
+        [
+            "LNK001 adr/README.md:1:71 link:gone.md => fix the link path, or create `adr/gone.md`"
+                .to_owned(),
+            stale("adr-index", "1:71", "gone.md"),
+            stale("diagrams", "1:71", "gone.md"),
+        ]
+    );
+    tree.write(
+        "adr/README.md",
+        "[First](0001-first.md) [Second](0002-second.md) ![Flow](img/flow.svg)\n",
+    );
+    assert_eq!(diff(&tree), NONE);
+
+    // Deleting a listed document leaves a stale entry in the again unchanged index.
+    tree.commit_all("listed");
+    tree.git(&["rm", "--quiet", "adr/0001-first.md"]);
+    assert_eq!(diff(&tree), [stale("adr-index", "1:1", "0001-first.md")]);
 }
 
 #[test]
@@ -993,6 +1345,52 @@ fn generated_rules_require_a_complete_section_between_marker_lines() {
         "README.md",
         format!("Ünï ✓ intro\n\n{start}\n- [a][a-ref]\n- [b](docs/b%20c.md)\n{end}\n\n[a-ref]: docs/a.md\n"),
     );
+    assert_eq!(lint(&tree, config), NONE);
+}
+
+#[test]
+fn facts_allowlists_report_every_link_to_a_file_outside_the_allowed_targets() {
+    let config = "[settings]\ninclude = ['hubs/**']\nignore_rules = ['LNK']\n\n\
+                  [[rules.facts]]\nid = 'hub'\nallow_links_to = ['notes/*.md', 'img/*.png']\n";
+    let tree = TempTree::new("rules-facts-allow");
+    for file in [
+        "notes/a.md",
+        "archive/old.md",
+        "img/logo.png",
+        "img/raw.svg",
+    ] {
+        tree.write(file, "");
+    }
+    // A frontmatter wikilink, a repeated link, and an image all count; a link to this
+    // document, a broken link, and an external URL lead to no other file.
+    tree.write(
+        "hubs/bad.md",
+        "---\nrelated: \"[[old]]\"\n---\n## Top\n\n\
+         [a](../notes/a.md) [old](../archive/old.md) [old again](../archive/old.md#x)\n\
+         ![logo](../img/logo.png) ![raw](../img/raw.svg)\n\
+         [self](#top) [[#Top]] [me](bad.md) [gone](../notes/gone.md) [web](https://example.com/archive/old.md)\n",
+    );
+    let outside = |at: &str, target: &str| {
+        format!(
+            "hub hubs/bad.md:{at} fact:allow_links_to:{target} => remove the link, or link to a file matching `notes/*.md`, `img/*.png`"
+        )
+    };
+    assert_eq!(
+        lint(&tree, config),
+        [
+            outside("2:11", "archive/old.md"),
+            outside("6:20", "archive/old.md"),
+            outside("6:45", "archive/old.md"),
+            outside("7:26", "img/raw.svg"),
+        ]
+    );
+
+    // An allowlist demands no link, so a document without any is clean.
+    tree.write(
+        "hubs/bad.md",
+        "---\nrelated: \"[[a]]\"\n---\n[a](../notes/a.md) ![logo](../img/logo.png)\n",
+    );
+    tree.write("hubs/empty.md", "No links.\n");
     assert_eq!(lint(&tree, config), NONE);
 }
 

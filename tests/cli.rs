@@ -438,6 +438,74 @@ fn check_scopes_repeated_files_by_a_real_diff() {
 }
 
 #[test]
+fn a_changed_source_runs_its_registry_rule_on_an_unchanged_index() {
+    let dir = workdir("check-registry-diff");
+    git(&dir, &["init", "--quiet"]);
+    fs::write(
+        dir.join("doclint.toml"),
+        "[[rules.registry]]\nid = 'index'\nindex = 'README.md'\nsource_glob = 'docs/*.md'\n\
+         exclude = ['docs/draft.md']\n",
+    )
+    .expect("write config");
+    fs::create_dir(dir.join("docs")).expect("create directory");
+    fs::write(dir.join("README.md"), "[a](docs/a.md)\n").expect("write index");
+    fs::write(dir.join("docs/a.md"), "Fine.\n").expect("write document");
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    fs::write(dir.join("docs/b.md"), "Fine.\n").expect("add document");
+    fs::write(dir.join("docs/draft.md"), "Fine.\n").expect("add excluded document");
+
+    // The index did not change and is no lint target, yet the new document it does not
+    // list is reported on it; the excluded draft is owed no link.
+    let diff = ["check", "--diff-base", "HEAD"];
+    let unlisted = "error[index] README.md: `docs/b.md` matches `docs/*.md` but this index does not link to it\n  \
+                    remedy: add a link to `docs/b.md`, or remove the file\n\n\
+                    verdict: fail (1 error, 0 warnings)\n";
+    assert_eq!(report(&doclint(&dir, &diff), 1), unlisted);
+    let listed = stdout(&doclint(&dir, &[&diff[..], &["--list-files"]].concat()));
+    assert_eq!(listed, "docs/b.md\ndocs/draft.md\n");
+
+    // `--explain` names the index the rule runs on, and `--file` bounds where a finding
+    // may land: the changed document alone cannot reach the index.
+    let row = |scope: &[&str]| {
+        let args = [
+            &diff[..],
+            &["--explain", "--list-files", "--format", "json"],
+            scope,
+        ]
+        .concat();
+        let explained: Value = serde_json::from_str(&stdout(&doclint(&dir, &args))).expect("JSON");
+        let rows = explained["rules"].as_array().expect("rules");
+        let row = rows.iter().find(|row| row["id"] == "index").expect("row");
+        (
+            row["files"].clone(),
+            row["paths"].clone(),
+            row["detail"].clone(),
+        )
+    };
+    let detail = "index: README.md; exclude: docs/draft.md";
+    assert_eq!(
+        row(&[]),
+        (1.into(), serde_json::json!(["README.md"]), detail.into())
+    );
+    let source_only = ["--file", "docs/b.md"];
+    assert_eq!(
+        row(&source_only),
+        (0.into(), serde_json::json!([]), detail.into())
+    );
+    let scoped = doclint(&dir, &[&diff[..], &source_only].concat());
+    assert_eq!(report(&scoped, 0), "verdict: pass (0 errors, 0 warnings)\n");
+    let index_only = [&diff[..], &["--file", "README.md"]].concat();
+    assert_eq!(report(&doclint(&dir, &index_only), 1), unlisted);
+
+    fs::write(dir.join("README.md"), "[a](docs/a.md) [b](docs/b.md)\n").expect("repair index");
+    assert_eq!(
+        report(&doclint(&dir, &diff), 0),
+        "verdict: pass (0 errors, 0 warnings)\n"
+    );
+}
+
+#[test]
 fn check_writes_and_reads_occurrence_counted_baselines() {
     let dir = workdir("check-baseline");
     fs::write(dir.join("a.md"), BROKEN_LINK).expect("write document");
@@ -856,6 +924,114 @@ fn check_runs_custom_rules_beside_built_ins() {
 }
 
 #[test]
+fn a_field_severity_decides_the_verdict_and_filename_dates_baseline_on_their_own() {
+    let dir = workdir("field-severity");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[[kinds]]\nname = 'log'\nfiles = ['log/**']\n\n\
+         [kinds.frontmatter]\ndir_date_matches = 'date'\nfilename_date_matches = 'date'\n\
+         conditionals = [{ field = 'status', equals = ['done'], require = ['closed'] }]\n\n\
+         [kinds.frontmatter.fields.date]\nrequired = true\ntype = 'date'\naliases = ['when']\n\
+         severity = 'warning'\n\n\
+         [kinds.frontmatter.fields.closed]\nseverity = 'warning'\n\n\
+         [kinds.frontmatter.fields.status]\nrequired = true\nenum = ['open', 'done']\n\n\
+         [kinds.frontmatter.fields.owner]\ndeprecated = true\nseverity = 'error'\n",
+    )
+    .expect("write config");
+    let dated = "log/2024-03-01-x/2024-03-02-a.md";
+    fs::create_dir_all(dir.join("log/2024-03-01-x")).expect("create directory");
+    let write = |file: &str, frontmatter: &str| {
+        fs::write(dir.join(file), format!("---\n{frontmatter}---\n")).expect("write document");
+    };
+    write(dated, "status: done\nwhen: 2024-03-02\nowner: ann\n");
+    write("log/2024-03-01-x/2024-03-01-b.md", "status: closed\n");
+
+    // A field's severity replaces the default of every rule that reports on it, in both
+    // directions; a field without one keeps the defaults, and so does `doclint rules`.
+    let json: Value =
+        serde_json::from_str(&report(&doclint(&dir, &["check", "--format", "json"]), 1))
+            .expect("report JSON");
+    let found: Vec<(&str, &str, &str)> = json["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|finding| {
+            let text = |key: &str| finding[key].as_str().expect("string");
+            (text("code"), text("identity"), text("severity"))
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("FMT002", "frontmatter:date", "warning"),
+            ("FMT002", "frontmatter:status", "error"),
+            ("FMT002", "frontmatter:closed", "warning"),
+            ("FMT004", "frontmatter:when", "warning"),
+            ("FMT005", "frontmatter:date", "warning"),
+            ("FMT004", "frontmatter:owner", "error"),
+        ]
+    );
+    let rules = stdout(&doclint(&dir, &["rules"]));
+    let listed = |code: &str, severity: &str| {
+        let row = format!("{code}  tier1  {severity}");
+        assert!(rules.lines().any(|line| line.starts_with(&row)), "{rules}");
+    };
+    listed("FMT002", "error");
+    listed("FMT004", "warning");
+    listed("FMT005", "error");
+
+    // Warnings alone exit 2, or 1 under `--deny-warnings`.
+    write(dated, "status: done\nwhen: 2024-03-02\n");
+    write("log/2024-03-01-x/2024-03-01-b.md", "status: open\n");
+    let warned = report(&doclint(&dir, &["check"]), 2);
+    assert!(
+        warned.ends_with("verdict: warn (0 errors, 4 warnings)\n"),
+        "{warned}"
+    );
+    assert_eq!(
+        doclint(&dir, &["check", "--deny-warnings"]).status.code(),
+        Some(1)
+    );
+
+    // The accepted directory mismatch does not hide a later file name mismatch of the
+    // same field in the same document.
+    stdout(&doclint(
+        &dir,
+        &["check", "--write-baseline", "accepted.txt"],
+    ));
+    let records = fs::read_to_string(dir.join("accepted.txt")).expect("read baseline");
+    assert!(
+        records.contains(&format!("FMT005|{dated}|frontmatter:date\n")),
+        "{records}"
+    );
+    let accepted = ["check", "--baseline", "accepted.txt"];
+    assert_eq!(
+        report(&doclint(&dir, &accepted), 0),
+        "verdict: pass (0 errors, 0 warnings, 4 baselined)\n"
+    );
+    write(dated, "status: done\nwhen: 2024-03-03\n");
+    assert_eq!(
+        report(&doclint(&dir, &accepted), 2),
+        format!(
+            "warning[FMT005] {dated}:3:1: frontmatter `when` does not match the date `2024-03-02` of file name `2024-03-02-a.md`\n  \
+             remedy: set `when: 2024-03-02`\n\n\
+             verdict: warn (0 errors, 1 warning, 4 baselined)\n"
+        )
+    );
+
+    fs::remove_dir_all(dir.join("log")).expect("remove seeded documents");
+    fs::create_dir_all(dir.join("log/2024-03-01-x")).expect("create directory");
+    write(
+        "log/2024-03-01-x/2024-03-01-a.md",
+        "status: done\ndate: 2024-03-01\nclosed: 2024-03-04\n",
+    );
+    assert_eq!(
+        report(&doclint(&dir, &["check"]), 0),
+        "verdict: pass (0 errors, 0 warnings)\n"
+    );
+}
+
+#[test]
 fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
     let dir = workdir("rule-description");
     fs::write(
@@ -865,7 +1041,8 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
          [[rules.pattern]]\nid = 'legacy'\npattern = 'FIXME'\nmessage = 'One text for both'\n\n\
          [[rules.registry]]\nid = 'index'\ndescription = 'Every guide is listed in the README'\n\
          index = 'README.md'\nsource_glob = 'docs/*.md'\n\n\
-         [[rules.facts]]\nid = 'dated'\ndate_order = ['created', 'updated']\n",
+         [[rules.facts]]\nid = 'dated'\ndate_order = ['created', 'updated']\n\n\
+         [[rules.facts]]\nid = 'hub'\nfiles = ['README.md']\nallow_links_to = ['docs/*.md']\n",
     )
     .expect("write config");
     fs::create_dir(dir.join("docs")).expect("create directory");
@@ -879,6 +1056,7 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
         ("legacy", "One text for both"),
         ("index", "Every guide is listed in the README"),
         ("dated", "Order dates `created` ≤ `updated`"),
+        ("hub", "Allow links only to `docs/*.md`"),
     ];
     let text = stdout(&doclint(&dir, &["rules"]));
     let rules: Value =
@@ -913,6 +1091,19 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
     assert_eq!(
         report(&doclint(&dir, &["check"]), 0),
         "verdict: pass (0 errors, 0 warnings)\n"
+    );
+
+    // A generated summary describes the rule; its findings name the offending link.
+    fs::write(
+        dir.join("README.md"),
+        "[a](docs/a.md) [config](doclint.toml)\n",
+    )
+    .expect("edit document");
+    assert_eq!(
+        report(&doclint(&dir, &["check"]), 1),
+        "error[hub] README.md:1:16: links to `doclint.toml`, which is outside the allowed `docs/*.md`\n  \
+         remedy: remove the link, or link to a file matching `docs/*.md`\n\n\
+         verdict: fail (1 error, 0 warnings)\n"
     );
 }
 

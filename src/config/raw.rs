@@ -62,6 +62,7 @@ pub(super) struct RawFrontmatter {
     pub allow_unknown: Option<bool>,
     pub filename_pattern: Option<String>,
     pub dir_date_matches: Option<String>,
+    pub filename_date_matches: Option<String>,
     pub conditionals: Vec<RawConditional>,
     pub fields: BTreeMap<String, RawField>,
 }
@@ -78,6 +79,7 @@ pub(super) struct RawField {
     pub csv: bool,
     pub pattern: Option<String>,
     pub deprecated: bool,
+    pub severity: Option<Severity>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,6 +206,8 @@ rule_table!(RawRegistry {
     index: String,
     source_glob: String,
     #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
     match_by_stem: bool,
 });
 
@@ -228,6 +232,8 @@ rule_table!(RawFacts {
     require_links_to: Option<Vec<String>>,
     #[serde(default)]
     forbid_links_to: Option<Vec<String>>,
+    #[serde(default)]
+    allow_links_to: Option<Vec<String>>,
     #[serde(default)]
     forbid_target_frontmatter: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default)]

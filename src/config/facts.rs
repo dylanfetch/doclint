@@ -34,6 +34,11 @@ pub enum FactCheck {
         /// Documents that must not be linked.
         targets: GlobList,
     },
+    /// Every link of the document to another file must lead to one matching `targets`.
+    AllowLinksTo {
+        /// The only files that may be linked.
+        targets: GlobList,
+    },
     /// The document must be linked from at least one document matching `sources`.
     RequireInboundFrom {
         /// Documents whose links satisfy the requirement.
@@ -109,6 +114,9 @@ impl FactCheck {
             Self::ForbidLinksTo { targets } => {
                 format!("Forbid links to {}", code_list(targets.patterns()))
             }
+            Self::AllowLinksTo { targets } => {
+                format!("Allow links only to {}", code_list(targets.patterns()))
+            }
             Self::RequireInboundFrom { sources } => {
                 format!(
                     "Require inbound links from {}",
@@ -134,9 +142,10 @@ impl FactCheck {
     /// Workspace data this check needs, so loaders fetch only what active checks read.
     pub const fn needs(&self) -> FactNeeds {
         let (outbound_links, target_frontmatter, inbound_links) = match self {
-            Self::ForeignKey { .. } | Self::RequireLinks { .. } | Self::ForbidLinksTo { .. } => {
-                (true, false, false)
-            }
+            Self::ForeignKey { .. }
+            | Self::RequireLinks { .. }
+            | Self::ForbidLinksTo { .. }
+            | Self::AllowLinksTo { .. } => (true, false, false),
             Self::ForbidTargetFrontmatter { .. } | Self::DateWithinLinked { .. } => {
                 (true, true, false)
             }
@@ -246,6 +255,11 @@ fn compile_checks(raw: &RawFacts, context: &str) -> Result<Vec<FactCheck>, Confi
             targets: globs("forbid_links_to", targets)?,
         });
     }
+    if let Some(targets) = &raw.allow_links_to {
+        checks.push(FactCheck::AllowLinksTo {
+            targets: globs("allow_links_to", targets)?,
+        });
+    }
     if let Some(sources) = &raw.require_inbound_from {
         checks.push(FactCheck::RequireInboundFrom {
             sources: globs("require_inbound_from", sources)?,
@@ -295,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_checks_compile_with_their_data_needs() {
+    fn every_check_compiles_in_schema_order_with_its_data_needs() {
         let policy = compile_for_test(&facts(
             "files = ['notes/**']\n\
              foreign_key = { field = 'project', targets = ['projects/*.md'] }\n\
@@ -303,6 +317,7 @@ mod tests {
              forbid_target_frontmatter = { status = ['superseded'] }\n\
              target_replacement_field = 'superseded_by'\n\
              forbid_links_to = ['archive/**']\n\
+             allow_links_to = ['notes/**', 'projects/*.md']\n\
              require_inbound_from = ['index.md']\n\
              date_order = ['created', 'updated']\n\
              date_within_linked = { field = 'date', targets = ['sprints/*.md'], start = 'starts', end = 'ends' }",
@@ -319,6 +334,7 @@ mod tests {
                 needs(true, false, false),  // require_links_to
                 needs(true, true, false),   // forbid_target_frontmatter
                 needs(true, false, false),  // forbid_links_to
+                needs(true, false, false),  // allow_links_to
                 needs(false, false, true),  // require_inbound_from
                 needs(false, false, false), // date_order
                 needs(true, true, false),   // date_within_linked
@@ -331,7 +347,7 @@ mod tests {
                 if fields["status"] == ["superseded"] && replacement_field.as_deref() == Some("superseded_by")
         ));
         assert!(
-            matches!(&rule.checks[5], FactCheck::DateOrder { fields } if fields == &["created", "updated"])
+            matches!(&rule.checks[6], FactCheck::DateOrder { fields } if fields == &["created", "updated"])
         );
 
         // Without a description or message, the summary names every check in schema order.
@@ -339,6 +355,7 @@ mod tests {
             policy.custom_rules[0].summary(),
             "Field `project` references `projects/*.md` · Require links to `decisions/**` · \
              Forbid links to targets with forbidden `status` · Forbid links to `archive/**` · \
+             Allow links only to `notes/**`, `projects/*.md` · \
              Require inbound links from `index.md` · Order dates `created` ≤ `updated` · \
              Keep date `date` within `starts`..`ends` of linked `sprints/*.md`"
         );
@@ -391,6 +408,14 @@ mod tests {
             (
                 "require_links_to = []",
                 "require_links_to: must list at least one glob",
+            ),
+            (
+                "allow_links_to = []",
+                "allow_links_to: must list at least one glob",
+            ),
+            (
+                "allow_links_to = ['hubs/[a.md']",
+                "allow_links_to: invalid glob",
             ),
             (
                 "foreign_key = { field = '', targets = ['a/*.md'] }",

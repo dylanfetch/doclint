@@ -537,6 +537,18 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
                     .custom_applies(&policy.custom_rules[0])
             );
         }
+
+        // Source exclusions are a condition of the rule, whatever its summary says.
+        let excluding = compile_for_test(
+            "[[rules.registry]]\nid = 'catalog'\ndescription = 'Every doc is indexed'\n\
+             index = 'docs/index.md'\nsource_glob = 'docs/*.md'\nexclude = ['docs/_*.md', 'docs/wip.md']",
+        )
+        .expect("compile");
+        assert_eq!(
+            state(&excluding, "catalog"),
+            conditional("index: docs/index.md; exclude: docs/_*.md, docs/wip.md")
+        );
+        assert_eq!(excluding.custom_rules[0].summary(), "Every doc is indexed");
     }
 
     #[test]

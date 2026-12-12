@@ -378,6 +378,105 @@ fn diff_scope_intersects_targets_and_keeps_frozen_deletions() {
     );
 }
 
+const REGISTRIES: &str = "\
+[settings]
+extend_ignore = ['adr/drafts/**']
+
+[[kinds]]
+name = 'old'
+files = ['old/**']
+scope = 'archive'
+
+[[rules.registry]]
+id = 'adrs'
+index = 'adr/README.md'
+source_glob = 'adr/**'
+exclude = ['adr/template.md']
+
+[[rules.registry]]
+id = 'assets'
+index = 'adr/README.md'
+source_glob = 'assets/*.png'
+
+[[rules.registry]]
+id = 'archived'
+index = 'old/README.md'
+source_glob = 'old/*.md'
+
+[[rules.registry]]
+id = 'unindexed'
+index = 'adr/drafts/README.md'
+source_glob = 'notes/*.md'
+";
+
+#[test]
+fn registry_rules_are_selected_by_their_index_or_by_a_changed_source() {
+    let tree = TempTree::new("ws-registries");
+    for file in [
+        "adr/README.md",
+        "adr/0001.md",
+        "adr/template.md",
+        "adr/drafts/README.md",
+        "assets/a.png",
+        "old/README.md",
+        "old/x.md",
+        "notes/n.md",
+    ] {
+        tree.write(file, "");
+    }
+    let selected = |config: &str, files: &[&str], changed: Option<&[&str]>| {
+        let files: Vec<String> = files.iter().map(|&file| file.to_owned()).collect();
+        let diff = changed.map_or(DiffScope::NotRequested, |changed| {
+            DiffScope::Changed(changed.iter().map(|raw| path(raw)).collect())
+        });
+        let selection = Selection::with_diff(tree.path(), &policy(&tree, config), &files, diff)
+            .expect("selection");
+        let registries = selection.registries.iter().map(ToString::to_string);
+        (registries.collect::<Vec<String>>(), selection.targets)
+    };
+    let both = ["adrs", "assets"];
+    let none = [""; 0];
+
+    // Without a diff base a rule runs exactly when its index is a target. An archived
+    // index and an index the settings ignore never run their rules.
+    assert_eq!(selected(REGISTRIES, &[], None).0, both);
+    assert_eq!(selected(REGISTRIES, &["adr/0001.md"], None).0, none);
+
+    // Under a diff base a changed source selects the rule of an unchanged index: an
+    // added or edited file, a deleted one, and one that is no document. Excluded
+    // sources, files the settings ignore, and unrelated files select nothing.
+    for (changed, expected) in [
+        (&[][..], &none[..]),
+        (&["notes/n.md", "old/x.md", "old/README.md"], &none),
+        (&["adr/template.md", "adr/drafts/wip.md"], &none),
+        (&["adr/0001.md"], &both[..1]),
+        (&["adr/deleted.md"], &both[..1]),
+        (&["assets/new.png"], &both[1..]),
+        (&["assets/new.png", "adr/0002.md"], &both),
+        (&["adr/README.md"], &both),
+    ] {
+        let (registries, _) = selected(REGISTRIES, &[], Some(changed));
+        assert_eq!(registries, expected, "{changed:?}");
+    }
+
+    // The index is evaluated without becoming a lint target.
+    let (registries, targets) = selected(REGISTRIES, &[], Some(&["assets/new.png"]));
+    assert_eq!((registries.len(), targets.len()), (1, 0));
+
+    // `--file` bounds where findings land: a changed source cannot reach an index
+    // outside the scope, while a scoped index still sees a change outside it.
+    let changed = Some(&["adr/0001.md"][..]);
+    let (registries, targets) = selected(REGISTRIES, &["adr/0001.md"], changed);
+    assert_eq!((registries, names(&targets)), (vec![], vec!["adr/0001.md"]));
+    let (registries, targets) = selected(REGISTRIES, &["adr/README.md"], changed);
+    assert_eq!((registries, targets.len()), (vec!["adrs".to_owned()], 0));
+
+    // A deselected rule stays off whatever changed.
+    let off = REGISTRIES.replace("extend_ignore", "ignore_rules = ['adrs']\nextend_ignore");
+    assert_eq!(selected(&off, &[], changed).0, none);
+    assert_eq!(selected(&off, &[], None).0, both[1..]);
+}
+
 #[test]
 fn listing_never_reads_documents_but_loading_fails_closed() {
     let tree = TempTree::new("ws-bytes");
@@ -429,6 +528,40 @@ fn path_index_reports_disk_state_beyond_the_inventory() {
         index.kind(&too_long),
         Err(WorkspaceError::Io { .. })
     ));
+}
+
+#[test]
+fn remedy_files_leave_out_git_and_dependency_directories_at_any_depth() {
+    // An explicit `ignore` can put these directories back into the inventory.
+    let inventory = [
+        ".git/config.json",
+        "config.json",
+        "docs/node_modules",
+        "node_modules/pkg/config.json",
+        "packages/x/config.json",
+        "packages/x/node_modules/dep/config.json",
+        "packages/x/sub/.git/config.json",
+    ];
+    let index = PathIndex::new(
+        std::path::Path::new("."),
+        inventory.iter().map(|raw| path(raw)).collect(),
+    );
+    assert_eq!(
+        names(index.remedy_files()),
+        ["config.json", "docs/node_modules", "packages/x/config.json"]
+    );
+    assert_eq!(
+        names(index.remedy_files_named("config.json")),
+        ["config.json", "packages/x/config.json"]
+    );
+    // A file that merely has such a name is an ordinary file.
+    assert_eq!(
+        names(index.remedy_files_named("node_modules")),
+        ["docs/node_modules"]
+    );
+    assert_eq!(names(index.remedy_files_named("absent.json")), [""; 0]);
+    // The view narrows suggestions only: every file is still indexed.
+    assert_eq!(names(index.files()), inventory);
 }
 
 #[test]
@@ -1169,7 +1302,8 @@ fn fact_extras_follow_each_check_instead_of_every_link() {
 
     // Checks over stored links or the document's own frontmatter read no other document.
     let own = "foreign_key = { field = 'owner', targets = ['other/**'] }\nrequire_links_to = ['other/**']\n\
-               forbid_links_to = ['other/**']\ndate_order = ['created', 'updated']\n";
+               forbid_links_to = ['other/**']\nallow_links_to = ['sprints/**']\n\
+               date_order = ['created', 'updated']\n";
     assert_eq!(loaded(own).0, [""; 0]);
     // A date range comes from the linked documents its `targets` match, so the unreadable
     // `other/blob.md` is never opened; inbound links from the indexed sources.
