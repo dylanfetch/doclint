@@ -22,7 +22,10 @@ pub struct RuleHeader {
     pub id: CustomRuleId,
     /// Severity of the rule's findings (default `error`).
     pub severity: Severity,
-    /// Finding message override; also the rule's summary in `doclint rules`.
+    /// Summary shown by `doclint rules` and `--explain`; never part of a finding.
+    pub description: Option<String>,
+    /// Finding message override; `None` keeps the family's per-finding message. It is
+    /// also the rule's summary when `description` is unset.
     pub message: Option<String>,
     /// Remedy override telling the author how to fix a finding.
     pub remedy: Option<String>,
@@ -32,7 +35,12 @@ impl RuleHeader {
     fn compile(raw: &impl RawRule, context: &str) -> Result<Self, ConfigError> {
         let id = CustomRuleId::parse(raw.id())
             .map_err(|err| ConfigError::invalid(format!("{context}.id"), err.to_string()))?;
-        for (key, text) in [("message", raw.message()), ("remedy", raw.remedy())] {
+        let texts = [
+            ("description", raw.description()),
+            ("message", raw.message()),
+            ("remedy", raw.remedy()),
+        ];
+        for (key, text) in texts {
             if let Some(text) = text {
                 require_non_blank(text, &format!("{context}.{key}"))?;
             }
@@ -40,6 +48,7 @@ impl RuleHeader {
         Ok(Self {
             id,
             severity: raw.severity().unwrap_or(Severity::Error),
+            description: raw.description().map(str::to_owned),
             message: raw.message().map(str::to_owned),
             remedy: raw.remedy().map(str::to_owned),
         })
@@ -419,10 +428,12 @@ impl CustomRule {
         }
     }
 
-    /// One-line summary: the configured `message`, or a description of the family.
+    /// One-line summary: the configured `description`, else the configured `message`,
+    /// else a description generated from the rule's own keys.
     pub fn summary(&self) -> String {
-        if let Some(message) = &self.header().message {
-            return message.clone();
+        let header = self.header();
+        if let Some(text) = header.description.as_ref().or(header.message.as_ref()) {
+            return text.clone();
         }
         match self {
             Self::Pattern(rule) => match rule.expectation {
@@ -439,7 +450,7 @@ impl CustomRule {
             Self::Generated(_) => {
                 "Generated section is present, non-empty, and complete".to_owned()
             }
-            Self::Facts(_) => "Typed cross-document facts".to_owned(),
+            Self::Facts(rule) => rule.summary(),
             Self::Semantic(rule) => format!("Semantic `{}` check", rule.context.mode()),
         }
     }
@@ -578,6 +589,7 @@ mod tests {
         assert!(!custom.applies_to(&path("README.md")));
         assert_eq!(custom.summary(), "Docs name an owner");
         assert_eq!(custom.tier(), RuleTier::Tier1);
+        assert_eq!(custom.header().description, None);
         let CustomRule::Pattern(rule) = custom else {
             panic!("expected a pattern rule");
         };
@@ -585,6 +597,27 @@ mod tests {
         assert_eq!(rule.header.remedy.as_deref(), Some("Add an Owner: line"));
         assert_eq!(rule.expectation, PatternExpectation::Require);
         assert!(!rule.exclude_code_blocks && !rule.exclude_inline_code && !rule.exclude_urls);
+    }
+
+    #[test]
+    fn summary_prefers_description_then_message_then_the_family_default() {
+        let rule = |header: &str| {
+            only_rule(&format!(
+                "[[rules.registry]]\nid = 'adr-index'\nindex = 'docs/adr/README.md'\n\
+                 source_glob = 'docs/adr/*.md'\n{header}"
+            ))
+        };
+        let generated = "Registry parity between `docs/adr/README.md` and `docs/adr/*.md`";
+        assert_eq!(rule("").summary(), generated);
+        assert_eq!(rule("message = 'Fixed text'").summary(), "Fixed text");
+
+        // A description summarizes the rule without touching what its findings say.
+        let described = rule("description = 'Every ADR is indexed'");
+        assert_eq!(described.summary(), "Every ADR is indexed");
+        assert_eq!(described.header().message, None);
+        let both = rule("description = 'Every ADR is indexed'\nmessage = 'Fixed text'");
+        assert_eq!(both.summary(), "Every ADR is indexed");
+        assert_eq!(both.header().message.as_deref(), Some("Fixed text"));
     }
 
     #[test]
@@ -681,6 +714,10 @@ mod tests {
             (
                 "[[rules.pattern]]\nid = 'p'\npattern = 'x'\nmessage = ''",
                 "rules.pattern[0].message",
+            ),
+            (
+                "[[rules.pattern]]\nid = 'p'\npattern = 'x'\ndescription = ' '",
+                "rules.pattern[0].description: must not be empty",
             ),
             (
                 "[[rules.pattern]]\nid = 'p'\npattern = 'x'\nseverity = 'fatal'",

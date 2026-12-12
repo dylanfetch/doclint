@@ -1006,23 +1006,27 @@ impl SemanticReport {
 /// Result of one `doclint check` run.
 ///
 /// The counts and the verdict are derived from the findings and the Tier 3 outcome at
-/// construction, so a report can never disagree with what it lists.
+/// construction, so a report can never disagree with what it lists. Findings a baseline
+/// hid are only counted: they are not listed and never change the verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
     findings: Vec<Finding>,
     errors: usize,
     warnings: usize,
+    baselined: Option<usize>,
     semantic: Option<SemanticReport>,
     verdict: Verdict,
 }
 
-/// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, and `semantic` is
-/// present only when Tier 3 was requested.
+/// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, `baselined` is
+/// present only when a baseline was read, and `semantic` only when Tier 3 was requested.
 #[derive(Serialize)]
 struct CheckReportWire<'a> {
     verdict: Verdict,
     errors: usize,
     warnings: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baselined: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     semantic: Option<&'a SemanticReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1032,16 +1036,22 @@ struct CheckReportWire<'a> {
 impl CheckReport {
     /// Builds the report of a deterministic run for `findings`, reported in the order given.
     pub fn new(findings: Vec<Finding>) -> Self {
-        Self::build(findings, None)
+        Self::build(findings, None, None)
     }
 
     /// Builds the report of a run that requested Tier 3. An incomplete `semantic`
     /// outcome makes the verdict incomplete whatever was found.
     pub fn with_semantic(findings: Vec<Finding>, semantic: SemanticReport) -> Self {
-        Self::build(findings, Some(semantic))
+        Self::build(findings, Some(semantic), None)
     }
 
-    fn build(findings: Vec<Finding>, semantic: Option<SemanticReport>) -> Self {
+    /// Builds the report for the `findings` left to report. `baselined` is how many more
+    /// a baseline hid, or `None` when the run read no baseline.
+    pub(crate) fn build(
+        findings: Vec<Finding>,
+        semantic: Option<SemanticReport>,
+        baselined: Option<usize>,
+    ) -> Self {
         let errors = findings
             .iter()
             .filter(|finding| finding.severity == Severity::Error)
@@ -1053,6 +1063,7 @@ impl CheckReport {
             findings,
             errors,
             warnings,
+            baselined,
             semantic,
         }
     }
@@ -1072,6 +1083,11 @@ impl CheckReport {
         self.warnings
     }
 
+    /// Number of findings a baseline hid; `None` when the run read no baseline.
+    pub const fn baselined(&self) -> Option<usize> {
+        self.baselined
+    }
+
     /// Tier 3 outcome and cost; `None` when Tier 3 was not requested.
     pub const fn semantic(&self) -> Option<&SemanticReport> {
         self.semantic.as_ref()
@@ -1083,7 +1099,8 @@ impl CheckReport {
     }
 
     /// Renders every finding, the Tier 3 lines of a semantic run, and the verdict line;
-    /// `summary` leaves the findings out.
+    /// `summary` leaves the findings out. A run that read a baseline also counts the
+    /// findings it hid, as in `verdict: pass (0 errors, 0 warnings, 12 baselined)`.
     pub fn to_text(&self, summary: bool) -> String {
         let mut out = String::new();
         if !summary {
@@ -1096,10 +1113,13 @@ impl CheckReport {
             out.push_str(&semantic.to_text());
         }
         let plural = |count: usize| if count == 1 { "" } else { "s" };
+        let baselined = self
+            .baselined
+            .map_or_else(String::new, |hidden| format!(", {hidden} baselined"));
         // Writing to a `String` cannot fail.
         let _ = writeln!(
             out,
-            "verdict: {} ({} error{}, {} warning{})",
+            "verdict: {} ({} error{}, {} warning{}{baselined})",
             self.verdict,
             self.errors,
             plural(self.errors),
@@ -1115,6 +1135,7 @@ impl CheckReport {
             verdict: self.verdict,
             errors: self.errors,
             warnings: self.warnings,
+            baselined: self.baselined,
             semantic: self.semantic.as_ref(),
             findings: (!summary).then_some(self.findings.as_slice()),
         })

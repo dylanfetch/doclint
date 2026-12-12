@@ -279,7 +279,7 @@ fn root_section() -> Section {
         header: "doclint.toml",
         summary: "Whole file. A missing file means zero-config defaults.",
         fields: vec![
-            optional("settings", Type::Table("settings"), "", "Global file selection, rule selection, and link settings."),
+            optional("settings", Type::Table("settings"), "", "Global file selection, rule selection, link settings, and the default baseline."),
             optional("kinds", Type::Tables("kinds"), "", "Document kinds; the first kind whose `files` match a document classifies it."),
             optional("rules", Type::Table("rules"), "", "Custom rules by family."),
         ],
@@ -297,7 +297,7 @@ fn settings_section() -> Section {
     Section {
         name: "settings",
         header: "[settings]",
-        summary: "Global file selection, rule selection, and link settings. Globs are relative to the lint root; `*` stays within one directory and `**` crosses directories.",
+        summary: "Global file selection, rule selection, link settings, and the default baseline. Globs and paths are relative to the lint root; `*` stays within one directory and `**` crosses directories.",
         fields: vec![
             optional("include", Type::Globs, &toml_list(DEFAULT_INCLUDE), "Files to lint."),
             optional("ignore", Type::Globs, &toml_list(DEFAULT_IGNORE), "Files never linted. Setting it replaces the defaults; `[]` ignores nothing."),
@@ -309,11 +309,14 @@ fn settings_section() -> Section {
             optional("reserved_heading_ids", Type::Texts, "[]", "Heading IDs the rendering layout reserves; a heading that uses one is `STR001`."),
             optional("root_link_base", Type::RepoPath, "", "Directory that root-relative links (`/guide.md`) resolve against. Unset means the lint root."),
             optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL path prefix to a directory, relative to the lint root or absolute."),
+            optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`. The file must exist: create it with `doclint check --write-baseline PATH`."),
         ],
         example: r#"[settings]
 extend_ignore = ["vendor/**"]
 select = ["ALL"]
 ignore_rules = ["STR003"]
+# Read by every `doclint check`, so create it first with `--write-baseline`.
+# baseline = "doclint-baseline.txt"
 
 [settings.file_url_roots]
 "/home/me/vault" = ".""#,
@@ -400,8 +403,9 @@ fn header_fields() -> Vec<Field> {
     vec![
         required("id", Type::Text, "Unique rule ID (`[A-Za-z0-9][A-Za-z0-9._-]*`), distinct from built-in codes and `ALL`."),
         optional("severity", vocabulary(Severity::VARIANTS, Severity::json_schema()), "\"error\"", "Severity of the rule's findings."),
-        optional("message", Type::Text, "", "Finding message; also the rule's summary in `doclint rules`."),
-        optional("remedy", Type::Text, "", "Fix guidance attached to each finding."),
+        optional("description", Type::Text, "", "One-line summary of the rule in `doclint rules` and `--explain`; never part of a finding. Unset uses `message`, or else a summary generated from the rule's keys."),
+        optional("message", Type::Text, "", "Fixed text that replaces the message of every finding. Omit it to keep the per-finding message, which names the offending path, text, or check."),
+        optional("remedy", Type::Text, "", "Fixed text that replaces the fix guidance of every finding. Omit it to keep the per-finding remedy."),
     ]
 }
 
@@ -518,6 +522,7 @@ check_dirs = true
             fields: registry,
             example: r#"[[rules.registry]]
 id = "adr-index"
+description = "Every ADR is listed in the ADR index"
 index = "docs/adr/README.md"
 source_glob = "docs/adr/[0-9]*.md""#,
         },
@@ -670,6 +675,30 @@ mod tests {
         assert!(settings.contains("  select  (list of rule selectors; optional)"));
         assert!(settings.contains("\nExample:\n\n  [settings]\n"));
 
+        assert!(settings.contains("  baseline  (repo path; optional)"));
+        assert!(settings.contains("  # baseline = \"doclint-baseline.txt\"\n"));
+
+        // Every rule family documents that omitting `message` keeps per-finding details.
+        for family in [
+            "pattern",
+            "vocabulary",
+            "path_refs",
+            "registry",
+            "generated",
+            "facts",
+            "semantic",
+        ] {
+            let text = render_text(Some(&format!("rules.{family}"))).expect("rule family");
+            assert!(
+                text.contains("  description  (string; optional)"),
+                "{family}"
+            );
+            assert!(
+                text.contains("Omit it to keep the per-finding message"),
+                "{family}"
+            );
+        }
+
         let kinds = render_text(Some("kinds")).expect("kinds");
         assert!(kinds.contains("  name  (string; required)"));
         assert!(kinds.contains("  frontmatter  (table, see `kinds.frontmatter`; optional)"));
@@ -718,6 +747,8 @@ mod tests {
             json!(Severity::NAMES)
         );
         assert_eq!(pattern["properties"]["pattern"]["format"], "regex");
+        assert_eq!(pattern["properties"]["description"]["type"], "string");
+        assert_eq!(settings["baseline"]["type"], "string");
         let semantic = &rules["semantic"]["items"];
         assert_eq!(
             semantic["properties"]["mode"]["enum"],

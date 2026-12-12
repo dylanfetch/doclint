@@ -13,12 +13,15 @@ pub const STARTER_CONFIG: &str = r#"# doclint configuration — https://doclint.
 # example, and `doclint rules` shows the effective state of every rule under this file.
 
 [settings]
-# Markdown files to lint, relative to this file's directory.
+# Markdown files to lint, relative to the lint root (the directory `doclint check` runs on).
 include = ["**/*.md"]
 # Added to the default ignores (.git, .doclint, node_modules, target, .venv, dist, build, ...).
 extend_ignore = []
 # Rules switched off everywhere: rule IDs or ID prefixes such as "LNK".
 ignore_rules = []
+# Accepted findings to hide on every check, relative to the lint root. Create the file
+# first with `doclint check --write-baseline doclint-baseline.txt`, then uncomment.
+# baseline = "doclint-baseline.txt"
 "#;
 
 /// Failure to create the starter config.
@@ -87,6 +90,7 @@ mod tests {
         let policy = compile_for_test(STARTER_CONFIG).expect("starter config must compile");
         assert_eq!(policy.settings.include_set.patterns(), DEFAULT_INCLUDE);
         assert_eq!(policy.settings.ignore_set.patterns(), DEFAULT_IGNORE);
+        assert_eq!(policy.settings.baseline, None);
         assert_eq!(
             policy.selection,
             compile_for_test("").expect("zero config").selection

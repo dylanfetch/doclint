@@ -78,7 +78,59 @@ impl FactNeeds {
     }
 }
 
+/// Renders names or globs as a comma-separated list of code spans.
+fn code_list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> String {
+    let spans: Vec<String> = items
+        .into_iter()
+        .map(|item| format!("`{}`", item.as_ref()))
+        .collect();
+    spans.join(", ")
+}
+
 impl FactCheck {
+    /// Short phrase naming what this check enforces, for rule summaries.
+    fn summary(&self) -> String {
+        match self {
+            Self::ForeignKey { field, targets } => {
+                format!(
+                    "Field `{field}` references {}",
+                    code_list(targets.patterns())
+                )
+            }
+            Self::RequireLinks { targets } => {
+                format!("Require links to {}", code_list(targets.patterns()))
+            }
+            Self::ForbidTargetFrontmatter { fields, .. } => {
+                format!(
+                    "Forbid links to targets with forbidden {}",
+                    code_list(fields.keys())
+                )
+            }
+            Self::ForbidLinksTo { targets } => {
+                format!("Forbid links to {}", code_list(targets.patterns()))
+            }
+            Self::RequireInboundFrom { sources } => {
+                format!(
+                    "Require inbound links from {}",
+                    code_list(sources.patterns())
+                )
+            }
+            Self::DateOrder { fields } => {
+                let spans: Vec<String> = fields.iter().map(|field| format!("`{field}`")).collect();
+                format!("Order dates {}", spans.join(" ≤ "))
+            }
+            Self::DateWithinLinked {
+                field,
+                targets,
+                start,
+                end,
+            } => format!(
+                "Keep date `{field}` within `{start}`..`{end}` of linked {}",
+                code_list(targets.patterns())
+            ),
+        }
+    }
+
     /// Workspace data this check needs, so loaders fetch only what active checks read.
     pub const fn needs(&self) -> FactNeeds {
         let (outbound_links, target_frontmatter, inbound_links) = match self {
@@ -134,6 +186,12 @@ impl FactsRule {
             docs: DocMatcher::compile(raw.files.as_deref(), &raw.exclude, context)?,
             checks,
         })
+    }
+
+    /// One-line summary generated from the declared checks, in schema order.
+    pub(super) fn summary(&self) -> String {
+        let checks: Vec<String> = self.checks.iter().map(FactCheck::summary).collect();
+        checks.join(" · ")
     }
 
     /// Union of the data needs of every check in this rule.
@@ -275,6 +333,15 @@ mod tests {
         assert!(
             matches!(&rule.checks[5], FactCheck::DateOrder { fields } if fields == &["created", "updated"])
         );
+
+        // Without a description or message, the summary names every check in schema order.
+        assert_eq!(
+            policy.custom_rules[0].summary(),
+            "Field `project` references `projects/*.md` · Require links to `decisions/**` · \
+             Forbid links to targets with forbidden `status` · Forbid links to `archive/**` · \
+             Require inbound links from `index.md` · Order dates `created` ≤ `updated` · \
+             Keep date `date` within `starts`..`ends` of linked `sprints/*.md`"
+        );
     }
 
     #[test]
@@ -285,6 +352,24 @@ mod tests {
             panic!("expected a facts rule");
         };
         assert_eq!(rule.needs(), FactNeeds::default());
+        assert_eq!(rule.summary(), "Order dates `created` ≤ `updated`");
+
+        // Several globs or fields are listed, and a configured text still wins.
+        let listed = compile_for_test(&facts(
+            "require_links_to = ['guides/**', 'specs/*.md']\n\
+             forbid_target_frontmatter = { status = ['superseded'], state = ['closed'] }",
+        ))
+        .expect("compile");
+        assert_eq!(
+            listed.custom_rules[0].summary(),
+            "Require links to `guides/**`, `specs/*.md` · \
+             Forbid links to targets with forbidden `state`, `status`"
+        );
+        let described = compile_for_test(&facts(
+            "description = 'Notes cite a decision'\nrequire_links_to = ['decisions/**']",
+        ))
+        .expect("compile");
+        assert_eq!(described.custom_rules[0].summary(), "Notes cite a decision");
     }
 
     #[test]

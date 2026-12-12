@@ -1,9 +1,4 @@
-#![expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "CLI entrypoint writes user-facing output"
-)]
-
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -17,7 +12,11 @@ use doclint::{Tier3Flags, init, schema};
 
 /// Fast, agent-first Markdown linter and typechecker.
 #[derive(Debug, Parser)]
-#[command(name = "doclint", version, arg_required_else_help = true)]
+#[command(
+    name = "doclint",
+    version = env!("DOCLINT_BUILD_VERSION"),
+    arg_required_else_help = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -35,9 +34,8 @@ enum Command {
     },
     /// List built-in and custom rules with their effective state under the config.
     Rules {
-        /// Config file to read instead of `./doclint.toml`.
-        #[arg(long, value_name = "PATH")]
-        config: Option<PathBuf>,
+        #[command(flatten)]
+        config: ConfigArgs,
         /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
@@ -54,6 +52,8 @@ enum Command {
     LintRubric(RubricArgs),
     /// List the pay-as-you-go decision models of the catalog with context length and prices.
     Models {
+        #[command(flatten)]
+        config: ConfigArgs,
         /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
@@ -83,6 +83,15 @@ enum AuthCommand {
     Logout,
 }
 
+/// `--config`, shared by every command that reads `doclint.toml`.
+#[derive(Debug, clap::Args)]
+struct ConfigArgs {
+    /// Config file to read instead of `<ROOT>/doclint.toml` (ROOT is `.` for a command
+    /// without a ROOT argument); a relative PATH starts at the working directory.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+}
+
 /// Flags that only shape a lint report, so they contradict `--list-files` and `--explain`.
 const REPORT_FLAGS: [&str; 4] = ["summary", "deny_warnings", "baseline", "write_baseline"];
 
@@ -91,6 +100,8 @@ struct CheckArgs {
     /// Lint root holding the documents and `doclint.toml`.
     #[arg(default_value = ".")]
     root: PathBuf,
+    #[command(flatten)]
+    config: ConfigArgs,
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
@@ -134,6 +145,8 @@ struct RubricArgs {
     /// Lint root holding the documents and `doclint.toml`.
     #[arg(default_value = ".")]
     root: PathBuf,
+    #[command(flatten)]
+    config: ConfigArgs,
     /// ID of the `[[rules.semantic]]` rule to calibrate.
     #[arg(long, value_name = "ID")]
     rule: String,
@@ -162,7 +175,7 @@ struct ReportArgs {
     /// Exit 1 instead of 2 when warnings are the only findings.
     #[arg(long)]
     deny_warnings: bool,
-    /// Hide the findings this baseline file accepts.
+    /// Hide the findings this baseline file accepts, instead of the `[settings] baseline`.
     #[arg(long, value_name = "PATH", conflicts_with = "write_baseline")]
     baseline: Option<PathBuf>,
     /// Record every current finding in this baseline file and exit 0.
@@ -203,6 +216,7 @@ impl CheckArgs {
         };
         CheckOptions {
             root: self.root,
+            config: self.config.config,
             files: self.files,
             diff_base: self.diff_base,
             format: self.format.into(),
@@ -242,14 +256,29 @@ fn main() -> ExitCode {
         }
     };
     match run(cli.command) {
-        Ok((output, exit)) => {
-            print!("{output}");
-            exit
-        }
-        Err(message) => {
-            eprintln!("doclint: error: {message}");
-            ExitCode::FAILURE
-        }
+        Ok((output, exit)) => match write_output(&mut io::stdout().lock(), &output) {
+            Ok(()) => exit,
+            Err(err) => fail(&format!("cannot write the output: {err}")),
+        },
+        Err(message) => fail(&message),
+    }
+}
+
+/// Reports a command failure on standard error and returns exit status 1.
+fn fail(message: &str) -> ExitCode {
+    // Nothing is left to report to when standard error itself is closed.
+    let _ = writeln!(io::stderr().lock(), "doclint: error: {message}");
+    ExitCode::FAILURE
+}
+
+/// Writes and flushes a finished command's output.
+///
+/// A reader that closed the pipe early, as in `doclint check | head -n 1`, has what it
+/// asked for: the run keeps the exit status it computed. Any other failure is an error.
+fn write_output(out: &mut impl Write, output: &str) -> io::Result<()> {
+    match out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
     }
 }
 
@@ -271,6 +300,7 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
             };
             let options = RubricOptions {
                 root: args.root,
+                config: args.config.config,
                 rule: args.rule,
                 pass: args.pass,
                 fail: args.fail,
@@ -283,7 +313,7 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
             let output = doclint::run_rubric(&options).map_err(|err| err.to_string())?;
             return Ok((output.stdout, output.exit));
         }
-        Command::Models { format } => {
+        Command::Models { config, format } => {
             let origin = match std::env::var(doclint::MODELS_ORIGIN_ENV) {
                 Ok(origin) => Some(origin),
                 Err(std::env::VarError::NotPresent) => None,
@@ -294,6 +324,7 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
             };
             let options = ModelsOptions {
                 root: PathBuf::from("."),
+                config: config.config,
                 format: format.into(),
                 origin,
             };
@@ -302,7 +333,7 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
         Command::Auth { action } => match action {
             AuthCommand::Login { no_browser } => {
                 let options = AuthLoginOptions { no_browser };
-                let mut stdout = std::io::stdout();
+                let mut stdout = io::stdout();
                 doclint::run_auth_login(options, &mut stdout).map_err(|err| err.to_string())?;
                 return Ok((String::new(), ExitCode::SUCCESS));
             }
@@ -320,7 +351,7 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
         }
         .map_err(|err| err.to_string()),
         Command::Rules { config, format } => {
-            let policy = CompiledPolicy::load(Path::new("."), config.as_deref())
+            let policy = CompiledPolicy::load(Path::new("."), config.config.as_deref())
                 .map_err(|err| err.to_string())?;
             match format {
                 Format::Text => Ok(doclint::rules_text(&policy)),
@@ -338,4 +369,38 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
         }
     };
     output.map(|output| (output, ExitCode::SUCCESS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writer whose every write fails with one error kind.
+    struct Failing(io::ErrorKind);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_closed_pipe_is_not_an_output_failure() {
+        let mut written = Vec::new();
+        write_output(&mut written, "report\n").expect("write to a buffer");
+        assert_eq!(written, b"report\n");
+
+        let mut closed = Failing(io::ErrorKind::BrokenPipe);
+        assert!(write_output(&mut closed, "report\n").is_ok());
+        // Nothing was written, so nothing can fail.
+        assert!(write_output(&mut Failing(io::ErrorKind::StorageFull), "").is_ok());
+
+        let mut full = Failing(io::ErrorKind::StorageFull);
+        let err = write_output(&mut full, "report\n").expect_err("a full disk is an error");
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    }
 }

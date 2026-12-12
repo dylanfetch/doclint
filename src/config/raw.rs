@@ -31,6 +31,7 @@ pub(super) struct RawSettings {
     pub reserved_heading_ids: Vec<String>,
     pub root_link_base: Option<String>,
     pub file_url_roots: BTreeMap<String, String>,
+    pub baseline: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +102,7 @@ pub(super) struct RawRules {
 pub(super) trait RawRule {
     fn id(&self) -> &str;
     fn severity(&self) -> Option<Severity>;
+    fn description(&self) -> Option<&str>;
     fn message(&self) -> Option<&str>;
     fn remedy(&self) -> Option<&str>;
 }
@@ -115,6 +117,8 @@ macro_rules! rule_table {
             #[serde(default)]
             pub severity: Option<Severity>,
             #[serde(default)]
+            pub description: Option<String>,
+            #[serde(default)]
             pub message: Option<String>,
             #[serde(default)]
             pub remedy: Option<String>,
@@ -127,6 +131,9 @@ macro_rules! rule_table {
             }
             fn severity(&self) -> Option<Severity> {
                 self.severity
+            }
+            fn description(&self) -> Option<&str> {
+                self.description.as_deref()
             }
             fn message(&self) -> Option<&str> {
                 self.message.as_deref()

@@ -89,15 +89,70 @@ fn git(dir: &Path, args: &[&str]) {
 
 const BROKEN_LINK: &str = "[gone](gone.md)\n";
 
+/// Short commit of the Git checkout this package is the top level of, or `None` for a
+/// build from a published crate, a source archive, or a copy inside another repository.
+fn checkout_commit() -> Option<String> {
+    let rev_parse = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("rev-parse")
+            .args(args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        output.status.success().then(|| text.trim().to_owned())
+    };
+    let commit = || rev_parse(&["--verify", "--short=8", "HEAD"]);
+    rev_parse(&["--show-prefix"])?.is_empty().then(commit)?
+}
+
+/// Runs `doclint` with its standard output connected to a pipe that nobody reads.
+fn doclint_closed_stdout(dir: &Path, args: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().expect("create pipe");
+    drop(reader);
+    Command::new(env!("CARGO_BIN_EXE_doclint"))
+        .args(args)
+        .current_dir(dir)
+        .stdout(writer)
+        .output()
+        .expect("run doclint")
+}
+
 #[test]
 fn version_is_reported_and_usage_errors_exit_one() {
     let dir = workdir("version");
-    assert_eq!(
-        stdout(&doclint(&dir, &["--version"])),
-        format!("doclint {}\n", doclint::VERSION)
-    );
+    // A build from this package's own checkout names its commit; any other build is plain.
+    let package = doclint::VERSION;
+    let expected = match checkout_commit() {
+        Some(commit) => format!("doclint {package} ({commit})\n"),
+        None => format!("doclint {package}\n"),
+    };
+    assert_eq!(stdout(&doclint(&dir, &["--version"])), expected);
     assert!(failure(&doclint(&dir, &["frobnicate"])).contains("unrecognized subcommand"));
     assert!(failure(&doclint(&dir, &["schema", "--format", "yaml"])).contains("yaml"));
+}
+
+#[test]
+fn a_closed_output_pipe_keeps_the_exit_status_and_stays_quiet() {
+    let dir = workdir("closed-pipe");
+    let quiet = |args: &[&str], code: i32| {
+        let output = doclint_closed_stdout(&dir, args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{args:?}");
+    };
+    quiet(&["check"], 0);
+    quiet(&["schema", "--format", "json"], 0);
+    quiet(&["--help"], 0);
+
+    // The verdict's status survives: warnings only, then an error.
+    fs::write(dir.join("b.md"), "##\n").expect("write document");
+    quiet(&["check"], 2);
+    quiet(&["check", "--deny-warnings", "--summary"], 1);
+    fs::write(dir.join("a.md"), BROKEN_LINK).expect("write document");
+    quiet(&["check", "--format", "json"], 1);
 }
 
 #[test]
@@ -308,7 +363,10 @@ fn check_writes_and_reads_occurrence_counted_baselines() {
     assert_eq!(records, "LNK001|a.md|link:gone.md\n");
 
     let accepted = ["check", "--baseline", "accepted.txt"];
-    assert!(report(&doclint(&dir, &accepted), 0).starts_with("verdict: pass"));
+    assert_eq!(
+        report(&doclint(&dir, &accepted), 0),
+        "verdict: pass (0 errors, 0 warnings, 1 baselined)\n"
+    );
     // The record moves with its line, and hides only one of two occurrences.
     fs::write(
         dir.join("a.md"),
@@ -320,7 +378,7 @@ fn check_writes_and_reads_occurrence_counted_baselines() {
         regressed.starts_with("error[LNK001] a.md:4:1"),
         "{regressed}"
     );
-    assert!(regressed.ends_with("verdict: fail (1 error, 0 warnings)\n"));
+    assert!(regressed.ends_with("verdict: fail (1 error, 0 warnings, 1 baselined)\n"));
 
     // A malformed baseline is rejected before any document is read: the unreadable
     // document below would otherwise be the reported error.
@@ -350,6 +408,171 @@ fn check_writes_and_reads_occurrence_counted_baselines() {
         );
     }
     assert!(!dir.join("y").exists());
+}
+
+#[test]
+fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
+    let dir = workdir("check-settings-baseline");
+    let config = "[settings]\nbaseline = 'lint/accepted.txt'\n";
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    fs::create_dir(dir.join("lint")).expect("create directory");
+    fs::write(dir.join("a.md"), BROKEN_LINK).expect("write document");
+    fs::write(dir.join("b.md"), "##\n").expect("write document");
+    let check = |extra: &[&str]| doclint(&dir, &[&["check"][..], extra].concat());
+    let json = |output: &Output, code: i32| -> Value {
+        serde_json::from_str(&report(output, code)).expect("report JSON")
+    };
+
+    // A lint needs the configured file. Inspection never opens it, and writing a
+    // baseline never reads one.
+    let missing = failure(&check(&[]));
+    assert!(
+        missing.contains("cannot read baseline `./lint/accepted.txt`"),
+        "{missing}"
+    );
+    assert_eq!(stdout(&check(&["--list-files"])), "a.md\nb.md\n");
+    assert!(stdout(&check(&["--explain"])).starts_with("targets: 2 file(s)\n"));
+    assert_eq!(
+        stdout(&check(&["--write-baseline", "lint/accepted.txt"])),
+        "Wrote baseline `lint/accepted.txt` accepting 2 finding(s).\n"
+    );
+
+    // Everything is accepted: the count appears in full, summary, and JSON output.
+    let hidden = "verdict: pass (0 errors, 0 warnings, 2 baselined)\n";
+    assert_eq!(report(&check(&[]), 0), hidden);
+    assert_eq!(report(&check(&["--summary", "--deny-warnings"]), 0), hidden);
+    assert_eq!(
+        json(&check(&["--format", "json"]), 0),
+        serde_json::json!({
+            "verdict": "pass", "errors": 0, "warnings": 0, "baselined": 2, "findings": [],
+        })
+    );
+
+    // Only hidden occurrences count: a moved duplicate is one new finding, and a stale
+    // record hides nothing.
+    fs::write(
+        dir.join("a.md"),
+        format!("Intro.\n\n{BROKEN_LINK}{BROKEN_LINK}"),
+    )
+    .expect("edit document");
+    let mut records = fs::read_to_string(dir.join("lint/accepted.txt")).expect("read baseline");
+    records.push_str("LNK001|removed.md|link:gone.md\n");
+    fs::write(dir.join("lint/accepted.txt"), records).expect("add stale record");
+    let regressed = report(&check(&[]), 1);
+    assert!(
+        regressed.starts_with("error[LNK001] a.md:4:1")
+            && regressed.ends_with("\n\nverdict: fail (1 error, 0 warnings, 2 baselined)\n"),
+        "{regressed}"
+    );
+    assert_eq!(
+        json(&check(&["--format", "json", "--summary"]), 1),
+        serde_json::json!({ "verdict": "fail", "errors": 1, "warnings": 0, "baselined": 2 })
+    );
+
+    // `--baseline` replaces the configured file, here with one that matches nothing, and
+    // the remaining findings alone decide the verdict and `--deny-warnings`.
+    fs::write(dir.join("empty.txt"), "").expect("write baseline");
+    let unmatched = ["--baseline", "empty.txt", "--summary"];
+    assert_eq!(
+        report(&check(&unmatched), 1),
+        "verdict: fail (2 errors, 1 warning, 0 baselined)\n"
+    );
+    let only_b = ["--file", "b.md", "--summary", "--deny-warnings"];
+    assert_eq!(
+        report(&check(&only_b), 0),
+        "verdict: pass (0 errors, 0 warnings, 1 baselined)\n"
+    );
+    let denied = [&only_b[..], &unmatched[..2]].concat();
+    assert_eq!(
+        report(&check(&denied), 1),
+        "verdict: warn (0 errors, 1 warning, 0 baselined)\n"
+    );
+
+    // A malformed configured baseline is rejected before any document is read: the
+    // unreadable document below would otherwise be the reported error.
+    fs::write(dir.join("binary.md"), [0xff, 0xfe]).expect("write invalid UTF-8");
+    fs::write(dir.join("lint/accepted.txt"), "LNK001|a.md\n").expect("corrupt baseline");
+    let malformed = failure(&check(&[]));
+    assert!(
+        malformed.contains("malformed baseline `./lint/accepted.txt`, record 1"),
+        "{malformed}"
+    );
+
+    // The path is validated with the config, and resolved against ROOT, not the
+    // working directory.
+    fs::remove_file(dir.join("binary.md")).expect("remove document");
+    fs::remove_file(dir.join("lint/accepted.txt")).expect("remove baseline");
+    let from_parent = doclint(
+        &dir,
+        &["check", ".", "--write-baseline", "lint/accepted.txt"],
+    );
+    stdout(&from_parent);
+    let nested = dir.join("lint");
+    assert_eq!(
+        report(&doclint(&nested, &["check", "..", "--summary"]), 0),
+        "verdict: pass (0 errors, 0 warnings, 3 baselined)\n"
+    );
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nbaseline = '../a.txt'\n",
+    )
+    .expect("config");
+    let escaping = failure(&check(&["--list-files"]));
+    assert!(
+        escaping
+            .contains("invalid config at settings.baseline: repository path `../a.txt` escapes"),
+        "{escaping}"
+    );
+}
+
+#[test]
+fn config_flag_reads_an_alternate_config_without_moving_the_lint_root() {
+    // The working directory, the lint root, and the config live in three places.
+    let dir = workdir("config-flag-check");
+    for sub in ["cwd", "root", "configs"] {
+        fs::create_dir(dir.join(sub)).expect("create directory");
+    }
+    let cwd = dir.join("cwd");
+    fs::write(dir.join("root/a.md"), "TODO later.\n").expect("write document");
+    let rule = "[[rules.pattern]]\nid = 'no-todo'\npattern = 'TODO'\n";
+    fs::write(dir.join("configs/alt.toml"), rule).expect("write config");
+    let check = |extra: &[&str]| doclint(&cwd, &[&["check", "../root"][..], extra].concat());
+    let alt = ["--config", "../configs/alt.toml"];
+
+    // A broken default config does not matter once another file is named; lint and
+    // inspection both use the alternate rules on the unchanged root.
+    fs::write(dir.join("root/doclint.toml"), "[settings\n").expect("write config");
+    assert!(failure(&check(&[])).contains("TOML parse error at line 1"));
+    let linted = report(&check(&alt), 1);
+    assert!(
+        linted.starts_with("error[no-todo] a.md:1:1: ")
+            && linted.ends_with("verdict: fail (1 error, 0 warnings)\n"),
+        "{linted}"
+    );
+    assert_eq!(
+        stdout(&check(&[&alt[..], &["--list-files"]].concat())),
+        "a.md\n"
+    );
+    let explained = stdout(&check(&[&alt[..], &["--explain"]].concat()));
+    assert!(explained.contains("  no-todo  on  "), "{explained}");
+
+    // Reversed: a valid default never stands in for a broken or missing explicit file.
+    fs::write(dir.join("root/doclint.toml"), "").expect("write config");
+    fs::write(dir.join("configs/broken.toml"), "[settings\n").expect("write config");
+    assert_eq!(
+        report(&check(&[]), 0),
+        "verdict: pass (0 errors, 0 warnings)\n"
+    );
+    let broken = failure(&check(&["--config", "../configs/broken.toml"]));
+    assert!(broken.contains("TOML parse error at line 1"), "{broken}");
+    for inspect in [&[][..], &["--list-files"], &["--explain"]] {
+        let missing = [&["--config", "../configs/missing.toml"][..], inspect].concat();
+        let err = failure(&check(&missing));
+        assert!(
+            err.contains("cannot read config `../configs/missing.toml`"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -520,7 +743,10 @@ fn check_runs_custom_rules_beside_built_ins() {
          no-todo|docs/a.md|match:TODO\nLNK001|docs/a.md|link:gone.md\n"
     );
     let accepted = ["check", "--baseline", "accepted.txt"];
-    assert!(report(&doclint(&dir, &accepted), 0).starts_with("verdict: pass"));
+    assert_eq!(
+        report(&doclint(&dir, &accepted), 0),
+        "verdict: pass (0 errors, 0 warnings, 4 baselined)\n"
+    );
     fs::write(
         dir.join("docs/a.md"),
         "TODO one, TODO two, TODO three.\n[gone](gone.md)\n",
@@ -532,11 +758,72 @@ fn check_runs_custom_rules_beside_built_ins() {
         "{regressed}"
     );
     assert!(
-        regressed.ends_with("verdict: warn (0 errors, 1 warning)\n"),
+        regressed.ends_with("verdict: warn (0 errors, 1 warning, 4 baselined)\n"),
         "{regressed}"
     );
     let denied = [&accepted[..], &["--deny-warnings"]].concat();
     assert_eq!(doclint(&dir, &denied).status.code(), Some(1));
+}
+
+#[test]
+fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
+    let dir = workdir("rule-description");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[[rules.pattern]]\nid = 'no-todo'\npattern = 'TODO'\ndescription = 'No unfinished work'\n\
+         message = 'Unfinished work belongs in an issue'\nremedy = 'Move the TODO to an issue'\n\n\
+         [[rules.pattern]]\nid = 'legacy'\npattern = 'FIXME'\nmessage = 'One text for both'\n\n\
+         [[rules.registry]]\nid = 'index'\ndescription = 'Every guide is listed in the README'\n\
+         index = 'README.md'\nsource_glob = 'docs/*.md'\n\n\
+         [[rules.facts]]\nid = 'dated'\ndate_order = ['created', 'updated']\n",
+    )
+    .expect("write config");
+    fs::create_dir(dir.join("docs")).expect("create directory");
+    fs::write(dir.join("docs/a.md"), "Fine.\n").expect("write document");
+    fs::write(dir.join("README.md"), "TODO list.\n").expect("write document");
+
+    // `rules` and `--explain` show the description, else the message, else a summary
+    // generated from the rule's keys.
+    let summaries = [
+        ("no-todo", "No unfinished work"),
+        ("legacy", "One text for both"),
+        ("index", "Every guide is listed in the README"),
+        ("dated", "Order dates `created` ≤ `updated`"),
+    ];
+    let text = stdout(&doclint(&dir, &["rules"]));
+    let rules: Value =
+        serde_json::from_str(&stdout(&doclint(&dir, &["rules", "--format", "json"])))
+            .expect("rules JSON");
+    let explained: Value = serde_json::from_str(&stdout(&doclint(
+        &dir,
+        &["check", "--explain", "--format", "json"],
+    )))
+    .expect("explain JSON");
+    for (id, summary) in summaries {
+        let listed = |line: &str| line.starts_with(id) && line.ends_with(&format!("  {summary}"));
+        assert!(text.lines().any(listed), "missing `{id}` in:\n{text}");
+        for rows in [&rules, &explained["rules"]] {
+            let rows = rows.as_array().expect("rule rows");
+            let row = rows.iter().find(|row| row["id"] == id).expect("rule row");
+            assert_eq!(row["summary"], summary, "{id}");
+        }
+    }
+
+    // A description never reaches a finding: without `message` the registry still names
+    // the missing file and how to fix it, and `message` and `remedy` still override.
+    assert_eq!(
+        report(&doclint(&dir, &["check"]), 1),
+        "error[index] README.md: `docs/a.md` matches `docs/*.md` but this index does not link to it\n  \
+         remedy: add a link to `docs/a.md`, or remove the file\n\n\
+         error[no-todo] README.md:1:1: Unfinished work belongs in an issue\n  \
+         remedy: Move the TODO to an issue\n\n\
+         verdict: fail (2 errors, 0 warnings)\n"
+    );
+    fs::write(dir.join("README.md"), "[a](docs/a.md)\n").expect("repair document");
+    assert_eq!(
+        report(&doclint(&dir, &["check"]), 0),
+        "verdict: pass (0 errors, 0 warnings)\n"
+    );
 }
 
 const MODELS_ORIGIN: &str = "DOCLINT_MODELS_ORIGIN";
@@ -680,6 +967,73 @@ fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
     assert_untouched(&idle);
 }
 
+#[test]
+fn models_and_lint_rubric_read_an_alternate_config_before_any_request() {
+    let dir = workdir("config-flag-tier3");
+    for sub in ["cwd", "root", "configs"] {
+        fs::create_dir(dir.join(sub)).expect("create directory");
+    }
+    let cwd = dir.join("cwd");
+    fs::write(dir.join("root/bad.md"), "Shut up.\n").expect("write document");
+    fs::write(dir.join("root/good.md"), "Welcome.\n").expect("write document");
+    fs::write(dir.join("configs/alt.toml"), TONE_RULE).expect("write config");
+    fs::write(dir.join("configs/broken.toml"), "[settings\n").expect("write config");
+    let alt = ["--config", "../configs/alt.toml"];
+    let server = MockServer::start(vec![
+        Reply::json(CATALOG),
+        Reply::json(DECIDERS),
+        verdict("0.9"),
+        verdict("0.1"),
+    ]);
+    let origin = server.origin();
+
+    // `models` validates the named file instead of a broken `./doclint.toml`.
+    fs::write(cwd.join("doclint.toml"), "[settings\n").expect("write config");
+    let env = [(MODELS_ORIGIN, origin.as_str())];
+    assert!(failure(&doclint_env(&cwd, &["models"], &env)).contains("TOML parse error"));
+    let listed = stdout(&doclint_env(&cwd, &[&["models"][..], &alt].concat(), &env));
+    assert!(listed.starts_with("nace-ai/drex-max "), "{listed}");
+    assert_eq!(server.requests().len(), 1);
+
+    // `lint-rubric` calibrates a rule that only the alternate config declares, on the
+    // unchanged lint root.
+    let rubric = |extra: &[&str], endpoint: &str| {
+        let cases = ["lint-rubric", "../root", "--rule", "tone"];
+        let labels = ["--pass", "good.md", "--fail", "bad.md"];
+        let model = ["--model", "local/free", "--endpoint", endpoint];
+        doclint(&cwd, &[&cases[..], &labels[..], &model[..], extra].concat())
+    };
+    let calibrated = stdout(&rubric(&alt, &origin));
+    assert!(
+        calibrated
+            .ends_with("verdict: pass (rule `tone`: 2 matched, 0 mismatched, 0 unfinished)\n"),
+        "{calibrated}"
+    );
+    assert_eq!(server.requests().len(), 4);
+    assert!(dir.join("root/.doclint/cache/decisions.jsonl").is_file());
+
+    // The default config, a broken file, and a missing file all fail before a request.
+    let (idle, idle_origin) = listener();
+    let unknown = failure(&rubric(&[], &idle_origin));
+    assert!(unknown.contains("no rule has the ID `tone`"), "{unknown}");
+    for (config, needle) in [
+        ("../configs/broken.toml", "TOML parse error at line 1"),
+        (
+            "../configs/missing.toml",
+            "cannot read config `../configs/missing.toml`",
+        ),
+    ] {
+        let explicit = ["--config", config];
+        let err = failure(&rubric(&explicit, &idle_origin));
+        assert!(err.contains(needle), "{err}");
+        let env = [(MODELS_ORIGIN, idle_origin.as_str())];
+        let args = [&["models"][..], &explicit].concat();
+        let err = failure(&doclint_env(&cwd, &args, &env));
+        assert!(err.contains(needle), "{err}");
+    }
+    assert_untouched(&idle);
+}
+
 /// A free model without a context length, and a per-token model whose 1000-token window
 /// bounds one request at 1000 × 0.000001 + 1000 × 0.000002 + 0.0001 = 0.0031 USD.
 const DECIDERS: &str = r#"{"data":[
@@ -772,7 +1126,7 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
     assert_eq!(records, "tone|bad.md|semantic:doc:document\n");
     assert_eq!(
         report(&run(&["--baseline", "accepted.txt"]), 0),
-        format!("{replayed}verdict: pass (0 errors, 0 warnings)\n")
+        format!("{replayed}verdict: pass (0 errors, 0 warnings, 1 baselined)\n")
     );
 
     // A new document would need a request, but a malformed baseline fails first.
@@ -888,6 +1242,7 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
         verdict("0.9"),
         Reply::Disconnect,
         Reply::json(DECIDERS),
+        Reply::json(DECIDERS),
     ]);
     let origin = server.origin();
     let run = |extra: &[&str]| {
@@ -930,6 +1285,7 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
         (&json["verdict"], &json["errors"], &json["findings"]),
         (&"incomplete".into(), &0.into(), &serde_json::json!([]))
     );
+    assert_eq!(json["baselined"], 1);
     let semantic = &json["semantic"];
     assert_eq!(
         (&semantic["status"], &semantic["reason"]),
@@ -947,6 +1303,13 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     );
     // One more catalog read and no further inference request.
     assert_eq!(server.requests().len(), 4);
+    let text = report(&run(&[&flags[..], &["--summary"]].concat()), 75);
+    assert!(
+        text.starts_with("semantic: incomplete (budget_exhausted): ")
+            && text.ends_with("\nverdict: incomplete (0 errors, 0 warnings, 1 baselined)\n"),
+        "{text}"
+    );
+    assert_eq!(server.requests().len(), 5);
 }
 
 #[test]
