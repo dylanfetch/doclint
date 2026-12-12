@@ -1,5 +1,6 @@
 //! Built-in rule registry and strongly typed rule identifiers.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
@@ -536,6 +537,14 @@ impl From<CustomRuleId> for RuleId {
 
 impl AsRef<str> for RuleId {
     fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Borrows the rule code so ID sets can be queried by `&str`; consistent with the
+/// code-based `Eq`, `Ord`, and `Hash` implementations below.
+impl Borrow<str> for RuleId {
+    fn borrow(&self) -> &str {
         self.as_str()
     }
 }

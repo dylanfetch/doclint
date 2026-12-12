@@ -1,0 +1,96 @@
+//! `doclint init`: writes a starter `doclint.toml` without ever replacing an existing file.
+
+use std::error::Error;
+use std::fmt;
+use std::fs::OpenOptions;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+/// Starter config written by `doclint init`; it compiles to the zero-config defaults.
+pub const STARTER_CONFIG: &str = r#"# doclint configuration — https://doclint.dev
+#
+# `doclint schema` lists every section, `doclint schema <section>` shows its keys with an
+# example, and `doclint rules` shows the effective state of every rule under this file.
+
+[settings]
+# Markdown files to lint, relative to this file's directory.
+include = ["**/*.md"]
+# Added to the default ignores (.git, node_modules, target, .venv, dist, build, ...).
+extend_ignore = []
+# Rules switched off everywhere: rule IDs or ID prefixes such as "LNK".
+ignore_rules = []
+"#;
+
+/// Failure to create the starter config.
+#[derive(Debug)]
+pub enum InitError {
+    /// A file already exists at the target path; it was left untouched.
+    AlreadyExists(PathBuf),
+    /// The file could not be created or written.
+    Io {
+        /// Target path.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for InitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyExists(path) => write!(
+                f,
+                "`{}` already exists; not overwriting it (delete it first to start over)",
+                path.display()
+            ),
+            Self::Io { path, source } => write!(f, "cannot write `{}`: {source}", path.display()),
+        }
+    }
+}
+
+impl Error for InitError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::AlreadyExists(_) => None,
+            Self::Io { source, .. } => Some(source),
+        }
+    }
+}
+
+/// Creates `path` with [`STARTER_CONFIG`], failing if anything already exists there.
+pub fn write_starter(path: &Path) -> Result<(), InitError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|source| match source.kind() {
+            io::ErrorKind::AlreadyExists => InitError::AlreadyExists(path.to_path_buf()),
+            _ => InitError::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        })?;
+    file.write_all(STARTER_CONFIG.as_bytes())
+        .map_err(|source| InitError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DEFAULT_IGNORE, DEFAULT_INCLUDE, compile_for_test};
+
+    #[test]
+    fn starter_config_compiles_to_the_zero_config_defaults() {
+        let policy = compile_for_test(STARTER_CONFIG).expect("starter config must compile");
+        assert_eq!(policy.settings.include_set.patterns(), DEFAULT_INCLUDE);
+        assert_eq!(policy.settings.ignore_set.patterns(), DEFAULT_IGNORE);
+        assert_eq!(
+            policy.selection,
+            compile_for_test("").expect("zero config").selection
+        );
+        assert!(policy.kinds.is_empty() && policy.custom_rules.is_empty());
+    }
+}

@@ -1,0 +1,223 @@
+//! Glob and regex matchers compiled once at the config boundary.
+
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use regex::Regex;
+
+use super::ConfigError;
+use crate::diagnostic::RepoPath;
+
+/// Repository-relative glob patterns compiled into one [`GlobSet`].
+///
+/// `*` and `?` never cross `/`; `**` matches any number of directories.
+#[derive(Debug, Clone)]
+pub struct GlobList {
+    patterns: Vec<String>,
+    set: GlobSet,
+}
+
+impl GlobList {
+    /// Compiles `patterns`, rejecting empty, absolute, and malformed globs.
+    pub(crate) fn compile<S: AsRef<str>>(
+        patterns: &[S],
+        context: &str,
+    ) -> Result<Self, ConfigError> {
+        let mut builder = GlobSetBuilder::new();
+        let mut normalized = Vec::with_capacity(patterns.len());
+        for raw in patterns {
+            let pattern = raw.as_ref().trim_start_matches("./");
+            if pattern.is_empty() || pattern.starts_with('/') {
+                return Err(ConfigError::invalid(
+                    context,
+                    format!(
+                        "glob `{}` must be a non-empty path relative to the lint root",
+                        raw.as_ref()
+                    ),
+                ));
+            }
+            let glob = GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(|err| ConfigError::invalid(context, format!("invalid glob: {err}")))?;
+            builder.add(glob);
+            normalized.push(pattern.to_owned());
+        }
+        let set = builder
+            .build()
+            .map_err(|err| ConfigError::invalid(context, format!("invalid glob set: {err}")))?;
+        Ok(Self {
+            patterns: normalized,
+            set,
+        })
+    }
+
+    /// Compiles `patterns` and rejects an empty list, which could never match.
+    pub(crate) fn compile_non_empty<S: AsRef<str>>(
+        patterns: &[S],
+        context: &str,
+    ) -> Result<Self, ConfigError> {
+        if patterns.is_empty() {
+            return Err(ConfigError::invalid(context, "must list at least one glob"));
+        }
+        Self::compile(patterns, context)
+    }
+
+    /// Returns `true` when any pattern matches `path`.
+    pub fn is_match(&self, path: &RepoPath) -> bool {
+        self.set.is_match(path.as_str())
+    }
+
+    /// Normalized source patterns in declaration order.
+    pub fn patterns(&self) -> &[String] {
+        &self.patterns
+    }
+
+    /// Returns `true` when the list holds no patterns and therefore matches nothing.
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+}
+
+/// Document matcher of a custom rule: an optional `files` allow-list minus `exclude`.
+#[derive(Debug, Clone)]
+pub struct DocMatcher {
+    files: Option<GlobList>,
+    exclude: GlobList,
+}
+
+impl DocMatcher {
+    /// Compiles the matcher; an unset `files` matches every linted document.
+    pub(crate) fn compile(
+        files: Option<&[String]>,
+        exclude: &[String],
+        context: &str,
+    ) -> Result<Self, ConfigError> {
+        let files = files
+            .map(|globs| GlobList::compile_non_empty(globs, &format!("{context}.files")))
+            .transpose()?;
+        let exclude = GlobList::compile(exclude, &format!("{context}.exclude"))?;
+        Ok(Self { files, exclude })
+    }
+
+    /// Returns `true` when the rule checks the document at `path`.
+    pub fn is_match(&self, path: &RepoPath) -> bool {
+        self.files.as_ref().is_none_or(|files| files.is_match(path)) && !self.exclude.is_match(path)
+    }
+
+    /// Describes the restriction for rule summaries, or `None` when every document matches.
+    pub fn restriction(&self) -> Option<String> {
+        let files = self
+            .files
+            .as_ref()
+            .map(|files| format!("files: {}", files.patterns().join(", ")));
+        let exclude = (!self.exclude.is_empty())
+            .then(|| format!("exclude: {}", self.exclude.patterns().join(", ")));
+        match (files, exclude) {
+            (None, None) => None,
+            (Some(only), None) | (None, Some(only)) => Some(only),
+            (Some(files), Some(exclude)) => Some(format!("{files}; {exclude}")),
+        }
+    }
+}
+
+/// Regex that only ever matches a whole string (`\A(?:pattern)\z`).
+#[derive(Debug, Clone)]
+pub struct FullMatchRegex {
+    source: String,
+    regex: Regex,
+}
+
+impl FullMatchRegex {
+    /// Compiles `pattern` so that it must match the entire input.
+    pub(crate) fn compile(pattern: &str, context: &str) -> Result<Self, ConfigError> {
+        // Compile the bare pattern first so syntax errors point at the user's own text.
+        compile_regex(pattern, context)?;
+        let regex = compile_regex(&format!(r"\A(?:{pattern})\z"), context)?;
+        Ok(Self {
+            source: pattern.to_owned(),
+            regex,
+        })
+    }
+
+    /// Returns `true` when the whole of `value` matches the pattern.
+    pub fn is_match(&self, value: &str) -> bool {
+        self.regex.is_match(value)
+    }
+
+    /// Pattern as written in `doclint.toml`.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+/// Compiles a search regex, reporting the parser's message with config context.
+pub(crate) fn compile_regex(pattern: &str, context: &str) -> Result<Regex, ConfigError> {
+    Regex::new(pattern)
+        .map_err(|err| ConfigError::invalid(context, format!("invalid regex: {err}")))
+}
+
+/// Rejects blank strings in config values that must name something.
+pub(crate) fn require_non_blank(value: &str, context: &str) -> Result<(), ConfigError> {
+    if value.trim().is_empty() {
+        return Err(ConfigError::invalid(context, "must not be empty"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(raw: &str) -> RepoPath {
+        RepoPath::parse(raw).expect("valid repo path")
+    }
+
+    #[test]
+    fn globs_keep_separators_literal_and_reject_unusable_patterns() {
+        let globs = GlobList::compile(&["./docs/*.md", "**/notes/**"], "ctx").expect("compile");
+        assert_eq!(globs.patterns(), ["docs/*.md", "**/notes/**"]);
+        assert!(globs.is_match(&path("docs/a.md")));
+        assert!(!globs.is_match(&path("docs/sub/a.md")));
+        assert!(globs.is_match(&path("notes/x/y.md")));
+
+        for bad in ["", "/abs/*.md", "docs/[a.md"] {
+            assert!(GlobList::compile(&[bad], "ctx").is_err(), "`{bad}`");
+        }
+        assert!(GlobList::compile_non_empty::<&str>(&[], "ctx").is_err());
+    }
+
+    #[test]
+    fn doc_matcher_applies_allow_list_then_exclusions() {
+        let all = DocMatcher::compile(None, &[], "rule").expect("compile");
+        assert!(all.is_match(&path("any/doc.md")));
+        assert_eq!(all.restriction(), None);
+
+        let files = ["docs/**".to_owned()];
+        let exclude = ["docs/drafts/**".to_owned()];
+        let scoped = DocMatcher::compile(Some(&files), &exclude, "rule").expect("compile");
+        assert!(scoped.is_match(&path("docs/guide.md")));
+        assert!(!scoped.is_match(&path("docs/drafts/wip.md")));
+        assert!(!scoped.is_match(&path("README.md")));
+        assert_eq!(
+            scoped.restriction().as_deref(),
+            Some("files: docs/**; exclude: docs/drafts/**")
+        );
+        assert!(DocMatcher::compile(Some(&[]), &[], "rule").is_err());
+    }
+
+    #[test]
+    fn full_match_regex_anchors_every_alternative() {
+        let regex = FullMatchRegex::compile("draft|final", "ctx").expect("compile");
+        assert_eq!(regex.source(), "draft|final");
+        assert!(regex.is_match("draft"));
+        assert!(regex.is_match("final"));
+        for partial in ["drafts", "prefinal", "draft\n", "a draft"] {
+            assert!(!regex.is_match(partial), "`{partial}` must not match");
+        }
+        let err = FullMatchRegex::compile("(", "kinds[0].frontmatter.filename_pattern")
+            .expect_err("invalid regex");
+        assert!(
+            err.to_string()
+                .contains("kinds[0].frontmatter.filename_pattern")
+        );
+    }
+}
