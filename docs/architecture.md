@@ -75,8 +75,8 @@ Keep modules focused by domain (avoid multi-thousand-line catch-alls):
 - `src/schema.rs` — single-source `doclint schema` text & JSON Schema output.
 - `src/init.rs` — `doclint init` starter config, created exclusively.
 - `src/markdown/` — `LineIndex`, YAML frontmatter extraction, AST/link/wikilink/fence/claim-unit parser, sluggers.
-- `src/workspace.rs` — `Selection`, `PathIndex`, staged loader, `LinkOccurrence` resolution (keyed by `RepoPath`).
-- `src/git.rs` — batched `git check-ignore`, `changed_files_since`, unified diff hunks.
+- `src/workspace/` — `Selection` (`selection.rs`), `PathIndex` (`index.rs`), `LoadedDocs` staged loader (`docs.rs`), and `LinkOccurrence` resolution (`links.rs`), all keyed by `RepoPath`.
+- `src/git/` — `GitContext` discovery and batched `git check-ignore` (`mod.rs`), `changed_files_since` (`changes.rs`), unified diff hunks (`diff.rs`).
 - `src/diagnostic.rs` & `src/baseline.rs` — `RepoPath`, `Finding`, `Position`, `FindingIdentity`, `Verdict`, `SemanticOutcome`, `RuleSummary`, `CheckReport`, occurrence-counted baselines.
 - `src/rules/` — `BuiltinRule`/`RuleId` registry (`mod.rs`), `structure.rs`, `links.rs`, `frontmatter.rs`, and `custom/{mod,pattern,vocabulary,path_refs,registry,generated,facts}.rs`.
 - `src/semantic/` — `cache.rs`, `client.rs`, `mod.rs`.

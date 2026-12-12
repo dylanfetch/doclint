@@ -1,0 +1,927 @@
+//! Staged loader tests over throwaway trees.
+
+use std::collections::BTreeSet;
+use std::fs;
+
+use super::*;
+use crate::config::CompiledPolicy;
+use crate::git::GitError;
+use crate::markdown::{FrontmatterState, SpanProvenance, WikilinkFragment};
+use crate::testutil::TempTree;
+
+fn path(raw: &str) -> RepoPath {
+    RepoPath::parse(raw).expect("valid repo path")
+}
+
+fn names<'a>(paths: impl IntoIterator<Item = &'a RepoPath>) -> Vec<&'a str> {
+    paths.into_iter().map(RepoPath::as_str).collect()
+}
+
+fn policy(tree: &TempTree, config: &str) -> CompiledPolicy {
+    CompiledPolicy::compile(config, tree.path()).expect("valid config")
+}
+
+fn select(tree: &TempTree, config: &str, files: &[&str]) -> Result<Selection, WorkspaceError> {
+    let files: Vec<String> = files.iter().map(|&file| file.to_owned()).collect();
+    let request = SelectionRequest {
+        files: &files,
+        diff_base: None,
+    };
+    Selection::select(tree.path(), &policy(tree, config), request)
+}
+
+/// Runs all three stages and returns the loaded documents.
+fn load(tree: &TempTree, config: &str) -> (PathIndex, CompiledPolicy, LoadedDocs) {
+    let policy = policy(tree, config);
+    let selection = select(tree, config, &[]).expect("selection");
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
+    let docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
+    (index, policy, docs)
+}
+
+/// `(raw destination, outcome)` of every link in the document at `source`.
+/// One line per link of the document at `source`: `raw => outcome`.
+fn outcomes(tree: &TempTree, config: &str, source: &str) -> Vec<String> {
+    let (_, _, docs) = load(tree, config);
+    let doc = docs.get(&path(source)).expect("loaded document");
+    let links = doc.links.iter();
+    links
+        .map(|link| format!("{} => {}", link.raw, show(&link.outcome)))
+        .collect()
+}
+
+fn show_target(target: &RepoTarget) -> String {
+    match target {
+        RepoTarget::Root => "root".to_owned(),
+        RepoTarget::File(path) => format!("file {path}"),
+        RepoTarget::Directory(path) => format!("dir {path}"),
+        RepoTarget::Missing(path) => format!("missing {path}"),
+    }
+}
+
+/// Compact rendering of an outcome, so expectations read as one line per link.
+fn show(outcome: &LinkOutcome) -> String {
+    let anchor = |fragment: &Option<String>| {
+        let fragment = fragment.as_ref();
+        fragment.map_or_else(String::new, |fragment| format!(" #{fragment}"))
+    };
+    let wiki_fragment = |fragment: &Option<WikilinkFragment>| match fragment {
+        Some(WikilinkFragment::Heading(heading)) => format!(" #{heading}"),
+        Some(WikilinkFragment::Block(block)) => format!(" ^{block}"),
+        None => String::new(),
+    };
+    match outcome {
+        LinkOutcome::Repo { target, fragment } => show_target(target) + &anchor(fragment),
+        LinkOutcome::Wiki {
+            candidates,
+            fragment,
+        } => format!(
+            "wiki {}{}",
+            names(candidates).join(" | "),
+            wiki_fragment(fragment)
+        ),
+        LinkOutcome::WikiUnresolved { fragment } => {
+            format!("unresolved{}", wiki_fragment(fragment))
+        }
+        LinkOutcome::EscapesRoot { decoded } => format!("escapes {decoded}"),
+        LinkOutcome::AbsoluteLocal { decoded } => format!("absolute {decoded}"),
+        LinkOutcome::Invalid(invalid) => format!("invalid {invalid:?}"),
+        LinkOutcome::External { scheme } => format!("external {scheme}"),
+        LinkOutcome::FileUrl { url, fragment } => {
+            let location = match &url.location {
+                FileLocation::Repo { mount, target } => {
+                    format!("{mount} -> {}", show_target(target))
+                }
+                FileLocation::External { mount, path } => {
+                    format!("{mount} -> outside {}", path.display())
+                }
+                FileLocation::Unmounted => "unmounted".to_owned(),
+                FileLocation::RemoteHost(host) => format!("host {host}"),
+            };
+            let space = if url.literal_space {
+                " (literal space)"
+            } else {
+                ""
+            };
+            format!("url {}{space}: {location}{}", url.path, anchor(fragment))
+        }
+    }
+}
+
+#[test]
+fn selection_follows_settings_and_ignores_gitignore() {
+    let tree = TempTree::repo("ws-walk");
+    tree.write(".gitignore", "target/\n*.secret.md\n");
+    for file in [
+        "README.md",
+        "docs/guide.md",
+        "docs/plan.secret.md",
+        "docs/scratch.tmp.md",
+        ".hidden/note.md",
+        "assets/logo.png",
+        "drafts/idea.md",
+        "target/fixture.md",
+        "node_modules/pkg/README.md",
+        "target",
+    ] {
+        if file != "target" {
+            tree.write(file, "");
+        }
+    }
+
+    // Defaults prune `target/` and `node_modules/`; `.gitignore` and dotfiles play no part.
+    let default = select(&tree, "", &[]).expect("default selection");
+    assert_eq!(
+        names(&default.targets),
+        [
+            ".hidden/note.md",
+            "README.md",
+            "docs/guide.md",
+            "docs/plan.secret.md",
+            "docs/scratch.tmp.md",
+            "drafts/idea.md",
+        ]
+    );
+    // Assets outside `include` are indexed but never linted.
+    assert!(default.inventory.contains(&path("assets/logo.png")));
+    assert!(default.inventory.contains(&path(".gitignore")));
+    assert!(
+        !default
+            .inventory
+            .iter()
+            .any(|file| file.as_str().starts_with("target/"))
+    );
+    assert_eq!(default.diff, DiffScope::NotRequested);
+    assert_eq!(default.frozen_changed, []);
+
+    // An explicit empty `ignore` ignores nothing, whatever `.gitignore` says.
+    let everything = select(&tree, "[settings]\nignore = []", &[]).expect("no ignores");
+    for kept in [
+        "target/fixture.md",
+        "node_modules/pkg/README.md",
+        "docs/plan.secret.md",
+    ] {
+        assert!(everything.targets.contains(&path(kept)), "{kept}");
+    }
+    assert!(everything.inventory.contains(&path(".git/HEAD")));
+
+    let extended = "[settings]\nextend_ignore = ['drafts/**', 'docs/*.tmp.md']";
+    let narrowed = select(&tree, extended, &[]).expect("extended ignores");
+    assert_eq!(
+        names(&narrowed.targets),
+        [
+            ".hidden/note.md",
+            "README.md",
+            "docs/guide.md",
+            "docs/plan.secret.md"
+        ]
+    );
+    assert!(!narrowed.inventory.contains(&path("drafts/idea.md")));
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_errors_propagate_unless_the_directory_is_pruned() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tree = TempTree::new("ws-walk-errors");
+    tree.write("docs/guide.md", "");
+    tree.write("locked/secret.md", "");
+    symlink("guide.md", tree.path().join("docs/alias.md")).expect("file symlink");
+    symlink("absent.md", tree.path().join("docs/dangling.md")).expect("dangling symlink");
+    symlink("../docs", tree.path().join("docs/loop")).expect("directory symlink");
+    let locked = tree.path().join("locked");
+    let set_mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode));
+    set_mode(0o000).expect("lock directory");
+
+    // Root can read any directory, which leaves nothing to observe.
+    if fs::read_dir(&locked).is_err() {
+        let err = select(&tree, "", &[]).expect_err("unreadable directory");
+        assert!(matches!(err, WorkspaceError::Walk(_)), "{err}");
+        assert!(err.to_string().contains("locked"), "{err}");
+    }
+    // A pruned directory is never opened. Links to files count; other links do not.
+    let pruned = select(&tree, "[settings]\nextend_ignore = ['locked/**']", &[]);
+    set_mode(0o755).expect("unlock directory");
+    assert_eq!(
+        names(&pruned.expect("pruned").targets),
+        ["docs/alias.md", "docs/guide.md"]
+    );
+
+    let missing = Selection::select(
+        &tree.path().join("absent"),
+        &policy(&tree, ""),
+        SelectionRequest::default(),
+    );
+    assert!(matches!(missing, Err(WorkspaceError::Root { .. })));
+    let not_a_dir = Selection::select(
+        &tree.path().join("docs/guide.md"),
+        &policy(&tree, ""),
+        SelectionRequest::default(),
+    );
+    assert!(matches!(not_a_dir, Err(WorkspaceError::Root { .. })));
+}
+
+#[test]
+fn file_scope_is_normalized_once_and_rejects_missing_paths() {
+    let tree = TempTree::new("ws-files");
+    for file in [
+        "docs/a.md",
+        "docs/b.md",
+        "assets/logo.png",
+        "node_modules/pkg/README.md",
+    ] {
+        tree.write(file, "");
+    }
+
+    let repeated = select(
+        &tree,
+        "",
+        &["./docs/a.md", "docs//a.md", "docs/sub/../a.md"],
+    );
+    assert_eq!(names(&repeated.expect("repeated").targets), ["docs/a.md"]);
+    // Existing files that are ignored or not included name no target, without error.
+    let unlinted = select(
+        &tree,
+        "",
+        &["assets/logo.png", "node_modules/pkg/README.md"],
+    );
+    assert_eq!(unlinted.expect("unlinted").targets, []);
+
+    let missing = select(&tree, "", &["docs/a.md", "docs/gone.md"]).expect_err("missing file");
+    assert!(
+        matches!(&missing, WorkspaceError::MissingFile { path } if path.as_str() == "docs/gone.md"),
+        "{missing}"
+    );
+    assert!(matches!(
+        select(&tree, "", &["docs"]),
+        Err(WorkspaceError::MissingFile { .. })
+    ));
+    for escaping in ["../outside.md", "/etc/passwd", ""] {
+        let err = select(&tree, "", &[escaping]).expect_err("outside the lint root");
+        assert!(
+            matches!(&err, WorkspaceError::InvalidFile { input, .. } if input == escaping),
+            "{err}"
+        );
+    }
+}
+
+const FROZEN_KINDS: &str = "\
+[settings]
+ignore_rules = ['FRZ001']
+extend_ignore = ['legal/drafts/**']
+
+[[kinds]]
+name = 'legal'
+files = ['legal/**']
+scope = 'frozen'
+";
+
+#[test]
+fn diff_scope_intersects_targets_and_keeps_frozen_deletions() {
+    let tree = TempTree::repo("ws-diff");
+    for file in [
+        "docs/a.md",
+        "docs/b.md",
+        "legal/terms.md",
+        "legal/old.md",
+        "legal/kept.md",
+    ] {
+        tree.write(file, "original\n");
+    }
+    tree.write("legal/drafts/wip.md", "original\n");
+    tree.commit_all("base");
+    tree.write("docs/a.md", "changed\n");
+    tree.write("legal/drafts/wip.md", "changed\n");
+    tree.write("legal/notes.txt", "new\n");
+    tree.git(&["rm", "--quiet", "legal/terms.md"]);
+    tree.git(&["mv", "legal/old.md", "legal/new.md"]);
+
+    let policy = policy(&tree, FROZEN_KINDS);
+    let diff = |files: &[&str]| {
+        let files: Vec<String> = files.iter().map(|&file| file.to_owned()).collect();
+        let request = SelectionRequest {
+            files: &files,
+            diff_base: Some("HEAD"),
+        };
+        Selection::select(tree.path(), &policy, request)
+    };
+
+    // Frozen paths ignore rule enablement, and include deletions and both rename ends,
+    // but not ignored or non-included paths.
+    let all = diff(&[]).expect("diff selection");
+    assert_eq!(names(&all.targets), ["docs/a.md", "legal/new.md"]);
+    assert_eq!(
+        names(&all.frozen_changed),
+        ["legal/new.md", "legal/old.md", "legal/terms.md"]
+    );
+    let DiffScope::Changed(changed) = &all.diff else {
+        panic!("diff was requested");
+    };
+    assert!(changed.contains(&path("legal/notes.txt")));
+    assert_eq!(
+        names(&all.inventory),
+        [
+            "docs/a.md",
+            "docs/b.md",
+            "legal/kept.md",
+            "legal/new.md",
+            "legal/notes.txt"
+        ]
+    );
+
+    // `--file` narrows both lists; a deleted file is nameable only because it changed.
+    let scoped = diff(&["legal/terms.md", "docs/b.md", "docs/a.md"]).expect("scoped diff");
+    assert_eq!(names(&scoped.targets), ["docs/a.md"]);
+    assert_eq!(names(&scoped.frozen_changed), ["legal/terms.md"]);
+    assert!(matches!(
+        diff(&["legal/absent.md"]),
+        Err(WorkspaceError::MissingFile { .. })
+    ));
+    let request = SelectionRequest {
+        files: &["legal/terms.md".to_owned()],
+        diff_base: None,
+    };
+    let undiffed = Selection::select(tree.path(), &policy, request);
+    assert!(matches!(undiffed, Err(WorkspaceError::MissingFile { .. })));
+
+    // An empty diff selects nothing; no diff request selects everything.
+    let unchanged = DiffScope::Changed(Vec::new());
+    let empty = Selection::with_diff(tree.path(), &policy, &[], unchanged).expect("empty diff");
+    assert_eq!((empty.targets.len(), empty.frozen_changed.len()), (0, 0));
+    let full = Selection::with_diff(tree.path(), &policy, &[], DiffScope::NotRequested);
+    assert_eq!(full.expect("no diff").targets.len(), 4);
+
+    let bad_base = SelectionRequest {
+        files: &[],
+        diff_base: Some("no-such-ref"),
+    };
+    let err = Selection::select(tree.path(), &policy, bad_base).expect_err("bad base");
+    assert!(
+        matches!(err, WorkspaceError::Git(GitError::InvalidBase { .. })),
+        "{err}"
+    );
+    let plain = TempTree::new("ws-diff-plain");
+    let request = SelectionRequest {
+        files: &[],
+        diff_base: Some("HEAD"),
+    };
+    let err = Selection::select(plain.path(), &policy, request).expect_err("diff outside Git");
+    assert!(
+        matches!(err, WorkspaceError::Git(GitError::NotARepository { .. })),
+        "{err}"
+    );
+}
+
+#[test]
+fn listing_never_reads_documents_but_loading_fails_closed() {
+    let tree = TempTree::new("ws-bytes");
+    tree.write("docs/a.md", "# Fine\n");
+    tree.write("docs/b.md", [0xff, 0xfe, b'\n']);
+    tree.write("docs/c.md", [0xc3, 0x28]);
+
+    let policy = policy(&tree, "");
+    let selection = select(&tree, "", &[]).expect("list-only path");
+    assert_eq!(
+        names(&selection.targets),
+        ["docs/a.md", "docs/b.md", "docs/c.md"]
+    );
+
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
+    let err = LoadedDocs::load(&selection, &index, &policy).expect_err("undecodable target");
+    // The first failure in path order is reported, whichever thread hit one first.
+    assert!(
+        matches!(&err, WorkspaceError::Io { path, .. } if path.ends_with("docs/b.md")),
+        "{err}"
+    );
+    let clean = select(&tree, "", &["docs/a.md"]).expect("clean scope");
+    let docs = LoadedDocs::load(&clean, &index, &policy).expect("clean load");
+    assert_eq!(names(docs.targets().map(|(path, _)| path)), ["docs/a.md"]);
+}
+
+#[test]
+fn path_index_reports_disk_state_beyond_the_inventory() {
+    let tree = TempTree::new("ws-kinds");
+    tree.write("docs/guide.md", "");
+    tree.write("node_modules/pkg/README.md", "");
+    let selection = select(&tree, "", &[]).expect("selection");
+    let index = PathIndex::new(tree.path(), selection.inventory);
+    assert_eq!(names(index.files()), ["docs/guide.md"]);
+
+    for (raw, kind) in [
+        ("docs/guide.md", PathKind::File),
+        ("node_modules/pkg/README.md", PathKind::File),
+        ("docs", PathKind::Directory),
+        ("node_modules/pkg", PathKind::Directory),
+        ("docs/absent.md", PathKind::Missing),
+        ("docs/guide.md/below-a-file", PathKind::Missing),
+    ] {
+        assert_eq!(index.kind(&path(raw)).expect("lookup"), kind, "{raw}");
+    }
+    // Only true absence is `Missing`; a name the filesystem rejects is an error.
+    let too_long = path(&"x".repeat(5000));
+    assert!(matches!(
+        index.kind(&too_long),
+        Err(WorkspaceError::Io { .. })
+    ));
+}
+
+#[test]
+fn wikilinks_resolve_deterministically_to_markdown_first() {
+    let tree = TempTree::new("ws-wiki-index");
+    for file in [
+        "notes/guide.md",
+        "notes/index.md",
+        "archive/2024/guide.md",
+        "archive/guide.md",
+        "assets/guide.png",
+        "assets/arch.png",
+        "src/guide.rs",
+        "LICENSE",
+        "v1.2 notes.md",
+    ] {
+        tree.write(file, "");
+    }
+    let selection = select(&tree, "", &[]).expect("selection");
+    let index = PathIndex::new(tree.path(), selection.inventory);
+    let resolve = |source: &str, target: &str| match index.resolve_wikilink(&path(source), target) {
+        WikiMatch::Candidates(candidates) => candidates
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+        WikiMatch::Unresolved => "unresolved".to_owned(),
+        WikiMatch::EscapesRoot => "escapes".to_owned(),
+    };
+
+    // Duplicate stems: nearest first, then path order; assets and code never compete.
+    let all = "notes/guide.md archive/guide.md archive/2024/guide.md";
+    assert_eq!(resolve("notes/index.md", "guide"), all);
+    assert_eq!(
+        resolve("archive/2024/x.md", "guide"),
+        "archive/2024/guide.md archive/guide.md notes/guide.md"
+    );
+    assert_eq!(
+        resolve("top.md", "guide"),
+        "archive/guide.md notes/guide.md archive/2024/guide.md"
+    );
+    // A path from the lint root outranks nearer suffix matches.
+    assert_eq!(
+        resolve("archive/2024/x.md", "notes/guide"),
+        "notes/guide.md"
+    );
+    assert_eq!(
+        resolve("notes/index.md", "2024/guide"),
+        "archive/2024/guide.md"
+    );
+    assert_eq!(
+        resolve("notes/index.md", "archive/guide"),
+        "archive/guide.md"
+    );
+    assert_eq!(resolve("notes/index.md", "/guide"), "unresolved");
+    assert_eq!(
+        resolve("notes/index.md", "/archive/guide.md"),
+        "archive/guide.md"
+    );
+
+    // Explicit extensions, extensionless files, and dotted stems.
+    assert_eq!(resolve("notes/index.md", "guide.png"), "assets/guide.png");
+    assert_eq!(resolve("notes/index.md", "arch.png"), "assets/arch.png");
+    assert_eq!(resolve("notes/index.md", "guide.rs"), "src/guide.rs");
+    assert_eq!(resolve("notes/index.md", "guide.md"), all);
+    assert_eq!(resolve("notes/index.md", "LICENSE"), "LICENSE");
+    assert_eq!(resolve("notes/index.md", "v1.2 notes"), "v1.2 notes.md");
+    assert_eq!(resolve("notes/index.md", "arch"), "unresolved");
+
+    // Relative targets stay relative, and climbing out never falls back to a file name.
+    assert_eq!(resolve("notes/index.md", "./guide"), "notes/guide.md");
+    assert_eq!(
+        resolve("notes/index.md", "../archive/guide"),
+        "archive/guide.md"
+    );
+    assert_eq!(resolve("archive/2024/x.md", "./index"), "unresolved");
+    assert_eq!(resolve("notes/index.md", "../../guide"), "escapes");
+    assert_eq!(resolve("notes/index.md", "x/../../../guide"), "escapes");
+    assert_eq!(resolve("notes/index.md", r"C:\vault\guide"), "unresolved");
+}
+
+const LINK_SOURCE: &str = "\
+# Top
+
+[rel](other.md) and again [rel](other.md)
+[up](../README.md#install)
+[self](#top) [empty]()
+[root](/README.md) [dir](sub/) [lint-root](..)
+[missing](nope.md?v=1#x)
+![img](../assets/logo.png)
+[space](a%20b.md) [double](file%2520name.md) [frag](other.md#caf%C3%A9)
+[sep](..%2F..%2Foutside.md) [nul](bad%00.md) [bytes](bad%FF.md)
+[win](C:\\notes\\a.md) [unc](\\\\server\\share\\a.md)
+[ext](https://example.com/a.md#x) <https://example.com> <user@example.com>
+[custom](obsidian://open?vault=x) [proto](//cdn.example.com/x.js)
+`[code](in-code.md)`
+
+```
+[fenced](in-fence.md)
+```
+";
+
+fn link_tree(name: &str) -> TempTree {
+    let tree = TempTree::new(name);
+    tree.write("docs/guide.md", LINK_SOURCE);
+    for file in [
+        "README.md",
+        "docs/other.md",
+        "docs/a b.md",
+        "docs/file%20name.md",
+        "docs/sub/deep.md",
+        "assets/logo.png",
+        "site/page.md",
+    ] {
+        tree.write(file, "");
+    }
+    tree
+}
+
+#[test]
+fn standard_links_resolve_once_into_typed_outcomes() {
+    let tree = link_tree("ws-links");
+    assert_eq!(
+        outcomes(&tree, "", "docs/guide.md"),
+        [
+            "other.md => file docs/other.md",
+            "other.md => file docs/other.md",
+            "../README.md#install => file README.md #install",
+            "#top => file docs/guide.md #top",
+            " => file docs/guide.md",
+            "/README.md => file README.md",
+            "sub/ => dir docs/sub",
+            ".. => root",
+            "nope.md?v=1#x => missing docs/nope.md #x",
+            "../assets/logo.png => file assets/logo.png",
+            "a%20b.md => file docs/a b.md",
+            // Decoded once: `%2520` is a literal `%20` in the file name.
+            "file%2520name.md => file docs/file%20name.md",
+            "other.md#caf%C3%A9 => file docs/other.md #café",
+            // Encoded separators cannot smuggle a climb past the root check.
+            "..%2F..%2Foutside.md => escapes ../../outside.md",
+            "bad%00.md => invalid NullByte",
+            "bad%FF.md => invalid InvalidUtf8",
+            r"C:\notes\a.md => absolute C:\notes\a.md",
+            r"\server\share\a.md => absolute \server\share\a.md",
+            "https://example.com/a.md#x => external https",
+            "https://example.com => external https",
+            "user@example.com => external mailto",
+            // An unconfigured scheme is a relative path like any other.
+            "obsidian://open?vault=x => missing docs/obsidian:/open",
+            "//cdn.example.com/x.js => external ",
+        ]
+    );
+
+    let (_, _, docs) = load(&tree, "");
+    let links = &docs.get(&path("docs/guide.md")).expect("guide").links;
+    let located = |link: &LinkOccurrence| {
+        let span = &link.span;
+        format!("{}:{} {}", span.line, span.col, span.slice(LINK_SOURCE))
+    };
+    assert_eq!(located(&links[0]), "3:1 [rel](other.md)");
+    assert_eq!(located(&links[1]), "3:27 [rel](other.md)");
+    assert_eq!(located(&links[9]), "8:1 ![img](../assets/logo.png)");
+    assert_eq!(links[9].position(), links[9].span.position());
+    assert_eq!(links[9].bytes(), &links[9].span.bytes);
+    let kinds: BTreeSet<_> = links
+        .iter()
+        .map(|link| format!("{:?}", link.kind))
+        .collect();
+    assert_eq!(kinds.len(), 2);
+    assert_eq!(links[9].kind, OccurrenceKind::Image);
+    assert!(links.iter().all(|link| link.origin == LinkOrigin::BodyLink));
+
+    assert_eq!(links[2].outcome.target_file(), Some(&path("README.md")));
+    assert!(links[2].outcome.has_fragment() && !links[0].outcome.has_fragment());
+    assert_eq!(links[6].outcome.target_file(), None);
+}
+
+#[test]
+fn root_link_base_and_external_schemes_are_honored() {
+    let tree = link_tree("ws-link-settings");
+    tree.write(
+        "docs/guide.md",
+        "[a](/page.md#intro) [b](/) [c](/../README.md) [d](/missing.md)\n\
+         [e](OBSIDIAN://open) [f](mailto:team@example.com) [g](/%2E%2E/README.md)\n",
+    );
+    let config = "[settings]\nroot_link_base = 'site'\nexternal_schemes = ['obsidian']";
+    assert_eq!(
+        outcomes(&tree, config, "docs/guide.md"),
+        [
+            "/page.md#intro => file site/page.md #intro",
+            "/ => dir site",
+            // Climbing out of the base is an escape even though the lint root has the file.
+            "/../README.md => escapes /../README.md",
+            "/missing.md => missing site/missing.md",
+            "OBSIDIAN://open => external obsidian",
+            "mailto:team@example.com => missing docs/mailto:team@example.com",
+            "/%2E%2E/README.md => escapes /../README.md",
+        ]
+    );
+}
+
+const MOUNTS: &str = "\
+[settings.file_url_roots]
+'/mnt/vault' = '.'
+'/mnt/vault/notes' = 'docs'
+'/docs' = 'docs/sub'
+'/srv/shared' = '/srv/data'
+";
+
+#[test]
+fn file_urls_resolve_through_mounts_at_path_boundaries() {
+    let tree = link_tree("ws-file-urls");
+    tree.write(
+        "README.md",
+        "<file:///mnt/vault/README.md>\n\
+         [a](FILE://localhost/mnt/vault/notes/other.md#top)\n\
+         [b](file:/mnt/vault/notes) [c](file:///mnt/vault) [d](file:///mnt/vault/notes/gone.md)\n\
+         [e](file:///docs2/deep.md) [f](file:///docs/deep.md)\n\
+         [g](file://fileserver/mnt/vault/README.md)\n\
+         [h](<file:///mnt/vault/notes/a b.md>) [i](file:///mnt/vault/notes/a%20b.md)\n\
+         [j](file:///srv/shared/team/plan.md) [k](file:///srv/shared)\n\
+         [l](file:///mnt/vault/notes/../../etc/passwd)\n\
+         [m](file:///mnt/vault/notes/%2E%2E/%2E%2E/README.md)\n\
+         [n](file:///mnt/vault/bad%00.md) [o](file://C:/mnt/x.md)\n",
+    );
+    let actual = outcomes(&tree, MOUNTS, "README.md");
+    let shown: Vec<_> = actual
+        .iter()
+        .filter_map(|line| line.split_once(" => "))
+        .map(|(_, outcome)| outcome)
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            // The autolink is classified, not skipped.
+            "url /mnt/vault/README.md: /mnt/vault -> file README.md",
+            // Scheme and host are case-insensitive, and the longest mount wins.
+            "url /mnt/vault/notes/other.md: /mnt/vault/notes -> file docs/other.md #top",
+            "url /mnt/vault/notes: /mnt/vault/notes -> dir docs",
+            "url /mnt/vault: /mnt/vault -> root",
+            "url /mnt/vault/notes/gone.md: /mnt/vault/notes -> missing docs/gone.md",
+            // `/docs` does not cover `/docs2`.
+            "url /docs2/deep.md: unmounted",
+            "url /docs/deep.md: /docs -> file docs/sub/deep.md",
+            "url /mnt/vault/README.md: host fileserver",
+            // The spelling flag is independent of whether the target resolves.
+            "url /mnt/vault/notes/a b.md (literal space): /mnt/vault/notes -> file docs/a b.md",
+            "url /mnt/vault/notes/a b.md: /mnt/vault/notes -> file docs/a b.md",
+            // Whether an external target exists is not probed here.
+            "url /srv/shared/team/plan.md: /srv/shared -> outside /srv/data/team/plan.md",
+            "url /srv/shared: /srv/shared -> outside /srv/data",
+            // Plain and encoded `..` are resolved before mounts are matched.
+            "url /mnt/etc/passwd: unmounted",
+            "url /mnt/README.md: unmounted",
+            "invalid NullByte",
+            "url /C:/mnt/x.md: unmounted",
+        ]
+    );
+}
+
+#[test]
+fn wikilinks_embeds_and_frontmatter_links_share_one_occurrence_list() {
+    let tree = TempTree::new("ws-wikilinks");
+    let source = "---\nrelated: \"[[guide]]\"\nup: \"[[missing note|Alias]]\"\nencoded: \"[[My%20Note#A%20%26%20B]]\"\nraw_entity: \"[[My Note#A &amp; B]]\"\n---\n\
+                  [[guide|The Guide]] ![[arch.png]] [[guide#Setup]] [[#Local]] [[guide#^blk]]\n\
+                  [[A &amp; B]] [[My%20Note]] [[file%2520name]] [[My Note#A%20%26%20B]] [[My Note#A &amp; B]]\n\
+                  `[[in code]]` [[../../escape]] [[..%2F..%2Fescape]] [[bad%00]] [md](guide.md)\n";
+    tree.write("notes/index.md", source);
+    for file in [
+        "notes/guide.md",
+        "archive/guide.md",
+        "assets/arch.png",
+        "notes/A & B.md",
+        "notes/My Note.md",
+        "notes/file%20name.md",
+    ] {
+        tree.write(file, "");
+    }
+
+    let (_, _, docs) = load(&tree, "");
+    let doc = docs.get(&path("notes/index.md")).expect("index");
+    let seen: Vec<_> = doc
+        .links
+        .iter()
+        .map(|link| {
+            format!(
+                "{}: {:?} {}",
+                link.span.line,
+                link.kind,
+                show(&link.outcome)
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "2: Wikilink wiki notes/guide.md | archive/guide.md",
+            "3: Wikilink unresolved",
+            "4: Wikilink wiki notes/My Note.md #A & B",
+            "5: Wikilink wiki notes/My Note.md #A &amp; B",
+            "7: Wikilink wiki notes/guide.md | archive/guide.md",
+            "7: Embed wiki assets/arch.png",
+            "7: Wikilink wiki notes/guide.md | archive/guide.md #Setup",
+            "7: Wikilink wiki notes/index.md #Local",
+            "7: Wikilink wiki notes/guide.md | archive/guide.md ^blk",
+            "8: Wikilink wiki notes/A & B.md",
+            "8: Wikilink wiki notes/My Note.md",
+            "8: Wikilink wiki notes/file%20name.md",
+            "8: Wikilink wiki notes/My Note.md #A & B",
+            "8: Wikilink wiki notes/My Note.md #A & B",
+            "9: Wikilink escapes ../../escape",
+            "9: Wikilink escapes ../../escape",
+            "9: Wikilink invalid NullByte",
+            "9: Link file notes/guide.md",
+        ]
+    );
+
+    let frontmatter = |key: &str| LinkOrigin::FrontmatterWikilink {
+        key: key.to_owned(),
+        provenance: SpanProvenance::Exact,
+    };
+    assert_eq!(doc.links[0].origin, frontmatter("related"));
+    assert_eq!(doc.links[1].origin, frontmatter("up"));
+    assert_eq!(doc.links[2].origin, frontmatter("encoded"));
+    assert_eq!(doc.links[2].raw, "My%20Note");
+    assert_eq!(doc.links[4].origin, LinkOrigin::BodyWikilink);
+    assert_eq!(doc.links[10].raw, "My%20Note");
+    assert_eq!(doc.links[17].origin, LinkOrigin::BodyLink);
+    assert_eq!(doc.links[0].span.slice(source), "[[guide]]");
+    assert_eq!(doc.links[1].raw, "missing note");
+    assert_eq!(doc.links[5].span.slice(source), "![[arch.png]]");
+    assert_eq!(
+        doc.links[6].outcome.target_file(),
+        Some(&path("notes/guide.md"))
+    );
+    assert!(doc.links[7].outcome.has_fragment() && !doc.links[1].outcome.has_fragment());
+
+    // Broken frontmatter loses its own links only; the body still resolves.
+    tree.write(
+        "notes/index.md",
+        "---\nrelated: [unclosed\n---\n[md](guide.md) [[guide]]\n",
+    );
+    assert_eq!(
+        outcomes(&tree, "", "notes/index.md"),
+        [
+            "guide.md => file notes/guide.md",
+            "guide => wiki notes/guide.md | archive/guide.md",
+        ]
+    );
+    let (_, _, docs) = load(&tree, "");
+    let doc = docs.get(&path("notes/index.md")).expect("index");
+    assert!(matches!(
+        doc.parsed.frontmatter,
+        FrontmatterState::Invalid { .. }
+    ));
+}
+
+const EXTRAS_CONFIG: &str = "\
+[settings]
+extend_ignore = ['vendor/**']
+
+[[kinds]]
+name = 'loose'
+files = ['loose/**']
+ignore_rules = ['LNK002', 'LNK004']
+
+[[rules.registry]]
+id = 'adr-index'
+index = 'adr/README.md'
+source_glob = 'adr/0*.md'
+
+[[rules.vocabulary]]
+id = 'terms'
+from_markdown = 'glossary.md'
+files = ['docs/**']
+
+[[rules.facts]]
+id = 'owners'
+files = ['teams/**']
+forbid_target_frontmatter = { status = ['retired'] }
+require_inbound_from = ['hubs/**']
+
+[[rules.semantic]]
+id = 'pair'
+mode = 'linked_pair'
+files = ['docs/**']
+targets = ['specs/**']
+criteria = { true = 'The pair disagrees.', false = 'The pair agrees.' }
+
+[[rules.semantic]]
+id = 'entity'
+mode = 'shared_entity_pair'
+files = ['teams/**']
+entity_field = 'team'
+criteria = { true = 'The pair disagrees.', false = 'The pair agrees.' }
+";
+
+fn extras_tree(name: &str) -> TempTree {
+    let tree = TempTree::new(name);
+    tree.write(
+        "docs/guide.md",
+        "[a](../specs/api.md#auth) [again](../specs/api.md#auth) [[spec notes#Scope]]\n\
+         [plain](../specs/plain.md) [img](../assets/chart.png#frag) [dir](../specs/#frag)\n\
+         [ignored](../vendor/lib.md#frag) [gone](../specs/gone.md#frag) [self](#here)\n",
+    );
+    tree.write("loose/notes.md", "[a](../specs/loose-only.md#frag)\n");
+    tree.write(
+        "teams/core.md",
+        "[owner](../people/ada.md) [pdf](../assets/roster.pdf)\n",
+    );
+    for file in [
+        "specs/api.md",
+        "specs/spec notes.md",
+        "specs/plain.md",
+        "specs/loose-only.md",
+        "assets/chart.png",
+        "assets/roster.pdf",
+        "vendor/lib.md",
+        "people/ada.md",
+        "teams/web.md",
+        "hubs/all.md",
+        "hubs/logo.png",
+        "adr/README.md",
+        "adr/0001-first.md",
+        "glossary.md",
+    ] {
+        tree.write(file, "");
+    }
+    tree
+}
+
+#[test]
+fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
+    let tree = extras_tree("ws-extras");
+    let policy = policy(&tree, EXTRAS_CONFIG);
+    let files = ["docs/guide.md", "loose/notes.md", "teams/core.md"].map(str::to_owned);
+    let request = SelectionRequest {
+        files: &files,
+        diff_base: None,
+    };
+    let selection = Selection::select(tree.path(), &policy, request).expect("selection");
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
+    let mut docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
+    assert_eq!(docs.iter().count(), 3);
+
+    // Fragment targets that are documents, configured paths, and fact neighbors: never
+    // assets, directories, missing files, fragment-less links, or rule-disabled kinds.
+    let check = docs.check_extras(&index, &policy);
+    assert_eq!(
+        names(&check),
+        [
+            "adr/README.md",
+            "glossary.md",
+            "hubs/all.md",
+            "people/ada.md",
+            "specs/api.md",
+            "specs/spec notes.md",
+            "vendor/lib.md",
+        ]
+    );
+    let rubric = docs.rubric_extras(&index, &policy);
+    assert_eq!(
+        names(&rubric),
+        [
+            "specs/api.md",
+            "specs/plain.md",
+            "specs/spec notes.md",
+            "teams/web.md"
+        ]
+    );
+
+    let requested: BTreeSet<RepoPath> = check.union(&rubric).cloned().collect();
+    docs.load_extras(requested.clone(), &index, &policy)
+        .expect("extras");
+    let before = docs.clone();
+    docs.load_extras(requested, &index, &policy)
+        .expect("cached extras");
+    assert_eq!(docs.iter().count(), before.iter().count());
+    assert_eq!(docs.iter().count(), 12);
+    assert_eq!(
+        names(docs.targets().map(|(path, _)| path)),
+        ["docs/guide.md", "loose/notes.md", "teams/core.md"]
+    );
+    assert!(docs.is_target(&path("teams/core.md")) && !docs.is_target(&path("specs/api.md")));
+    // An ignored file is loadable as a link target, and extras are not followed further.
+    assert!(docs.get(&path("vendor/lib.md")).is_some());
+    assert!(docs.get(&path("specs/loose-only.md")).is_none());
+
+    // A configured document that is missing fails the load instead of being skipped.
+    fs::remove_file(tree.path().join("glossary.md")).expect("remove glossary");
+    let mut fresh = LoadedDocs::load(&selection, &index, &policy).expect("load");
+    let extras = fresh.check_extras(&index, &policy);
+    let err = fresh
+        .load_extras(extras, &index, &policy)
+        .expect_err("missing glossary");
+    assert!(
+        matches!(&err, WorkspaceError::Io { path, .. } if path.ends_with("glossary.md")),
+        "{err}"
+    );
+}

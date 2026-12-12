@@ -4,7 +4,7 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 
 - **Homepage:** https://doclint.dev
 - **License:** [MIT](LICENSE)
-- **Language:** Rust (single native binary, zero runtime dependencies)
+- **Language:** Rust (single native binary with no runtime dependencies; Git-aware checks such as `--diff-base` call the `git` executable)
 
 ## Three-Tier Engine
 
