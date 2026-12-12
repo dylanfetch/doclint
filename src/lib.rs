@@ -13,12 +13,18 @@ pub mod schema;
 /// Crate version reported by the CLI.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn single_line(text: &str) -> String {
+    text.replace('\r', "\\r")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+}
+
 /// Renders `doclint rules` as one aligned text row per built-in and custom rule.
 pub fn rules_text(policy: &CompiledPolicy) -> String {
     let rows: Vec<_> = policy
         .rule_summaries()
         .into_iter()
-        .map(|row| (row.state.to_string(), row))
+        .map(|row| (single_line(&row.state.to_string()), row))
         .collect();
     let id_width = rows.iter().map(|(_, row)| row.id.as_str().len()).max();
     let state_width = rows.iter().map(|(state, _)| state.len()).max();
@@ -33,7 +39,7 @@ pub fn rules_text(policy: &CompiledPolicy) -> String {
             row.id.as_str(),
             row.tier,
             row.severity.as_str(),
-            row.summary,
+            single_line(&row.summary),
         );
     }
     out
@@ -55,9 +61,10 @@ mod tests {
 
     #[test]
     fn rules_text_aligns_one_row_per_rule() {
-        let policy =
-            config::compile_for_test("[[rules.pattern]]\nid = 'no-todo-markers'\npattern = 'TODO'")
-                .expect("compile");
+        let policy = config::compile_for_test(
+            "[[rules.pattern]]\nid = 'no-todo-markers'\npattern = \"TODO\\nitem\"",
+        )
+        .expect("compile");
         let text = rules_text(&policy);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), rules::BUILTIN_RULES.len() + 1);
@@ -85,7 +92,12 @@ mod tests {
         );
         assert_eq!(
             lines[lines.len() - 1],
-            row("no-todo-markers", "error", "on", "Forbidden pattern `TODO`")
+            row(
+                "no-todo-markers",
+                "error",
+                "on",
+                "Forbidden pattern `TODO\\nitem`"
+            )
         );
     }
 }

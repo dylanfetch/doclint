@@ -161,7 +161,11 @@ impl CompiledPolicy {
         } else if !off_kinds.is_empty() {
             conditions.insert(
                 0,
-                format!("all docs except kinds: {}", off_kinds.join(", ")),
+                format!(
+                    "{} docs except kinds: {}",
+                    subject.required_scope(),
+                    off_kinds.join(", ")
+                ),
             );
         }
         if conditions.is_empty() {
@@ -402,18 +406,18 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
         assert_eq!(state(&policy, "STR001"), RuleSummary::On);
         assert_eq!(
             state(&policy, "STR002"),
-            conditional("all docs except kinds: adr")
+            conditional("live docs except kinds: adr")
         );
         assert_eq!(state(&policy, "STR003"), conditional("kinds: adr"));
         assert_eq!(
             state(&policy, "LNK001"),
-            conditional("all docs except kinds: adr")
+            conditional("live docs except kinds: adr")
         );
         assert_eq!(state(&policy, "FRZ001"), conditional("kinds: legal"));
         assert_eq!(state(&policy, "no-todo"), conditional("files: docs/**"));
         assert_eq!(
             state(&policy, "drift"),
-            conditional("all docs except kinds: adr; requires --semantic and --diff-base")
+            conditional("live docs except kinds: adr; requires --semantic and --diff-base")
         );
 
         let narrowed = compile_for_test(&format!(
