@@ -18,7 +18,9 @@ fn headings_expose_visible_text_slugs_and_custom_ids() {
                   ### Install {#setup}\n\n\
                   ## Install\n\n\
                   #### ![logo](l.png) Brand <b>bold</b>\n\n\
-                  ## Use `{#not-an-id}`\n";
+                  ## Use `{#not-an-id}`\n\n\
+                  ## Escaped \\{#not-an-id}\n\n\
+                  ## Closed *em* {#closed} ##\n";
     let doc = parse(source);
     let seen: Vec<_> = doc
         .headings
@@ -42,6 +44,14 @@ fn headings_expose_visible_text_slugs_and_custom_ids() {
             (2, "Install", Some("install-1"), None, 9),
             (4, "Brand bold", Some("brand-bold"), None, 11),
             (2, "Use {#not-an-id}", Some("use-not-an-id"), None, 13),
+            (
+                2,
+                "Escaped {#not-an-id}",
+                Some("escaped-not-an-id"),
+                None,
+                15
+            ),
+            (2, "Closed em", Some("closed-em"), Some("closed"), 17),
         ]
     );
     assert!(doc.headings.iter().all(|heading| !heading.is_ghost));

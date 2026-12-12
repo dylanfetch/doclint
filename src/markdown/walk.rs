@@ -62,8 +62,9 @@ pub(super) fn walk(
 struct OpenHeading {
     level: u8,
     text: String,
-    /// Offset in `text` where the trailing run of plain text events begins.
-    literal_from: usize,
+    /// Document range of the trailing run of plain text events, if the heading
+    /// currently ends in plain text.
+    literal: Option<Range<usize>>,
     has_image: bool,
 }
 
@@ -88,7 +89,7 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn event(&mut self, event: Event<'_>, range: Range<usize>) {
-        self.collect_heading_text(&event);
+        self.collect_heading_text(&event, &range);
         match event {
             Event::Start(tag) => self.start(tag, range),
             Event::End(tag) => self.end(tag, range),
@@ -109,7 +110,7 @@ impl Walk<'_> {
                 self.heading = Some(OpenHeading {
                     level: level_number(level),
                     text: String::new(),
-                    literal_from: 0,
+                    literal: None,
                     has_image: false,
                 });
             }
@@ -157,7 +158,7 @@ impl Walk<'_> {
     ///
     /// Image alt text is not visible text. Any event other than plain text ends
     /// the current literal run, which is what a `{#id}` marker must sit in.
-    fn collect_heading_text(&mut self, event: &Event<'_>) {
+    fn collect_heading_text(&mut self, event: &Event<'_>, range: &Range<usize>) {
         let in_image = self.image_depth > 0;
         let Some(heading) = &mut self.heading else {
             return;
@@ -165,6 +166,11 @@ impl Walk<'_> {
         match event {
             Event::Text(text) if !in_image => {
                 heading.text.push_str(text);
+                let run_start = heading
+                    .literal
+                    .as_ref()
+                    .map_or(range.start, |run| run.start);
+                heading.literal = Some(run_start..range.end);
                 return;
             }
             Event::End(TagEnd::Heading(_)) => return,
@@ -175,14 +181,18 @@ impl Walk<'_> {
             Event::Start(Tag::Image { .. }) => heading.has_image = true,
             _ => {}
         }
-        heading.literal_from = heading.text.len();
+        heading.literal = None;
     }
 
     fn finish_heading(&mut self, range: Range<usize>) {
         let Some(open) = self.heading.take() else {
             return;
         };
-        let (text, custom_id) = anchors::split_custom_id(&open.text, open.literal_from);
+        let literal_source = open
+            .literal
+            .and_then(|run| self.source.get(run))
+            .unwrap_or_default();
+        let (text, custom_id) = anchors::split_custom_id(&open.text, literal_source);
         let is_ghost = anchors::is_ghost_heading(text, open.has_image);
         let slug = (!is_ghost)
             .then(|| self.slugger.slug(text))

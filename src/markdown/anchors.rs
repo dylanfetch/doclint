@@ -31,18 +31,30 @@ pub struct Anchor {
 
 /// Splits a trailing `{#custom-id}` marker off collected heading text.
 ///
-/// `literal_from` is the byte offset in `text` where the heading's final run of
-/// plain text begins; the marker only counts when it lies entirely in that run,
-/// so `{#id}` inside inline code, emphasis, or a link stays visible text.
+/// `literal_source` is the raw source of the heading's final run of plain text
+/// (`""` when the heading ends in inline code, emphasis, a link, or HTML). The
+/// marker only counts when that source ends with it spelled literally and
+/// unescaped, so `` `{#id}` ``, `*{#id}*`, and `\{#id}` all stay visible text.
 /// Returns the trimmed visible text and the ID, if any.
-pub(super) fn split_custom_id(text: &str, literal_from: usize) -> (&str, Option<&str>) {
+pub(super) fn split_custom_id<'t>(
+    text: &'t str,
+    literal_source: &str,
+) -> (&'t str, Option<&'t str>) {
     let trimmed = text.trim_end();
     let marker = trimmed.strip_suffix('}').and_then(|head| {
         let open = head.rfind('{')?;
         let id = head[open + 1..].strip_prefix('#')?;
-        let valid =
-            !id.is_empty() && !id.contains(|ch: char| ch.is_whitespace() || "#}".contains(ch));
-        (valid && open >= literal_from).then_some((open, id))
+        let well_formed =
+            !id.is_empty() && !id.contains(|ch: char| ch.is_whitespace() || "#}\\".contains(ch));
+        let before_marker = literal_source.trim_end().strip_suffix(&trimmed[open..])?;
+        let escaped = before_marker
+            .chars()
+            .rev()
+            .take_while(|&ch| ch == '\\')
+            .count()
+            % 2
+            == 1;
+        (well_formed && !escaped).then_some((open, id))
     });
     match marker {
         Some((open, id)) => (text[..open].trim(), Some(id)),
@@ -120,6 +132,10 @@ fn read_attributes(tag_body: &str) -> Option<(Vec<(&str, &str)>, usize)> {
         }
         let name_len = rest.find(|ch: char| ch.is_ascii_whitespace() || "=>/".contains(ch))?;
         let (name, after_name) = rest.split_at(name_len);
+        if name.contains('<') {
+            // Not a well-formed tag; bail out so the caller rescans from the next `<`.
+            return None;
+        }
         let after_name = after_name.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
         let Some(after_equals) = after_name.strip_prefix('=') else {
             // Valueless attribute; `name` is non-empty here, so the scan advances.
@@ -143,18 +159,29 @@ fn read_attributes(tag_body: &str) -> Option<(Vec<(&str, &str)>, usize)> {
 mod tests {
     use super::*;
 
+    /// Splits `text` as a heading written entirely in plain text.
+    fn split_plain(text: &str) -> (&str, Option<&str>) {
+        split_custom_id(text, text)
+    }
+
     #[test]
     fn custom_id_is_split_from_trailing_literal_text() {
+        assert_eq!(split_plain("Install {#setup}"), ("Install", Some("setup")));
         assert_eq!(
-            split_custom_id("Install {#setup}", 0),
-            ("Install", Some("setup"))
-        );
-        assert_eq!(
-            split_custom_id("Install{#a.b:c-d_e}  ", 0),
+            split_plain("Install{#a.b:c-d_e}  "),
             ("Install", Some("a.b:c-d_e"))
         );
-        assert_eq!(split_custom_id("{#only-id}", 0), ("", Some("only-id")));
-        assert_eq!(split_custom_id("Ünï {#ünï}", 0), ("Ünï", Some("ünï")));
+        assert_eq!(split_plain("{#only-id}"), ("", Some("only-id")));
+        assert_eq!(split_plain("Ünï {#ünï}"), ("Ünï", Some("ünï")));
+        // Earlier inline markup is fine as long as the marker itself is literal text.
+        assert_eq!(
+            split_custom_id("Bold code {#id}", " {#id}"),
+            ("Bold code", Some("id"))
+        );
+        assert_eq!(
+            split_custom_id(r"Back\ {#id}", r"Back\\ {#id}"),
+            (r"Back\", Some("id"))
+        );
     }
 
     #[test]
@@ -169,13 +196,24 @@ mod tests {
             "Unclosed {#id",
             "Brace {#a}b}",
         ] {
-            assert_eq!(split_custom_id(text, 0), (text, None), "`{text}`");
+            assert_eq!(split_plain(text), (text, None), "`{text}`");
         }
-        // The marker came from inline code or emphasis, not trailing literal text.
+    }
+
+    #[test]
+    fn marker_must_be_literal_unescaped_source_text() {
         let text = "Use {#id}";
-        assert_eq!(split_custom_id(text, text.len()), (text, None));
-        assert_eq!(split_custom_id(text, 5), (text, None));
-        assert_eq!(split_custom_id(text, 4), ("Use", Some("id")));
+        // (raw source of the trailing plain-text run, why it is not a marker)
+        for (literal_source, why) in [
+            ("", "heading ends in inline code or emphasis"),
+            (" tail", "marker text came from an earlier inline element"),
+            (r"Use \{#id}", "escaped opening brace"),
+            (r"Use {#id\}", "escaped closing brace"),
+            ("Use &#123;#id}", "brace written as an entity"),
+        ] {
+            assert_eq!(split_custom_id(text, literal_source), (text, None), "{why}");
+        }
+        assert_eq!(split_custom_id(text, "Use {#id}  "), ("Use", Some("id")));
     }
 
     #[test]
@@ -243,6 +281,7 @@ mod tests {
             "<a = id>",
             "a < b and <a",
             "trailing <",
+            "<a <a <a id='x'",
             "<é id='x'>",
         ] {
             assert_eq!(ids(html), [], "`{html}`");
