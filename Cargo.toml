@@ -24,7 +24,9 @@ exclude = [
 clap = { version = "4", features = ["derive"] }
 globset = { version = "0.4", default-features = false }
 html-escape = "0.3"
+ignore = "0.4"
 pulldown-cmark = { version = "0.13", default-features = false }
+rayon = "1"
 regex = "1"
 saphyr = { version = "0.4", default-features = false }
 serde = { version = "1", features = ["derive"] }

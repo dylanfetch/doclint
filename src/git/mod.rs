@@ -345,7 +345,7 @@ fn ancestors(path: &RepoPath) -> impl Iterator<Item = RepoPath> {
 }
 
 /// `true` for the two errors that mean a path does not exist.
-fn is_absent(err: &io::Error) -> bool {
+pub(crate) fn is_absent(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory

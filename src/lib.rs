@@ -13,6 +13,7 @@ pub mod rules;
 pub mod schema;
 #[cfg(test)]
 mod testutil;
+pub mod workspace;
 
 /// Crate version reported by the CLI.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

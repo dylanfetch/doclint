@@ -61,6 +61,10 @@ impl TempTree {
             ])
             .args(args)
             .current_dir(&self.0)
+            // Fixture commands write, so they must only ever see the temporary tree.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_LITERAL_PATHSPECS")
             .output()
             .expect("run git fixture command");

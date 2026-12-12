@@ -78,7 +78,7 @@ fn check_ignore_handles_batches_larger_than_the_pipe_buffers() {
     let query = batch.clone();
     thread::spawn(move || done.send(git.check_ignore(&query)));
     let statuses = result
-        .recv_timeout(Duration::from_secs(120))
+        .recv_timeout(Duration::from_secs(60))
         .expect("check-ignore must not deadlock")
         .expect("batch succeeds");
     assert_eq!(statuses.len(), batch.len());
@@ -98,10 +98,10 @@ fn check_ignore_handles_batches_larger_than_the_pipe_buffers() {
             .env("GIT_LITERAL_PATHSPECS", "1")
             .output()
             .expect("re-run test");
+        let report = String::from_utf8_lossy(&rerun.stdout);
         assert!(
-            rerun.status.success(),
-            "{}",
-            String::from_utf8_lossy(&rerun.stdout)
+            rerun.status.success() && report.contains("1 passed"),
+            "{report}"
         );
     }
 }
@@ -434,7 +434,12 @@ fn diff_hunks_report_exact_ranges_despite_hostile_config() {
     );
     assert_eq!(hunks.len(), 3, "{:?}", hunks.keys());
 
-    // Only requested paths are extracted.
+    // Only requested paths are extracted, relative to a nested lint root too.
+    let nested = GitContext::require(&repo.path().join("docs")).expect("nested root");
+    let below = nested
+        .diff_hunks("base", &paths(&["naïve guide.md", "fresh.md"]))
+        .expect("hunks");
+    assert_eq!((below[&path("naïve guide.md")].len(), below.len()), (4, 2));
     let only = context(&repo)
         .diff_hunks("base", &paths(&["docs/fresh.md"]))
         .expect("hunks");

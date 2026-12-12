@@ -1,0 +1,245 @@
+//! Stage 3: parsed documents with their resolved links.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+
+use rayon::prelude::*;
+
+use super::WorkspaceError;
+use super::index::{PathIndex, is_markdown};
+use super::links::{LinkOccurrence, LinkOutcome, resolve_links};
+use super::selection::Selection;
+use crate::config::{
+    CompiledPolicy, CustomRule, FactCheck, GlobList, SemanticContext, VocabularySource,
+};
+use crate::diagnostic::RepoPath;
+use crate::markdown::ParsedDoc;
+use crate::rules::BuiltinRule;
+
+/// One document read from disk, parsed once, with its links resolved once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedDoc {
+    /// File contents.
+    pub source: String,
+    /// Parse of `source`.
+    pub parsed: ParsedDoc,
+    /// Every link of the document, in source order.
+    pub links: Vec<LinkOccurrence>,
+}
+
+/// Parsed lint targets plus the extra documents a command loaded on demand.
+#[derive(Debug, Clone)]
+pub struct LoadedDocs {
+    docs: BTreeMap<RepoPath, LoadedDoc>,
+    targets: BTreeSet<RepoPath>,
+}
+
+impl LoadedDocs {
+    /// Reads, parses, and resolves every target of `selection` in parallel.
+    pub fn load(
+        selection: &Selection,
+        index: &PathIndex,
+        policy: &CompiledPolicy,
+    ) -> Result<Self, WorkspaceError> {
+        let mut loaded = Self {
+            docs: BTreeMap::new(),
+            targets: selection.targets.iter().cloned().collect(),
+        };
+        loaded.load_extras(selection.targets.iter().cloned(), index, policy)?;
+        Ok(loaded)
+    }
+
+    /// Loads `paths` that are not loaded yet; they never become lint targets.
+    ///
+    /// Requested paths are deduplicated before anything is read, and the links of an
+    /// extra document are resolved but not followed. Any read failure is an error — the
+    /// first in path order — so a configured index or glossary that is missing fails the
+    /// run instead of silently checking nothing.
+    pub fn load_extras(
+        &mut self,
+        paths: impl IntoIterator<Item = RepoPath>,
+        index: &PathIndex,
+        policy: &CompiledPolicy,
+    ) -> Result<(), WorkspaceError> {
+        let pending: BTreeSet<RepoPath> = paths.into_iter().collect();
+        let pending: Vec<RepoPath> = pending
+            .into_iter()
+            .filter(|path| !self.docs.contains_key(path))
+            .collect();
+        let loaded: Vec<Result<LoadedDoc, WorkspaceError>> = pending
+            .par_iter()
+            .map(|path| load_doc(path, index, policy))
+            .collect();
+        let loaded: Vec<LoadedDoc> = loaded.into_iter().collect::<Result<_, _>>()?;
+        self.docs.extend(pending.into_iter().zip(loaded));
+        Ok(())
+    }
+
+    /// Loaded document at `path`, target or extra.
+    pub fn get(&self, path: &RepoPath) -> Option<&LoadedDoc> {
+        self.docs.get(path)
+    }
+
+    /// `true` when `path` is a lint target whose findings are reported.
+    pub fn is_target(&self, path: &RepoPath) -> bool {
+        self.targets.contains(path)
+    }
+
+    /// Lint targets in path order.
+    pub fn targets(&self) -> impl Iterator<Item = (&RepoPath, &LoadedDoc)> {
+        self.docs
+            .iter()
+            .filter(|(path, _)| self.targets.contains(path))
+    }
+
+    /// Every loaded document in path order, targets and extras alike.
+    pub fn iter(&self) -> impl Iterator<Item = (&RepoPath, &LoadedDoc)> {
+        self.docs.iter()
+    }
+
+    /// Documents not loaded yet that the Tier 1 and Tier 2 rules of `check` read.
+    ///
+    /// - `LNK002` / `LNK004`: Markdown targets of links that carry a fragment.
+    /// - Registry rules: their index document.
+    /// - Vocabulary rules with a glossary: the glossary.
+    /// - Facts rules: linked Markdown documents when a check reads target frontmatter,
+    ///   and the possible linkers when a check reads inbound links.
+    pub fn check_extras(&self, index: &PathIndex, policy: &CompiledPolicy) -> BTreeSet<RepoPath> {
+        let mut extras = BTreeSet::new();
+        for rule in &policy.custom_rules {
+            if let CustomRule::Registry(registry) = rule
+                && policy.for_doc(&registry.index).custom_applies(rule)
+            {
+                extras.insert(registry.index.clone());
+            }
+        }
+        for (path, doc) in self.targets() {
+            let doc_policy = policy.for_doc(path);
+            let anchors = doc_policy.builtin_applies(BuiltinRule::Lnk002);
+            let wiki_anchors = doc_policy.builtin_applies(BuiltinRule::Lnk004);
+            extras.extend(linked_documents(doc, policy, |outcome| {
+                let is_wiki = matches!(outcome, LinkOutcome::Wiki { .. });
+                outcome.has_fragment() && if is_wiki { wiki_anchors } else { anchors }
+            }));
+
+            for rule in &policy.custom_rules {
+                if !doc_policy.custom_applies(rule) {
+                    continue;
+                }
+                match rule {
+                    CustomRule::Vocabulary(vocabulary) => {
+                        if let VocabularySource::Glossary(glossary) = &vocabulary.source {
+                            extras.insert(glossary.clone());
+                        }
+                    }
+                    CustomRule::Facts(facts) => {
+                        if facts.needs().target_frontmatter {
+                            extras.extend(linked_documents(doc, policy, |_| true));
+                        }
+                        for check in &facts.checks {
+                            if let FactCheck::RequireInboundFrom { sources } = check {
+                                extras.extend(matching_documents(index, policy, sources));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        extras.retain(|path| !self.docs.contains_key(path));
+        extras
+    }
+
+    /// Documents not loaded yet that the Tier 3 context builders read.
+    ///
+    /// `linked_pair` and `claim_citation` rules read the Markdown documents their
+    /// matched documents link to, narrowed by the rule's `targets`. A
+    /// `shared_entity_pair` rule reads every document it matches. `doc` and `diff` rules
+    /// read nothing else.
+    pub fn rubric_extras(&self, index: &PathIndex, policy: &CompiledPolicy) -> BTreeSet<RepoPath> {
+        let mut extras = BTreeSet::new();
+        for (path, doc) in self.targets() {
+            let doc_policy = policy.for_doc(path);
+            for rule in &policy.custom_rules {
+                let CustomRule::Semantic(semantic) = rule else {
+                    continue;
+                };
+                if !doc_policy.custom_applies(rule) {
+                    continue;
+                }
+                match &semantic.context {
+                    SemanticContext::Doc | SemanticContext::Diff => {}
+                    SemanticContext::LinkedPair { targets }
+                    | SemanticContext::ClaimCitation { targets } => {
+                        let linked = linked_documents(doc, policy, |_| true);
+                        extras.extend(linked.filter(|path| {
+                            targets
+                                .as_ref()
+                                .is_none_or(|targets| targets.is_match(path))
+                        }));
+                    }
+                    SemanticContext::SharedEntityPair { .. } => {
+                        let peers = index.files().iter().filter(|peer| {
+                            is_document(policy, peer) && policy.for_doc(peer).custom_applies(rule)
+                        });
+                        extras.extend(peers.cloned());
+                    }
+                }
+            }
+        }
+        extras.retain(|path| !self.docs.contains_key(path));
+        extras
+    }
+}
+
+/// `true` for a file that can be parsed as a document: Markdown by name, or matched by
+/// `settings.include`. Images, PDFs, and other assets are never loaded as documents.
+fn is_document(policy: &CompiledPolicy, path: &RepoPath) -> bool {
+    is_markdown(path) || policy.settings.include_set.is_match(path)
+}
+
+/// Existing documents that the links of `doc` accepted by `wanted` lead to.
+fn linked_documents<'a>(
+    doc: &'a LoadedDoc,
+    policy: &'a CompiledPolicy,
+    wanted: impl Fn(&LinkOutcome) -> bool + 'a,
+) -> impl Iterator<Item = RepoPath> + 'a {
+    doc.links
+        .iter()
+        .filter(move |link| wanted(&link.outcome))
+        .filter_map(|link| link.outcome.target_file())
+        .filter(|path| is_document(policy, path))
+        .cloned()
+}
+
+/// Indexed documents matching `globs`.
+fn matching_documents<'a>(
+    index: &'a PathIndex,
+    policy: &'a CompiledPolicy,
+    globs: &'a GlobList,
+) -> impl Iterator<Item = RepoPath> + 'a {
+    let files = index.files().iter();
+    files
+        .filter(move |path| globs.is_match(path) && is_document(policy, path))
+        .cloned()
+}
+
+/// Reads and parses one document and resolves its links.
+fn load_doc(
+    path: &RepoPath,
+    index: &PathIndex,
+    policy: &CompiledPolicy,
+) -> Result<LoadedDoc, WorkspaceError> {
+    let on_disk = index.root().join(path.as_path());
+    let source = fs::read_to_string(&on_disk).map_err(|source| WorkspaceError::Io {
+        path: on_disk,
+        source,
+    })?;
+    let parsed = ParsedDoc::parse(&source, policy.settings.slugger);
+    let links = resolve_links(path, &parsed, index, policy)?;
+    Ok(LoadedDoc {
+        source,
+        parsed,
+        links,
+    })
+}
