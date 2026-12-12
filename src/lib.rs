@@ -326,10 +326,9 @@ fn tier3_setup(mode: &CheckMode, flags: &Tier3Flags) -> Result<Option<SemanticSe
 /// A flag wins with its path as given; without one, a lint reads the `[settings] baseline`
 /// of the config below `root`. Inspection never touches a baseline.
 fn effective_baseline(mode: &CheckMode, policy: &CompiledPolicy, root: &Path) -> BaselineAction {
-    let configured = || policy.settings.baseline.as_ref();
     match mode {
         CheckMode::ListFiles | CheckMode::Explain { .. } => BaselineAction::None,
-        CheckMode::Lint { baseline, .. } => match (baseline, configured()) {
+        CheckMode::Lint { baseline, .. } => match (baseline, &policy.settings.baseline) {
             (BaselineAction::None, Some(path)) => BaselineAction::Read(root.join(path.as_path())),
             (action, _) => action.clone(),
         },
@@ -338,9 +337,10 @@ fn effective_baseline(mode: &CheckMode, policy: &CompiledPolicy, root: &Path) ->
 
 /// Runs `doclint check`.
 ///
-/// The policy is loaded once and an input baseline, from `--baseline` or else the
-/// config's `[settings] baseline`, is validated before anything is selected, parsed, or sent. `--file`, include/ignore, and `--diff-base` scoping all
-/// belong to [`Selection::select`]. The Git comparisons and the file reads are separate
+/// The policy is loaded once, and the input baseline (`--baseline`, or else the config's
+/// `[settings] baseline`) is validated before anything is selected, parsed, or sent.
+/// `--file`, include/ignore, and `--diff-base` scoping all belong to
+/// [`Selection::select`]. The Git comparisons and the file reads are separate
 /// observations of a live work tree, not one snapshot.
 ///
 /// A lint that finds defects is still `Ok`: the report and the verdict's exit status
