@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use doclint::config::{CONFIG_FILE_NAME, CompiledPolicy};
-use doclint::{BaselineAction, CheckMode, CheckOptions, OutputFormat, init, schema};
+use doclint::{BaselineAction, CheckMode, CheckOptions, ModelsOptions, OutputFormat, init, schema};
 
 /// Fast, agent-first Markdown linter and typechecker.
 #[derive(Debug, Parser)]
@@ -46,6 +46,12 @@ enum Command {
     },
     /// Lint the Markdown documents below ROOT with the active built-in and custom rules.
     Check(CheckArgs),
+    /// List the pay-as-you-go decision models of the catalog with context length and prices.
+    Models {
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Text)]
+        format: Format,
+    },
 }
 
 /// Flags that only shape a lint report, so they contradict `--list-files` and `--explain`.
@@ -123,10 +129,7 @@ impl CheckArgs {
             root: self.root,
             files: self.files,
             diff_base: self.diff_base,
-            format: match self.format {
-                Format::Text => OutputFormat::Text,
-                Format::Json => OutputFormat::Json,
-            },
+            format: self.format.into(),
             mode,
         }
     }
@@ -136,6 +139,15 @@ impl CheckArgs {
 enum Format {
     Text,
     Json,
+}
+
+impl From<Format> for OutputFormat {
+    fn from(format: Format) -> Self {
+        match format {
+            Format::Text => Self::Text,
+            Format::Json => Self::Json,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -166,6 +178,22 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
         Command::Check(args) => {
             let output = doclint::run(&args.into_options()).map_err(|err| err.to_string())?;
             return Ok((output.stdout, output.exit));
+        }
+        Command::Models { format } => {
+            let origin = match std::env::var(doclint::MODELS_ORIGIN_ENV) {
+                Ok(origin) => Some(origin),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    let name = doclint::MODELS_ORIGIN_ENV;
+                    return Err(format!("invalid `{name}`: the value is not UTF-8"));
+                }
+            };
+            let options = ModelsOptions {
+                root: PathBuf::from("."),
+                format: format.into(),
+                origin,
+            };
+            doclint::run_models(&options).map_err(|err| err.to_string())
         }
         Command::Schema { section, format } => match format {
             Format::Text => schema::render_text(section.as_deref()),

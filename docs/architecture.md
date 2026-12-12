@@ -64,10 +64,16 @@ Keep dependencies lean (`pulldown-cmark`, `ignore`, `rayon`, `regex`, `globset`,
 - **Typed `Verdict` & `SemanticOutcome`:** `Verdict` (`Pass`, `Warn`, `Fail`, `Incomplete`) drives text, JSON, and exit codes (`0` pass, `1` error or warning under `--deny-warnings`, `2` warn, `75` incomplete Tier 3). `SemanticOutcome` (`Complete` vs `Incomplete { reason, detail, billing_uncertain }`) shared by `CheckReport` and `RubricReport`.
 
 ### 6. Tier 3 — Calibrated Decision-Model Engine (`--semantic`, `lint-rubric`, `models`)
-- Talks to OpenRouter `/api/alpha/decisions` or local loopback `http://127.0.0.1` / `localhost` / `[::1]` servers.
-- Binary specific-defect `noul` predicates with contrastive `criteria = { true = "...", false = "..." }`.
-- Five deterministic context modes: `doc`, `diff`, `linked_pair`, `shared_entity_pair`, and paragraph/bullet-level `claim_citation`.
-- Hard safety, privacy & cost guardrails: non-subscription model blocklist, `provider.data_collection = "deny"` on remote endpoints, HTTPS-only remote URLs, origin-scoped API keys (never sent to loopback), loopback proxy bypass, `max_redirects(0)`, zero retries on paid inference POSTs, secret redaction, split `inference_sha256` JSONL cache with torn-tail recovery, catalog-priced hard `--max-cost` cap, and fail-closed exit `75`.
+
+**Shipped: the decision boundary (`src/semantic/`) and `doclint models`.** Nothing in it assembles context, interprets a score, or enforces a budget.
+- **`ModelId`:** the non-subscription guard is its only constructor, so catalog rows, lookups, and inference share one case-normalized blocklist of subscription or agent-only provider namespaces and whole-token markers.
+- **`Endpoint`:** a bare `scheme://host[:port]` origin classified as `OpenRouter` (exactly `https://openrouter.ai` on port 443), `Remote` (any other HTTPS origin), or `Loopback` (`127.0.0.1`, `localhost`, `[::1]`; the only hosts allowed plain HTTP). The class decides everything origin-scoped: only `OpenRouter` inference receives the `OPENROUTER_API_KEY` bearer, every non-loopback request sends `provider.data_collection = "deny"`, and loopback requests bypass proxies.
+- **`DecisionRequest` → `InferenceKey`:** one binary `noul` question (`questions.defect`) with contrastive `criteria = { true = "...", false = "..." }` about one assembled state. `inference_sha256` hashes a versioned, length-prefixed serialization of the endpoint origin, model, question, instructions, both criteria, state, and privacy policy; rule identity, severity, thresholds, budgets, prices, and credentials are not inputs.
+- **`DecisionClient`:** `catalog` is a public, credential-free `GET /api/v1/models?output_modalities=decisions`; `decide` is exactly one `POST /api/alpha/decisions`. Each request uses a fresh `ureq` agent with a time budget, a response size cap, `max_redirects(0)`, no connection reuse, and no retries, and accepts only a `2xx` response holding a `noul` score in `[0, 1]` with whole token counts. `ClientError { stage, failure }` is fixed vocabulary plus a status code (never a URL, header, body, state, credential, or transport message) and maps to `SemanticOutcome::Incomplete`: local rejections are `precondition_failed`, and any failure after an inference `POST` was dispatched is `billing_uncertain`.
+- **`Catalog`:** keeps entries that produce `decisions` on the decisions route and pass the model guard. Prices are exact `Picodollars` (`1e-12` USD); a model is `ModelPricing::Quotable(Rates)` or `Unavailable { reason }`, so one unquotable entry never hides the rest, and `quote` returns a checked upper bound from token bounds or a typed `QuoteError`.
+- **`DecisionCache` and `resolve`:** `.doclint/cache/decisions.jsonl` holds one `{v, inference_sha256, noul}` record per line. A missing file is empty, an invalid complete record is an error rather than a miss, and an unterminated final fragment is ignored on read and truncated under an exclusive file lock before the next append. `resolve` replays a hit without any request, never records a failure, and reports a failed cache write beside the decision instead of resending.
+
+**Not wired yet: execution.** `check --semantic` and `lint-rubric` will assemble the five deterministic context modes (`doc`, `diff`, `linked_pair`, `shared_entity_pair`, and paragraph/bullet-level `claim_citation`), prove token bounds, reserve the catalog quote against a hard `--max-cost` cap before each dispatch, interpret scores into findings, and exit `75` fail-closed when a run is incomplete.
 
 ## Module Map
 
@@ -80,8 +86,8 @@ Keep modules focused by domain (avoid multi-thousand-line catch-alls):
 - `src/git/` — `GitContext` discovery and batched `git check-ignore` (`mod.rs`), `changed_files_since` (`changes.rs`), unified diff hunks (`diff.rs`).
 - `src/diagnostic.rs` & `src/baseline.rs` — `RepoPath`, `Finding`, `Position`, `FindingIdentity`, `Verdict`, `SemanticOutcome`, `RuleSummary`, `CheckReport`, occurrence-counted baselines.
 - `src/rules/` — `BuiltinRule`/`RuleId` registry (`mod.rs`), `structure.rs`, `links.rs`, `frontmatter.rs`, and `custom/{mod,pattern,vocabulary,path_refs,registry,generated,facts}.rs`.
-- `src/semantic/` — `cache.rs`, `client.rs`, `mod.rs`.
-- `src/lib.rs` & `src/main.rs` — library entrypoints (`run`, `run_lint_rubric`) and thin CLI layer.
+- `src/semantic/` — model guard, endpoints, prepared requests, and cache-then-dispatch `resolve` (`mod.rs`), wire client (`client.rs`), priced model catalog (`catalog.rs`), JSONL replay cache (`cache.rs`).
+- `src/lib.rs` & `src/main.rs` — library entrypoints (`run`, `run_models`) and thin CLI layer.
 
 ## Distribution & Packaging Goal
 
