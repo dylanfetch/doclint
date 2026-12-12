@@ -86,7 +86,7 @@ Keep modules focused by domain (avoid multi-thousand-line catch-alls):
 - `src/git/` — `GitContext` discovery and batched `git check-ignore` (`mod.rs`), `changed_files_since` (`changes.rs`), unified diff hunks (`diff.rs`).
 - `src/diagnostic.rs` & `src/baseline.rs` — `RepoPath`, `Finding`, `Position`, `FindingIdentity`, `Verdict`, `SemanticOutcome`, `RuleSummary`, `CheckReport`, occurrence-counted baselines.
 - `src/rules/` — `BuiltinRule`/`RuleId` registry (`mod.rs`), `structure.rs`, `links.rs`, `frontmatter.rs`, and `custom/{mod,pattern,vocabulary,path_refs,registry,generated,facts}.rs`.
-- `src/semantic/` — model guard, endpoints, prepared requests, and cache-then-dispatch `resolve` (`mod.rs`), wire client with catalog pricing (`client.rs`), JSONL replay cache (`cache.rs`).
+- `src/semantic/` — model guard, endpoints, prepared requests, and cache-then-dispatch `resolve` (`mod.rs`), wire client (`client.rs`), priced model catalog (`catalog.rs`), JSONL replay cache (`cache.rs`).
 - `src/lib.rs` & `src/main.rs` — library entrypoints (`run`, `run_models`) and thin CLI layer.
 
 ## Distribution & Packaging Goal

@@ -1,5 +1,5 @@
 //! Tier 3 decision-model boundary: guarded model IDs, validated endpoints, prepared
-//! requests with their replay key, the wire client, and the replay cache.
+//! requests with their replay key, the wire client, the priced catalog, and the replay cache.
 //!
 //! Nothing here assembles context, interprets a score, or enforces a budget. A caller
 //! prepares a [`DecisionRequest`], replays it from the [`DecisionCache`], and dispatches
@@ -16,12 +16,15 @@ use ureq::http::Uri;
 use crate::config::Criteria;
 
 mod cache;
+mod catalog;
 mod client;
 
 pub use cache::{CACHE_FILE, CacheError, DecisionCache};
+pub use catalog::{
+    Catalog, CatalogModel, ModelPricing, Picodollars, PricingGap, QuoteError, Rates,
+};
 pub use client::{
-    API_KEY_ENV, ApiKey, Catalog, CatalogModel, ClientError, Decision, DecisionClient, Failure,
-    ModelPricing, Picodollars, PricingGap, QuoteError, Rates, Stage, Usage,
+    API_KEY_ENV, ApiKey, ClientError, Decision, DecisionClient, Failure, Stage, Usage,
 };
 
 /// Provider namespaces that bill a subscription seat or exist only inside an agent
@@ -497,23 +500,19 @@ mod tests {
         ] {
             assert_eq!(model(id).as_str(), id);
         }
-        for (id, marker) in [
-            ("github-copilot/gpt-decider", "github-copilot"),
-            ("ChatGPT/decider", "chatgpt"),
-            ("~claude-max/decider", "claude-max"),
-            ("acme/Claude-Code-decider", "claude-code"),
-            ("acme/decider:subscription", "subscription"),
-            ("acme/decider_agent.only", "agent-only"),
-            ("codex-cli", "codex-cli"),
-        ] {
+        let blocked = |id: &str, marker: &'static str| {
             let rejection = ModelId::parse(id).expect_err("blocked model ID");
             assert_eq!(rejection, ModelRejection::Blocked { marker }, "{id}");
-            assert!(
-                rejection
-                    .to_string()
-                    .contains("pay-as-you-go decision model")
-            );
-        }
+            let shown = rejection.to_string();
+            assert!(shown.contains(marker) && shown.contains("pay-as-you-go decision model"));
+        };
+        blocked("github-copilot/gpt-decider", "github-copilot");
+        blocked("ChatGPT/decider", "chatgpt");
+        blocked("~claude-max/decider", "claude-max");
+        blocked("acme/Claude-Code-decider", "claude-code");
+        blocked("acme/decider:subscription", "subscription");
+        blocked("acme/decider_agent.only", "agent-only");
+        blocked("codex-cli", "codex-cli");
         for blank in ["", "  ", "\t\n"] {
             assert_eq!(ModelId::parse(blank), Err(ModelRejection::Blank));
         }
@@ -524,163 +523,115 @@ mod tests {
 
     #[test]
     fn endpoints_require_bare_https_or_loopback_origins() {
-        for (origin, normalized, kind) in [
-            (
-                "https://openrouter.ai",
-                "https://openrouter.ai",
-                EndpointKind::OpenRouter,
-            ),
-            (
-                "HTTPS://OpenRouter.ai:443/",
-                "https://openrouter.ai",
-                EndpointKind::OpenRouter,
-            ),
-            (
-                "https://openrouter.ai:8443",
-                "https://openrouter.ai:8443",
-                EndpointKind::Remote,
-            ),
-            (
-                "https://openrouter.ai.example.com",
-                "https://openrouter.ai.example.com",
-                EndpointKind::Remote,
-            ),
-            (
-                "https://api.openrouter.ai",
-                "https://api.openrouter.ai",
-                EndpointKind::Remote,
-            ),
-            (
-                "http://127.0.0.1:8080",
-                "http://127.0.0.1:8080",
-                EndpointKind::Loopback,
-            ),
-            (
-                "http://localhost:80",
-                "http://localhost",
-                EndpointKind::Loopback,
-            ),
-            (
-                "http://[::1]:9000/",
-                "http://[::1]:9000",
-                EndpointKind::Loopback,
-            ),
-            (
-                "https://localhost:8443",
-                "https://localhost:8443",
-                EndpointKind::Loopback,
-            ),
-        ] {
+        use EndpointError::{Credentials, InsecureRemote, InvalidPort, NotBareOrigin};
+        use EndpointError::{Malformed, NotLoopback, UnsupportedScheme};
+        use EndpointKind::{Loopback, OpenRouter, Remote};
+
+        let accepts = |origin: &str, normalized: &str, kind: EndpointKind| {
             let endpoint = Endpoint::parse(origin).expect(origin);
             assert_eq!((endpoint.origin(), endpoint.kind()), (normalized, kind));
-        }
-        assert_eq!(
-            Endpoint::parse("https://openrouter.ai"),
-            Ok(Endpoint::openrouter())
+        };
+        let openrouter = "https://openrouter.ai";
+        accepts(openrouter, openrouter, OpenRouter);
+        accepts("HTTPS://OpenRouter.ai:443/", openrouter, OpenRouter);
+        assert_eq!(Endpoint::parse(openrouter), Ok(Endpoint::openrouter()));
+        // Only the exact host on the HTTPS port is OpenRouter.
+        accepts(
+            "https://openrouter.ai:8443",
+            "https://openrouter.ai:8443",
+            Remote,
         );
-        for (origin, error) in [
-            ("http://openrouter.ai", EndpointError::InsecureRemote),
-            ("http://127.0.0.2:8080", EndpointError::InsecureRemote),
-            (
-                "http://localhost.example.com",
-                EndpointError::InsecureRemote,
-            ),
-            ("http://[::2]", EndpointError::InsecureRemote),
-            (
-                "https://key:secret@openrouter.ai",
-                EndpointError::Credentials,
-            ),
-            ("http://secret@localhost", EndpointError::Credentials),
-            ("https://openrouter.ai/api/v1", EndpointError::NotBareOrigin),
-            (
-                "https://openrouter.ai/?key=secret",
-                EndpointError::NotBareOrigin,
-            ),
-            ("https://openrouter.ai#secret", EndpointError::NotBareOrigin),
-            ("http://localhost:0", EndpointError::InvalidPort),
-            ("http://localhost:65536", EndpointError::InvalidPort),
-            ("http://localhost:", EndpointError::InvalidPort),
-            ("ftp://localhost", EndpointError::UnsupportedScheme),
-            ("openrouter.ai", EndpointError::UnsupportedScheme),
-            ("", EndpointError::Malformed),
-            ("https://", EndpointError::Malformed),
-            ("http://local host", EndpointError::Malformed),
+        for remote in [
+            "https://openrouter.ai.example.com",
+            "https://api.openrouter.ai",
         ] {
+            accepts(remote, remote, Remote);
+        }
+        accepts("http://127.0.0.1:8080", "http://127.0.0.1:8080", Loopback);
+        accepts("http://localhost:80", "http://localhost", Loopback);
+        accepts("http://[::1]:9000/", "http://[::1]:9000", Loopback);
+        accepts("https://LOCALHOST:8443", "https://localhost:8443", Loopback);
+
+        let rejects = |origin: &str, error: EndpointError| {
             assert_eq!(Endpoint::parse(origin), Err(error), "{origin}");
             assert!(!error.to_string().contains("secret"));
-        }
-        assert_eq!(
-            Endpoint::parse_loopback("https://openrouter.ai"),
-            Err(EndpointError::NotLoopback)
-        );
+        };
+        rejects("http://openrouter.ai", InsecureRemote);
+        rejects("http://127.0.0.2:8080", InsecureRemote);
+        rejects("http://localhost.example.com", InsecureRemote);
+        rejects("http://[::2]", InsecureRemote);
+        rejects("https://key:secret@openrouter.ai", Credentials);
+        rejects("http://secret@localhost", Credentials);
+        rejects("https://openrouter.ai/api/v1", NotBareOrigin);
+        rejects("https://openrouter.ai/?key=secret", NotBareOrigin);
+        rejects("https://openrouter.ai#secret", NotBareOrigin);
+        rejects("http://localhost:0", InvalidPort);
+        rejects("http://localhost:65536", InvalidPort);
+        rejects("http://localhost:", InvalidPort);
+        rejects("ftp://localhost", UnsupportedScheme);
+        rejects("openrouter.ai", UnsupportedScheme);
+        rejects("", Malformed);
+        rejects("https://", Malformed);
+        rejects("http://local host", Malformed);
+
+        assert_eq!(Endpoint::parse_loopback(openrouter), Err(NotLoopback));
         assert!(Endpoint::parse_loopback("http://localhost:1234").is_ok());
     }
 
     #[test]
     fn inference_key_tracks_every_inference_input_and_nothing_else() {
-        let (remote, local) = (
-            Endpoint::openrouter(),
-            Endpoint::parse("http://127.0.0.1:8080").expect("loopback"),
-        );
+        let remote = Endpoint::openrouter();
+        let local = Endpoint::parse("http://127.0.0.1:8080").expect("loopback");
         let (fast, slow) = (model("typesafe/jev-1.13"), model("nace-ai/drex-max"));
-        let (criteria, other) = (
-            criteria(),
-            Criteria {
-                when_true: "The doc is consistent.".to_owned(),
-                when_false: "The doc contradicts itself.".to_owned(),
-            },
-        );
-        let base = DecisionRequest::new(&remote, &fast, "Judge the doc.", &criteria, "# Title");
-        let variants = [
-            DecisionRequest::new(&local, &fast, "Judge the doc.", &criteria, "# Title"),
-            DecisionRequest::new(&remote, &slow, "Judge the doc.", &criteria, "# Title"),
-            DecisionRequest::new(&remote, &fast, "Judge the diff.", &criteria, "# Title"),
-            DecisionRequest::new(&remote, &fast, "Judge the doc.", &other, "# Title"),
-            DecisionRequest::new(&remote, &fast, "Judge the doc.", &criteria, "# Title\n"),
+        let criteria = criteria();
+        let swapped = Criteria {
+            when_true: criteria.when_false.clone(),
+            when_false: criteria.when_true.clone(),
+        };
+        let key = |endpoint, model, instructions, criteria, state| {
+            DecisionRequest::new(endpoint, model, instructions, criteria, state).inference_key()
+        };
+        let base = key(&remote, &fast, "Judge the doc.", &criteria, "# Title");
+        let changed = [
+            key(&local, &fast, "Judge the doc.", &criteria, "# Title"),
+            key(&remote, &slow, "Judge the doc.", &criteria, "# Title"),
+            key(&remote, &fast, "Judge the diff.", &criteria, "# Title"),
+            key(&remote, &fast, "Judge the doc.", &swapped, "# Title"),
+            key(&remote, &fast, "Judge the doc.", &criteria, "# Title\n"),
             // The same bytes split differently between two fields are another inference.
-            DecisionRequest::new(&remote, &fast, "Judge the doc.#", &criteria, " Title"),
+            key(&remote, &fast, "Judge the doc.#", &criteria, " Title"),
         ];
-        let mut keys: Vec<String> = variants
-            .iter()
-            .map(|request| request.inference_key().to_string())
-            .collect();
-        keys.push(base.inference_key().to_string());
-        let unique: std::collections::HashSet<&String> = keys.iter().collect();
-        assert_eq!(unique.len(), keys.len(), "{keys:?}");
+        let mut unique = std::collections::HashSet::from(changed);
+        unique.insert(base);
+        assert_eq!(unique.len(), changed.len() + 1);
 
-        // Separately allocated but equal inputs replay, whatever rule or key asks.
-        let (same_endpoint, same_model, same_criteria) = (
-            Endpoint::openrouter(),
-            model("typesafe/jev-1.13"),
-            criteria.clone(),
-        );
+        // Equal inputs replay whichever rule, client, or allocation asks.
+        let same_endpoint = Endpoint::parse("https://OpenRouter.ai:443").expect("origin");
+        let (same_model, same_criteria) = (model("typesafe/jev-1.13"), self::criteria());
+        let instructions = String::from("Judge the doc.");
         let again = DecisionRequest::new(
             &same_endpoint,
             &same_model,
-            "Judge the doc.",
+            &instructions,
             &same_criteria,
             "# Title",
         );
-        assert_eq!(again.inference_key(), base.inference_key());
-        let hex = base.inference_key().to_string();
-        assert_eq!(InferenceKey::from_hex(&hex), Some(base.inference_key()));
-        for bad in [
-            &hex[1..],
-            &hex.to_uppercase(),
-            &hex.replace(&hex[..2], "+f"),
-        ] {
+        assert_eq!(again.inference_key(), base);
+
+        let hex = base.to_string();
+        assert_eq!(InferenceKey::from_hex(&hex), Some(base));
+        for bad in [&hex[1..], &hex.to_uppercase(), &format!("+{}", &hex[1..])] {
             assert_eq!(InferenceKey::from_hex(bad), None, "{bad}");
         }
-        let debug = format!("{base:?}");
+        let debug = format!("{again:?}");
         assert!(debug.contains(&hex) && !debug.contains("Title") && !debug.contains("Judge"));
     }
 
     #[test]
     fn scores_are_finite_probabilities() {
         for valid in [0.0, 0.5, 1.0] {
-            assert!(
-                Score::new(valid).is_some_and(|score| score.get().to_bits() == valid.to_bits())
-            );
+            let score = Score::new(valid).expect("probability");
+            assert_eq!(score.get().to_bits(), valid.to_bits());
         }
         for invalid in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
             assert_eq!(Score::new(invalid), None);
@@ -693,11 +644,8 @@ mod tests {
     fn resolve_replays_hits_without_dispatch_and_never_caches_failures() {
         let tree = TempTree::new("semantic-resolve");
         let server = MockServer::start(vec![Reply::status(503, ""), Reply::json(ANSWER)]);
-        let (endpoint, model, criteria) = (
-            Endpoint::parse(&server.origin()).expect("loopback"),
-            model("typesafe/jev-1.13"),
-            criteria(),
-        );
+        let endpoint = Endpoint::parse(&server.origin()).expect("loopback");
+        let (model, criteria) = (model("typesafe/jev-1.13"), criteria());
         let request = DecisionRequest::new(&endpoint, &model, "Judge.", &criteria, "state");
         let client = DecisionClient::new(None);
         let mut cache = DecisionCache::open(tree.path()).expect("open");
@@ -711,14 +659,12 @@ mod tests {
             &fresh,
             Resolution::Fresh { decision, cache_write: Ok(()) } if decision.usage.input_tokens == 9
         ));
-        let replayed = resolve(&client, &mut cache, &request).expect("replay");
-        assert!(matches!(replayed, Resolution::Replayed(_)));
-        assert_eq!(replayed.score(), fresh.score());
         assert_eq!(Some(fresh.score()), Score::new(0.75));
-
         let mut reopened = DecisionCache::open(tree.path()).expect("reopen");
-        let replayed = resolve(&client, &mut reopened, &request).expect("replay after reopen");
-        assert!(matches!(replayed, Resolution::Replayed(_)));
+        for cache in [&mut cache, &mut reopened] {
+            let replayed = resolve(&client, cache, &request).expect("replay");
+            assert!(matches!(replayed, Resolution::Replayed(score) if score == fresh.score()));
+        }
         // One failed and one successful POST; neither replay sent anything.
         assert_eq!(server.requests().len(), 2);
         let stored = std::fs::read_to_string(tree.path().join(CACHE_FILE)).expect("cache file");
@@ -731,11 +677,8 @@ mod tests {
     fn a_cache_write_failure_keeps_the_decision_and_sends_nothing_more() {
         let tree = TempTree::new("semantic-resolve-write-failure");
         let server = MockServer::start(vec![Reply::json(ANSWER)]);
-        let (endpoint, model, criteria) = (
-            Endpoint::parse(&server.origin()).expect("loopback"),
-            model("typesafe/jev-1.13"),
-            criteria(),
-        );
+        let endpoint = Endpoint::parse(&server.origin()).expect("loopback");
+        let (model, criteria) = (model("typesafe/jev-1.13"), criteria());
         let request = DecisionRequest::new(&endpoint, &model, "Judge.", &criteria, "state");
         let mut cache = DecisionCache::open(tree.path()).expect("open");
         // A file where the cache directory belongs makes every write fail.

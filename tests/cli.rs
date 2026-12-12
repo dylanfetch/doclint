@@ -596,7 +596,7 @@ fn serve(responses: Vec<(u16, &'static str)>) -> (String, JoinHandle<Vec<String>
 const CATALOG: &str = r#"{"data":[
     {"id":"typesafe/jev-1.13","context_length":32768,
      "architecture":{"output_modalities":["decisions"]},"endpoints":["/api/alpha/decisions"],
-     "pricing":{"prompt":"0.000000042","completion":"0.000000002"}},
+     "pricing":{"prompt":"0.000000042","completion":"0.000000002","request":"0.0001"}},
     {"id":"nace-ai/drex-max","context_length":0,
      "architecture":{"output_modalities":["decisions"]},
      "pricing":{"prompt":"0.000001","completion":"0.000001","input_cache_write":"0.00000125"}},
@@ -624,16 +624,31 @@ fn models_lists_the_catalog_without_credentials_proxies_or_side_effects() {
         "nace-ai/drex-max   context=unknown  pricing=unavailable (the \"input_cache_write\" \
          charge is not covered by a cost bound)\n\
          typesafe/jev-1.13  context=32768 tokens  prompt=0.000000042 USD/token  \
-         completion=0.000000002 USD/token  request=0 USD\n"
+         completion=0.000000002 USD/token  request=0.0001 USD\n"
     );
     let json = stdout(&doclint_env(&dir, &["models", "--format", "json"], &env));
     let rows: Value = serde_json::from_str(&json).expect("models JSON");
-    assert_eq!(rows.as_array().map(Vec::len), Some(2));
-    assert_eq!(rows[0]["id"], "nace-ai/drex-max");
-    assert_eq!(rows[0]["context_length"], Value::Null);
-    assert_eq!(rows[0]["pricing"]["status"], "unavailable");
-    assert_eq!(rows[1]["context_length"], 32768);
-    assert_eq!(rows[1]["pricing"]["prompt_usd_per_token"], "0.000000042");
+    let expected = serde_json::json!([
+        {
+            "id": "nace-ai/drex-max",
+            "context_length": null,
+            "pricing": {
+                "status": "unavailable",
+                "reason": "the \"input_cache_write\" charge is not covered by a cost bound",
+            },
+        },
+        {
+            "id": "typesafe/jev-1.13",
+            "context_length": 32768,
+            "pricing": {
+                "status": "quotable",
+                "prompt_usd_per_token": "0.000000042",
+                "completion_usd_per_token": "0.000000002",
+                "request_usd": "0.0001",
+            },
+        },
+    ]);
+    assert_eq!(rows, expected);
 
     let requests = served.join().expect("catalog server");
     assert_eq!(requests.len(), 2);
@@ -652,25 +667,13 @@ fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
     let dir = workdir("models-failures");
     assert!(failure(&doclint(&dir, &["models", "--format", "yaml"])).contains("yaml"));
 
-    for (origin, reason) in [
-        (
-            "https://user:SECRETSENTINEL@openrouter.ai",
-            "the origin must not embed a user name or password",
-        ),
-        (
-            "https://openrouter.ai",
-            "only `127.0.0.1`, `localhost`, and `[::1]` origins are allowed here",
-        ),
-        (
-            "",
-            "the origin is not a URL; write it as `https://host[:port]`",
-        ),
-    ] {
-        assert_eq!(
-            failure(&doclint_env(&dir, &["models"], &[(MODELS_ORIGIN, origin)])),
-            format!("doclint: error: invalid `DOCLINT_MODELS_ORIGIN`: {reason}\n")
-        );
-    }
+    // The override only ever reaches a loopback server, and a rejected value is not echoed.
+    let remote = [(MODELS_ORIGIN, "https://user:SECRETSENTINEL@openrouter.ai")];
+    assert_eq!(
+        failure(&doclint_env(&dir, &["models"], &remote)),
+        "doclint: error: invalid `DOCLINT_MODELS_ORIGIN`: the origin must not embed a user \
+         name or password\n"
+    );
 
     let (origin, served) = serve(vec![(503, "upstream SECRETSENTINEL"), (200, "{}")]);
     let env = [(MODELS_ORIGIN, origin.as_str())];
