@@ -479,7 +479,7 @@ remedy = "Resolve the TODO or move it to an issue.""#,
         Section {
             name: "rules.vocabulary",
             header: "[[rules.vocabulary]]",
-            summary: "Flags avoided spellings and suggests the preferred term. The exact preferred spelling, text inside it, and URLs are never flagged. Declare inline `terms` or a `from_markdown` glossary, not both.",
+            summary: "Flags avoided spellings and suggests the preferred term. Never flagged: the exact preferred spelling and text inside it, URLs with or without a scheme (`example.com/org/repo`), and a term that is one hyphen-joined part of an identifier (`tool-5-upgrade`). Declare inline `terms` or a `from_markdown` glossary, not both.",
             fields: doc_rule_fields(vec![
                 optional("terms", Type::Tables("rules.vocabulary.terms"), "[]", "Inline terms."),
                 optional("from_markdown", Type::RepoPath, "", "Glossary document read when the rule runs. Each `**Term**:` line followed by `_Avoid_: spelling, spelling` adds a term. The glossary itself is not checked."),
@@ -492,7 +492,7 @@ remedy = "Resolve the TODO or move it to an issue.""#,
         Section {
             name: "rules.vocabulary.terms",
             header: "terms = [{ ... }]",
-            summary: "One preferred term and the spellings it replaces, matched case-insensitively as whole terms.",
+            summary: "One preferred term and the spellings it replaces, matched case-insensitively as whole terms. A spelling may contain a hyphen of its own, such as `e-mail`.",
             fields: vec![
                 required("prefer", Type::Text, "Preferred spelling."),
                 required("avoid", Type::Texts, "Spellings to avoid."),
@@ -523,10 +523,10 @@ fn corpus_rule_sections() -> Vec<Section> {
         Section {
             name: "rules.path_refs",
             header: "[[rules.path_refs]]",
-            summary: "Backticked repository paths must exist. A path is written from the lint root with at least one `/`; placeholders, globs, URLs, commands, and paths Git ignores are skipped.",
+            summary: "Backticked repository paths must exist. A path is written from the lint root with at least one `/`; placeholders, globs, URLs, commands, and paths Git ignores are skipped. A missing file's remedy names where it may have moved: files of the same name, those sharing the most trailing directories first, never one that Git ignores or that sits below `.git` or `node_modules`.",
             fields: doc_rule_fields(vec![
                 optional("prefix_roots", Type::TextMap, "{}", "Shorthand prefix mapped to a repository directory. The longest matching prefix wins, and `..` may not leave the directory."),
-                optional("check_dirs", Type::Bool, "false", "Also check paths that may name directories: those without a file extension or with a trailing `/`."),
+                optional("check_dirs", Type::Bool, "false", "Also check paths that may name directories. A trailing `/`, a leading `./`, or a `prefix_roots` shorthand always marks one. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not references."),
                 optional("fenced_flags", Type::Texts, "[]", "Fence info-string words whose code blocks are scanned word by word for paths too."),
             ]),
             example: r#"[[rules.path_refs]]
@@ -781,6 +781,23 @@ mod tests {
             );
         }
 
+        // Each family describes its own keys with their types.
+        for (section, line) in [
+            ("rules.registry", "  exclude  (list of globs; default [])"),
+            ("rules.facts", "  allow_links_to  (list of globs; optional)"),
+            (
+                "kinds.frontmatter",
+                "  filename_date_matches  (string; optional)",
+            ),
+            (
+                "kinds.frontmatter.fields",
+                "  severity  (error | warning; optional)",
+            ),
+        ] {
+            let text = render_text(Some(section)).expect("section");
+            assert!(text.contains(line), "`{line}` in:\n{text}");
+        }
+
         let kinds = render_text(Some("kinds")).expect("kinds");
         assert!(kinds.contains("  name  (string; required)"));
         assert!(kinds.contains("  frontmatter  (table, see `kinds.frontmatter`; optional)"));
@@ -824,6 +841,12 @@ mod tests {
             json!(FrontmatterType::NAMES)
         );
         assert_eq!(field["additionalProperties"], false);
+        assert_eq!(
+            field["properties"]["severity"]["enum"],
+            json!(Severity::NAMES)
+        );
+        let frontmatter = &kind["properties"]["frontmatter"]["properties"];
+        assert_eq!(frontmatter["filename_date_matches"]["type"], "string");
 
         let rules = &root["properties"]["rules"]["properties"];
         let pattern = &rules["pattern"]["items"];
@@ -834,6 +857,11 @@ mod tests {
         );
         assert_eq!(pattern["properties"]["pattern"]["format"], "regex");
         assert_eq!(pattern["properties"]["description"]["type"], "string");
+        for (family, key) in [("registry", "exclude"), ("facts", "allow_links_to")] {
+            let globs = &rules[family]["items"]["properties"][key];
+            assert_eq!(globs["type"], "array", "{family}.{key}");
+            assert_eq!(globs["items"]["type"], "string", "{family}.{key}");
+        }
         assert_eq!(settings["baseline"]["type"], "string");
         let semantic = &rules["semantic"]["items"];
         assert_eq!(

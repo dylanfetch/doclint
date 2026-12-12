@@ -105,7 +105,8 @@ struct CheckArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
-    /// Lint only files changed since the merge base with this revision.
+    /// Lint only files changed since the merge base with this revision. A registry rule
+    /// also checks its unchanged index when a file that index must list changed.
     #[arg(long, value_name = "REV")]
     diff_base: Option<String>,
     /// Lint only this file, relative to ROOT; repeatable.
@@ -186,7 +187,8 @@ struct ReportArgs {
 /// Flags that describe a run instead of linting.
 #[derive(Debug, clap::Args)]
 struct InspectArgs {
-    /// Print the files that would be linted, without parsing them.
+    /// Print the files that would be linted, without parsing them. An index that only a
+    /// registry rule checks is not one of them; `--explain` shows it.
     #[arg(long, conflicts_with_all = REPORT_FLAGS)]
     list_files: bool,
     /// Describe the selected files, their kinds, and what every rule runs on.

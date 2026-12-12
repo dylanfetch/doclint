@@ -42,10 +42,10 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | `--summary` | Print only the counts and the verdict |
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
-| `--diff-base REV` | Lint only files changed since the merge base with `REV`, and report changed `frozen` documents (`FRZ001`) |
+| `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on its unchanged index when a file that index must list changed |
 | `--write-baseline PATH` | Record every current finding in `PATH` and exit `0`; no baseline is read |
 | `--baseline PATH` | Hide the findings recorded in `PATH`, instead of the configured `[settings] baseline`; only new findings are reported and decide the verdict |
-| `--list-files` | Print the files that would be linted, without parsing them |
+| `--list-files` | Print the files that would be linted, without parsing them; an index that only a registry rule checks is shown by `--explain` instead |
 | `--explain` | Show the selected files per kind and what every rule runs on; add `--list-files` to expand the counts into paths |
 | `--semantic` | Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`. With `--explain` it only describes what they would run on |
 | `--model ID` | Decision model, as listed by `doclint models` |
@@ -66,9 +66,19 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 id = "adr-index"
 description = "Every ADR is listed in the ADR index"
 index = "docs/adr/README.md"
-source_glob = "docs/adr/[0-9]*.md"
-# A finding still reads: `docs/adr/0007.md` matches `docs/adr/[0-9]*.md` but this index does not link to it
+source_glob = "docs/adr/*.md"
+exclude = ["docs/adr/0000-template.md"]
+# A finding still reads: `docs/adr/0007.md` matches `docs/adr/*.md` but this index does not link to it
 ```
+
+**What the rule families check** beyond their one-line summaries; `doclint schema <section>` has every key.
+
+- **Registry scope:** a `[[rules.registry]]` rule checks its index once per run. Under `--diff-base` it also runs when the index did not change but a file matching `source_glob` was added, edited, deleted, or renamed, so a pull request that adds a document without listing it fails. The index then receives that rule's findings and no others, and `--file` still bounds where findings land: a changed document alone cannot report on an index outside the scope. `exclude` lists files the index need not link.
+- **Missing-file remedies:** `LNK001` and `[[rules.path_refs]]` name where a missing file may have moved, files of the same name first and, among those, the ones sharing the most trailing directories with the broken path. A file below `.git` or `node_modules` at any depth is never suggested, and a path reference also leaves out files Git ignores.
+- **Directory references:** with `check_dirs = true`, a backticked path with a trailing `/`, a leading `./`, or a `prefix_roots` shorthand is always checked. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not findings.
+- **Frontmatter dates and severity:** `filename_date_matches = "date"` requires the `YYYY-MM-DD` prefix of the file name to equal that field, as `dir_date_matches` does for the parent directory; the two baseline separately. `severity = "warning"` on `[kinds.frontmatter.fields.<name>]` applies to every `FMT002`, `FMT004`, and `FMT005` date finding about that field, so a schema can be adopted one field at a time.
+- **Link allowlists:** `allow_links_to = ["notes/**"]` in `[[rules.facts]]` reports every link to another file outside the globs. It requires no link, and ignores external URLs and broken links.
+- **Vocabulary:** an avoided spelling is not flagged inside a URL, with or without a scheme (`example.com/org/repo`), nor as one hyphen-joined part of an identifier (`tool-5-upgrade`). A spelling with a hyphen of its own, such as `e-mail`, is matched whole.
 
 **Links, schemes, and default ignores** are `[settings]` keys; `doclint schema settings` lists them all.
 

@@ -1041,7 +1041,8 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
          [[rules.pattern]]\nid = 'legacy'\npattern = 'FIXME'\nmessage = 'One text for both'\n\n\
          [[rules.registry]]\nid = 'index'\ndescription = 'Every guide is listed in the README'\n\
          index = 'README.md'\nsource_glob = 'docs/*.md'\n\n\
-         [[rules.facts]]\nid = 'dated'\ndate_order = ['created', 'updated']\n",
+         [[rules.facts]]\nid = 'dated'\ndate_order = ['created', 'updated']\n\n\
+         [[rules.facts]]\nid = 'hub'\nfiles = ['README.md']\nallow_links_to = ['docs/*.md']\n",
     )
     .expect("write config");
     fs::create_dir(dir.join("docs")).expect("create directory");
@@ -1055,6 +1056,7 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
         ("legacy", "One text for both"),
         ("index", "Every guide is listed in the README"),
         ("dated", "Order dates `created` ≤ `updated`"),
+        ("hub", "Allow links only to `docs/*.md`"),
     ];
     let text = stdout(&doclint(&dir, &["rules"]));
     let rules: Value =
@@ -1089,6 +1091,19 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
     assert_eq!(
         report(&doclint(&dir, &["check"]), 0),
         "verdict: pass (0 errors, 0 warnings)\n"
+    );
+
+    // A generated summary describes the rule; its findings name the offending link.
+    fs::write(
+        dir.join("README.md"),
+        "[a](docs/a.md) [config](doclint.toml)\n",
+    )
+    .expect("edit document");
+    assert_eq!(
+        report(&doclint(&dir, &["check"]), 1),
+        "error[hub] README.md:1:16: links to `doclint.toml`, which is outside the allowed `docs/*.md`\n  \
+         remedy: remove the link, or link to a file matching `docs/*.md`\n\n\
+         verdict: fail (1 error, 0 warnings)\n"
     );
 }
 

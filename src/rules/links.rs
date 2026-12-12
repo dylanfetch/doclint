@@ -369,6 +369,7 @@ pub(super) fn written(link: &LinkOccurrence) -> String {
 /// Both lists are complete. Nothing is cut to [`MAX_SUGGESTIONS`] here, so a caller that
 /// drops candidates (the ones Git ignores, for a path reference) still fills its remedy
 /// from the ones that remain.
+#[derive(Debug, Default)]
 pub(super) struct MovedCandidates<'a> {
     /// Suggestable files with the name of `missing`: first the ones sharing the most
     /// trailing path components with it, then path order.

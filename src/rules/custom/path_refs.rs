@@ -255,6 +255,7 @@ pub(super) fn settle(
         }) == Some(&IgnoreStatus::Ignored)
     };
 
+    let nowhere = MovedCandidates::default();
     for site in &survey.sites {
         let (written, target) = (site.written, &site.target);
         if is_ignored(target, false) || (site.may_be_directory() && is_ignored(target, true)) {
@@ -270,9 +271,7 @@ pub(super) fn settle(
                 format!("fix the path, or create the directory `{target}`"),
             ),
             (Some(PathKind::Missing), _) => {
-                let Some(moved) = survey.moved.get(target) else {
-                    continue;
-                };
+                let moved = survey.moved.get(target).unwrap_or(&nowhere);
                 let offered = |candidate: &RepoPath| !is_ignored(candidate, false);
                 ("does not exist", moved.remedy(target, "reference", offered))
             }
@@ -354,9 +353,13 @@ impl<'a> Survey<'a> {
             let target = &site.target;
             if !kinds.contains_key(target) && !unknown.contains_key(target) {
                 match index.kind(target) {
-                    Ok(kind) => kinds.insert(target, kind).map(|_| ()),
-                    Err(err) => unknown.insert(target, err).map(|_| ()),
-                };
+                    Ok(kind) => {
+                        kinds.insert(target, kind);
+                    }
+                    Err(err) => {
+                        unknown.insert(target, err);
+                    }
+                }
             }
             let missing = kinds.get(target) == Some(&PathKind::Missing);
             if missing && site.spelling != Spelling::Directory && !moved.contains_key(target) {
