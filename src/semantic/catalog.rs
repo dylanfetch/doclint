@@ -144,25 +144,27 @@ impl Rates {
 
     /// Compiles a catalog `pricing` table.
     ///
-    /// `prompt` and `completion` are required and `request` defaults to zero when absent.
-    /// Any other key must be zero, except a cache-read rate no higher than `prompt`
-    /// (a discount) and `web_search`, which is never requested.
+    /// `prompt` and `completion` are required and `request` defaults to zero only when
+    /// omitted (an explicit `null` is treated as an unknown/invalid rate). Any other
+    /// non-null key must be zero, except a cache-read rate no higher than `prompt` (a
+    /// discount) and `web_search`, which is never requested.
     fn from_wire(pricing: Option<&Value>) -> Result<Self, PricingGap> {
         let Some(Value::Object(table)) = pricing else {
             return Err(PricingGap::NoPricing);
         };
-        let listed = || table.iter().filter(|(_, value)| !value.is_null());
         let amount = |key: &str, value: &Value| {
             Picodollars::from_json(value).ok_or_else(|| PricingGap::InvalidRate(key.to_owned()))
         };
         let rate = |wanted: &'static str| {
-            let entry = listed().find(|(key, _)| key.as_str() == wanted);
-            entry.map(|(key, value)| amount(key, value)).transpose()
+            table
+                .get(wanted)
+                .map(|value| amount(wanted, value))
+                .transpose()
         };
         let prompt = rate("prompt")?.ok_or(PricingGap::MissingRate("prompt"))?;
         let completion = rate("completion")?.ok_or(PricingGap::MissingRate("completion"))?;
         let request = rate("request")?.unwrap_or_default();
-        for (key, value) in listed() {
+        for (key, value) in table.iter().filter(|(_, value)| !value.is_null()) {
             if matches!(
                 key.as_str(),
                 "prompt" | "completion" | "request" | "web_search"
@@ -367,6 +369,8 @@ mod tests {
          "pricing":{"prompt":"-1","completion":"0"}},
         {"id":"acme/partial","architecture":{"output_modalities":["decisions"]},
          "pricing":{"prompt":"0.000001"}},
+        {"id":"acme/null-request","architecture":{"output_modalities":["decisions"]},
+         "pricing":{"prompt":"0","completion":"0","request":null}},
         {"id":"acme/pricey-cache","architecture":{"output_modalities":["decisions"]},
          "pricing":{"prompt":"0.000001","completion":"0","input_cache_read":"0.000002"}},
         {"id":"acme/unpriced","architecture":{"output_modalities":["decisions"]}},
@@ -399,6 +403,7 @@ mod tests {
         let ids: Vec<&str> = catalog.models().iter().map(|row| row.id.as_str()).collect();
         let listed = [
             "acme/huge",
+            "acme/null-request",
             "acme/partial",
             "acme/pricey-cache",
             "acme/sentinel",
@@ -438,7 +443,20 @@ mod tests {
             PricingGap::InvalidRate("prompt".to_owned())
         );
         assert_eq!(gap("acme/partial"), PricingGap::MissingRate("completion"));
+        assert_eq!(
+            gap("acme/null-request"),
+            PricingGap::InvalidRate("request".to_owned())
+        );
         assert_eq!(gap("acme/unpriced"), PricingGap::NoPricing);
+        // Omitted `request` defaults to zero and remains quotable.
+        assert_eq!(
+            row("antdigital/lingdt-decision-fast-1.0:free").pricing,
+            ModelPricing::Quotable(Rates {
+                prompt: Picodollars(0),
+                completion: Picodollars(0),
+                request: Picodollars(0),
+            })
+        );
 
         let quote = |id: &str, input, output| catalog.quote(&model(id), input, output);
         // 1000 × 0.000000042 + 10 × 0.000000002 + 0.0001, exactly.
@@ -452,6 +470,12 @@ mod tests {
         );
         let unavailable = QuoteError::Unavailable(PricingGap::MissingRate("completion"));
         assert_eq!(quote("acme/partial", 1, 1), Err(unavailable));
+        assert_eq!(
+            quote("acme/null-request", 1, 1),
+            Err(QuoteError::Unavailable(PricingGap::InvalidRate(
+                "request".to_owned()
+            )))
+        );
         assert_eq!(quote("acme/twin", 1, 1), Err(QuoteError::AmbiguousModel));
         assert_eq!(quote("acme/chat", 1, 1), Err(QuoteError::UnknownModel));
         assert_eq!(
