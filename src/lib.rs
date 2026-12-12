@@ -11,6 +11,7 @@ use baseline::{Baseline, BaselineError};
 use config::{CompiledPolicy, ConfigError, CustomRule, DocScope, RuleInfo};
 use diagnostic::{CheckReport, Finding, RepoPath};
 use rules::{BuiltinRule, RuleId};
+use semantic::{ClientError, DecisionClient, Endpoint, EndpointError};
 use workspace::{DiffScope, LoadedDocs, PathIndex, Selection, SelectionRequest, WorkspaceError};
 
 pub mod baseline;
@@ -21,6 +22,7 @@ pub mod init;
 pub mod markdown;
 pub mod rules;
 pub mod schema;
+pub mod semantic;
 #[cfg(test)]
 mod testutil;
 pub mod workspace;
@@ -65,7 +67,7 @@ pub fn rules_json(policy: &CompiledPolicy) -> Result<String, serde_json::Error> 
     serde_json::to_string_pretty(&policy.rule_summaries())
 }
 
-/// Output syntax of `doclint check`.
+/// Output syntax of `doclint check` and `doclint models`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     /// Human- and agent-readable text.
@@ -274,6 +276,72 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
 
 fn to_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(value).map(|json| json + "\n")
+}
+
+/// Environment variable that points `doclint models` at a loopback catalog server.
+pub const MODELS_ORIGIN_ENV: &str = "DOCLINT_MODELS_ORIGIN";
+
+/// Typed arguments of `doclint models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsOptions {
+    /// Directory holding `doclint.toml`.
+    pub root: PathBuf,
+    /// Output syntax.
+    pub format: OutputFormat,
+    /// Value of [`MODELS_ORIGIN_ENV`]; `None` reads the OpenRouter catalog.
+    pub origin: Option<String>,
+}
+
+/// Failure that stops `doclint models` before it has a catalog to print.
+#[derive(Debug)]
+pub enum ModelsError {
+    /// `doclint.toml` is unreadable or invalid.
+    Config(ConfigError),
+    /// [`MODELS_ORIGIN_ENV`] is not a loopback origin.
+    Origin(EndpointError),
+    /// The catalog could not be read.
+    Catalog(ClientError),
+    /// The output could not be rendered as JSON.
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for ModelsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(source) => source.fmt(f),
+            Self::Origin(source) => write!(f, "invalid `{MODELS_ORIGIN_ENV}`: {source}"),
+            Self::Catalog(source) => source.fmt(f),
+            Self::Json(source) => write!(f, "cannot render JSON output: {source}"),
+        }
+    }
+}
+
+impl Error for ModelsError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Config(source) => Some(source),
+            Self::Origin(source) => Some(source),
+            Self::Catalog(source) => Some(source),
+            Self::Json(source) => Some(source),
+        }
+    }
+}
+
+/// Runs `doclint models`: lists the pay-as-you-go decision models of the catalog.
+///
+/// The config is validated before any network access. The one request is a public
+/// `GET` without credentials; no document is read and no cache is created.
+pub fn run_models(options: &ModelsOptions) -> Result<String, ModelsError> {
+    CompiledPolicy::load(&options.root, None).map_err(ModelsError::Config)?;
+    let endpoint = match &options.origin {
+        Some(origin) => Endpoint::parse_loopback(origin).map_err(ModelsError::Origin)?,
+        None => Endpoint::openrouter(),
+    };
+    let catalog = DecisionClient::catalog(&endpoint).map_err(ModelsError::Catalog)?;
+    match options.format {
+        OutputFormat::Text => Ok(catalog.to_text()),
+        OutputFormat::Json => catalog.to_json().map_err(ModelsError::Json),
+    }
 }
 
 /// Indexes, parses, and checks the targets of `selection` with every built-in and

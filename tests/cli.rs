@@ -1,8 +1,12 @@
-//! End-to-end contracts of the `schema`, `rules`, `init`, and `check` commands.
+//! End-to-end contracts of the `schema`, `rules`, `init`, `check`, and `models` commands.
 
 use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -15,9 +19,15 @@ fn workdir(name: &str) -> PathBuf {
 }
 
 fn doclint(dir: &Path, args: &[&str]) -> Output {
+    doclint_env(dir, args, &[])
+}
+
+/// Runs `doclint` with extra environment variables that only the child process sees.
+fn doclint_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_doclint"))
         .args(args)
         .current_dir(dir)
+        .envs(env.iter().copied())
         .output()
         .expect("run doclint")
 }
@@ -522,4 +532,173 @@ fn check_runs_custom_rules_beside_built_ins() {
     );
     let denied = [&accepted[..], &["--deny-warnings"]].concat();
     assert_eq!(doclint(&dir, &denied).status.code(), Some(1));
+}
+
+const MODELS_ORIGIN: &str = "DOCLINT_MODELS_ORIGIN";
+
+/// Loopback listener that never blocks, with its `http://` origin.
+fn listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    listener.set_nonblocking(true).expect("non-blocking");
+    let origin = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
+    (listener, origin)
+}
+
+/// Asserts that nothing ever connected to `listener`.
+fn assert_untouched(listener: &TcpListener) {
+    let attempt = listener.accept().map(|_| ());
+    assert_eq!(
+        attempt.map_err(|err| err.kind()),
+        Err(ErrorKind::WouldBlock)
+    );
+}
+
+/// Serves one HTTP response per entry of `responses` (status, body) on a loopback port,
+/// returning the origin and a handle that yields the head of every request received.
+fn serve(responses: Vec<(u16, &'static str)>) -> (String, JoinHandle<Vec<String>>) {
+    let (listener, origin) = listener();
+    let served = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut requests = Vec::new();
+        for (status, body) in responses {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return requests,
+                }
+            };
+            stream.set_nonblocking(false).expect("blocking stream");
+            let (mut head, mut chunk) = (Vec::new(), [0; 1024]);
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                    _ => break,
+                }
+            }
+            requests.push(String::from_utf8_lossy(&head).into_owned());
+            let length = body.len();
+            let response = format!(
+                "HTTP/1.1 {status} Status\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        }
+        requests
+    });
+    (origin, served)
+}
+
+const CATALOG: &str = r#"{"data":[
+    {"id":"typesafe/jev-1.13","context_length":32768,
+     "architecture":{"output_modalities":["decisions"]},"endpoints":["/api/alpha/decisions"],
+     "pricing":{"prompt":"0.000000042","completion":"0.000000002"}},
+    {"id":"nace-ai/drex-max","context_length":0,
+     "architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0.000001","completion":"0.000001","input_cache_write":"0.00000125"}},
+    {"id":"cloudflare/clairic","architecture":{"output_modalities":["decisions"]},
+     "endpoints":["/api/alpha/extractions"],"pricing":{"prompt":"0","completion":"0"}}
+]}"#;
+
+#[test]
+fn models_lists_the_catalog_without_credentials_proxies_or_side_effects() {
+    let dir = workdir("models");
+    let (origin, served) = serve(vec![(200, CATALOG), (200, CATALOG)]);
+    // A proxy and an API key are set, and neither may be used for a loopback catalog.
+    let (proxy, proxy_origin) = listener();
+    let env = [
+        (MODELS_ORIGIN, origin.as_str()),
+        ("OPENROUTER_API_KEY", "sk-or-test-KEYSENTINEL"),
+        ("ALL_PROXY", proxy_origin.as_str()),
+        ("HTTPS_PROXY", proxy_origin.as_str()),
+        ("HTTP_PROXY", proxy_origin.as_str()),
+        ("NO_PROXY", ""),
+    ];
+
+    assert_eq!(
+        stdout(&doclint_env(&dir, &["models"], &env)),
+        "nace-ai/drex-max   context=unknown  pricing=unavailable (the \"input_cache_write\" \
+         charge is not covered by a cost bound)\n\
+         typesafe/jev-1.13  context=32768 tokens  prompt=0.000000042 USD/token  \
+         completion=0.000000002 USD/token  request=0 USD\n"
+    );
+    let json = stdout(&doclint_env(&dir, &["models", "--format", "json"], &env));
+    let rows: Value = serde_json::from_str(&json).expect("models JSON");
+    assert_eq!(rows.as_array().map(Vec::len), Some(2));
+    assert_eq!(rows[0]["id"], "nace-ai/drex-max");
+    assert_eq!(rows[0]["context_length"], Value::Null);
+    assert_eq!(rows[0]["pricing"]["status"], "unavailable");
+    assert_eq!(rows[1]["context_length"], 32768);
+    assert_eq!(rows[1]["pricing"]["prompt_usd_per_token"], "0.000000042");
+
+    let requests = served.join().expect("catalog server");
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let expected = "GET /api/v1/models?output_modalities=decisions HTTP/1.1\r\n";
+        assert!(request.starts_with(expected), "{request}");
+        assert!(!request.to_ascii_lowercase().contains("authorization"));
+        assert!(!request.contains("KEYSENTINEL"));
+    }
+    assert_untouched(&proxy);
+    assert!(!dir.join(".doclint").exists());
+}
+
+#[test]
+fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
+    let dir = workdir("models-failures");
+    assert!(failure(&doclint(&dir, &["models", "--format", "yaml"])).contains("yaml"));
+
+    for (origin, reason) in [
+        (
+            "https://user:SECRETSENTINEL@openrouter.ai",
+            "the origin must not embed a user name or password",
+        ),
+        (
+            "https://openrouter.ai",
+            "only `127.0.0.1`, `localhost`, and `[::1]` origins are allowed here",
+        ),
+        (
+            "",
+            "the origin is not a URL; write it as `https://host[:port]`",
+        ),
+    ] {
+        assert_eq!(
+            failure(&doclint_env(&dir, &["models"], &[(MODELS_ORIGIN, origin)])),
+            format!("doclint: error: invalid `DOCLINT_MODELS_ORIGIN`: {reason}\n")
+        );
+    }
+
+    let (origin, served) = serve(vec![(503, "upstream SECRETSENTINEL"), (200, "{}")]);
+    let env = [(MODELS_ORIGIN, origin.as_str())];
+    assert_eq!(
+        failure(&doclint_env(&dir, &["models"], &env)),
+        "doclint: error: cannot read the model catalog: the server answered HTTP 503; check \
+         the endpoint, model, and credentials\n"
+    );
+    assert_eq!(
+        failure(&doclint_env(&dir, &["models", "--format", "json"], &env)),
+        "doclint: error: cannot read the model catalog: the response is not a valid payload; \
+         check that the endpoint serves this API\n"
+    );
+    assert_eq!(served.join().expect("catalog server").len(), 2);
+
+    // A broken config is reported before the catalog is contacted.
+    let (idle, origin) = listener();
+    for (config, needle) in [
+        ("[settings\n", "TOML parse error at line 1"),
+        (
+            "[[rules.semantic]]\nid = 's'\ncriteria = { true = 'x', false = 'y' }\n\
+             targets = ['a/**']\n",
+            "`targets` does not apply to mode `doc`",
+        ),
+    ] {
+        fs::write(dir.join("doclint.toml"), config).expect("write config");
+        let err = failure(&doclint_env(&dir, &["models"], &[(MODELS_ORIGIN, &origin)]));
+        assert!(err.contains(needle), "{err}");
+    }
+    assert_untouched(&idle);
 }
