@@ -21,13 +21,13 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | `doclint schema [section] [--format json]` | Describes `doclint.toml`: all sections, or one section's keys with an example; `--format json` prints JSON Schema |
 | `doclint rules [--config PATH] [--format json]` | Lists built-in and custom rules with their effective state (`on`, `conditional`, `off`) under `./doclint.toml` |
 | `doclint init [--path PATH]` | Writes a starter `doclint.toml`; never overwrites an existing file |
-| `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules |
+| `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `doclint.toml` |
 
 Without a `doclint.toml`, every command uses zero-config defaults. Command failures exit `1`.
 
 ## `doclint check`
 
-`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`); `doclint rules` shows which are on. Custom `[[rules.*]]` are listed and matched to files but not executed yet.
+`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules are listed and matched to files but not executed yet.
 
 | Flag | Effect |
 | --- | --- |

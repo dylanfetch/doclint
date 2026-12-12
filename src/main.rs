@@ -44,7 +44,7 @@ enum Command {
         #[arg(long, value_name = "PATH", default_value = CONFIG_FILE_NAME)]
         path: PathBuf,
     },
-    /// Lint the Markdown documents below ROOT with every built-in rule.
+    /// Lint the Markdown documents below ROOT with the active built-in and custom rules.
     Check(CheckArgs),
 }
 

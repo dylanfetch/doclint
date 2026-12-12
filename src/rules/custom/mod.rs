@@ -35,6 +35,9 @@ pub(crate) fn check(
     index: &PathIndex,
     docs: &LoadedDocs,
 ) -> Result<Vec<Finding>, CheckError> {
+    if policy.custom_rules.is_empty() {
+        return Ok(Vec::new());
+    }
     let targets: Vec<(&RepoPath, &LoadedDoc)> = docs.targets().collect();
     let shared = Shared::prepare(policy, docs, &targets)?;
     let per_doc: Vec<(Vec<Finding>, Vec<path_refs::Site<'_>>)> = targets

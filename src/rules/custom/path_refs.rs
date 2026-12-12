@@ -162,10 +162,16 @@ fn classify<'a>(written: &str, rule: &'a PathRefsRule) -> Option<Reference<'a>> 
     if root.is_none() && !starts_at_lint_root(path) {
         return None;
     }
-    let extension = Path::new(path).extension();
+    // A real extension is plain letters and digits, unlike the tail of `text/vnd.x+json`.
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str());
+    let is_file = extension.is_some_and(|extension| {
+        !extension.is_empty() && extension.chars().all(char::is_alphanumeric)
+    });
     let spelling = if path.is_empty() || path.ends_with('/') {
         Spelling::Directory
-    } else if extension.is_some_and(|extension| !extension.is_empty()) {
+    } else if is_file {
         Spelling::File
     } else {
         Spelling::Either
@@ -346,6 +352,7 @@ mod tests {
             ("~/notes/a.md", "-"),
             ("--config/a.toml", "-"),
             ("std::fs/a.rs", "-"),
+            ("application/vnd.api+json", "-"),
             ("", "-"),
         ] {
             assert_eq!(show(written, &files_only), expected, "`{written}`");

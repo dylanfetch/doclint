@@ -439,13 +439,13 @@ terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
         Section {
             name: "rules.pattern",
             header: "[[rules.pattern]]",
-            summary: "Bans a regex in document text, or requires it at least once per document.",
+            summary: "Bans a regex in the document body, or requires it at least once per document. A match counts where it starts, so one that starts in skipped text is ignored.",
             fields: doc_rule_fields(vec![
-                required("pattern", Type::Regex, "Regex searched in document text."),
+                required("pattern", Type::Regex, "Regex searched in the document body; frontmatter is not searched."),
                 optional("require", Type::Bool, "false", "`true` demands at least one match per document instead of banning matches."),
-                optional("exclude_code_blocks", Type::Bool, "true", "Skip code blocks."),
+                optional("exclude_code_blocks", Type::Bool, "true", "Skip fenced and indented code blocks."),
                 optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans."),
-                optional("exclude_urls", Type::Bool, "true", "Skip link destinations and bare URLs."),
+                optional("exclude_urls", Type::Bool, "true", "Skip link destinations, wikilink targets, and bare URLs. Link text is still searched."),
             ]),
             example: r#"[[rules.pattern]]
 id = "no-todo"
@@ -455,12 +455,12 @@ remedy = "Resolve the TODO or move it to an issue.""#,
         Section {
             name: "rules.vocabulary",
             header: "[[rules.vocabulary]]",
-            summary: "Flags avoided spellings and suggests the preferred term. Declare inline `terms` or a `from_markdown` glossary, not both.",
+            summary: "Flags avoided spellings and suggests the preferred term. The exact preferred spelling, text inside it, and URLs are never flagged. Declare inline `terms` or a `from_markdown` glossary, not both.",
             fields: doc_rule_fields(vec![
                 optional("terms", Type::Tables("rules.vocabulary.terms"), "[]", "Inline terms."),
-                optional("from_markdown", Type::RepoPath, "", "Glossary document with `**Term**: ... _Avoid_: ...` entries, read when the rule runs."),
+                optional("from_markdown", Type::RepoPath, "", "Glossary document read when the rule runs. Each `**Term**:` line followed by `_Avoid_: spelling, spelling` adds a term. The glossary itself is not checked."),
                 optional("skip", Type::Texts, "[]", "Preferred or avoided terms that are not enforced (case-insensitive)."),
-                optional("exclude_code_blocks", Type::Bool, "true", "Skip code blocks."),
+                optional("exclude_code_blocks", Type::Bool, "true", "Skip fenced and indented code blocks."),
                 optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans."),
             ]),
             example: VOCABULARY,
@@ -483,26 +483,26 @@ fn corpus_rule_sections() -> Vec<Section> {
     let mut registry = header_fields();
     registry.extend([
         required("index", Type::RepoPath, "Markdown index document."),
-        required("source_glob", Type::Glob, "Files the index must list, and may only list."),
-        optional("match_by_stem", Type::Bool, "false", "Compare file stems instead of link targets."),
+        required("source_glob", Type::Glob, "Files the index must link, other than the index itself."),
+        optional("match_by_stem", Type::Bool, "false", "Compare file stems instead of paths, so a link to a file of the same stem elsewhere lists a source."),
     ]);
     let mut generated = header_fields();
     generated.extend([
         required("files", Type::Globs, "Documents that must contain the generated section."),
         optional("exclude", Type::Globs, "[]", "Documents the rule skips."),
-        required("start_marker", Type::Text, "Line that opens the section."),
-        required("end_marker", Type::Text, "Line that closes the section."),
-        optional("source_glob", Type::Glob, "", "Files the section must link to."),
+        required("start_marker", Type::Text, "Whole line, outside code blocks, that opens the section."),
+        required("end_marker", Type::Text, "Whole line, outside code blocks, that closes the section."),
+        optional("source_glob", Type::Glob, "", "Files the section must link to between its markers."),
     ]);
     vec![
         Section {
             name: "rules.path_refs",
             header: "[[rules.path_refs]]",
-            summary: "Backticked repository paths in prose must exist.",
+            summary: "Backticked repository paths must exist. A path is written from the lint root with at least one `/`; placeholders, globs, URLs, commands, and paths Git ignores are skipped.",
             fields: doc_rule_fields(vec![
-                optional("prefix_roots", Type::TextMap, "{}", "Shorthand prefix mapped to a repository directory; the longest matching prefix wins."),
-                optional("check_dirs", Type::Bool, "false", "Also check paths that name directories."),
-                optional("fenced_flags", Type::Texts, "[]", "Fence info-string words whose code blocks are scanned for paths too."),
+                optional("prefix_roots", Type::TextMap, "{}", "Shorthand prefix mapped to a repository directory. The longest matching prefix wins, and `..` may not leave the directory."),
+                optional("check_dirs", Type::Bool, "false", "Also check paths that may name directories: those without a file extension or with a trailing `/`."),
+                optional("fenced_flags", Type::Texts, "[]", "Fence info-string words whose code blocks are scanned word by word for paths too."),
             ]),
             example: r#"[[rules.path_refs]]
 id = "paths-exist"
@@ -514,7 +514,7 @@ check_dirs = true
         Section {
             name: "rules.registry",
             header: "[[rules.registry]]",
-            summary: "Every file matching `source_glob` is linked from `index`, and every such link has a file.",
+            summary: "Every file matching `source_glob` is linked from the body of `index`, and every file link there leads to an existing file. Runs when `index` is a lint target.",
             fields: registry,
             example: r#"[[rules.registry]]
 id = "adr-index"
@@ -550,15 +550,15 @@ date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "star
         Section {
             name: "rules.facts",
             header: "[[rules.facts]]",
-            summary: "Typed cross-document checks. Each check key below adds one check; a rule needs at least one.",
+            summary: "Typed cross-document checks. Each check key below adds one check; a rule needs at least one. A document's links to itself never count.",
             fields: doc_rule_fields(vec![
-                optional("foreign_key", Type::Table("rules.facts.foreign_key"), "", "Links in a frontmatter field must resolve to matching documents."),
+                optional("foreign_key", Type::Table("rules.facts.foreign_key"), "", "Wikilinks in a frontmatter field must resolve to matching documents."),
                 optional("require_links_to", Type::Globs, "", "The document must link to at least one matching document."),
                 optional("forbid_links_to", Type::Globs, "", "The document must not link to any matching document."),
                 optional("forbid_target_frontmatter", Type::TextListMap, "", "The document must not link to targets whose frontmatter field has one of the listed values."),
                 optional("target_replacement_field", Type::Text, "", "Target field naming the replacement to suggest. Needs `forbid_target_frontmatter`."),
                 optional("require_inbound_from", Type::Globs, "", "The document must be linked from at least one matching document."),
-                optional("date_order", Type::Texts, "", "Two or more date fields that must not decrease in the listed order."),
+                optional("date_order", Type::Texts, "", "Two or more date fields that must not decrease in the listed order; absent or invalid dates are skipped."),
                 optional("date_within_linked", Type::Table("rules.facts.date_within_linked"), "", "A date field must fall within a linked document's date range."),
             ]),
             example: EXAMPLE,
@@ -566,7 +566,7 @@ date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "star
         Section {
             name: "rules.facts.foreign_key",
             header: "foreign_key = { ... }",
-            summary: "Links held by frontmatter `field` must resolve to documents matching `targets`.",
+            summary: "Every `[[wikilink]]` held by frontmatter `field` must resolve to a document matching `targets`.",
             fields: vec![
                 required("field", Type::Text, "Frontmatter field holding the link or links."),
                 required("targets", Type::Globs, "Documents the field may reference."),
@@ -576,7 +576,7 @@ date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "star
         Section {
             name: "rules.facts.date_within_linked",
             header: "date_within_linked = { ... }",
-            summary: "Date `field` must fall within `start`..`end` of each linked document matching `targets`.",
+            summary: "Date `field` must fall within the inclusive `start`..`end` dates of every linked document matching `targets`.",
             fields: vec![
                 required("field", Type::Text, "Date field of the checked document."),
                 required("targets", Type::Globs, "Linked documents that define the range."),
