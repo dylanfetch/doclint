@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -29,6 +30,10 @@ pub mod semantic;
 #[cfg(test)]
 mod testutil;
 pub mod workspace;
+
+pub use semantic::{
+    AuthError, AuthLoginOptions, AuthSource, AuthStatus, AuthStatusOptions, StoredFileStatus,
+};
 
 /// Crate version reported by the CLI.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -365,10 +370,10 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         } => (*summary, *deny_warnings, baseline),
     };
 
-    // The ambient credential is read only by a run that opted into Tier 3.
+    // OpenRouter credentials are read only by a Tier 3 run targeting OpenRouter.
     let tier3 = setup.as_ref().map(|setup| Tier3 {
         setup,
-        client: DecisionClient::from_env(),
+        client: DecisionClient::for_endpoint(&setup.endpoint),
         diff_base,
     });
     let (findings, semantic) = collect_findings(root, &policy, &selection, tier3.as_ref())?;
@@ -454,7 +459,8 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
     let items = context.items();
     rubric::check_items(rule, &cases, &items)?;
 
-    let run = semantic::execute(root, &setup, &DecisionClient::from_env(), &items);
+    let client = DecisionClient::for_endpoint(&setup.endpoint);
+    let run = semantic::execute(root, &setup, &client, &items);
     let compared = rubric::compare(&cases, &items, &run.defects);
     let id = RuleId::Custom(rule.header.id.clone());
     let report = RubricReport::new(id, compared, run.report);
@@ -535,6 +541,33 @@ pub fn run_models(options: &ModelsOptions) -> Result<String, ModelsError> {
         OutputFormat::Text => Ok(catalog.to_text()),
         OutputFormat::Json => catalog.to_json().map_err(ModelsError::Json),
     }
+}
+
+/// Runs `doclint auth login`: authenticates with OpenRouter via browser OAuth PKCE and
+/// stores the resulting API key in the user's config directory.
+///
+/// The authorization URL and progress messages are written and flushed to `output` before
+/// waiting on the loopback callback.
+pub fn run_auth_login(
+    options: AuthLoginOptions,
+    output: &mut impl io::Write,
+) -> Result<(), AuthError> {
+    semantic::auth::login(options, output)
+}
+
+/// Runs `doclint auth status`: reports OpenRouter authentication state and credential
+/// source without ever exposing the API key.
+pub fn run_auth_status(options: AuthStatusOptions) -> Result<String, AuthError> {
+    let status = semantic::auth::status()?;
+    match options.format {
+        OutputFormat::Text => Ok(status.to_text()),
+        OutputFormat::Json => status.to_json().map_err(AuthError::Json),
+    }
+}
+
+/// Runs `doclint auth logout`: removes locally stored OpenRouter credentials idempotently.
+pub fn run_auth_logout() -> Result<String, AuthError> {
+    semantic::auth::logout()
 }
 
 /// What a lint needs to evaluate the semantic rules as well.

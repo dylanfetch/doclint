@@ -14,6 +14,7 @@ use serde_json::Value;
 use ureq::Agent;
 use ureq::config::Config;
 
+use super::auth::{self, Credential, CredentialProblem};
 use super::catalog::{Catalog, Picodollars};
 use super::{DecisionRequest, Endpoint, EndpointError, EndpointKind, ModelRejection};
 use super::{QUESTION_TYPE, Score, Stop};
@@ -38,6 +39,10 @@ impl ApiKey {
         let value = value.trim();
         let printable = value.bytes().all(|byte| byte.is_ascii_graphic());
         (!value.is_empty() && printable).then(|| Self(value.to_owned()))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -67,6 +72,8 @@ pub enum Failure {
     Endpoint(EndpointError),
     /// OpenRouter inference needs an API key and none is set.
     MissingApiKey,
+    /// An OpenRouter credential source exists but is invalid or unreadable.
+    Credential(CredentialProblem),
     /// The request exceeded its time budget.
     Timeout,
     /// The connection could not be made, broke, or spoke invalid HTTP.
@@ -92,9 +99,10 @@ impl ClientError {
     /// Typed cause for an incomplete semantic run.
     pub const fn reason(&self) -> IncompleteReason {
         match self.failure {
-            Failure::Model(_) | Failure::Endpoint(_) | Failure::MissingApiKey => {
-                IncompleteReason::PreconditionFailed
-            }
+            Failure::Model(_)
+            | Failure::Endpoint(_)
+            | Failure::MissingApiKey
+            | Failure::Credential(_) => IncompleteReason::PreconditionFailed,
             Failure::Timeout | Failure::Transport => IncompleteReason::TransportError,
             Failure::Status(_) | Failure::ResponseTooLarge | Failure::MalformedResponse => {
                 IncompleteReason::UpstreamError
@@ -153,8 +161,10 @@ impl fmt::Display for ClientError {
             Failure::Endpoint(error) => error.fmt(f)?,
             Failure::MissingApiKey => write!(
                 f,
-                "OpenRouter inference needs an API key; set `{API_KEY_ENV}`"
+                "OpenRouter inference needs an API key; run `doclint auth login` or set \
+                 `{API_KEY_ENV}`"
             )?,
+            Failure::Credential(problem) => problem.fmt(f)?,
             Failure::Timeout => write!(
                 f,
                 "no complete response within {} seconds; check the endpoint and try again",
@@ -193,22 +203,46 @@ struct Outbound<'a> {
     body: Option<String>,
 }
 
-/// Sends decision requests; the API key is its only state.
+/// Sends decision requests; the OpenRouter credential state is its only state.
 #[derive(Debug, Clone, Default)]
 pub struct DecisionClient {
-    api_key: Option<ApiKey>,
+    credential: Credential,
 }
 
 impl DecisionClient {
     /// A client that offers `api_key` to OpenRouter inference and to nothing else.
-    pub const fn new(api_key: Option<ApiKey>) -> Self {
-        Self { api_key }
+    pub fn new(api_key: Option<ApiKey>) -> Self {
+        let credential = match api_key {
+            Some(key) => Credential::Key(key),
+            None => Credential::Missing,
+        };
+        Self { credential }
     }
 
-    /// A client using the ambient [`API_KEY_ENV`] key, when one is set.
+    pub(super) const fn from_credential(credential: Credential) -> Self {
+        Self { credential }
+    }
+
+    /// A client using only the ambient [`API_KEY_ENV`] key, when one is set.
     pub fn from_env() -> Self {
-        let ambient = std::env::var(API_KEY_ENV).ok();
-        Self::new(ambient.and_then(|value| ApiKey::new(&value)))
+        Self::from_credential(auth::resolve_env_credential())
+    }
+
+    /// A client using OpenRouter credentials in precedence order:
+    /// 1. [`API_KEY_ENV`] environment variable
+    /// 2. Stored credentials written by `doclint auth login`
+    /// 3. None
+    pub fn from_auth() -> Self {
+        Self::from_credential(auth::resolve_credential())
+    }
+
+    /// Resolves OpenRouter credentials only when `endpoint` is [`EndpointKind::OpenRouter`];
+    /// loopback and other origins never read ambient credentials or stored auth files.
+    pub fn for_endpoint(endpoint: &Endpoint) -> Self {
+        match endpoint.kind() {
+            EndpointKind::OpenRouter => Self::from_auth(),
+            EndpointKind::Remote | EndpointKind::Loopback => Self::new(None),
+        }
     }
 
     /// Reads the public catalog of decision models. The request carries no credentials.
@@ -256,9 +290,11 @@ impl DecisionClient {
     /// Credential of an inference request: the key for OpenRouter itself, nothing elsewhere.
     fn bearer(&self, endpoint: &Endpoint) -> Result<Option<&ApiKey>, Failure> {
         match endpoint.kind() {
-            EndpointKind::OpenRouter => {
-                Ok(Some(self.api_key.as_ref().ok_or(Failure::MissingApiKey)?))
-            }
+            EndpointKind::OpenRouter => match &self.credential {
+                Credential::Key(key) => Ok(Some(key)),
+                Credential::Missing => Err(Failure::MissingApiKey),
+                Credential::Problem(problem) => Err(Failure::Credential(*problem)),
+            },
             EndpointKind::Remote | EndpointKind::Loopback => Ok(None),
         }
     }
@@ -290,6 +326,22 @@ fn agent_config(endpoint: &Endpoint) -> Config {
     } else {
         builder.build()
     }
+}
+
+/// Sends a public `POST` with a JSON body (no bearer header) under the strict transport
+/// policy of `endpoint`.
+pub(super) fn post_public_json(
+    endpoint: &Endpoint,
+    route: &str,
+    body: &str,
+    limit: u64,
+) -> Result<Vec<u8>, Failure> {
+    let outbound = Outbound {
+        url: endpoint.url(route),
+        bearer: None,
+        body: Some(body.to_owned()),
+    };
+    send(endpoint, &outbound, limit)
 }
 
 /// Performs `outbound` once and returns the body of a `2xx` response of at most `limit` bytes.
@@ -527,15 +579,20 @@ mod tests {
         assert_eq!((error.stage, error.failure), preflight);
         assert_eq!(error.reason(), IncompleteReason::PreconditionFailed);
         assert!(!error.billing_uncertain());
-        assert!(error.to_string().contains("set `OPENROUTER_API_KEY`"));
+        assert!(
+            error
+                .to_string()
+                .contains("run `doclint auth login` or set `OPENROUTER_API_KEY`")
+        );
 
         assert_eq!(ApiKey::new("  "), None);
         assert_eq!(ApiKey::new("sk-or\nx-injected: 1"), None);
         let debug = format!("{:?}", client());
         assert_eq!(
             debug,
-            "DecisionClient { api_key: Some(ApiKey(<redacted>)) }"
+            "DecisionClient { credential: Key(ApiKey(<redacted>)) }"
         );
+        assert!(!debug.contains(KEY));
     }
 
     #[test]
