@@ -194,13 +194,24 @@ impl fmt::Display for ClientError {
 impl Error for ClientError {}
 
 /// One HTTP exchange, fully decided before anything is sent.
-#[derive(Debug)]
 struct Outbound<'a> {
     url: String,
     /// Bearer credential; present only for OpenRouter inference.
     bearer: Option<&'a ApiKey>,
     /// JSON body of a `POST`; `None` sends a `GET`.
     body: Option<String>,
+}
+
+/// Shows destination and bearer presence, never the request body (which may hold document
+/// text or OAuth `code` / `code_verifier` secrets).
+impl fmt::Debug for Outbound<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Outbound")
+            .field("url", &self.url)
+            .field("bearer", &self.bearer)
+            .field("body", &self.body.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Sends decision requests; the OpenRouter credential state is its only state.
@@ -593,6 +604,22 @@ mod tests {
             "DecisionClient { credential: Key(ApiKey(<redacted>)) }"
         );
         assert!(!debug.contains(KEY));
+
+        // `Outbound` redacts both bearer credentials and POST bodies (including OAuth payloads).
+        let key = ApiKey::new(KEY).expect("key");
+        let auth_outbound = Outbound {
+            url: "https://openrouter.ai/api/v1/auth/keys".to_owned(),
+            bearer: Some(&key),
+            body: Some(r#"{"code":"CODESENTINEL","code_verifier":"VERIFIERSENTINEL"}"#.to_owned()),
+        };
+        let outbound_debug = format!("{auth_outbound:?}");
+        assert_eq!(
+            outbound_debug,
+            "Outbound { url: \"https://openrouter.ai/api/v1/auth/keys\", bearer: Some(ApiKey(<redacted>)), body: Some(\"<redacted>\") }"
+        );
+        for secret in [KEY, "CODESENTINEL", "VERIFIERSENTINEL"] {
+            assert!(!outbound_debug.contains(secret), "{outbound_debug}");
+        }
     }
 
     #[test]
