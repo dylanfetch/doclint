@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use serde::Serialize;
 
 use baseline::{Baseline, BaselineError};
-use config::{CompiledPolicy, ConfigError, DocScope, RuleInfo};
+use config::{CompiledPolicy, ConfigError, CustomRule, DocScope, RuleInfo};
 use diagnostic::{CheckReport, Finding, RepoPath};
 use rules::{BuiltinRule, RuleId};
 use workspace::{DiffScope, LoadedDocs, PathIndex, Selection, SelectionRequest, WorkspaceError};
@@ -276,20 +276,22 @@ fn to_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(value).map(|json| json + "\n")
 }
 
-/// Indexes, parses, and checks the targets of `selection` with every built-in rule,
-/// returning the findings in report order.
+/// Indexes, parses, and checks the targets of `selection` with every built-in and
+/// deterministic custom rule, returning the findings in report order.
 ///
-/// Only the documents the built-in rules read are loaded beside the targets.
+/// Only the documents those rules read are loaded beside the targets, and only the
+/// targets receive findings.
 fn collect_findings(
     root: &Path,
     policy: &CompiledPolicy,
     selection: &Selection,
-) -> Result<Vec<Finding>, WorkspaceError> {
+) -> Result<Vec<Finding>, CheckError> {
     let index = PathIndex::new(root, selection.inventory.clone());
     let mut docs = LoadedDocs::load(selection, &index, policy)?;
-    let extras = docs.builtin_extras(policy);
+    let extras = docs.check_extras(&index, policy);
     docs.load_extras(extras, &index, policy)?;
     let mut findings = rules::check_builtins(policy, selection, &index, &docs)?;
+    findings.extend(rules::custom::check(policy, &index, &docs)?);
     Finding::sort(&mut findings);
     Ok(findings)
 }
@@ -302,7 +304,7 @@ enum Execution {
     Runs,
     /// `FRZ001` has no change evidence to judge without `--diff-base`.
     NeedsDiffBase,
-    /// Custom rules are matched against files but not evaluated by `check` yet.
+    /// `[[rules.semantic]]` rules are matched against files but not evaluated by `check` yet.
     NotExecuted,
 }
 
@@ -323,7 +325,8 @@ struct RuleRow<'a> {
     #[serde(flatten)]
     info: RuleInfo,
     execution: Execution,
-    /// Selected files the rule applies to; for `FRZ001`, changed frozen paths.
+    /// Selected files the rule applies to, which are the files it runs on; for `FRZ001`,
+    /// changed frozen paths.
     files: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     paths: Option<Vec<&'a RepoPath>>,
@@ -387,9 +390,9 @@ impl<'a> Explanation<'a> {
             };
             let (files, paths) = matching(&applies, subjects);
             let execution = match (custom, frozen && !has_diff) {
-                (Some(_), _) => Execution::NotExecuted,
+                (Some(CustomRule::Semantic(_)), _) => Execution::NotExecuted,
                 (None, true) => Execution::NeedsDiffBase,
-                (None, false) => Execution::Runs,
+                _ => Execution::Runs,
             };
             RuleRow {
                 info,
@@ -461,7 +464,7 @@ impl<'a> Explanation<'a> {
                 Execution::NeedsDiffBase => "not run without --diff-base".to_owned(),
                 Execution::NotExecuted => {
                     format!(
-                        "matches {} {subject}; custom rules are not executed yet",
+                        "matches {} {subject}; semantic rules are not executed yet",
                         row.files
                     )
                 }

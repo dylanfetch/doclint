@@ -372,7 +372,7 @@ fn check_lists_and_explains_without_linting() {
         "  STR003   off (opt-in; add it to select)  runs on 0 file(s)",
         "  LNK001   on                              runs on 2 file(s)",
         "  FRZ001   conditional (kinds: legal)      not run without --diff-base",
-        "  no-todo  on                              matches 2 file(s); custom rules are not executed yet",
+        "  no-todo  on                              runs on 2 file(s)",
     ] {
         assert!(
             compact.lines().any(|row| row == line),
@@ -398,4 +398,128 @@ fn check_lists_and_explains_without_linting() {
         (&frozen["id"], &frozen["execution"]),
         (&"FRZ001".into(), &"needs_diff_base".into())
     );
+}
+
+#[test]
+fn check_runs_custom_rules_beside_built_ins() {
+    let dir = workdir("check-custom");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[[kinds]]\nname = 'drafts'\nfiles = ['drafts/**']\nignore_rules = ['no-todo']\n\n\
+         [[rules.pattern]]\nid = 'no-todo'\npattern = 'TODO'\nseverity = 'warning'\n\
+         message = 'Unfinished work belongs in an issue'\nremedy = 'Move the TODO to an issue'\n\n\
+         [[rules.registry]]\nid = 'index'\nindex = 'README.md'\nsource_glob = 'docs/*.md'\n\n\
+         [[rules.semantic]]\nid = 'tone'\nmode = 'doc'\n\
+         criteria = { true = 'The tone is hostile.', false = 'The tone is neutral.' }\n",
+    )
+    .expect("write config");
+    for (file, text) in [
+        ("README.md", "[a](docs/a.md)\n"),
+        ("docs/a.md", "TODO one, TODO two.\n[gone](gone.md)\n"),
+        ("docs/b.md", "Fine.\n"),
+        ("drafts/wip.md", "TODO draft\n"),
+    ] {
+        fs::create_dir_all(dir.join(file).parent().expect("parent")).expect("create directory");
+        fs::write(dir.join(file), text).expect("write document");
+    }
+
+    // Custom and built-in findings share one sorted report; the header's severity,
+    // message, and remedy replace the family's own; a kind can switch a custom rule off.
+    assert_eq!(
+        report(&doclint(&dir, &["check"]), 1),
+        "error[index] README.md: `docs/b.md` matches `docs/*.md` but this index does not link to it\n  \
+         remedy: add a link to `docs/b.md`, or remove the file\n\n\
+         warning[no-todo] docs/a.md:1:1: Unfinished work belongs in an issue\n  \
+         remedy: Move the TODO to an issue\n\n\
+         warning[no-todo] docs/a.md:1:11: Unfinished work belongs in an issue\n  \
+         remedy: Move the TODO to an issue\n\n\
+         error[LNK001] docs/a.md:2:1: link `gone.md` points at `docs/gone.md`, which does not exist\n  \
+         remedy: fix the link path, or create `docs/gone.md`\n\n\
+         verdict: fail (2 errors, 2 warnings)\n"
+    );
+    let json: Value =
+        serde_json::from_str(&report(&doclint(&dir, &["check", "--format", "json"]), 1))
+            .expect("report JSON");
+    assert_eq!(
+        json["findings"][1],
+        serde_json::json!({
+            "code": "no-todo",
+            "severity": "warning",
+            "file": "docs/a.md",
+            "line": 1,
+            "col": 1,
+            "message": "Unfinished work belongs in an issue",
+            "remedy": "Move the TODO to an issue",
+            "identity": "match:TODO",
+        })
+    );
+
+    // An index outside the selection is still read but receives no findings, and
+    // `--explain` counts exactly the files each rule runs on.
+    let scoped = ["--file", "docs/a.md", "--file", "drafts/wip.md"];
+    let narrowed = report(&doclint(&dir, &[&["check"][..], &scoped].concat()), 1);
+    assert!(!narrowed.contains("[index]"), "{narrowed}");
+    assert!(
+        narrowed.ends_with("verdict: fail (1 error, 2 warnings)\n"),
+        "{narrowed}"
+    );
+    let explained = stdout(&doclint(
+        &dir,
+        &[&["check", "--explain"][..], &scoped].concat(),
+    ));
+    for line in [
+        "  no-todo  conditional (live docs except kinds: drafts)  runs on 1 file(s)",
+        "  index    conditional (index: README.md)                runs on 0 file(s)",
+        "  tone     conditional (requires --semantic)             matches 2 file(s); semantic rules are not executed yet",
+    ] {
+        assert!(
+            explained.lines().any(|row| row == line),
+            "missing `{line}` in:\n{explained}"
+        );
+    }
+    let rows: Value = serde_json::from_str(&stdout(&doclint(
+        &dir,
+        &["check", "--explain", "--list-files", "--format", "json"],
+    )))
+    .expect("explain JSON");
+    let row = |id: &str| {
+        let rows = rows["rules"].as_array().expect("rules");
+        rows.iter()
+            .find(|row| row["id"] == id)
+            .expect("rule row")
+            .clone()
+    };
+    assert_eq!(row("index")["execution"], "runs");
+    assert_eq!(row("index")["paths"], serde_json::json!(["README.md"]));
+    assert_eq!(row("tone")["execution"], "not_executed");
+
+    // Baselines count custom findings per occurrence: a third TODO is one new warning.
+    stdout(&doclint(
+        &dir,
+        &["check", "--write-baseline", "accepted.txt"],
+    ));
+    let records = fs::read_to_string(dir.join("accepted.txt")).expect("read baseline");
+    assert_eq!(
+        records,
+        "index|README.md|registry:docs/b.md\nno-todo|docs/a.md|match:TODO\n\
+         no-todo|docs/a.md|match:TODO\nLNK001|docs/a.md|link:gone.md\n"
+    );
+    let accepted = ["check", "--baseline", "accepted.txt"];
+    assert!(report(&doclint(&dir, &accepted), 0).starts_with("verdict: pass"));
+    fs::write(
+        dir.join("docs/a.md"),
+        "TODO one, TODO two, TODO three.\n[gone](gone.md)\n",
+    )
+    .expect("edit document");
+    let regressed = report(&doclint(&dir, &accepted), 2);
+    assert!(
+        regressed.starts_with("warning[no-todo] docs/a.md:1:21"),
+        "{regressed}"
+    );
+    assert!(
+        regressed.ends_with("verdict: warn (0 errors, 1 warning)\n"),
+        "{regressed}"
+    );
+    let denied = [&accepted[..], &["--deny-warnings"]].concat();
+    assert_eq!(doclint(&dir, &denied).status.code(), Some(1));
 }

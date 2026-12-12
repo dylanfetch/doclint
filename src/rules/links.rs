@@ -14,7 +14,7 @@ use crate::git::is_absent;
 use crate::markdown::{Heading, WikilinkFragment};
 use crate::workspace::{
     FileLocation, FileUrl, InvalidTarget, LinkOccurrence, LinkOutcome, LoadedDoc, OccurrenceKind,
-    RepoTarget, WorkspaceError,
+    PathIndex, RepoTarget, WorkspaceError,
 };
 
 /// Runs the link rules that apply to the document over each of its link occurrences.
@@ -93,27 +93,9 @@ impl Site<'_> {
         }
     }
 
-    /// Baseline identity: the destination as written, which for a Markdown link includes
-    /// its fragment. A wikilink stores its target alone, so its typed fragment is added
-    /// back in wikilink spelling.
+    /// Baseline identity: the destination as written.
     fn identity(&self) -> String {
-        let raw = &self.link.raw;
-        let fragment = match &self.link.outcome {
-            LinkOutcome::Wiki { fragment, .. } | LinkOutcome::WikiUnresolved { fragment } => {
-                fragment.as_ref()
-            }
-            _ => None,
-        };
-        match fragment {
-            None => raw.clone(),
-            Some(WikilinkFragment::Block(id)) => format!("{raw}#^{id}"),
-            // Only a decoded heading can start with `^`; the backslash keeps it apart
-            // from a block reference.
-            Some(WikilinkFragment::Heading(text)) if text.starts_with(['^', '\\']) => {
-                format!("{raw}#\\{text}")
-            }
-            Some(WikilinkFragment::Heading(text)) => format!("{raw}#{text}"),
-        }
+        written(self.link)
     }
 
     /// The link as a message names it, such as ``link `a.md#top` `` or ``embed `![[a.png]]` ``.
@@ -160,32 +142,10 @@ impl Site<'_> {
         match (target, fragment) {
             (RepoTarget::Missing(path), _) => self.report(BuiltinRule::Lnk001, findings, || {
                 let message = format!("{} points at `{path}`, which does not exist", self.label());
-                (message, self.missing_remedy(path))
+                (message, missing_remedy(self.ctx.index, path, "link"))
             }),
             (RepoTarget::File(path), Some(fragment)) => self.anchor(path, fragment, findings),
             (RepoTarget::File(_) | RepoTarget::Root | RepoTarget::Directory(_), _) => {}
-        }
-    }
-
-    /// Where a missing file probably went: a file of the same name elsewhere, else the
-    /// files with the most similar names.
-    fn missing_remedy(&self, missing: &RepoPath) -> String {
-        let index = self.ctx.index;
-        let moved = index.files_named(missing.file_name());
-        if !moved.is_empty() {
-            return format!(
-                "`{}` exists at {}; update the link to point there",
-                missing.file_name(),
-                code_list(moved.iter().take(MAX_SUGGESTIONS))
-            );
-        }
-        let stems = index.files().iter();
-        let stems = stems.filter_map(|file| Some((file.file_stem()?, file)));
-        let close = nearest(missing.file_stem().unwrap_or_default(), stems);
-        if close.is_empty() {
-            format!("fix the link path, or create `{missing}`")
-        } else {
-            format!("did you mean {}?", code_list(close))
         }
     }
 
@@ -349,6 +309,51 @@ impl Site<'_> {
         } else {
             format!("`{path}`")
         }
+    }
+}
+
+/// A link's destination as written, which for a Markdown link includes its fragment. A
+/// wikilink stores its target alone, so its typed fragment is added back in wikilink
+/// spelling.
+pub(super) fn written(link: &LinkOccurrence) -> String {
+    let raw = &link.raw;
+    let fragment = match &link.outcome {
+        LinkOutcome::Wiki { fragment, .. } | LinkOutcome::WikiUnresolved { fragment } => {
+            fragment.as_ref()
+        }
+        _ => None,
+    };
+    match fragment {
+        None => raw.clone(),
+        Some(WikilinkFragment::Block(id)) => format!("{raw}#^{id}"),
+        // Only a decoded heading can start with `^`; the backslash keeps it apart
+        // from a block reference.
+        Some(WikilinkFragment::Heading(text)) if text.starts_with(['^', '\\']) => {
+            format!("{raw}#\\{text}")
+        }
+        Some(WikilinkFragment::Heading(text)) => format!("{raw}#{text}"),
+    }
+}
+
+/// Where a missing file probably went: a file of the same name elsewhere, else the
+/// files with the most similar names. `reference` names what the author edits, such as
+/// `link`.
+pub(super) fn missing_remedy(index: &PathIndex, missing: &RepoPath, reference: &str) -> String {
+    let moved = index.files_named(missing.file_name());
+    if !moved.is_empty() {
+        return format!(
+            "`{}` exists at {}; update the {reference} to point there",
+            missing.file_name(),
+            code_list(moved.iter().take(MAX_SUGGESTIONS))
+        );
+    }
+    let stems = index.files().iter();
+    let stems = stems.filter_map(|file| Some((file.file_stem()?, file)));
+    let close = nearest(missing.file_stem().unwrap_or_default(), stems);
+    if close.is_empty() {
+        format!("fix the {reference} path, or create `{missing}`")
+    } else {
+        format!("did you mean {}?", code_list(close))
     }
 }
 
