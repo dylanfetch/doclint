@@ -382,7 +382,7 @@ fn fragment_remedy<'a>(
         // Writing to a `String` cannot fail.
         let _ = write!(
             remedy,
-            "; the code fence opened on line {} of {place} is never closed and hides everything after it",
+            " (the code fence opened on line {} of {place} is never closed and hides everything after it)",
             fence.span.line
         );
     }
