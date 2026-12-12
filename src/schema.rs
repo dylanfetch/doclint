@@ -1,6 +1,6 @@
 //! `doclint schema`: one section table that renders both the text and JSON Schema views.
 //!
-//! Every accepted `doclint.toml` key is declared once in [`sections`]. A unit test compares
+//! Every accepted `doclint.toml` key is declared once in `sections`. A unit test compares
 //! each section's keys with the keys the private parser accepts, and every example is
 //! compiled, so this description cannot drift from the config contract.
 

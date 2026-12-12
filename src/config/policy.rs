@@ -2,8 +2,8 @@
 //!
 //! Applicability precedence: the first `[[kinds]]` entry whose `files` match a document
 //! classifies it (unclassified documents are `live`); a rule then applies when its required
-//! scope equals the document's scope and [`enablement`] allows it for that kind. The
-//! per-document query and the rule summaries both go through [`CompiledPolicy::activity`].
+//! scope equals the document's scope and `selector::enablement` allows it for that kind. The
+//! per-document query and the rule summaries both go through `CompiledPolicy::activity`.
 
 use std::fs;
 use std::io;

@@ -1,6 +1,6 @@
 //! Compile-time rule selector resolution shared by global and per-kind selection.
 //!
-//! Precedence, applied by [`enablement`]: `ignore_rules` (global or kind) always wins;
+//! Precedence, applied by `enablement`: `ignore_rules` (global or kind) always wins;
 //! otherwise a kind's `select` replaces the global `select` when the kind declares one;
 //! with no `select` at either level a rule follows its registry default.
 
