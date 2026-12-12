@@ -97,7 +97,7 @@ Return the attribution header, Verdict, verification table, and findings only.
 Read `git show origin/main:docs/reference/review-brief.md` and follow Mode 2 strictly.
 PR: #<number> (<url>) | Head: <short-sha> | Issues: #<n>
 Role: Reviewer <1 or 2> (Round 1) | Model: <model> | Reasoning effort: <effort>
-Avoid scope creep: stay strictly within the linked issue's scope and invariants; do not request out-of-scope additions or speculative work.
+Avoid scope creep: do not request out-of-scope additions or speculative work beyond the linked issue's invariants (while still flagging regressions or contract drift introduced by the PR).
 Post findings on PR #<number> with verdict: "comment" (never approve/request-changes). Return your verdict and finding count.
 ```
 
@@ -107,6 +107,6 @@ Post findings on PR #<number> with verdict: "comment" (never approve/request-cha
 Read `git show origin/main:docs/reference/review-brief.md` and follow Mode 3 strictly.
 PR: #<number> (<url>) | Head: <r2-short-sha> | Fix range: <r1-short-sha>..<r2-short-sha> | Issues: #<n>
 Role: Round-2 Re-check | Model: <model> | Reasoning effort: high
-Verify Round 1 findings and review only lines touched in <r1-short-sha>..<r2-short-sha> (or reachable behavioral bugs). Avoid scope creep: stay strictly within the linked issue's scope and invariants.
+Verify Round 1 findings and review only lines touched in <r1-short-sha>..<r2-short-sha> (or reachable behavioral bugs). Avoid scope creep: do not request out-of-scope additions or speculative work beyond the linked issue's invariants.
 Post findings on PR #<number> with verdict: "comment". Return your verdict and finding count.
 ```
