@@ -35,7 +35,10 @@ pub use semantic::{
     AuthError, AuthLoginOptions, AuthSource, AuthStatus, AuthStatusOptions, StoredFileStatus,
 };
 
-/// Crate version reported by the CLI.
+/// Package version from `Cargo.toml`, as the HTTP user agent sends it.
+///
+/// `doclint --version` prints the build version instead: this version, followed by the
+/// short commit when the binary was built from a Git checkout of this package.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn single_line(text: &str) -> String {
@@ -85,13 +88,17 @@ pub enum OutputFormat {
 }
 
 /// What `doclint check --baseline` / `--write-baseline` asked for.
+///
+/// The paths are used as given, relative to the working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaselineAction {
-    /// Report every finding.
+    /// Neither flag: read the `[settings] baseline` of the config when it names one, and
+    /// otherwise report every finding.
     None,
-    /// Hide the findings the baseline at this path accepts.
+    /// Hide the findings the baseline at this path accepts, whatever the config names.
     Read(PathBuf),
-    /// Record every finding as the baseline at this path instead of reporting them.
+    /// Record every finding as the baseline at this path instead of reporting them; a
+    /// configured baseline is not read.
     Write(PathBuf),
 }
 
@@ -139,6 +146,8 @@ pub struct Tier3Flags {
 pub struct CheckOptions {
     /// Lint root.
     pub root: PathBuf,
+    /// `--config`: config file read instead of `<root>/doclint.toml`.
+    pub config: Option<PathBuf>,
     /// Repeatable `--file` values, relative to the lint root.
     pub files: Vec<String>,
     /// `--diff-base` revision.
@@ -156,6 +165,8 @@ pub struct CheckOptions {
 pub struct RubricOptions {
     /// Lint root.
     pub root: PathBuf,
+    /// `--config`: config file read instead of `<root>/doclint.toml`.
+    pub config: Option<PathBuf>,
     /// `--rule`: ID of the semantic rule to calibrate.
     pub rule: String,
     /// Repeatable `--pass` cases: documents the rule must judge clean.
@@ -310,11 +321,26 @@ fn tier3_setup(mode: &CheckMode, flags: &Tier3Flags) -> Result<Option<SemanticSe
     }
 }
 
+/// The baseline a run reads or writes once the policy is known.
+///
+/// A flag wins with its path as given; without one, a lint reads the `[settings] baseline`
+/// of the config below `root`. Inspection never touches a baseline.
+fn effective_baseline(mode: &CheckMode, policy: &CompiledPolicy, root: &Path) -> BaselineAction {
+    match mode {
+        CheckMode::ListFiles | CheckMode::Explain { .. } => BaselineAction::None,
+        CheckMode::Lint { baseline, .. } => match (baseline, &policy.settings.baseline) {
+            (BaselineAction::None, Some(path)) => BaselineAction::Read(root.join(path.as_path())),
+            (action, _) => action.clone(),
+        },
+    }
+}
+
 /// Runs `doclint check`.
 ///
-/// The policy is loaded once and an input baseline is validated before anything is
-/// selected, parsed, or sent. `--file`, include/ignore, and `--diff-base` scoping all
-/// belong to [`Selection::select`]. The Git comparisons and the file reads are separate
+/// The policy is loaded once, and the input baseline (`--baseline`, or else the config's
+/// `[settings] baseline`) is validated before anything is selected, parsed, or sent.
+/// `--file`, include/ignore, and `--diff-base` scoping all belong to
+/// [`Selection::select`]. The Git comparisons and the file reads are separate
 /// observations of a live work tree, not one snapshot.
 ///
 /// A lint that finds defects is still `Ok`: the report and the verdict's exit status
@@ -323,13 +349,11 @@ fn tier3_setup(mode: &CheckMode, flags: &Tier3Flags) -> Result<Option<SemanticSe
 pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
     let setup = tier3_setup(&options.mode, &options.tier3)?;
-    let policy = CompiledPolicy::load(root, None)?;
-    let accepted = match &options.mode {
-        CheckMode::Lint {
-            baseline: BaselineAction::Read(path),
-            ..
-        } => Some(Baseline::read(path)?),
-        _ => None,
+    let policy = CompiledPolicy::load(root, options.config.as_deref())?;
+    let baseline = effective_baseline(&options.mode, &policy, root);
+    let accepted = match &baseline {
+        BaselineAction::Read(path) => Some(Baseline::read(path)?),
+        BaselineAction::None | BaselineAction::Write(_) => None,
     };
     let diff_base = options.diff_base.as_deref();
     let request = SelectionRequest {
@@ -343,7 +367,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         exit: ExitCode::SUCCESS,
     };
 
-    let (summary, deny_warnings, baseline) = match &options.mode {
+    let (summary, deny_warnings) = match &options.mode {
         CheckMode::ListFiles => {
             return Ok(success(if json {
                 to_json(&selection.targets)?
@@ -366,8 +390,8 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         CheckMode::Lint {
             summary,
             deny_warnings,
-            baseline,
-        } => (*summary, *deny_warnings, baseline),
+            ..
+        } => (*summary, *deny_warnings),
     };
 
     // OpenRouter credentials are read only by a Tier 3 run targeting OpenRouter.
@@ -382,7 +406,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         .as_ref()
         .is_none_or(|run| run.outcome.is_complete());
     // An incomplete run never becomes a baseline: it reports what it has and exits 75.
-    if let (BaselineAction::Write(path), true) = (baseline, complete) {
+    if let (BaselineAction::Write(path), true) = (&baseline, complete) {
         Baseline::write(path, &findings)?;
         let (path, count) = (path.display().to_string(), findings.len());
         return Ok(success(if json {
@@ -396,14 +420,14 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
             written + &semantic.map_or_else(String::new, |run| run.to_text())
         }));
     }
-    let remaining = match accepted {
-        Some(accepted) => accepted.suppress(findings),
-        None => findings,
+    let (remaining, baselined) = match accepted {
+        Some(accepted) => {
+            let (remaining, hidden) = accepted.suppress_counted(findings);
+            (remaining, Some(hidden))
+        }
+        None => (findings, None),
     };
-    let report = match semantic {
-        Some(semantic) => CheckReport::with_semantic(remaining, semantic),
-        None => CheckReport::new(remaining),
-    };
+    let report = CheckReport::build(remaining, semantic, baselined);
     Ok(CheckOutput {
         stdout: if json {
             report.to_json(summary)? + "\n"
@@ -433,7 +457,7 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
     let (max_cost, endpoint) = (options.max_cost.as_deref(), options.endpoint.as_deref());
     let setup = SemanticSetup::from_flags(&options.model, max_cost, endpoint)?;
-    let policy = CompiledPolicy::load(root, None)?;
+    let policy = CompiledPolicy::load(root, options.config.as_deref())?;
     let (custom, rule) = rubric::find_rule(&policy, &options.rule)?;
     let cases = rubric::labels(&options.pass, &options.fail)?;
     let diff_base = options.diff_base.as_deref();
@@ -485,6 +509,8 @@ pub const MODELS_ORIGIN_ENV: &str = "DOCLINT_MODELS_ORIGIN";
 pub struct ModelsOptions {
     /// Directory holding `doclint.toml`.
     pub root: PathBuf,
+    /// `--config`: config file read instead of `<root>/doclint.toml`.
+    pub config: Option<PathBuf>,
     /// Output syntax.
     pub format: OutputFormat,
     /// Value of [`MODELS_ORIGIN_ENV`]; `None` reads the OpenRouter catalog.
@@ -531,7 +557,7 @@ impl Error for ModelsError {
 /// The config is validated before any network access. The one request is a public
 /// `GET` without credentials; no document is read and no cache is created.
 pub fn run_models(options: &ModelsOptions) -> Result<String, ModelsError> {
-    CompiledPolicy::load(&options.root, None).map_err(ModelsError::Config)?;
+    CompiledPolicy::load(&options.root, options.config.as_deref()).map_err(ModelsError::Config)?;
     let endpoint = match &options.origin {
         Some(origin) => Endpoint::parse_loopback(origin).map_err(ModelsError::Origin)?,
         None => Endpoint::openrouter(),

@@ -19,14 +19,17 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | Command | What it does |
 | --- | --- |
 | `doclint schema [section] [--format json]` | Describes `doclint.toml`: all sections, or one section's keys with an example; `--format json` prints JSON Schema |
-| `doclint rules [--config PATH] [--format json]` | Lists built-in and custom rules with their effective state (`on`, `conditional`, `off`) under `./doclint.toml` |
+| `doclint rules [--config PATH] [--format json]` | Lists built-in and custom rules with their effective state (`on`, `conditional`, `off`) and a one-line summary under `./doclint.toml` |
 | `doclint init [--path PATH]` | Writes a starter `doclint.toml`; never overwrites an existing file |
-| `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `doclint.toml` |
+| `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `<ROOT>/doclint.toml` |
 | `doclint lint-rubric [ROOT] --rule ID --pass PATH --fail PATH --model ID [flags]` | Calibrates one `[[rules.semantic]]` rule: checks that its criteria decide labeled documents as labeled |
-| `doclint models [--format json]` | Lists the pay-as-you-go decision models Tier 3 can use, with context length and prices |
+| `doclint models [--config PATH] [--format json]` | Lists the pay-as-you-go decision models Tier 3 can use, with context length and prices |
+| `doclint --version` | Prints the package version, followed by the short commit when the binary was built from a Git checkout of this repository, such as `doclint 0.1.0 (9c6d5d1e)` |
 | `doclint auth <login\|status\|logout>` | Authenticates with OpenRouter via OAuth PKCE, shows credential source, or removes stored credentials |
 
-Without a `doclint.toml`, every command uses zero-config defaults. Command failures exit `1`.
+**Config file:** `check` and `lint-rubric` read `<ROOT>/doclint.toml`; `rules` and `models` read `./doclint.toml`. Without that file, a command uses zero-config defaults. `--config PATH` on any of the four reads another file instead and moves nothing else: globs, `--file`, the configured baseline, and the Tier 3 cache still belong to `ROOT`. A relative `PATH` starts at the working directory, and a named file that is missing or invalid is an error.
+
+**Failures and pipes:** command failures exit `1` and are reported on stderr. When the reader of stdout closes early, as in `doclint check . --format json | head -n 1`, the command ends quietly with the exit status it computed.
 
 ## `doclint check`
 
@@ -34,13 +37,14 @@ Without a `doclint.toml`, every command uses zero-config defaults. Command failu
 
 | Flag | Effect |
 | --- | --- |
+| `--config PATH` | Read this config instead of `<ROOT>/doclint.toml` |
 | `--format text\|json` | Report syntax. Every finding carries code, severity, file, position, message, remedy, and identity; whole-document findings have no line or column |
 | `--summary` | Print only the counts and the verdict |
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
 | `--diff-base REV` | Lint only files changed since the merge base with `REV`, and report changed `frozen` documents (`FRZ001`) |
-| `--write-baseline PATH` | Record every current finding in `PATH` and exit `0` |
-| `--baseline PATH` | Hide the findings recorded in `PATH`; only new findings are reported and counted |
+| `--write-baseline PATH` | Record every current finding in `PATH` and exit `0`; no baseline is read |
+| `--baseline PATH` | Hide the findings recorded in `PATH`, instead of the configured `[settings] baseline`; only new findings are reported and decide the verdict |
 | `--list-files` | Print the files that would be linted, without parsing them |
 | `--explain` | Show the selected files per kind and what every rule runs on; add `--list-files` to expand the counts into paths |
 | `--semantic` | Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`. With `--explain` it only describes what they would run on |
@@ -50,7 +54,21 @@ Without a `doclint.toml`, every command uses zero-config defaults. Command failu
 
 **Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`) and command failures, `2` warnings only, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
 
-**Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A malformed baseline is rejected before any document is read.
+**Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
+
+- **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. `--list-files` and `--explain` never open a baseline.
+- **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. A record that matches nothing is not counted. Without a baseline the count is absent.
+
+**Custom rule text:** every `[[rules.*]]` table takes three optional texts. `description` is the rule's one-line summary in `doclint rules` and `--explain` and never appears in a finding. `message` and `remedy` replace the text of every finding of the rule with a fixed string, so leave them out to keep the per-finding wording, which names the offending path, text, or check. Without a `description`, the summary is the `message`, or else generated from the rule's keys.
+
+```toml
+[[rules.registry]]
+id = "adr-index"
+description = "Every ADR is listed in the ADR index"
+index = "docs/adr/README.md"
+source_glob = "docs/adr/[0-9]*.md"
+# A finding still reads: `docs/adr/0007.md` matches `docs/adr/[0-9]*.md` but this index does not link to it
+```
 
 ## Tier 3 semantic checks
 
@@ -75,13 +93,13 @@ Without a `doclint.toml`, every command uses zero-config defaults. Command failu
 `lint-rubric` runs one semantic rule on documents you labeled, with the same inputs, criteria, and `0.5` boundary as `check --semantic`, to show whether the criteria separate them.
 
 - `--pass PATH` (repeatable) labels a document every input of which must be judged clean; `--fail PATH` (repeatable) labels one with at least one input judged defective. At least one of each is required, and labels are never sent.
-- `--model`, `--max-cost`, and `--endpoint` work as for `check`. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. `--format json` prints the cases and the `semantic` object.
+- `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. `--format json` prints the cases and the `semantic` object.
 - Every case is validated before anything is sent: it must be a lint target the rule applies to, be given once, and yield at least one input.
 - **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity) and command failures, `75` the run could not finish; unfinished cases are reported as such, never as passes.
 
 ## `doclint models`
 
-`models` prints one row per decision model, sorted by ID. It validates `./doclint.toml` first, reads no documents, and writes nothing.
+`models` prints one row per decision model, sorted by ID. It validates `./doclint.toml`, or the `--config PATH` file, before any request, reads no documents, and writes nothing.
 
 - **Source:** one public `GET https://openrouter.ai/api/v1/models?output_modalities=decisions`, sent without an API key. Only models that answer on `/api/alpha/decisions` are listed, and subscription or agent-only model IDs are left out.
 - **Units:** `prompt` and `completion` are exact decimal USD per token and `request` is USD per request; `--format json` prints them as the strings `prompt_usd_per_token`, `completion_usd_per_token`, and `request_usd`. A context length the catalog does not state is `unknown` (`null` in JSON). A model whose prices cannot bound the cost of a request is listed as `pricing=unavailable` with the reason.

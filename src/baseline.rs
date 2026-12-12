@@ -160,6 +160,16 @@ impl Baseline {
         };
         findings.into_iter().filter(is_new).collect()
     }
+
+    /// [`Self::suppress`], also returning how many findings it hid.
+    ///
+    /// Only matched occurrences count: a record nothing matches hides nothing.
+    pub(crate) fn suppress_counted(self, findings: Vec<Finding>) -> (Vec<Finding>, usize) {
+        let reported = findings.len();
+        let remaining = self.suppress(findings);
+        let hidden = reported - remaining.len();
+        (remaining, hidden)
+    }
 }
 
 /// Parses one `code|file|identity` record, accepting only the spelling [`Baseline::render`] emits.
@@ -247,7 +257,12 @@ mod tests {
             finding("a.md", 3, link("other.md")),
         ];
         // The moved occurrence is accepted; its duplicate and every other key stay.
-        assert_eq!(baseline.suppress(current.clone()), current[1..]);
+        assert_eq!(baseline.clone().suppress(current.clone()), current[1..]);
+        // The count is the occurrences hidden, never the records held.
+        let stale = Baseline::parse("LNK001|a.md|link:gone.md\nLNK001|z.md|link:stale.md\n");
+        let (remaining, hidden) = stale.expect("baseline").suppress_counted(current.clone());
+        assert_eq!((remaining.as_slice(), hidden), (&current[1..], 1));
+        assert_eq!(baseline.suppress_counted(Vec::new()), (Vec::new(), 0));
     }
 
     #[test]

@@ -885,6 +885,7 @@ fn run_rubric_json(
 ) -> (std::process::ExitCode, Value) {
     let options = crate::RubricOptions {
         root: tree.path().to_path_buf(),
+        config: None,
         rule: rule_id.to_owned(),
         pass: pass.iter().map(|&path| path.to_owned()).collect(),
         fail: fail.iter().map(|&path| path.to_owned()).collect(),
