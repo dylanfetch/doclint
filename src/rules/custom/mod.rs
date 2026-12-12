@@ -32,8 +32,8 @@ mod vocabulary;
 /// `selection` selected on its loaded index, returning the findings unsorted.
 ///
 /// A registry rule is no document rule: the selection decides whether it runs, so its
-/// index is checked once even when it is no lint target, and it never receives the
-/// findings of any other rule on that account.
+/// index is checked once even when it is no lint target. An index that is no target
+/// receives the findings of its selected registry rules and of nothing else.
 ///
 /// Fails when a glossary an active rule reads is invalid, when Git or the disk cannot
 /// say whether a referenced path exists, or when a selected index was not loaded.

@@ -381,14 +381,9 @@ pub(super) struct MovedCandidates<'a> {
 impl<'a> MovedCandidates<'a> {
     /// Gathers the candidates for `missing` from the suggestable files of `index`.
     pub(super) fn of(index: &'a PathIndex, missing: &RepoPath) -> Self {
-        let mut same_name: Vec<&RepoPath> = index.remedy_files_named(missing.file_name()).collect();
-        // Stable, so equally deep matches keep the path order of the index.
-        same_name.sort_by_key(|path| std::cmp::Reverse(shared_tail(path, missing)));
-        let stems = index.remedy_files();
-        let stems = stems.filter_map(|file| Some((file.file_stem()?, file)));
         Self {
-            same_name,
-            similar_stem: similar(missing.file_stem().unwrap_or_default(), stems),
+            same_name: same_name(index, missing),
+            similar_stem: similar_stems(index, missing),
         }
     }
 
@@ -428,10 +423,39 @@ fn shared_tail(path: &RepoPath, missing: &RepoPath) -> usize {
     path.zip(missing).take_while(|(a, b)| a == b).count()
 }
 
+/// Suggestable files of `index` with the name of `missing`: first the ones sharing the
+/// most trailing path components with it, then path order.
+fn same_name<'a>(index: &'a PathIndex, missing: &RepoPath) -> Vec<&'a RepoPath> {
+    let mut named: Vec<&RepoPath> = index.remedy_files_named(missing.file_name()).collect();
+    // Stable, so equally deep matches keep the path order of the index.
+    named.sort_by_key(|path| std::cmp::Reverse(shared_tail(path, missing)));
+    named
+}
+
+/// Suggestable files of `index` whose stem is close to the stem of `missing`, closest
+/// first: one similarity score per indexed file.
+fn similar_stems<'a>(index: &'a PathIndex, missing: &RepoPath) -> Vec<&'a RepoPath> {
+    let stems = index.remedy_files();
+    let stems = stems.filter_map(|file| Some((file.file_stem()?, file)));
+    similar(missing.file_stem().unwrap_or_default(), stems)
+}
+
 /// Where a missing file probably went, with every candidate eligible. `reference` names
 /// what the author edits, such as `link`.
 pub(super) fn missing_remedy(index: &PathIndex, missing: &RepoPath, reference: &str) -> String {
-    MovedCandidates::of(index, missing).remedy(missing, reference, |_| true)
+    // Nothing is filtered out here, so similar names are read only when no file has the
+    // name, and the scan over the whole index is skipped otherwise.
+    let same_name = same_name(index, missing);
+    let similar_stem = if same_name.is_empty() {
+        similar_stems(index, missing)
+    } else {
+        Vec::new()
+    };
+    let moved = MovedCandidates {
+        same_name,
+        similar_stem,
+    };
+    moved.remedy(missing, reference, |_| true)
 }
 
 /// Remedy for a fragment that names nothing in `target`: the nearest candidates, else how
