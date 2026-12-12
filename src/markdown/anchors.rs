@@ -91,15 +91,24 @@ pub(super) fn html_anchors(html: &str) -> Vec<HtmlAnchor> {
                 .map_or(html.len(), |end| open + 1 + end + 3);
             continue;
         }
-        let attributes = after
-            .strip_prefix(['a', 'A'])
-            .filter(|body| body.starts_with(|ch: char| ch.is_ascii_whitespace()))
-            .and_then(read_attributes);
-        let Some((attributes, consumed)) = attributes else {
-            cursor = open + 1;
+        // Consume complete opening tags so quoted attributes cannot declare anchors.
+        cursor = open + 1;
+        let Some(name_end) = after.find(|ch: char| ch.is_ascii_whitespace() || "/>".contains(ch))
+        else {
+            break;
+        };
+        let (name, body) = after.split_at(name_end);
+        if name.is_empty() || name.contains('<') {
+            continue;
+        }
+        let Some((attributes, consumed)) = read_attributes(body) else {
             continue;
         };
-        let tag = open..open + 2 + consumed;
+        cursor += name_end + consumed;
+        if !name.eq_ignore_ascii_case("a") {
+            continue;
+        }
+        let tag = open..cursor;
         anchors.extend(
             attributes
                 .into_iter()
@@ -109,7 +118,6 @@ pub(super) fn html_anchors(html: &str) -> Vec<HtmlAnchor> {
                     tag: tag.clone(),
                 }),
         );
-        cursor = tag.end;
     }
     anchors
 }
@@ -269,6 +277,10 @@ mod tests {
 
     #[test]
     fn html_without_anchor_ids_yields_nothing() {
+        assert_eq!(
+            ids(r#"<div title="<a id='fake'>">x</div><a id='real'>"#),
+            [("real".to_owned(), "<a id='real'>")]
+        );
         for html in [
             r#"<a href="x">link</a>"#,
             r#"<div id="not-an-anchor-tag"></div>"#,
