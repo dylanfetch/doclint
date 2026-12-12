@@ -14,6 +14,8 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | **Tier 2** | Whole-corpus relative links, `#heading`/`#anchor` candidates, Obsidian `[[wikilinks]]`/`![[embeds]]`/`#^block-ids`, mapped `file://` roots, backticked repo paths, registries, generated blocks, typed cross-doc facts, frozen scopes | Milliseconds, `$0`, offline | On |
 | **Tier 3** | Opt-in calibrated binary (`noul`) decision models (`--semantic`, `lint-rubric`) with split `inference_sha256` caching, hard `--max-cost` caps, non-subscription guardrails, and 5 context modes | Cached `$0` on replay; local loopback or OpenRouter | Opt-in |
 
+Tier 3 cannot run checks yet: `doclint models` works today, while `--semantic`, `lint-rubric`, and `--max-cost` are not available.
+
 ## Commands
 
 | Command | What it does |
@@ -22,6 +24,7 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | `doclint rules [--config PATH] [--format json]` | Lists built-in and custom rules with their effective state (`on`, `conditional`, `off`) under `./doclint.toml` |
 | `doclint init [--path PATH]` | Writes a starter `doclint.toml`; never overwrites an existing file |
 | `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `doclint.toml` |
+| `doclint models [--format json]` | Lists the pay-as-you-go decision models Tier 3 can use, with context length and prices |
 
 Without a `doclint.toml`, every command uses zero-config defaults. Command failures exit `1`.
 
@@ -44,6 +47,21 @@ Without a `doclint.toml`, every command uses zero-config defaults. Command failu
 **Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`) and command failures, `2` warnings only. The report is printed on stdout even when the lint fails.
 
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A malformed baseline is rejected before any document is read.
+
+## `doclint models`
+
+`models` prints one row per decision model, sorted by ID. It validates `./doclint.toml` first, reads no documents, and writes nothing.
+
+- **Source:** one public `GET https://openrouter.ai/api/v1/models?output_modalities=decisions`, sent without an API key. Only models that answer on `/api/alpha/decisions` are listed, and subscription or agent-only model IDs are left out.
+- **Units:** `prompt` and `completion` are exact decimal USD per token and `request` is USD per request; `--format json` prints them as the strings `prompt_usd_per_token`, `completion_usd_per_token`, and `request_usd`. A context length the catalog does not state is `unknown` (`null` in JSON). A model whose prices cannot bound the cost of a request is listed as `pricing=unavailable` with the reason.
+- **Local catalogs:** `DOCLINT_MODELS_ORIGIN=http://127.0.0.1:8080` reads the catalog from a loopback server instead (`127.0.0.1`, `localhost`, or `[::1]` only) and bypasses any configured proxy.
+
+**Tier 3 privacy and billing guardrails**, enforced by the decision client that `--semantic` will use:
+
+- Remote endpoints must be HTTPS and every remote request sends `provider.data_collection = "deny"`; plain HTTP is accepted for loopback servers only.
+- `OPENROUTER_API_KEY` is sent only with inference requests to `https://openrouter.ai`: never to the catalog, a loopback server, or any other origin.
+- Redirects are refused and an inference request is sent once, never retried; a failure after it was sent is reported as possibly billed.
+- Answers are replayed from `.doclint/cache/decisions.jsonl`, which stores only a SHA-256 digest and the score of each inference, never document text or prompts.
 
 ## Status
 
