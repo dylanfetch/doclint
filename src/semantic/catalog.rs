@@ -21,6 +21,21 @@ impl Picodollars {
     /// Parses a non-negative decimal such as `0.000000042` or `4.2e-8`. A value finer
     /// than one picodollar is rounded up, so the amount never understates a charge.
     pub fn parse(text: &str) -> Option<Self> {
+        let (amount, inexact) = Self::decimal(text)?;
+        Some(Self(amount + u128::from(inexact)))
+    }
+
+    /// Parses a spending limit: the same decimals as [`Self::parse`], except that a value
+    /// finer than one picodollar is rejected, because a limit is never rounded up.
+    pub fn parse_exact(text: &str) -> Option<Self> {
+        match Self::decimal(text)? {
+            (amount, false) => Some(Self(amount)),
+            (_, true) => None,
+        }
+    }
+
+    /// Whole picodollars of a decimal, and whether a remainder was cut off.
+    fn decimal(text: &str) -> Option<(u128, bool)> {
         let (mantissa, exponent) = match text.split_once(['e', 'E']) {
             Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
             None => (text, 0),
@@ -45,13 +60,13 @@ impl Picodollars {
                 .and_then(|n| 10_u128.checked_pow(n))
         };
         if shift >= 0 {
-            return digits.checked_mul(power(shift)?).map(Self);
+            return Some((digits.checked_mul(power(shift)?)?, false));
         }
-        Some(Self(match power(-shift) {
-            Some(divisor) => digits.div_ceil(divisor),
-            // Smaller than any representable divisor: a positive amount still costs something.
-            None => u128::from(digits != 0),
-        }))
+        Some(match power(-shift) {
+            Some(divisor) => (digits / divisor, !digits.is_multiple_of(divisor)),
+            // Smaller than any representable divisor: only zero is exact.
+            None => (0, digits != 0),
+        })
     }
 
     /// Reads an amount written as a JSON string or number.
@@ -512,6 +527,23 @@ mod tests {
         parses("0.0000000000011", 2, "0.000000000002");
         parses("1e-400", 1, "0.000000000001");
         parses("0e-400", 0, "0");
+
+        // A spending limit keeps exact amounts and refuses anything it would have to round.
+        for (text, pico) in [
+            ("0", 0),
+            ("0.01", 10_000_000_000),
+            ("1e-12", 1),
+            ("2.50", 2_500_000_000_000),
+        ] {
+            assert_eq!(
+                Picodollars::parse_exact(text),
+                Some(Picodollars(pico)),
+                "{text}"
+            );
+        }
+        for inexact in ["0.0000000000001", "1e-13", "1e-400", "-1", "", "1e30"] {
+            assert_eq!(Picodollars::parse_exact(inexact), None, "{inexact}");
+        }
 
         let overflow = "9".repeat(40);
         let invalid = [

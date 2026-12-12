@@ -1,14 +1,18 @@
-//! End-to-end contracts of the `schema`, `rules`, `init`, `check`, and `models` commands.
+//! End-to-end contracts of the `schema`, `rules`, `init`, `check`, `lint-rubric`, and
+//! `models` commands.
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+#[path = "../src/testutil/http.rs"]
+mod http;
+
+use http::{MockServer, Reply};
 
 /// Fresh, empty working directory for one test.
 fn workdir(name: &str) -> PathBuf {
@@ -480,7 +484,7 @@ fn check_runs_custom_rules_beside_built_ins() {
     for line in [
         "  no-todo  conditional (live docs except kinds: drafts)  runs on 1 file(s)",
         "  index    conditional (index: README.md)                runs on 0 file(s)",
-        "  tone     conditional (requires --semantic)             matches 2 file(s); semantic rules are not executed yet",
+        "  tone     conditional (requires --semantic)             matches 2 file(s); not run without --semantic",
     ] {
         assert!(
             explained.lines().any(|row| row == line),
@@ -556,43 +560,6 @@ fn assert_untouched(listener: &TcpListener) {
     );
 }
 
-/// Serves one HTTP response per entry of `responses` (status, body) on a loopback port,
-/// returning the origin and a handle that yields the head of every request received.
-fn serve(responses: Vec<(u16, &'static str)>) -> (String, JoinHandle<Vec<String>>) {
-    let (listener, origin) = listener();
-    let served = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut requests = Vec::new();
-        for (status, body) in responses {
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-                    Err(_) => return requests,
-                }
-            };
-            stream.set_nonblocking(false).expect("blocking stream");
-            let (mut head, mut chunk) = (Vec::new(), [0; 1024]);
-            while !head.ends_with(b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
-                    _ => break,
-                }
-            }
-            requests.push(String::from_utf8_lossy(&head).into_owned());
-            let length = body.len();
-            let response = format!(
-                "HTTP/1.1 {status} Status\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
-            );
-            stream
-                .write_all(response.as_bytes())
-                .expect("write response");
-        }
-        requests
-    });
-    (origin, served)
-}
-
 const CATALOG: &str = r#"{"data":[
     {"id":"typesafe/jev-1.13","context_length":32768,
      "architecture":{"output_modalities":["decisions"]},"endpoints":["/api/alpha/decisions"],
@@ -607,7 +574,8 @@ const CATALOG: &str = r#"{"data":[
 #[test]
 fn models_lists_the_catalog_without_credentials_proxies_or_side_effects() {
     let dir = workdir("models");
-    let (origin, served) = serve(vec![(200, CATALOG), (200, CATALOG)]);
+    let server = MockServer::start(vec![Reply::json(CATALOG), Reply::json(CATALOG)]);
+    let origin = server.origin();
     // A proxy and an API key are set, and neither may be used for a loopback catalog.
     let (proxy, proxy_origin) = listener();
     let env = [
@@ -650,7 +618,7 @@ fn models_lists_the_catalog_without_credentials_proxies_or_side_effects() {
     ]);
     assert_eq!(rows, expected);
 
-    let requests = served.join().expect("catalog server");
+    let requests = server.requests();
     assert_eq!(requests.len(), 2);
     for request in requests {
         let expected = "GET /api/v1/models?output_modalities=decisions HTTP/1.1\r\n";
@@ -675,7 +643,12 @@ fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
          name or password\n"
     );
 
-    let (origin, served) = serve(vec![(503, "upstream SECRETSENTINEL"), (200, "{}")]);
+    let replies = vec![
+        Reply::status(503, "upstream SECRETSENTINEL"),
+        Reply::json("{}"),
+    ];
+    let server = MockServer::start(replies);
+    let origin = server.origin();
     let env = [(MODELS_ORIGIN, origin.as_str())];
     assert_eq!(
         failure(&doclint_env(&dir, &["models"], &env)),
@@ -687,7 +660,7 @@ fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
         "doclint: error: cannot read the model catalog: the response is not a valid payload; \
          check that the endpoint serves this API\n"
     );
-    assert_eq!(served.join().expect("catalog server").len(), 2);
+    assert_eq!(server.requests().len(), 2);
 
     // A broken config is reported before the catalog is contacted.
     let (idle, origin) = listener();
@@ -704,4 +677,440 @@ fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
         assert!(err.contains(needle), "{err}");
     }
     assert_untouched(&idle);
+}
+
+/// A free model without a context length, and a per-token model whose 1000-token window
+/// bounds one request at 1000 × 0.000001 + 1000 × 0.000002 + 0.0001 = 0.0031 USD.
+const DECIDERS: &str = r#"{"data":[
+    {"id":"local/free","architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0","completion":"0"}},
+    {"id":"local/paid","context_length":1000,"architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0.000001","completion":"0.000002","request":"0.0001"}}
+]}"#;
+
+/// A decision with this defect probability, metering 10 input tokens and 1 output token.
+fn verdict(noul: &str) -> Reply {
+    Reply::json(&format!(
+        r#"{{"answers":{{"defect":{{"type":"noul","noul":{noul}}}}},"usage":{{"input_tokens":10,"output_tokens":1}}}}"#
+    ))
+}
+
+const TONE_RULE: &str = "[[rules.semantic]]\nid = 'tone'\n\
+     criteria = { true = 'The tone is hostile.', false = 'The tone is neutral.' }\n\n\
+     [[rules.semantic]]\nid = 'churn'\nmode = 'diff'\n\
+     criteria = { true = 'The change is noise.', false = 'The change is meaningful.' }\n";
+const FREE_COST: &str = "settled 0 USD of --max-cost 0 USD (catalog 0 USD; ";
+
+/// A lint root with a hostile and a friendly document under `config`.
+fn semantic_dir(name: &str, config: &str) -> PathBuf {
+    let dir = workdir(name);
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    fs::write(dir.join("bad.md"), "Shut up.\n").expect("write document");
+    fs::write(dir.join("good.md"), "Welcome.\n").expect("write document");
+    dir
+}
+
+#[test]
+fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() {
+    let config = TONE_RULE.replacen("id = 'tone'", "id = 'tone'\nseverity = 'warning'", 1);
+    let dir = semantic_dir("semantic-check", &config);
+    let server = MockServer::start(vec![Reply::json(DECIDERS), verdict("0.9"), verdict("0.1")]);
+    let origin = server.origin();
+    let run = |extra: &[&str]| {
+        let flags = ["check", "--semantic", "--model", "local/free"];
+        doclint(
+            &dir,
+            &[&flags[..], &["--endpoint", &origin], extra].concat(),
+        )
+    };
+
+    // Cold: one catalog read on the first miss, then one request per document. The
+    // `diff` rule assembles nothing without `--diff-base`.
+    let finding = "warning[tone] bad.md: semantic rule `tone` judged this document defective: \
+                   The tone is hostile.\n  \
+                   remedy: Revise the document until this holds: The tone is neutral.\n\n";
+    assert_eq!(
+        report(&run(&[]), 2),
+        format!(
+            "{finding}semantic: complete\nsemantic cost: 2 fresh, 0 replayed; {FREE_COST}\
+             reported 0 USD, 2 response(s) reported no cost)\n\
+             verdict: warn (0 errors, 1 warning)\n"
+        )
+    );
+    assert_eq!(server.requests().len(), 3);
+
+    // Warm: the same verdicts at no cost and with no request, in every output shape.
+    let warm = run(&["--format", "json", "--summary", "--deny-warnings"]);
+    let json: Value = serde_json::from_str(&report(&warm, 1)).expect("report JSON");
+    let cost = serde_json::json!({
+        "max_cost_usd": "0",
+        "replayed": 2,
+        "fresh": 0,
+        "catalog_cost_usd": "0",
+        "reported_cost": { "status": "no_fresh_calls" },
+        "settled_usd": "0",
+        "unresolved_reservation_usd": null,
+    });
+    let expected = serde_json::json!({
+        "verdict": "warn",
+        "errors": 0,
+        "warnings": 1,
+        "semantic": { "status": "complete", "cost": cost },
+    });
+    assert_eq!(json, expected);
+
+    // A complete run can be recorded and then accepted, finding by finding.
+    let replayed = format!(
+        "semantic: complete\nsemantic cost: 0 fresh, 2 replayed; {FREE_COST}nothing reported)\n"
+    );
+    assert_eq!(
+        stdout(&run(&["--write-baseline", "accepted.txt"])),
+        format!("Wrote baseline `accepted.txt` accepting 1 finding(s).\n{replayed}")
+    );
+    let records = fs::read_to_string(dir.join("accepted.txt")).expect("read baseline");
+    assert_eq!(records, "tone|bad.md|semantic:doc:document\n");
+    assert_eq!(
+        report(&run(&["--baseline", "accepted.txt"]), 0),
+        format!("{replayed}verdict: pass (0 errors, 0 warnings)\n")
+    );
+
+    // A new document would need a request, but a malformed baseline fails first.
+    fs::write(dir.join("new.md"), "Unjudged.\n").expect("write document");
+    fs::write(dir.join("broken.txt"), "not a record\n").expect("write baseline");
+    let err = failure(&run(&["--baseline", "broken.txt"]));
+    assert!(err.contains("broken.txt"), "{err}");
+
+    // Inspection describes the run without a model, a budget, or a request.
+    let explain = |extra: &[&str]| {
+        let flags = ["check", "--semantic", "--explain"];
+        stdout(&doclint(&dir, &[&flags[..], extra].concat()))
+    };
+    let explained = explain(&[]);
+    for line in [
+        "  tone    conditional (requires --semantic)                  runs on 3 file(s)",
+        "  churn   conditional (requires --semantic and --diff-base)  matches 3 file(s); not run \
+         without --diff-base",
+    ] {
+        assert!(
+            explained.lines().any(|row| row == line),
+            "missing `{line}` in:\n{explained}"
+        );
+    }
+    let rows: Value = serde_json::from_str(&explain(&["--list-files", "--format", "json"]))
+        .expect("explain JSON");
+    let rows = rows["rules"].as_array().expect("rules");
+    let row = |id: &str| rows.iter().find(|row| row["id"] == id).expect("rule row");
+    assert_eq!(row("tone")["execution"], "runs");
+    assert_eq!(row("churn")["execution"], "needs_diff_base");
+    assert_eq!(
+        row("churn")["paths"],
+        serde_json::json!(["bad.md", "good.md", "new.md"])
+    );
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[test]
+fn tier3_flags_are_validated_before_anything_is_read_or_sent() {
+    let dir = semantic_dir("semantic-flags", TONE_RULE);
+    let rubric = ["lint-rubric", "--rule", "tone", "--pass", "good.md"];
+    let rubric = [&rubric[..], &["--fail", "bad.md"]].concat();
+    let secret = "https://user:SECRETSENTINEL@openrouter.ai";
+    let model = ["--model", "local/free"];
+    for (args, needle) in [
+        (
+            vec!["check", "--model", "local/free"],
+            "`--model` needs `--semantic`",
+        ),
+        (
+            vec!["check", "--max-cost", "1"],
+            "`--max-cost` needs `--semantic`",
+        ),
+        (
+            vec!["check", "--endpoint", secret],
+            "`--endpoint` needs `--semantic`",
+        ),
+        (
+            vec!["check", "--semantic"],
+            "`--semantic` needs `--model ID`",
+        ),
+        (
+            vec!["check", "--semantic", "--list-files"],
+            "`--semantic` cannot be combined with `--list-files` alone",
+        ),
+        (
+            [&["check", "--semantic", "--explain"], &model[..]].concat(),
+            "`--model` cannot be combined with `--list-files` or `--explain`",
+        ),
+        (
+            [
+                &["check", "--semantic", "--max-cost", "0.0000000000001"],
+                &model[..],
+            ]
+            .concat(),
+            "invalid `--max-cost`: write a non-negative decimal USD amount",
+        ),
+        (
+            vec!["check", "--semantic", "--model", "copilot/judge"],
+            "invalid `--model`: the model ID matches the subscription or agent-only marker",
+        ),
+        (
+            [&["check", "--semantic", "--endpoint", secret], &model[..]].concat(),
+            "invalid `--endpoint`: the origin must not embed a user name or password",
+        ),
+        (
+            [
+                &rubric[..],
+                &model[..],
+                &["--endpoint", "https://decisions.example.com"],
+            ]
+            .concat(),
+            "invalid `--endpoint`: only `127.0.0.1`, `localhost`, and `[::1]` origins",
+        ),
+        (rubric.clone(), "`lint-rubric` needs `--model ID`"),
+    ] {
+        let err = failure(&doclint(&dir, &args));
+        assert!(err.contains(needle), "{args:?} → {err}");
+        // A rejected endpoint is never echoed, by doclint or by the argument parser.
+        assert!(
+            !err.contains("SECRETSENTINEL") && !err.contains("example.com"),
+            "{err}"
+        );
+    }
+    assert!(!dir.join(".doclint").exists());
+}
+
+#[test]
+fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
+    let dir = semantic_dir("semantic-incomplete", TONE_RULE);
+    let server = MockServer::start(vec![
+        Reply::json(DECIDERS),
+        verdict("0.9"),
+        Reply::Disconnect,
+        Reply::json(DECIDERS),
+    ]);
+    let origin = server.origin();
+    let run = |extra: &[&str]| {
+        let flags = ["check", "--semantic", "--model", "local/paid"];
+        doclint(
+            &dir,
+            &[&flags[..], &["--endpoint", &origin], extra].concat(),
+        )
+    };
+
+    // The second request is dropped: sent once, possibly billed, and the run stops with
+    // its first finding. An incomplete run is never written as a baseline.
+    let dropped = run(&["--max-cost", "1", "--write-baseline", "accepted.txt"]);
+    assert_eq!(
+        report(&dropped, 75),
+        "error[tone] bad.md: semantic rule `tone` judged this document defective: The tone is \
+         hostile.\n  remedy: Revise the document until this holds: The tone is neutral.\n\n\
+         semantic: incomplete (transport_error, billing uncertain): decision request failed \
+         after dispatch: the connection failed; check the network, proxy settings, and the \
+         endpoint (it was not retried and may have been billed)\n\
+         semantic cost: 1 fresh, 0 replayed; settled 0.000112 USD of --max-cost 1 USD (catalog \
+         0.000112 USD; reported 0 USD, 1 response(s) reported no cost); 0.0031 USD stays \
+         reserved for a request that may have been billed\n\
+         verdict: incomplete (1 error, 0 warnings)\n"
+    );
+    assert!(!dir.join("accepted.txt").exists());
+    assert_eq!(server.requests().len(), 3);
+
+    // Under the default zero cap the cached verdict replays and the other document is
+    // not sent. Neither an accepting baseline nor `--deny-warnings` changes exit 75.
+    fs::write(
+        dir.join("accepted.txt"),
+        "tone|bad.md|semantic:doc:document\n",
+    )
+    .expect("write baseline");
+    let flags = ["--baseline", "accepted.txt", "--deny-warnings"];
+    let capped = run(&[&flags[..], &["--format", "json"]].concat());
+    let json: Value = serde_json::from_str(&report(&capped, 75)).expect("report JSON");
+    assert_eq!(
+        (&json["verdict"], &json["errors"], &json["findings"]),
+        (&"incomplete".into(), &0.into(), &serde_json::json!([]))
+    );
+    let semantic = &json["semantic"];
+    assert_eq!(
+        (&semantic["status"], &semantic["reason"]),
+        (&"incomplete".into(), &"budget_exhausted".into())
+    );
+    assert_eq!(semantic["billing_uncertain"], false);
+    assert_eq!(
+        semantic["detail"],
+        "the next request may cost up to 0.0031 USD, but 0 USD of `--max-cost 0` is left; raise \
+         `--max-cost` to finish"
+    );
+    assert_eq!(
+        (&semantic["cost"]["replayed"], &semantic["cost"]["fresh"]),
+        (&1.into(), &0.into())
+    );
+    // One more catalog read and no further inference request.
+    assert_eq!(server.requests().len(), 4);
+}
+
+#[test]
+fn lint_rubric_compares_labels_with_what_the_rule_decides() {
+    let config = TONE_RULE.to_owned()
+        + "\n[[rules.semantic]]\nid = 'guides'\nfiles = ['guides/**']\n\
+           criteria = { true = 'x', false = 'y' }\n\n\
+           [[rules.semantic]]\nid = 'pairs'\nmode = 'linked_pair'\n\
+           criteria = { true = 'x', false = 'y' }\n\n\
+           [[rules.pattern]]\nid = 'no-todo'\npattern = 'TODO'\n";
+    let dir = semantic_dir("lint-rubric", &config);
+    fs::write(dir.join("notes.txt"), "Not a document.\n").expect("write file");
+    let server = MockServer::start(vec![
+        Reply::json(DECIDERS),
+        verdict("0.9"),
+        verdict("0.1"),
+        Reply::json(DECIDERS),
+    ]);
+    let origin = server.origin();
+    let rubric = |rule: &str, pass: &str, fail: &str, extra: &[&str]| {
+        let cases = [
+            "lint-rubric",
+            "--rule",
+            rule,
+            "--pass",
+            pass,
+            "--fail",
+            fail,
+        ];
+        let model = ["--model", "local/free", "--endpoint", &origin];
+        doclint(&dir, &[&cases[..], &model[..], extra].concat())
+    };
+
+    // Calibrated: the criteria decide both documents as labeled.
+    assert_eq!(
+        stdout(&rubric("tone", "good.md", "bad.md", &[])),
+        format!(
+            "match       bad.md: expected fail, observed fail (1 of 1 item(s) defective)\n\
+             match       good.md: expected pass, observed pass (0 of 1 item(s) defective)\n\
+             semantic: complete\nsemantic cost: 2 fresh, 0 replayed; {FREE_COST}reported 0 USD, \
+             2 response(s) reported no cost)\n\
+             verdict: pass (rule `tone`: 2 matched, 0 mismatched, 0 unfinished)\n"
+        )
+    );
+
+    // Miscalibrated: the same decisions replay against inverted labels and exit 1,
+    // although the rule's findings would be errors or warnings either way.
+    let inverted = rubric("tone", "bad.md", "good.md", &["--format", "json"]);
+    let json: Value = serde_json::from_str(&report(&inverted, 1)).expect("rubric JSON");
+    assert_eq!(
+        (&json["verdict"], &json["rule"], &json["mismatched"]),
+        (&"fail".into(), &"tone".into(), &2.into())
+    );
+    let case = serde_json::json!({
+        "path": "bad.md",
+        "expected": "pass",
+        "observed": "fail",
+        "items": 1,
+        "defects": 1,
+    });
+    assert_eq!(json["cases"][0], case);
+    assert_eq!(json["semantic"]["cost"]["replayed"], 2);
+
+    // Every case is validated before the cache is read or a request is sent.
+    for (rule, pass, fail, extra, needle) in [
+        (
+            "nope",
+            "good.md",
+            "bad.md",
+            &[][..],
+            "no rule has the ID `nope`",
+        ),
+        (
+            "no-todo",
+            "good.md",
+            "bad.md",
+            &[],
+            "`no-todo` is not a `[[rules.semantic]]` rule",
+        ),
+        (
+            "tone",
+            "good.md",
+            "./good.md",
+            &[],
+            "case `good.md` is given more than once",
+        ),
+        (
+            "tone",
+            "good.md",
+            "../bad.md",
+            &[],
+            "invalid case `../bad.md`",
+        ),
+        (
+            "tone",
+            "good.md",
+            "gone.md",
+            &[],
+            "case `gone.md` is not a lint target",
+        ),
+        (
+            "tone",
+            "good.md",
+            "notes.txt",
+            &[],
+            "case `notes.txt` is not a lint target",
+        ),
+        (
+            "guides",
+            "good.md",
+            "bad.md",
+            &[],
+            "the rule does not apply to case `bad.md`",
+        ),
+        (
+            "pairs",
+            "good.md",
+            "bad.md",
+            &[],
+            "gives a `linked_pair` rule nothing to judge",
+        ),
+        (
+            "churn",
+            "good.md",
+            "bad.md",
+            &[],
+            "add `--diff-base REV` to calibrate it",
+        ),
+        (
+            "tone",
+            "good.md",
+            "bad.md",
+            &["--diff-base", "HEAD"],
+            "`--diff-base` only applies to a `diff` rule, and this rule has mode `doc`",
+        ),
+    ] {
+        let err = failure(&rubric(rule, pass, fail, extra));
+        assert!(err.contains(needle), "{rule} {pass} {fail} → {err}");
+    }
+    assert_eq!(server.requests().len(), 3);
+
+    // A calibration that cannot finish is incomplete, and its cases are not passes.
+    let paid = [
+        "lint-rubric",
+        "--rule",
+        "tone",
+        "--pass",
+        "good.md",
+        "--fail",
+        "bad.md",
+    ];
+    let paid = [&paid[..], &["--model", "local/paid", "--endpoint", &origin]].concat();
+    let unfinished = report(&doclint(&dir, &paid), 75);
+    assert!(
+        unfinished.starts_with(
+            "unfinished  bad.md: expected fail, observed unfinished (0 of 1 item(s) defective)\n"
+        ),
+        "{unfinished}"
+    );
+    assert!(
+        unfinished.contains("semantic: incomplete (budget_exhausted): the next request may cost")
+            && unfinished.ends_with(
+                "verdict: incomplete (rule `tone`: 0 matched, 0 mismatched, 2 unfinished)\n"
+            ),
+        "{unfinished}"
+    );
+    assert_eq!(server.requests().len(), 4);
 }

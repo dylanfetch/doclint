@@ -9,7 +9,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use doclint::config::{CONFIG_FILE_NAME, CompiledPolicy};
-use doclint::{BaselineAction, CheckMode, CheckOptions, ModelsOptions, OutputFormat, init, schema};
+use doclint::{
+    BaselineAction, CheckMode, CheckOptions, ModelsOptions, OutputFormat, RubricOptions,
+};
+use doclint::{Tier3Flags, init, schema};
 
 /// Fast, agent-first Markdown linter and typechecker.
 #[derive(Debug, Parser)]
@@ -46,6 +49,8 @@ enum Command {
     },
     /// Lint the Markdown documents below ROOT with the active built-in and custom rules.
     Check(CheckArgs),
+    /// Calibrate one semantic rule: check that its criteria decide labeled documents as labeled.
+    LintRubric(RubricArgs),
     /// List the pay-as-you-go decision models of the catalog with context length and prices.
     Models {
         /// Output format.
@@ -75,6 +80,53 @@ struct CheckArgs {
     report: ReportArgs,
     #[command(flatten)]
     inspect: InspectArgs,
+    /// Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`.
+    #[arg(long)]
+    semantic: bool,
+    #[command(flatten)]
+    execution: ExecutionArgs,
+}
+
+/// Flags that let a Tier 3 run send requests and spend money.
+///
+/// They stay raw strings: the library validates them, so a rejected value, which for an
+/// endpoint may embed credentials, is never echoed by the argument parser.
+#[derive(Debug, clap::Args)]
+struct ExecutionArgs {
+    /// Decision model ID, as listed by `doclint models`.
+    #[arg(long, value_name = "ID")]
+    model: Option<String>,
+    /// Hard spending cap of this run in USD [default: 0, which only free models and
+    /// cache replays fit].
+    #[arg(long, value_name = "USD")]
+    max_cost: Option<String>,
+    /// Loopback decision server to use instead of OpenRouter, such as `http://127.0.0.1:8080`.
+    #[arg(long, value_name = "ORIGIN")]
+    endpoint: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct RubricArgs {
+    /// Lint root holding the documents and `doclint.toml`.
+    #[arg(default_value = ".")]
+    root: PathBuf,
+    /// ID of the `[[rules.semantic]]` rule to calibrate.
+    #[arg(long, value_name = "ID")]
+    rule: String,
+    /// Document the rule must judge free of the defect, relative to ROOT; repeatable.
+    #[arg(long = "pass", value_name = "PATH", required = true)]
+    pass: Vec<String>,
+    /// Document the rule must judge defective, relative to ROOT; repeatable.
+    #[arg(long = "fail", value_name = "PATH", required = true)]
+    fail: Vec<String>,
+    /// Changed hunks since the merge base with this revision; for a `diff` rule only.
+    #[arg(long, value_name = "REV")]
+    diff_base: Option<String>,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
+    #[command(flatten)]
+    execution: ExecutionArgs,
 }
 
 /// Flags of a lint report.
@@ -131,6 +183,12 @@ impl CheckArgs {
             diff_base: self.diff_base,
             format: self.format.into(),
             mode,
+            tier3: Tier3Flags {
+                semantic: self.semantic,
+                model: self.execution.model,
+                max_cost: self.execution.max_cost,
+                endpoint: self.execution.endpoint,
+            },
         }
     }
 }
@@ -171,12 +229,34 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs `command`, returning its standard output and exit status; only `check` ever
-/// succeeds with a status other than 0.
+/// Runs `command`, returning its standard output and exit status; only `check` and
+/// `lint-rubric` ever succeed with a status other than 0.
 fn run(command: Command) -> Result<(String, ExitCode), String> {
     let output = match command {
         Command::Check(args) => {
             let output = doclint::run(&args.into_options()).map_err(|err| err.to_string())?;
+            return Ok((output.stdout, output.exit));
+        }
+        Command::LintRubric(args) => {
+            let Some(model) = args.execution.model else {
+                return Err(
+                    "`lint-rubric` needs `--model ID`; `doclint models` lists the \
+                            decision models"
+                        .to_owned(),
+                );
+            };
+            let options = RubricOptions {
+                root: args.root,
+                rule: args.rule,
+                pass: args.pass,
+                fail: args.fail,
+                model,
+                max_cost: args.execution.max_cost,
+                endpoint: args.execution.endpoint,
+                diff_base: args.diff_base,
+                format: args.format.into(),
+            };
+            let output = doclint::run_rubric(&options).map_err(|err| err.to_string())?;
             return Ok((output.stdout, output.exit));
         }
         Command::Models { format } => {

@@ -16,7 +16,7 @@ use ureq::config::Config;
 
 use super::catalog::{Catalog, Picodollars};
 use super::{DecisionRequest, Endpoint, EndpointError, EndpointKind, ModelRejection};
-use super::{QUESTION_TYPE, Score};
+use super::{QUESTION_TYPE, Score, Stop};
 use crate::diagnostic::{IncompleteReason, SemanticOutcome};
 
 /// Environment variable holding the OpenRouter API key.
@@ -108,13 +108,18 @@ impl ClientError {
         matches!(self.stage, Stage::Inference)
     }
 
-    /// The fail-closed outcome this error gives a semantic run.
-    pub fn outcome(&self) -> SemanticOutcome {
-        SemanticOutcome::Incomplete {
+    /// The fail-closed stop this error gives a semantic run.
+    pub fn stop(&self) -> Stop {
+        Stop {
             reason: self.reason(),
             detail: self.to_string(),
             billing_uncertain: self.billing_uncertain(),
         }
+    }
+
+    /// The fail-closed outcome this error gives a semantic run.
+    pub fn outcome(&self) -> SemanticOutcome {
+        self.stop().into()
     }
 }
 
@@ -238,16 +243,32 @@ impl DecisionClient {
         Decision::decode(&body).ok_or_else(|| fail(Failure::MalformedResponse))
     }
 
-    /// Builds the inference exchange, attaching the key only for OpenRouter itself.
+    /// Proves, without sending anything, that inference at `endpoint` has the credential
+    /// it needs, so a budgeted run fails before it reads the catalog or reserves money.
+    pub fn preflight(&self, endpoint: &Endpoint) -> Result<(), ClientError> {
+        let checked = self.bearer(endpoint).map(|_| ());
+        checked.map_err(|failure| ClientError {
+            stage: Stage::Preflight,
+            failure,
+        })
+    }
+
+    /// Credential of an inference request: the key for OpenRouter itself, nothing elsewhere.
+    fn bearer(&self, endpoint: &Endpoint) -> Result<Option<&ApiKey>, Failure> {
+        match endpoint.kind() {
+            EndpointKind::OpenRouter => {
+                Ok(Some(self.api_key.as_ref().ok_or(Failure::MissingApiKey)?))
+            }
+            EndpointKind::Remote | EndpointKind::Loopback => Ok(None),
+        }
+    }
+
+    /// Builds the inference exchange with the credential its endpoint is entitled to.
     fn inference(&self, request: &DecisionRequest<'_>) -> Result<Outbound<'_>, Failure> {
         let endpoint = request.endpoint();
-        let bearer = match endpoint.kind() {
-            EndpointKind::OpenRouter => Some(self.api_key.as_ref().ok_or(Failure::MissingApiKey)?),
-            EndpointKind::Remote | EndpointKind::Loopback => None,
-        };
         Ok(Outbound {
             url: endpoint.url(DECISIONS_ROUTE),
-            bearer,
+            bearer: self.bearer(endpoint)?,
             body: Some(request.body()),
         })
     }
@@ -496,6 +517,11 @@ mod tests {
         assert!(outbound(&keyless, "https://decisions.example.com").is_ok());
         let endpoint = Endpoint::openrouter();
         let request = DecisionRequest::new(&endpoint, &model, "Judge.", &criteria, STATE);
+        assert_eq!(
+            keyless.preflight(&endpoint),
+            keyless.decide(&request).map(|_| ())
+        );
+        assert_eq!(client().preflight(&endpoint), Ok(()));
         let error = keyless.decide(&request).expect_err("no key");
         let preflight = (Stage::Preflight, Failure::MissingApiKey);
         assert_eq!((error.stage, error.failure), preflight);

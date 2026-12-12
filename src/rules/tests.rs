@@ -19,7 +19,7 @@ fn try_lint(
         diff_base,
     };
     let selection = Selection::select(tree.path(), &policy, request)?;
-    let findings = crate::collect_findings(tree.path(), &policy, &selection)?;
+    let (findings, _) = crate::collect_findings(tree.path(), &policy, &selection, None)?;
     let line = |finding: &crate::diagnostic::Finding| {
         // A built-in reports its registry severity; a custom rule the severity its header
         // declares, which is `error` unless a test says otherwise.

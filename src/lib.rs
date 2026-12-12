@@ -9,9 +9,12 @@ use serde::Serialize;
 
 use baseline::{Baseline, BaselineError};
 use config::{CompiledPolicy, ConfigError, CustomRule, DocScope, RuleInfo};
-use diagnostic::{CheckReport, Finding, RepoPath};
+use config::{SemanticMode, SemanticRule};
+use diagnostic::{CheckReport, Finding, RepoPath, RubricReport, SemanticReport};
 use rules::{BuiltinRule, RuleId};
+use semantic::context::Context;
 use semantic::{ClientError, DecisionClient, Endpoint, EndpointError};
+use semantic::{RubricError, SemanticSetup, SetupError, rubric};
 use workspace::{DiffScope, LoadedDocs, PathIndex, Selection, SelectionRequest, WorkspaceError};
 
 pub mod baseline;
@@ -67,7 +70,7 @@ pub fn rules_json(policy: &CompiledPolicy) -> Result<String, serde_json::Error> 
     serde_json::to_string_pretty(&policy.rule_summaries())
 }
 
-/// Output syntax of `doclint check` and `doclint models`.
+/// Output syntax of `doclint check`, `doclint lint-rubric`, and `doclint models`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     /// Human- and agent-readable text.
@@ -110,6 +113,22 @@ pub enum CheckMode {
     },
 }
 
+/// Raw Tier 3 flags of `doclint check`, validated by [`run`] before any I/O.
+///
+/// The values stay unparsed strings up to that point so that a rejected `--endpoint`,
+/// which may embed credentials, is never echoed by an argument parser.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Tier3Flags {
+    /// `--semantic`: opt into the `[[rules.semantic]]` rules.
+    pub semantic: bool,
+    /// `--model`: decision model ID; required to execute.
+    pub model: Option<String>,
+    /// `--max-cost`: hard spending cap in USD; zero when absent.
+    pub max_cost: Option<String>,
+    /// `--endpoint`: loopback decision server used instead of OpenRouter.
+    pub endpoint: Option<String>,
+}
+
 /// Typed arguments of `doclint check`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckOptions {
@@ -123,20 +142,53 @@ pub struct CheckOptions {
     pub format: OutputFormat,
     /// What to produce.
     pub mode: CheckMode,
+    /// Tier 3 opt-in and execution flags.
+    pub tier3: Tier3Flags,
 }
 
-/// Standard output and exit status of a finished `doclint check` run.
+/// Typed arguments of `doclint lint-rubric`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RubricOptions {
+    /// Lint root.
+    pub root: PathBuf,
+    /// `--rule`: ID of the semantic rule to calibrate.
+    pub rule: String,
+    /// Repeatable `--pass` cases: documents the rule must judge clean.
+    pub pass: Vec<String>,
+    /// Repeatable `--fail` cases: documents the rule must judge defective.
+    pub fail: Vec<String>,
+    /// `--model`: decision model ID.
+    pub model: String,
+    /// `--max-cost`: hard spending cap in USD; zero when absent.
+    pub max_cost: Option<String>,
+    /// `--endpoint`: loopback decision server used instead of OpenRouter.
+    pub endpoint: Option<String>,
+    /// `--diff-base` revision; required for, and only accepted by, a `diff` rule.
+    pub diff_base: Option<String>,
+    /// Output syntax.
+    pub format: OutputFormat,
+}
+
+/// Standard output and exit status of a finished `doclint check` or `lint-rubric` run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckOutput {
-    /// Text for standard output; a lint report is returned even when the lint fails.
+    /// Text for standard output; a report is returned even when the run fails or stops.
     pub stdout: String,
-    /// Process exit status: `0` pass, `1` errors, `2` warnings only.
+    /// Process exit status: `0` pass, `1` errors or mismatches, `2` warnings only, `75`
+    /// incomplete Tier 3 run.
     pub exit: ExitCode,
 }
 
-/// Failure that stops `doclint check` before it has a result to report.
+/// Failure that stops `doclint check` or `doclint lint-rubric` before it has a result
+/// to report.
 #[derive(Debug)]
 pub enum CheckError {
+    /// The flags contradict each other.
+    Usage(String),
+    /// A `--model`, `--endpoint`, or `--max-cost` value is invalid.
+    Setup(SetupError),
+    /// The rule or the labeled cases of `lint-rubric` cannot be calibrated.
+    Rubric(RubricError),
     /// `doclint.toml` is unreadable or invalid.
     Config(ConfigError),
     /// Selecting, reading, or resolving the workspace failed.
@@ -150,6 +202,9 @@ pub enum CheckError {
 impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Usage(message) => f.write_str(message),
+            Self::Setup(source) => source.fmt(f),
+            Self::Rubric(source) => source.fmt(f),
             Self::Config(source) => source.fmt(f),
             Self::Workspace(source) => source.fmt(f),
             Self::Baseline(source) => source.fmt(f),
@@ -161,11 +216,26 @@ impl fmt::Display for CheckError {
 impl Error for CheckError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Usage(_) => None,
+            Self::Setup(source) => Some(source),
+            Self::Rubric(source) => Some(source),
             Self::Config(source) => Some(source),
             Self::Workspace(source) => Some(source),
             Self::Baseline(source) => Some(source),
             Self::Json(source) => Some(source),
         }
+    }
+}
+
+impl From<SetupError> for CheckError {
+    fn from(source: SetupError) -> Self {
+        Self::Setup(source)
+    }
+}
+
+impl From<RubricError> for CheckError {
+    fn from(source: RubricError) -> Self {
+        Self::Rubric(source)
     }
 }
 
@@ -193,17 +263,61 @@ impl From<serde_json::Error> for CheckError {
     }
 }
 
+/// Decides what the Tier 3 flags mean for `mode`, without any I/O.
+///
+/// `Some` is a validated execution: a lint with `--semantic`. Inspection sends and costs
+/// nothing, so it accepts `--semantic` only to describe a run (with `--explain`) and
+/// never an execution flag; an ordinary lint accepts none of them.
+fn tier3_setup(mode: &CheckMode, flags: &Tier3Flags) -> Result<Option<SemanticSetup>, CheckError> {
+    let given = [
+        ("--model", &flags.model),
+        ("--max-cost", &flags.max_cost),
+        ("--endpoint", &flags.endpoint),
+    ];
+    let execution_flag = given
+        .iter()
+        .find_map(|(flag, value)| value.as_ref().and(Some(*flag)));
+    let usage = |message: String| Err(CheckError::Usage(message));
+    match (mode, flags.semantic, execution_flag) {
+        (CheckMode::ListFiles | CheckMode::Explain { .. }, _, Some(flag)) => usage(format!(
+            "`{flag}` cannot be combined with `--list-files` or `--explain`: inspection \
+             sends nothing and costs nothing"
+        )),
+        (CheckMode::ListFiles, true, None) => usage(
+            "`--semantic` cannot be combined with `--list-files` alone; add `--explain` to \
+             see what the semantic rules would run on"
+                .to_owned(),
+        ),
+        (CheckMode::Lint { .. }, false, Some(flag)) => usage(format!(
+            "`{flag}` needs `--semantic`: an ordinary check stays offline"
+        )),
+        (CheckMode::Lint { .. }, true, _) => {
+            let Some(model) = &flags.model else {
+                return usage(
+                    "`--semantic` needs `--model ID`; `doclint models` lists the decision models"
+                        .to_owned(),
+                );
+            };
+            let (max_cost, endpoint) = (flags.max_cost.as_deref(), flags.endpoint.as_deref());
+            Ok(Some(SemanticSetup::from_flags(model, max_cost, endpoint)?))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Runs `doclint check`.
 ///
 /// The policy is loaded once and an input baseline is validated before anything is
-/// selected or parsed. `--file`, include/ignore, and `--diff-base` scoping all belong to
-/// [`Selection::select`]. The Git comparisons and the file reads are separate
+/// selected, parsed, or sent. `--file`, include/ignore, and `--diff-base` scoping all
+/// belong to [`Selection::select`]. The Git comparisons and the file reads are separate
 /// observations of a live work tree, not one snapshot.
 ///
 /// A lint that finds defects is still `Ok`: the report and the verdict's exit status
-/// are the result. `Err` means the run could not finish.
+/// are the result, and so is a Tier 3 run that stopped incomplete. `Err` means the run
+/// could not start or finish.
 pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
+    let setup = tier3_setup(&options.mode, &options.tier3)?;
     let policy = CompiledPolicy::load(root, None)?;
     let accepted = match &options.mode {
         CheckMode::Lint {
@@ -212,9 +326,10 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         } => Some(Baseline::read(path)?),
         _ => None,
     };
+    let diff_base = options.diff_base.as_deref();
     let request = SelectionRequest {
         files: &options.files,
-        diff_base: options.diff_base.as_deref(),
+        diff_base,
     };
     let selection = Selection::select(root, &policy, request)?;
     let json = options.format == OutputFormat::Json;
@@ -235,7 +350,8 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
             }));
         }
         CheckMode::Explain { list_files } => {
-            let explanation = Explanation::new(&policy, &selection, *list_files);
+            let semantic = options.tier3.semantic;
+            let explanation = Explanation::new(&policy, &selection, *list_files, semantic);
             return Ok(success(if json {
                 to_json(&explanation)?
             } else {
@@ -249,21 +365,40 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         } => (*summary, *deny_warnings, baseline),
     };
 
-    let findings = collect_findings(root, &policy, &selection)?;
-    if let BaselineAction::Write(path) = baseline {
+    // The ambient credential is read only by a run that opted into Tier 3.
+    let tier3 = setup.as_ref().map(|setup| Tier3 {
+        setup,
+        client: DecisionClient::from_env(),
+        diff_base,
+    });
+    let (findings, semantic) = collect_findings(root, &policy, &selection, tier3.as_ref())?;
+
+    let complete = semantic
+        .as_ref()
+        .is_none_or(|run| run.outcome.is_complete());
+    // An incomplete run never becomes a baseline: it reports what it has and exits 75.
+    if let (BaselineAction::Write(path), true) = (baseline, complete) {
         Baseline::write(path, &findings)?;
         let (path, count) = (path.display().to_string(), findings.len());
         return Ok(success(if json {
-            to_json(&serde_json::json!({ "baseline": path, "findings": count }))?
+            to_json(&BaselineWritten {
+                baseline: &path,
+                findings: count,
+                semantic: semantic.as_ref(),
+            })?
         } else {
-            format!("Wrote baseline `{path}` accepting {count} finding(s).\n")
+            let written = format!("Wrote baseline `{path}` accepting {count} finding(s).\n");
+            written + &semantic.map_or_else(String::new, |run| run.to_text())
         }));
     }
     let remaining = match accepted {
         Some(accepted) => accepted.suppress(findings),
         None => findings,
     };
-    let report = CheckReport::new(remaining);
+    let report = match semantic {
+        Some(semantic) => CheckReport::with_semantic(remaining, semantic),
+        None => CheckReport::new(remaining),
+    };
     Ok(CheckOutput {
         stdout: if json {
             report.to_json(summary)? + "\n"
@@ -271,6 +406,64 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
             report.to_text(summary)
         },
         exit: report.verdict().to_exit_code(deny_warnings),
+    })
+}
+
+/// JSON printed after `--write-baseline`; `semantic` is present for a Tier 3 run.
+#[derive(Serialize)]
+struct BaselineWritten<'a> {
+    baseline: &'a str,
+    findings: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantic: Option<&'a SemanticReport>,
+}
+
+/// Runs `doclint lint-rubric`: decides the items of one semantic rule for labeled
+/// documents and reports whether each label was observed.
+///
+/// The rule, every case, and the flags are validated before the cache is opened or
+/// anything is sent. Only the named rule runs; no other rule is evaluated and no finding
+/// is reported. A calibration that finishes is `Ok` whether or not the labels match.
+pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
+    let root = options.root.as_path();
+    let (max_cost, endpoint) = (options.max_cost.as_deref(), options.endpoint.as_deref());
+    let setup = SemanticSetup::from_flags(&options.model, max_cost, endpoint)?;
+    let policy = CompiledPolicy::load(root, None)?;
+    let (custom, rule) = rubric::find_rule(&policy, &options.rule)?;
+    let cases = rubric::labels(&options.pass, &options.fail)?;
+    let diff_base = options.diff_base.as_deref();
+    rubric::check_diff_base(rule, diff_base)?;
+
+    let files: Vec<String> = cases.keys().map(ToString::to_string).collect();
+    let request = SelectionRequest {
+        files: &files,
+        diff_base,
+    };
+    let selection = match Selection::select(root, &policy, request) {
+        // `Selection` owns file scoping; only its `--file` wording is replaced here.
+        Err(WorkspaceError::MissingFile { path }) => {
+            return Err(RubricError::NotATarget(path).into());
+        }
+        selection => selection?,
+    };
+    rubric::check_targets(&policy, &selection, custom, &cases)?;
+    let index = PathIndex::new(root, selection.inventory.clone());
+    let mut docs = LoadedDocs::load(&selection, &index, &policy)?;
+    let rules = [custom];
+    let context = Context::load(root, &policy, &index, &mut docs, &rules, diff_base)?;
+    let items = context.items();
+    rubric::check_items(rule, &cases, &items)?;
+
+    let run = semantic::execute(root, &setup, &DecisionClient::from_env(), &items);
+    let compared = rubric::compare(&cases, &items, &run.defects);
+    let id = RuleId::Custom(rule.header.id.clone());
+    let report = RubricReport::new(id, compared, run.report);
+    Ok(CheckOutput {
+        stdout: match options.format {
+            OutputFormat::Json => report.to_json()? + "\n",
+            OutputFormat::Text => report.to_text(),
+        },
+        exit: report.verdict().to_exit_code(false),
     })
 }
 
@@ -344,24 +537,56 @@ pub fn run_models(options: &ModelsOptions) -> Result<String, ModelsError> {
     }
 }
 
+/// What a lint needs to evaluate the semantic rules as well.
+struct Tier3<'a> {
+    setup: &'a SemanticSetup,
+    client: DecisionClient,
+    diff_base: Option<&'a str>,
+}
+
 /// Indexes, parses, and checks the targets of `selection` with every built-in and
-/// deterministic custom rule, returning the findings in report order.
+/// deterministic custom rule and, when `tier3` is given, with the semantic rules this
+/// run executes. Returns the findings in report order beside the Tier 3 report.
 ///
-/// Only the documents those rules read are loaded beside the targets, and only the
-/// targets receive findings.
+/// One index and one parse of the targets serve both. Only the documents a rule reads
+/// are loaded beside the targets, and only the targets receive findings. The semantic
+/// rules run last, so nothing is sent when a deterministic rule cannot be evaluated; a
+/// run that stops incomplete keeps the findings of the items it finished.
 fn collect_findings(
     root: &Path,
     policy: &CompiledPolicy,
     selection: &Selection,
-) -> Result<Vec<Finding>, CheckError> {
+    tier3: Option<&Tier3<'_>>,
+) -> Result<(Vec<Finding>, Option<SemanticReport>), CheckError> {
     let index = PathIndex::new(root, selection.inventory.clone());
     let mut docs = LoadedDocs::load(selection, &index, policy)?;
     let extras = docs.check_extras(&index, policy);
     docs.load_extras(extras, &index, policy)?;
     let mut findings = rules::check_builtins(policy, selection, &index, &docs)?;
     findings.extend(rules::custom::check(policy, &index, &docs)?);
+
+    let report = match tier3 {
+        Some(tier3) => {
+            let has_diff = tier3.diff_base.is_some();
+            let active = |rule: &&CustomRule| {
+                matches!(rule, CustomRule::Semantic(rule)
+                    if semantic_execution(rule, true, has_diff) == Execution::Runs)
+            };
+            let rules: Vec<&CustomRule> = policy.custom_rules.iter().filter(active).collect();
+            let context = Context::load(root, policy, &index, &mut docs, &rules, tier3.diff_base)?;
+            let items = context.items();
+            let run = semantic::execute(root, tier3.setup, &tier3.client, &items);
+            let defective = items
+                .iter()
+                .zip(&run.defects)
+                .filter(|(_, defect)| **defect);
+            findings.extend(defective.map(|(item, _)| item.finding()));
+            Some(run.report)
+        }
+        None => None,
+    };
     Finding::sort(&mut findings);
-    Ok(findings)
+    Ok((findings, report))
 }
 
 /// How one run treats a rule, as opposed to how the config enables it.
@@ -370,10 +595,24 @@ fn collect_findings(
 enum Execution {
     /// The rule is evaluated on the counted files.
     Runs,
-    /// `FRZ001` has no change evidence to judge without `--diff-base`.
+    /// `FRZ001` and semantic `diff` rules have no change evidence to judge without
+    /// `--diff-base`.
     NeedsDiffBase,
-    /// `[[rules.semantic]]` rules are matched against files but not evaluated by `check` yet.
+    /// A `[[rules.semantic]]` rule is matched against files but not evaluated without
+    /// `--semantic`.
     NotExecuted,
+}
+
+/// How a run treats the semantic `rule`: the one invocation gate that `--explain`
+/// describes and `check --semantic` executes.
+fn semantic_execution(rule: &SemanticRule, opted_in: bool, has_diff_base: bool) -> Execution {
+    if !opted_in {
+        Execution::NotExecuted
+    } else if rule.context.mode() == SemanticMode::Diff && !has_diff_base {
+        Execution::NeedsDiffBase
+    } else {
+        Execution::Runs
+    }
 }
 
 /// One `kinds:` row of `--explain`.
@@ -412,7 +651,14 @@ struct Explanation<'a> {
 }
 
 impl<'a> Explanation<'a> {
-    fn new(policy: &'a CompiledPolicy, selection: &'a Selection, list_files: bool) -> Self {
+    /// `semantic` is whether `--semantic` was given; the files counted for a semantic
+    /// rule are the eligible source documents, not the requests a run would send.
+    fn new(
+        policy: &'a CompiledPolicy,
+        selection: &'a Selection,
+        list_files: bool,
+        semantic: bool,
+    ) -> Self {
         let targets = &selection.targets;
         // A count, and the counted paths themselves under `--list-files`.
         let matching = |applies: &dyn Fn(&RepoPath) -> bool, paths: &'a [RepoPath]| {
@@ -458,7 +704,9 @@ impl<'a> Explanation<'a> {
             };
             let (files, paths) = matching(&applies, subjects);
             let execution = match (custom, frozen && !has_diff) {
-                (Some(CustomRule::Semantic(_)), _) => Execution::NotExecuted,
+                (Some(CustomRule::Semantic(rule)), _) => {
+                    semantic_execution(rule, semantic, has_diff)
+                }
                 (None, true) => Execution::NeedsDiffBase,
                 _ => Execution::Runs,
             };
@@ -527,12 +775,16 @@ impl<'a> Explanation<'a> {
             } else {
                 "file(s)"
             };
-            let execution = match row.execution {
-                Execution::Runs => format!("runs on {} {subject}", row.files),
-                Execution::NeedsDiffBase => "not run without --diff-base".to_owned(),
-                Execution::NotExecuted => {
+            let execution = match (row.execution, frozen) {
+                (Execution::Runs, _) => format!("runs on {} {subject}", row.files),
+                (Execution::NeedsDiffBase, true) => "not run without --diff-base".to_owned(),
+                (Execution::NeedsDiffBase, false) => format!(
+                    "matches {} {subject}; not run without --diff-base",
+                    row.files
+                ),
+                (Execution::NotExecuted, _) => {
                     format!(
-                        "matches {} {subject}; semantic rules are not executed yet",
+                        "matches {} {subject}; not run without --semantic",
                         row.files
                     )
                 }

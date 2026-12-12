@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use super::*;
-use crate::config::CompiledPolicy;
+use crate::config::{CompiledPolicy, CustomRule};
 use crate::git::GitError;
 use crate::markdown::{FrontmatterState, SpanProvenance, WikilinkFragment};
 use crate::testutil::TempTree;
@@ -820,6 +820,12 @@ mode = 'shared_entity_pair'
 files = ['teams/**']
 entity_field = 'team'
 criteria = { true = 'The pair disagrees.', false = 'The pair agrees.' }
+
+[[rules.semantic]]
+id = 'cited'
+mode = 'claim_citation'
+files = ['docs/**']
+criteria = { true = 'The claim is unsupported.', false = 'The claim is supported.' }
 ";
 
 fn extras_tree(name: &str) -> TempTree {
@@ -828,7 +834,8 @@ fn extras_tree(name: &str) -> TempTree {
         "docs/guide.md",
         "[a](../specs/api.md#auth) [again](../specs/api.md#auth) [[spec notes#Scope]]\n\
          [plain](../specs/plain.md) [img](../assets/chart.png#frag) [dir](../specs/#frag)\n\
-         [ignored](../vendor/lib.md#frag) [gone](../specs/gone.md#frag) [self](#here)\n",
+         [ignored](../vendor/lib.md#frag) [gone](../specs/gone.md#frag) [self](#here)\n\n\
+         # Heading [uncited](../people/ada.md)\n",
     );
     tree.write("loose/notes.md", "[a](../specs/loose-only.md#frag)\n");
     tree.write(
@@ -885,7 +892,24 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
             "vendor/lib.md",
         ]
     );
-    let rubric = docs.rubric_extras(&index, &policy);
+    // Tier 3 reads exactly the peers its context builders send, per requested rule: the
+    // `targets` of a pair rule, every document an entity rule matches, and for a claim
+    // rule the documents cited inside a paragraph or list item. An ignored file and a
+    // document linked from a heading only are never opened.
+    let rule = |id: &str| {
+        let mut rules = policy.custom_rules.iter();
+        rules
+            .find(|rule| rule.header().id.as_str() == id)
+            .expect("rule")
+    };
+    let specs = ["specs/api.md", "specs/plain.md", "specs/spec notes.md"];
+    let extras_of = |rules: &[&CustomRule]| docs.rubric_extras(&index, &policy, rules);
+    assert_eq!(names(&extras_of(&[rule("pair")])), specs);
+    assert_eq!(names(&extras_of(&[rule("cited")])), specs);
+    assert_eq!(names(&extras_of(&[rule("entity")])), ["teams/web.md"]);
+    assert_eq!(names(&extras_of(&[rule("owners"), rule("terms")])), [""; 0]);
+    let semantic: Vec<&CustomRule> = policy.custom_rules.iter().collect();
+    let rubric = extras_of(&semantic);
     assert_eq!(
         names(&rubric),
         [
