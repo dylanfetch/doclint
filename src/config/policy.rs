@@ -133,6 +133,22 @@ impl CompiledPolicy {
 
     /// Folds per-kind activity and rule-specific `conditions` into one [`RuleSummary`].
     fn summarize(&self, subject: Subject<'_>, mut conditions: Vec<String>) -> RuleSummary {
+        // A registry only runs on its index. Other kinds cannot enable it.
+        if let Subject::Custom(CustomRule::Registry(registry)) = subject {
+            let doc = self.for_doc(&registry.index);
+            return match self.activity(subject, doc.kind()) {
+                Activity::OutOfScope => RuleSummary::Off {
+                    reason: format!("registry index has scope `{}`", doc.scope()),
+                },
+                Activity::Off(reason) => RuleSummary::Off {
+                    reason: reason.to_string(),
+                },
+                Activity::Active => RuleSummary::Conditional {
+                    detail: conditions.join("; "),
+                },
+            };
+        }
+
         let mut unclassified_active = false;
         let mut active_kinds = Vec::new();
         let mut off_kinds = Vec::new();
@@ -434,6 +450,35 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
             conditional("kinds: adr; files: docs/**")
         );
         assert_eq!(state(&narrowed, "drift"), off("not in settings.select"));
+    }
+
+    #[test]
+    fn registry_summary_uses_the_actual_index_kind() {
+        let index = path("docs/index.md");
+        for (selection, expected) in [
+            (
+                "scope = 'archive'",
+                off("registry index has scope `archive`"),
+            ),
+            (
+                "ignore_rules = ['catalog']",
+                off("listed in the kind's ignore_rules"),
+            ),
+            ("select = ['catalog']", conditional("index: docs/index.md")),
+        ] {
+            let policy = compile_for_test(&format!(
+                "[[kinds]]\nname = 'docs'\nfiles = ['docs/**']\n{selection}\n\
+                 [[rules.registry]]\nid = 'catalog'\nindex = 'docs/index.md'\nsource_glob = 'docs/*.md'"
+            )).expect("compile");
+            let summary = state(&policy, "catalog");
+            assert_eq!(summary, expected);
+            assert_eq!(
+                summary.is_active(),
+                policy
+                    .for_doc(&index)
+                    .custom_applies(&policy.custom_rules[0])
+            );
+        }
     }
 
     #[test]

@@ -131,7 +131,14 @@ impl FullMatchRegex {
     pub(crate) fn compile(pattern: &str, context: &str) -> Result<Self, ConfigError> {
         // Compile the bare pattern first so syntax errors point at the user's own text.
         compile_regex(pattern, context)?;
-        let regex = compile_regex(&format!(r"\A(?:{pattern})\z"), context)?;
+        let regex = match compile_regex(&format!(r"\A(?:{pattern})\z"), context) {
+            // A trailing extended-mode comment can swallow the closing group.
+            // Only add a line break on failure, since it is literal outside (?x).
+            Err(_) if pattern.contains('#') => {
+                compile_regex(&format!("\\A(?:{pattern}\n)\\z"), context)?
+            }
+            result => result?,
+        };
         Ok(Self {
             source: pattern.to_owned(),
             regex,
@@ -202,6 +209,17 @@ mod tests {
             Some("files: docs/**; exclude: docs/drafts/**")
         );
         assert!(DocMatcher::compile(Some(&[]), &[], "rule").is_err());
+    }
+
+    #[test]
+    fn whole_value_patterns_preserve_comments_and_literal_hashes() {
+        let commented = FullMatchRegex::compile("(?x) [a-z]+ # slug", "ctx").expect("compile");
+        assert!(commented.is_match("guide"));
+        assert!(!commented.is_match("guide!"));
+        assert!(!commented.is_match("guide\n"));
+        let literal = FullMatchRegex::compile("part#1", "ctx").expect("compile");
+        assert!(literal.is_match("part#1"));
+        assert!(!literal.is_match("part"));
     }
 
     #[test]
