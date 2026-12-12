@@ -1,0 +1,738 @@
+//! `doclint schema`: one section table that renders both the text and JSON Schema views.
+//!
+//! Every accepted `doclint.toml` key is declared once in `sections`. A unit test compares
+//! each section's keys with the keys the private parser accepts, and every example is
+//! compiled, so this description cannot drift from the config contract.
+
+use std::error::Error;
+use std::fmt::{self, Write as _};
+
+use serde_json::{Map, Value as JsonValue, json};
+
+use crate::config::{
+    DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, DocScope, EnumVariant,
+    FrontmatterType, SemanticMode, Severity, SluggerDialect,
+};
+
+/// Name of the root section describing the whole file.
+const ROOT: &str = "doclint.toml";
+
+/// Unknown section name passed to `doclint schema`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownSection {
+    requested: String,
+}
+
+impl fmt::Display for UnknownSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let known: Vec<&str> = sections().iter().map(|section| section.name).collect();
+        write!(
+            f,
+            "unknown schema section `{}`; expected one of: {}",
+            self.requested,
+            known.join(", ")
+        )
+    }
+}
+
+impl Error for UnknownSection {}
+
+/// Renders the section overview, or one section's keys and example, as plain text.
+pub fn render_text(section: Option<&str>) -> Result<String, UnknownSection> {
+    let sections = sections();
+    let Some(name) = section else {
+        return Ok(overview(&sections));
+    };
+    Ok(find(&sections, name)?.text())
+}
+
+/// Renders JSON Schema for the whole file, or for one section's table.
+pub fn render_json(section: Option<&str>) -> Result<String, UnknownSection> {
+    let sections = sections();
+    let mut schema = find(&sections, section.unwrap_or(ROOT))?.json(&sections);
+    if let (None, Some(root)) = (section, schema.as_object_mut()) {
+        root.insert(
+            "$schema".to_owned(),
+            json!("https://json-schema.org/draft/2020-12/schema"),
+        );
+        root.insert("title".to_owned(), json!(ROOT));
+    }
+    Ok(format!("{schema:#}\n"))
+}
+
+fn find<'a>(sections: &'a [Section], name: &str) -> Result<&'a Section, UnknownSection> {
+    sections
+        .iter()
+        .find(|section| section.name == name)
+        .ok_or_else(|| UnknownSection {
+            requested: name.to_owned(),
+        })
+}
+
+fn overview(sections: &[Section]) -> String {
+    let width = sections.iter().map(|section| section.name.len()).max();
+    let width = width.unwrap_or(0);
+    let mut out = String::from("doclint.toml sections:\n\n");
+    for section in sections {
+        let _ = writeln!(out, "  {:<width$}  {}", section.name, section.summary);
+    }
+    out.push_str(
+        "\nRun `doclint schema <section>` for a section's keys and an example,\n\
+         or add `--format json` for JSON Schema.\n",
+    );
+    out
+}
+
+/// Value type of one config key.
+enum Type {
+    Bool,
+    Text,
+    Regex,
+    Glob,
+    RepoPath,
+    Texts,
+    Globs,
+    Selectors,
+    /// Single-source enum vocabulary: `(name, description)` variants and its JSON Schema.
+    Enum(Vec<(&'static str, &'static str)>, JsonValue),
+    TextMap,
+    TextListMap,
+    /// One nested table described by another section.
+    Table(&'static str),
+    /// Array of tables described by another section.
+    Tables(&'static str),
+    /// Table keyed by a user-chosen name, each value described by another section.
+    TableMap(&'static str),
+}
+
+fn vocabulary<T: Copy>(variants: &'static [EnumVariant<T>], schema: JsonValue) -> Type {
+    let variants = variants
+        .iter()
+        .map(|variant| (variant.name, variant.description));
+    Type::Enum(variants.collect(), schema)
+}
+
+impl Type {
+    fn label(&self) -> String {
+        match self {
+            Self::Bool => "bool".to_owned(),
+            Self::Text => "string".to_owned(),
+            Self::Regex => "regex".to_owned(),
+            Self::Glob => "glob".to_owned(),
+            Self::RepoPath => "repo path".to_owned(),
+            Self::Texts => "list of strings".to_owned(),
+            Self::Globs => "list of globs".to_owned(),
+            Self::Selectors => "list of rule selectors".to_owned(),
+            Self::Enum(variants, _) => {
+                let names: Vec<&str> = variants.iter().map(|(name, _)| *name).collect();
+                names.join(" | ")
+            }
+            Self::TextMap => "table of strings".to_owned(),
+            Self::TextListMap => "table of string lists".to_owned(),
+            Self::Table(section) => format!("table, see `{section}`"),
+            Self::Tables(section) => format!("array of tables, see `{section}`"),
+            Self::TableMap(section) => format!("table keyed by name, see `{section}`"),
+        }
+    }
+
+    fn json(&self, sections: &[Section]) -> JsonValue {
+        let nested = |name: &str| {
+            find(sections, name).map_or(JsonValue::Null, |section| section.json(sections))
+        };
+        let strings = json!({ "type": "array", "items": { "type": "string" } });
+        match self {
+            Self::Bool => json!({ "type": "boolean" }),
+            Self::Text | Self::Glob | Self::RepoPath => json!({ "type": "string" }),
+            Self::Regex => json!({ "type": "string", "format": "regex" }),
+            Self::Texts | Self::Globs | Self::Selectors => strings,
+            Self::Enum(_, schema) => schema.clone(),
+            Self::TextMap => {
+                json!({ "type": "object", "additionalProperties": { "type": "string" } })
+            }
+            Self::TextListMap => json!({ "type": "object", "additionalProperties": strings }),
+            Self::Table(section) => nested(section),
+            Self::Tables(section) => json!({ "type": "array", "items": nested(section) }),
+            Self::TableMap(section) => {
+                json!({ "type": "object", "additionalProperties": nested(section) })
+            }
+        }
+    }
+}
+
+/// One accepted key of a section.
+struct Field {
+    name: &'static str,
+    ty: Type,
+    required: bool,
+    /// Default rendered as TOML, or empty when the key is simply unset by default.
+    default: String,
+    doc: &'static str,
+}
+
+fn required(name: &'static str, ty: Type, doc: &'static str) -> Field {
+    Field {
+        name,
+        ty,
+        required: true,
+        default: String::new(),
+        doc,
+    }
+}
+
+fn optional(name: &'static str, ty: Type, default: &str, doc: &'static str) -> Field {
+    Field {
+        name,
+        ty,
+        required: false,
+        default: default.to_owned(),
+        doc,
+    }
+}
+
+fn toml_list(values: &[&str]) -> String {
+    let quoted: Vec<String> = values.iter().map(|value| format!("\"{value}\"")).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+/// One table of `doclint.toml`.
+struct Section {
+    name: &'static str,
+    /// TOML header that opens the table.
+    header: &'static str,
+    summary: &'static str,
+    fields: Vec<Field>,
+    /// Complete `doclint.toml` snippet that compiles on its own.
+    example: &'static str,
+}
+
+impl Section {
+    fn text(&self) -> String {
+        let mut out = format!("{} — {}\n", self.header, self.summary);
+        for field in &self.fields {
+            let presence = match (field.required, field.default.as_str()) {
+                (true, _) => "required".to_owned(),
+                (false, "") => "optional".to_owned(),
+                (false, default) => format!("default {default}"),
+            };
+            let _ = write!(
+                out,
+                "\n  {}  ({}; {presence})\n      {}\n",
+                field.name,
+                field.ty.label(),
+                field.doc
+            );
+            if let Type::Enum(variants, _) = &field.ty {
+                for (name, description) in variants {
+                    let _ = writeln!(out, "        {name}: {description}");
+                }
+            }
+        }
+        out.push_str("\nExample:\n\n");
+        for line in self.example.lines() {
+            let indent = if line.is_empty() { "" } else { "  " };
+            let _ = writeln!(out, "{indent}{line}");
+        }
+        out
+    }
+
+    fn json(&self, sections: &[Section]) -> JsonValue {
+        let mut properties = Map::new();
+        for field in &self.fields {
+            let mut schema = field.ty.json(sections);
+            if let Some(object) = schema.as_object_mut() {
+                object.insert("description".to_owned(), json!(field.doc));
+            }
+            properties.insert(field.name.to_owned(), schema);
+        }
+        let required: Vec<&str> = self
+            .fields
+            .iter()
+            .filter(|field| field.required)
+            .map(|field| field.name)
+            .collect();
+        json!({
+            "type": "object",
+            "description": self.summary,
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        })
+    }
+}
+
+fn sections() -> Vec<Section> {
+    let mut sections = vec![root_section(), settings_section()];
+    sections.extend(kind_sections());
+    sections.extend(text_rule_sections());
+    sections.extend(corpus_rule_sections());
+    sections.extend(facts_sections());
+    sections.extend(semantic_sections());
+    sections
+}
+
+// The section tables below keep one key per line, so they are exempt from rustfmt.
+
+#[rustfmt::skip]
+fn root_section() -> Section {
+    Section {
+        name: ROOT,
+        header: "doclint.toml",
+        summary: "Whole file. A missing file means zero-config defaults.",
+        fields: vec![
+            optional("settings", Type::Table("settings"), "", "Global file selection, rule selection, and link settings."),
+            optional("kinds", Type::Tables("kinds"), "", "Document kinds; the first kind whose `files` match a document classifies it."),
+            optional("rules", Type::Table("rules"), "", "Custom rules by family."),
+        ],
+        example: r#"[settings]
+extend_ignore = ["vendor/**"]
+
+[[kinds]]
+name = "adr"
+files = ["docs/adr/*.md"]"#,
+    }
+}
+
+#[rustfmt::skip]
+fn settings_section() -> Section {
+    Section {
+        name: "settings",
+        header: "[settings]",
+        summary: "Global file selection, rule selection, and link settings. Globs are relative to the lint root; `*` stays within one directory and `**` crosses directories.",
+        fields: vec![
+            optional("include", Type::Globs, &toml_list(DEFAULT_INCLUDE), "Files to lint."),
+            optional("ignore", Type::Globs, &toml_list(DEFAULT_IGNORE), "Files never linted. Setting it replaces the defaults; `[]` ignores nothing."),
+            optional("extend_ignore", Type::Globs, "[]", "Appended to `ignore` or to its defaults."),
+            optional("select", Type::Selectors, "", "Exact set of enabled rules: `ALL`, rule IDs, or ID prefixes. Unset enables every default-on rule."),
+            optional("ignore_rules", Type::Selectors, "[]", "Rules switched off everywhere. Wins over every `select`."),
+            optional("slugger", vocabulary(SluggerDialect::VARIANTS, SluggerDialect::json_schema()), "\"gfm\"", "Heading anchor slugger."),
+            optional("external_schemes", Type::Texts, &toml_list(DEFAULT_EXTERNAL_SCHEMES), "URL schemes treated as external links and not resolved."),
+            optional("reserved_heading_ids", Type::Texts, "[]", "Heading IDs the rendering layout reserves; a heading that uses one is `STR001`."),
+            optional("root_link_base", Type::RepoPath, "", "Directory that root-relative links (`/guide.md`) resolve against. Unset means the lint root."),
+            optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL path prefix to a directory, relative to the lint root or absolute."),
+        ],
+        example: r#"[settings]
+extend_ignore = ["vendor/**"]
+select = ["ALL"]
+ignore_rules = ["STR003"]
+
+[settings.file_url_roots]
+"/home/me/vault" = ".""#,
+    }
+}
+
+#[rustfmt::skip]
+fn kind_sections() -> Vec<Section> {
+    const EXAMPLE: &str = r#"[[kinds]]
+name = "adr"
+files = ["docs/adr/*.md"]
+required_headings = ["Decision"]
+
+[kinds.frontmatter]
+required_block = true
+conditionals = [{ field = "status", equals = ["superseded"], require = ["superseded_by"] }]
+
+[kinds.frontmatter.fields.status]
+required = true
+enum = ["proposed", "accepted", "superseded"]"#;
+    vec![
+        Section {
+            name: "kinds",
+            header: "[[kinds]]",
+            summary: "Document kinds. The first kind whose `files` match a document sets its scope, schema, and rule selection; unmatched documents are `live`.",
+            fields: vec![
+                required("name", Type::Text, "Unique kind name."),
+                required("files", Type::Globs, "Documents that belong to the kind."),
+                optional("scope", vocabulary(DocScope::VARIANTS, DocScope::json_schema()), "\"live\"", "Lifecycle scope of matching documents."),
+                optional("required_headings", Type::Texts, "[]", "Heading texts every document must contain (`KND001`)."),
+                optional("required_phrases", Type::Texts, "[]", "Phrases every document must contain (`KND002`)."),
+                optional("select", Type::Selectors, "", "Replaces `settings.select` for this kind."),
+                optional("ignore_rules", Type::Selectors, "[]", "Rules switched off for this kind, on top of `settings.ignore_rules`."),
+                optional("frontmatter", Type::Table("kinds.frontmatter"), "", "Frontmatter schema."),
+            ],
+            example: EXAMPLE,
+        },
+        Section {
+            name: "kinds.frontmatter",
+            header: "[kinds.frontmatter]",
+            summary: "Frontmatter schema of a kind.",
+            fields: vec![
+                optional("required_block", Type::Bool, "false", "Require a frontmatter block (`FMT001`)."),
+                optional("allow_unknown", Type::Bool, "true", "Accept keys without a field spec; `false` reports them as `FMT003`."),
+                optional("filename_pattern", Type::Regex, "", "Pattern the whole file name must match (`FMT005`)."),
+                optional("dir_date_matches", Type::Text, "", "Date field that must equal the parent directory's `YYYY-MM-DD` prefix (`FMT005`)."),
+                optional("conditionals", Type::Tables("kinds.frontmatter.conditionals"), "[]", "Requirements that depend on another field's value."),
+                optional("fields", Type::TableMap("kinds.frontmatter.fields"), "{}", "Per-field constraints keyed by field name."),
+            ],
+            example: EXAMPLE,
+        },
+        Section {
+            name: "kinds.frontmatter.fields",
+            header: "[kinds.frontmatter.fields.<name>]",
+            summary: "Constraints of one frontmatter field (`FMT002`, `FMT004`).",
+            fields: vec![
+                optional("required", Type::Bool, "false", "The field must be present. Contradicts `deprecated`."),
+                optional("type", vocabulary(FrontmatterType::VARIANTS, FrontmatterType::json_schema()), "", "Expected YAML type. Unset accepts any type."),
+                optional("enum", Type::Texts, "", "Allowed values."),
+                optional("aliases", Type::Texts, "[]", "Alternate keys accepted for the field and reported for renaming. Must not collide with another field or alias."),
+                optional("csv", Type::Bool, "false", "The value is a comma-separated string validated item by item. Needs a string `type`."),
+                optional("pattern", Type::Regex, "", "Pattern the whole value must match."),
+                optional("deprecated", Type::Bool, "false", "Report any use of the field."),
+            ],
+            example: EXAMPLE,
+        },
+        Section {
+            name: "kinds.frontmatter.conditionals",
+            header: "[[kinds.frontmatter.conditionals]]",
+            summary: "When `field` equals one of `equals`, every `require` field must be present (`FMT002`).",
+            fields: vec![
+                required("field", Type::Text, "Field whose value triggers the requirement."),
+                required("equals", Type::Texts, "Trigger values."),
+                required("require", Type::Texts, "Fields that must then be present."),
+            ],
+            example: EXAMPLE,
+        },
+    ]
+}
+
+/// Header keys shared by every custom rule family.
+#[rustfmt::skip]
+fn header_fields() -> Vec<Field> {
+    vec![
+        required("id", Type::Text, "Unique rule ID (`[A-Za-z0-9][A-Za-z0-9._-]*`), distinct from built-in codes and `ALL`."),
+        optional("severity", vocabulary(Severity::VARIANTS, Severity::json_schema()), "\"error\"", "Severity of the rule's findings."),
+        optional("message", Type::Text, "", "Finding message; also the rule's summary in `doclint rules`."),
+        optional("remedy", Type::Text, "", "Fix guidance attached to each finding."),
+    ]
+}
+
+/// Header keys, the `files` / `exclude` document matcher, then the family's own keys.
+#[rustfmt::skip]
+fn doc_rule_fields(extra: Vec<Field>) -> Vec<Field> {
+    let mut fields = header_fields();
+    fields.push(optional("files", Type::Globs, "", "Documents the rule checks. Unset checks every linted document."));
+    fields.push(optional("exclude", Type::Globs, "[]", "Documents the rule skips."));
+    fields.extend(extra);
+    fields
+}
+
+#[rustfmt::skip]
+fn text_rule_sections() -> Vec<Section> {
+    const VOCABULARY: &str = r#"[[rules.vocabulary]]
+id = "terms"
+terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
+    vec![
+        Section {
+            name: "rules",
+            header: "[rules]",
+            summary: "Custom rules by family. Rules are on unless a `select` or `ignore_rules` excludes their `id`, and check `live` documents only.",
+            fields: vec![
+                optional("pattern", Type::Tables("rules.pattern"), "[]", "Regex bans and requirements."),
+                optional("vocabulary", Type::Tables("rules.vocabulary"), "[]", "Controlled vocabulary."),
+                optional("path_refs", Type::Tables("rules.path_refs"), "[]", "Backticked repository paths."),
+                optional("registry", Type::Tables("rules.registry"), "[]", "Index document parity with files on disk."),
+                optional("generated", Type::Tables("rules.generated"), "[]", "Marker-bounded generated sections."),
+                optional("facts", Type::Tables("rules.facts"), "[]", "Typed cross-document facts."),
+                optional("semantic", Type::Tables("rules.semantic"), "[]", "Opt-in decision-model checks."),
+            ],
+            example: "[[rules.pattern]]\nid = \"no-todo\"\npattern = \"TODO\"",
+        },
+        Section {
+            name: "rules.pattern",
+            header: "[[rules.pattern]]",
+            summary: "Bans a regex in document text, or requires it at least once per document.",
+            fields: doc_rule_fields(vec![
+                required("pattern", Type::Regex, "Regex searched in document text."),
+                optional("require", Type::Bool, "false", "`true` demands at least one match per document instead of banning matches."),
+                optional("exclude_code_blocks", Type::Bool, "true", "Skip code blocks."),
+                optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans."),
+                optional("exclude_urls", Type::Bool, "true", "Skip link destinations and bare URLs."),
+            ]),
+            example: r#"[[rules.pattern]]
+id = "no-todo"
+pattern = '\bTODO\b'
+remedy = "Resolve the TODO or move it to an issue.""#,
+        },
+        Section {
+            name: "rules.vocabulary",
+            header: "[[rules.vocabulary]]",
+            summary: "Flags avoided spellings and suggests the preferred term. Declare inline `terms` or a `from_markdown` glossary, not both.",
+            fields: doc_rule_fields(vec![
+                optional("terms", Type::Tables("rules.vocabulary.terms"), "[]", "Inline terms."),
+                optional("from_markdown", Type::RepoPath, "", "Glossary document with `**Term**: ... _Avoid_: ...` entries, read when the rule runs."),
+                optional("skip", Type::Texts, "[]", "Preferred or avoided terms that are not enforced (case-insensitive)."),
+                optional("exclude_code_blocks", Type::Bool, "true", "Skip code blocks."),
+                optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans."),
+            ]),
+            example: VOCABULARY,
+        },
+        Section {
+            name: "rules.vocabulary.terms",
+            header: "terms = [{ ... }]",
+            summary: "One preferred term and the spellings it replaces, matched case-insensitively as whole terms.",
+            fields: vec![
+                required("prefer", Type::Text, "Preferred spelling."),
+                required("avoid", Type::Texts, "Spellings to avoid."),
+            ],
+            example: VOCABULARY,
+        },
+    ]
+}
+
+#[rustfmt::skip]
+fn corpus_rule_sections() -> Vec<Section> {
+    let mut registry = header_fields();
+    registry.extend([
+        required("index", Type::RepoPath, "Markdown index document."),
+        required("source_glob", Type::Glob, "Files the index must list, and may only list."),
+        optional("match_by_stem", Type::Bool, "false", "Compare file stems instead of link targets."),
+    ]);
+    let mut generated = header_fields();
+    generated.extend([
+        required("files", Type::Globs, "Documents that must contain the generated section."),
+        optional("exclude", Type::Globs, "[]", "Documents the rule skips."),
+        required("start_marker", Type::Text, "Line that opens the section."),
+        required("end_marker", Type::Text, "Line that closes the section."),
+        optional("source_glob", Type::Glob, "", "Files the section must link to."),
+    ]);
+    vec![
+        Section {
+            name: "rules.path_refs",
+            header: "[[rules.path_refs]]",
+            summary: "Backticked repository paths in prose must exist.",
+            fields: doc_rule_fields(vec![
+                optional("prefix_roots", Type::TextMap, "{}", "Shorthand prefix mapped to a repository directory; the longest matching prefix wins."),
+                optional("check_dirs", Type::Bool, "false", "Also check paths that name directories."),
+                optional("fenced_flags", Type::Texts, "[]", "Fence info-string words whose code blocks are scanned for paths too."),
+            ]),
+            example: r#"[[rules.path_refs]]
+id = "paths-exist"
+check_dirs = true
+
+[rules.path_refs.prefix_roots]
+"@app/" = "packages/app/src""#,
+        },
+        Section {
+            name: "rules.registry",
+            header: "[[rules.registry]]",
+            summary: "Every file matching `source_glob` is linked from `index`, and every such link has a file.",
+            fields: registry,
+            example: r#"[[rules.registry]]
+id = "adr-index"
+index = "docs/adr/README.md"
+source_glob = "docs/adr/[0-9]*.md""#,
+        },
+        Section {
+            name: "rules.generated",
+            header: "[[rules.generated]]",
+            summary: "A generated section between two marker lines is present, non-empty, and links every `source_glob` file.",
+            fields: generated,
+            example: r#"[[rules.generated]]
+id = "docs-toc"
+files = ["README.md"]
+start_marker = "<!-- docs:start -->"
+end_marker = "<!-- docs:end -->"
+source_glob = "docs/**/*.md""#,
+        },
+    ]
+}
+
+#[rustfmt::skip]
+fn facts_sections() -> Vec<Section> {
+    const EXAMPLE: &str = r#"[[rules.facts]]
+id = "adr-links"
+files = ["docs/adr/*.md"]
+forbid_target_frontmatter = { status = ["superseded"] }
+target_replacement_field = "superseded_by"
+date_order = ["created", "updated"]
+foreign_key = { field = "owner", targets = ["people/*.md"] }
+date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "starts", end = "ends" }"#;
+    vec![
+        Section {
+            name: "rules.facts",
+            header: "[[rules.facts]]",
+            summary: "Typed cross-document checks. Each check key below adds one check; a rule needs at least one.",
+            fields: doc_rule_fields(vec![
+                optional("foreign_key", Type::Table("rules.facts.foreign_key"), "", "Links in a frontmatter field must resolve to matching documents."),
+                optional("require_links_to", Type::Globs, "", "The document must link to at least one matching document."),
+                optional("forbid_links_to", Type::Globs, "", "The document must not link to any matching document."),
+                optional("forbid_target_frontmatter", Type::TextListMap, "", "The document must not link to targets whose frontmatter field has one of the listed values."),
+                optional("target_replacement_field", Type::Text, "", "Target field naming the replacement to suggest. Needs `forbid_target_frontmatter`."),
+                optional("require_inbound_from", Type::Globs, "", "The document must be linked from at least one matching document."),
+                optional("date_order", Type::Texts, "", "Two or more date fields that must not decrease in the listed order."),
+                optional("date_within_linked", Type::Table("rules.facts.date_within_linked"), "", "A date field must fall within a linked document's date range."),
+            ]),
+            example: EXAMPLE,
+        },
+        Section {
+            name: "rules.facts.foreign_key",
+            header: "foreign_key = { ... }",
+            summary: "Links held by frontmatter `field` must resolve to documents matching `targets`.",
+            fields: vec![
+                required("field", Type::Text, "Frontmatter field holding the link or links."),
+                required("targets", Type::Globs, "Documents the field may reference."),
+            ],
+            example: EXAMPLE,
+        },
+        Section {
+            name: "rules.facts.date_within_linked",
+            header: "date_within_linked = { ... }",
+            summary: "Date `field` must fall within `start`..`end` of each linked document matching `targets`.",
+            fields: vec![
+                required("field", Type::Text, "Date field of the checked document."),
+                required("targets", Type::Globs, "Linked documents that define the range."),
+                required("start", Type::Text, "Target field holding the range start."),
+                required("end", Type::Text, "Target field holding the range end."),
+            ],
+            example: EXAMPLE,
+        },
+    ]
+}
+
+#[rustfmt::skip]
+fn semantic_sections() -> Vec<Section> {
+    const EXAMPLE: &str = r#"[[rules.semantic]]
+id = "spec-drift"
+mode = "linked_pair"
+targets = ["specs/**"]
+criteria = { true = "The document contradicts the linked spec.", false = "The document agrees with the linked spec." }"#;
+    vec![
+        Section {
+            name: "rules.semantic",
+            header: "[[rules.semantic]]",
+            summary: "Binary decision-model check that runs only with `--semantic`. Keys of another mode are rejected.",
+            fields: doc_rule_fields(vec![
+                optional("mode", vocabulary(SemanticMode::VARIANTS, SemanticMode::json_schema()), "\"doc\"", "How model inputs are assembled."),
+                required("criteria", Type::Table("rules.semantic.criteria"), "Contrastive description of the defect."),
+                optional("targets", Type::Globs, "", "Restricts linked or cited documents. Only for `linked_pair` and `claim_citation`."),
+                optional("entity_field", Type::Text, "", "Frontmatter field whose shared value pairs documents. Required for, and only for, `shared_entity_pair`."),
+            ]),
+            example: EXAMPLE,
+        },
+        Section {
+            name: "rules.semantic.criteria",
+            header: "criteria = { ... }",
+            summary: "Contrastive criteria of one specific defect.",
+            fields: vec![
+                required("true", Type::Text, "Describes inputs that have the defect (reported as a finding)."),
+                required("false", Type::Text, "Describes inputs that are free of the defect."),
+            ],
+            example: EXAMPLE,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{accepted_keys, compile_for_test};
+
+    #[test]
+    fn every_section_lists_exactly_the_keys_the_parser_accepts() {
+        for section in sections() {
+            let mut documented: Vec<&str> = section.fields.iter().map(|field| field.name).collect();
+            let mut accepted = accepted_keys(section.name);
+            documented.sort_unstable();
+            accepted.sort_unstable();
+            assert_eq!(documented, accepted, "section `{}`", section.name);
+        }
+    }
+
+    #[test]
+    fn every_example_compiles_and_nested_sections_resolve() {
+        let sections = sections();
+        for section in &sections {
+            compile_for_test(section.example)
+                .unwrap_or_else(|err| panic!("example of `{}`: {err}", section.name));
+            for field in &section.fields {
+                if let Type::Table(name) | Type::Tables(name) | Type::TableMap(name) = field.ty {
+                    assert!(find(&sections, name).is_ok(), "`{name}` is not a section");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_view_shows_keys_defaults_enum_variants_and_the_example() {
+        let overview = render_text(None).expect("overview");
+        for section in sections() {
+            assert!(
+                overview.contains(section.name),
+                "overview lacks `{}`",
+                section.name
+            );
+        }
+
+        let settings = render_text(Some("settings")).expect("settings");
+        assert!(settings.starts_with("[settings] — "));
+        assert!(settings.contains("  slugger  (gfm | toc; default \"gfm\")"));
+        assert!(settings.contains("        toc: Table-of-contents compatible heading slugger"));
+        assert!(settings.contains(&format!("default {}", toml_list(DEFAULT_IGNORE))));
+        assert!(settings.contains("  select  (list of rule selectors; optional)"));
+        assert!(settings.contains("\nExample:\n\n  [settings]\n"));
+
+        let kinds = render_text(Some("kinds")).expect("kinds");
+        assert!(kinds.contains("  name  (string; required)"));
+        assert!(kinds.contains("  frontmatter  (table, see `kinds.frontmatter`; optional)"));
+
+        let err = render_text(Some("rules.regex")).expect_err("unknown section");
+        assert!(
+            err.to_string()
+                .contains("unknown schema section `rules.regex`")
+        );
+        assert!(err.to_string().contains("rules.pattern"));
+    }
+
+    #[test]
+    fn json_schema_derives_vocabularies_and_requirements_from_the_tables() {
+        let root: JsonValue =
+            serde_json::from_str(&render_json(None).expect("root schema")).expect("valid JSON");
+        assert_eq!(
+            root["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(root["additionalProperties"], false);
+
+        let settings = &root["properties"]["settings"]["properties"];
+        assert_eq!(settings["slugger"]["enum"], json!(SluggerDialect::NAMES));
+        assert_eq!(
+            settings["file_url_roots"]["additionalProperties"]["type"],
+            "string"
+        );
+
+        let kind = &root["properties"]["kinds"]["items"];
+        assert_eq!(kind["required"], json!(["name", "files"]));
+        assert_eq!(kind["properties"]["scope"]["enum"], json!(DocScope::NAMES));
+        let field =
+            &kind["properties"]["frontmatter"]["properties"]["fields"]["additionalProperties"];
+        assert_eq!(
+            field["properties"]["type"]["enum"],
+            json!(FrontmatterType::NAMES)
+        );
+        assert_eq!(field["additionalProperties"], false);
+
+        let rules = &root["properties"]["rules"]["properties"];
+        let pattern = &rules["pattern"]["items"];
+        assert_eq!(pattern["required"], json!(["id", "pattern"]));
+        assert_eq!(
+            pattern["properties"]["severity"]["enum"],
+            json!(Severity::NAMES)
+        );
+        assert_eq!(pattern["properties"]["pattern"]["format"], "regex");
+        let semantic = &rules["semantic"]["items"];
+        assert_eq!(
+            semantic["properties"]["mode"]["enum"],
+            json!(SemanticMode::NAMES)
+        );
+        assert_eq!(
+            semantic["properties"]["criteria"]["required"],
+            json!(["true", "false"])
+        );
+
+        let section: JsonValue =
+            serde_json::from_str(&render_json(Some("rules.facts")).expect("section schema"))
+                .expect("valid JSON");
+        assert_eq!(section, rules["facts"]["items"]);
+        assert!(section.get("$schema").is_none());
+        assert!(render_json(Some("nope")).is_err());
+    }
+}
