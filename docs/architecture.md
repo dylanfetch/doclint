@@ -73,9 +73,9 @@ Keep modules focused by domain (avoid multi-thousand-line catch-alls):
 - `src/config/` — raw TOML config, single-source enums, `CompiledPolicy`, selector resolution.
 - `src/schema.rs` — single-source `doclint schema` text & JSON Schema output.
 - `src/markdown/` — `LineIndex`, YAML frontmatter extraction, AST/link/wikilink/fence/claim-unit parser, sluggers.
-- `src/workspace.rs` — `RepoPath`, `Selection`, `PathIndex`, staged loader, `LinkOccurrence` resolution.
+- `src/workspace.rs` — `Selection`, `PathIndex`, staged loader, `LinkOccurrence` resolution (keyed by `RepoPath`).
 - `src/git.rs` — batched `git check-ignore`, `changed_files_since`, unified diff hunks.
-- `src/diagnostic.rs` & `src/baseline.rs` — `Finding`, `Position`, `FindingIdentity`, `Verdict`, `SemanticOutcome`, `CheckReport`, occurrence-counted baselines.
+- `src/diagnostic.rs` & `src/baseline.rs` — `RepoPath`, `Finding`, `Position`, `FindingIdentity`, `Verdict`, `SemanticOutcome`, `RuleSummary`, `CheckReport`, occurrence-counted baselines.
 - `src/rules/` — `BuiltinRule`/`RuleId` registry (`mod.rs`), `structure.rs`, `links.rs`, `frontmatter.rs`, and `custom/{mod,pattern,vocabulary,path_refs,registry,generated,facts}.rs`.
 - `src/semantic/` — `cache.rs`, `client.rs`, `mod.rs`.
 - `src/lib.rs` & `src/main.rs` — library entrypoints (`run`, `run_lint_rubric`) and thin CLI layer.
