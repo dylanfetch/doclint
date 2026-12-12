@@ -62,6 +62,7 @@ pub(super) struct RawFrontmatter {
     pub allow_unknown: Option<bool>,
     pub filename_pattern: Option<String>,
     pub dir_date_matches: Option<String>,
+    pub filename_date_matches: Option<String>,
     pub conditionals: Vec<RawConditional>,
     pub fields: BTreeMap<String, RawField>,
 }
@@ -78,6 +79,7 @@ pub(super) struct RawField {
     pub csv: bool,
     pub pattern: Option<String>,
     pub deprecated: bool,
+    pub severity: Option<Severity>,
 }
 
 #[derive(Debug, Deserialize)]

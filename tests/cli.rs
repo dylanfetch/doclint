@@ -924,6 +924,114 @@ fn check_runs_custom_rules_beside_built_ins() {
 }
 
 #[test]
+fn a_field_severity_decides_the_verdict_and_filename_dates_baseline_on_their_own() {
+    let dir = workdir("field-severity");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[[kinds]]\nname = 'log'\nfiles = ['log/**']\n\n\
+         [kinds.frontmatter]\ndir_date_matches = 'date'\nfilename_date_matches = 'date'\n\
+         conditionals = [{ field = 'status', equals = ['done'], require = ['closed'] }]\n\n\
+         [kinds.frontmatter.fields.date]\nrequired = true\ntype = 'date'\naliases = ['when']\n\
+         severity = 'warning'\n\n\
+         [kinds.frontmatter.fields.closed]\nseverity = 'warning'\n\n\
+         [kinds.frontmatter.fields.status]\nrequired = true\nenum = ['open', 'done']\n\n\
+         [kinds.frontmatter.fields.owner]\ndeprecated = true\nseverity = 'error'\n",
+    )
+    .expect("write config");
+    let dated = "log/2024-03-01-x/2024-03-02-a.md";
+    fs::create_dir_all(dir.join("log/2024-03-01-x")).expect("create directory");
+    let write = |file: &str, frontmatter: &str| {
+        fs::write(dir.join(file), format!("---\n{frontmatter}---\n")).expect("write document");
+    };
+    write(dated, "status: done\nwhen: 2024-03-02\nowner: ann\n");
+    write("log/2024-03-01-x/2024-03-01-b.md", "status: closed\n");
+
+    // A field's severity replaces the default of every rule that reports on it, in both
+    // directions; a field without one keeps the defaults, and so does `doclint rules`.
+    let json: Value =
+        serde_json::from_str(&report(&doclint(&dir, &["check", "--format", "json"]), 1))
+            .expect("report JSON");
+    let found: Vec<(&str, &str, &str)> = json["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|finding| {
+            let text = |key: &str| finding[key].as_str().expect("string");
+            (text("code"), text("identity"), text("severity"))
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("FMT002", "frontmatter:date", "warning"),
+            ("FMT002", "frontmatter:status", "error"),
+            ("FMT002", "frontmatter:closed", "warning"),
+            ("FMT004", "frontmatter:when", "warning"),
+            ("FMT005", "frontmatter:date", "warning"),
+            ("FMT004", "frontmatter:owner", "error"),
+        ]
+    );
+    let rules = stdout(&doclint(&dir, &["rules"]));
+    let listed = |code: &str, severity: &str| {
+        let row = format!("{code}  tier1  {severity}");
+        assert!(rules.lines().any(|line| line.starts_with(&row)), "{rules}");
+    };
+    listed("FMT002", "error");
+    listed("FMT004", "warning");
+    listed("FMT005", "error");
+
+    // Warnings alone exit 2, or 1 under `--deny-warnings`.
+    write(dated, "status: done\nwhen: 2024-03-02\n");
+    write("log/2024-03-01-x/2024-03-01-b.md", "status: open\n");
+    let warned = report(&doclint(&dir, &["check"]), 2);
+    assert!(
+        warned.ends_with("verdict: warn (0 errors, 4 warnings)\n"),
+        "{warned}"
+    );
+    assert_eq!(
+        doclint(&dir, &["check", "--deny-warnings"]).status.code(),
+        Some(1)
+    );
+
+    // The accepted directory mismatch does not hide a later file name mismatch of the
+    // same field in the same document.
+    stdout(&doclint(
+        &dir,
+        &["check", "--write-baseline", "accepted.txt"],
+    ));
+    let records = fs::read_to_string(dir.join("accepted.txt")).expect("read baseline");
+    assert!(
+        records.contains(&format!("FMT005|{dated}|frontmatter:date\n")),
+        "{records}"
+    );
+    let accepted = ["check", "--baseline", "accepted.txt"];
+    assert_eq!(
+        report(&doclint(&dir, &accepted), 0),
+        "verdict: pass (0 errors, 0 warnings, 4 baselined)\n"
+    );
+    write(dated, "status: done\nwhen: 2024-03-03\n");
+    assert_eq!(
+        report(&doclint(&dir, &accepted), 2),
+        format!(
+            "warning[FMT005] {dated}:3:1: frontmatter `when` does not match the date `2024-03-02` of file name `2024-03-02-a.md`\n  \
+             remedy: set `when: 2024-03-02`\n\n\
+             verdict: warn (0 errors, 1 warning, 4 baselined)\n"
+        )
+    );
+
+    fs::remove_dir_all(dir.join("log")).expect("remove seeded documents");
+    fs::create_dir_all(dir.join("log/2024-03-01-x")).expect("create directory");
+    write(
+        "log/2024-03-01-x/2024-03-01-a.md",
+        "status: done\ndate: 2024-03-01\nclosed: 2024-03-04\n",
+    );
+    assert_eq!(
+        report(&doclint(&dir, &["check"]), 0),
+        "verdict: pass (0 errors, 0 warnings)\n"
+    );
+}
+
+#[test]
 fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
     let dir = workdir("rule-description");
     fs::write(

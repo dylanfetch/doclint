@@ -465,6 +465,83 @@ aliases = ['when']
 }
 
 #[test]
+fn naming_rule_compares_file_name_dates_independently_of_directory_dates() {
+    let config = |extra: &str| {
+        format!(
+            "[[kinds]]\nname = 'log'\nfiles = ['log/**']\n[kinds.frontmatter]\n\
+             filename_date_matches = 'date'\n{extra}\n\
+             [kinds.frontmatter.fields.date]\naliases = ['when']\n"
+        )
+    };
+    let tree = TempTree::new("rules-filename-dates");
+    for (file, date) in [
+        ("log/2024-03-01-launch.md", "when: 2024-03-02"),
+        ("log/2024-03-05-list.md", "date: [2024]"),
+        ("log/notes.md", "date: 2024-03-01"),
+        ("log/2024-02-30-x.md", "date: 2024-03-01"),
+        // Ten bytes into this name is the middle of `é`.
+        ("log/2024-03-0é.md", "date: 2024-03-01"),
+        ("log/draft.md", "date: soon"),
+    ] {
+        tree.write(file, format!("---\n{date}\n---\n"));
+    }
+    let finding =
+        |file: &str, remedy: &str| format!("FMT005 log/{file}:2:1 filename_date:date => {remedy}");
+    let rename = |file: &str, renamed: &str| {
+        let remedy = format!("rename the file to start with its `date` date, such as `{renamed}`");
+        finding(file, &remedy)
+    };
+    // A date that differs is fixed in the field; a name without a real date is renamed,
+    // replacing a prefix that only looks like one.
+    assert_eq!(
+        lint(&tree, &config("")),
+        [
+            rename("2024-02-30-x.md", "2024-03-01-x.md"),
+            "FMT004 log/2024-03-01-launch.md:2:1 frontmatter:when => rename `when` to `date`"
+                .to_owned(),
+            finding("2024-03-01-launch.md", "set `when: 2024-03-01`"),
+            finding("2024-03-05-list.md", "set `date: 2024-03-05`"),
+            rename("2024-03-0é.md", "2024-03-01-2024-03-0é.md"),
+            rename("draft.md", "YYYY-MM-DD-draft.md"),
+            rename("notes.md", "2024-03-01-notes.md"),
+        ]
+    );
+
+    // Both checks read the same field and report apart: here the directory agrees with
+    // the field in one document and the file name in the other.
+    let both = TempTree::new("rules-both-dates");
+    both.write(
+        "log/2024-03-01-launch/2024-03-02-notes.md",
+        "---\ndate: 2024-03-01\n---\n",
+    );
+    both.write(
+        "log/2024-03-01-launch/2024-03-03-recap.md",
+        "---\ndate: 2024-03-03\n---\n",
+    );
+    both.write(
+        "log/2024-03-01-launch/2024-03-04-plan.md",
+        "---\ndate: 2024-03-09\n---\n",
+    );
+    assert_eq!(
+        lint(&both, &config("dir_date_matches = 'date'")),
+        [
+            "FMT005 log/2024-03-01-launch/2024-03-02-notes.md:2:1 filename_date:date => set `date: 2024-03-02`",
+            "FMT005 log/2024-03-01-launch/2024-03-03-recap.md:2:1 frontmatter:date => set `date: 2024-03-01`",
+            "FMT005 log/2024-03-01-launch/2024-03-04-plan.md:2:1 frontmatter:date => set `date: 2024-03-01`",
+            "FMT005 log/2024-03-01-launch/2024-03-04-plan.md:2:1 filename_date:date => set `date: 2024-03-04`",
+        ]
+    );
+
+    let clean = TempTree::new("rules-filename-dates-clean");
+    clean.write("log/2024-03-01-launch.md", "---\ndate: 2024-03-01\n---\n");
+    // A document without the date, or with a bare `date:`, has nothing to compare.
+    clean.write("log/no-date.md", "Body.\n");
+    clean.write("log/unset.md", "---\ndate:\n---\n");
+    clean.write("elsewhere/any.md", "---\ndate: 1999-01-01\n---\n");
+    assert_eq!(lint(&clean, &config("")), NONE);
+}
+
+#[test]
 fn kind_rules_require_headings_and_phrases_in_live_kinds_only() {
     let kind = |name: &str, extra: &str| {
         format!(

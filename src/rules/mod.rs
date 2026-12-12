@@ -260,7 +260,7 @@ define_builtin_rules! {
         scope: DocScope::Live,
         default_enabled: true,
         severity: Severity::Error,
-        summary: "Missing required frontmatter field or schema validation mismatch",
+        summary: "Missing required frontmatter field or schema validation mismatch; a field's own severity applies when set",
     },
     /// Unknown frontmatter key when `allow_unknown = false`.
     Fmt003 => {
@@ -278,16 +278,17 @@ define_builtin_rules! {
         scope: DocScope::Live,
         default_enabled: true,
         severity: Severity::Warning,
-        summary: "Deprecated or alias frontmatter field name used",
+        summary: "Deprecated or alias frontmatter field name used; a field's own severity applies when set",
     },
-    /// Directory date prefix (`dir_date_matches`) or `filename_pattern` mismatch.
+    /// Directory date prefix (`dir_date_matches`), file name date prefix
+    /// (`filename_date_matches`), or `filename_pattern` mismatch.
     Fmt005 => {
         code: "FMT005",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
         default_enabled: true,
         severity: Severity::Error,
-        summary: "Directory date prefix or filename pattern mismatch",
+        summary: "Directory or file name date prefix mismatch, or filename pattern mismatch; a date field's own severity applies when set",
     },
     /// Missing required heading declared on a document kind.
     Knd001 => {

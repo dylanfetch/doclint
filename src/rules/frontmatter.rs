@@ -1,11 +1,12 @@
 //! Frontmatter rules `FMT001`–`FMT005`, kind rules `KND001`–`KND002`, and `FRZ001`.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::num::NonZeroUsize;
 
 use super::{BuiltinRule, DocContext, code_list, nearest};
 use crate::config::{CompiledPolicy, FieldSpec, FrontmatterSchema, FrontmatterType, Kind};
-use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
+use crate::diagnostic::{Finding, FindingBuilder, FindingIdentity, Position, RepoPath};
 use crate::markdown::{FrontmatterEntry, FrontmatterState, FrontmatterValue, is_calendar_date};
 
 /// Runs the frontmatter and kind rules that apply to the document.
@@ -173,6 +174,20 @@ pub(super) fn scalar_text(value: &FrontmatterValue) -> Option<Cow<'_, str>> {
     }
 }
 
+/// Starts a finding of `rule` about one frontmatter field: the rule's registry severity,
+/// unless the spec of the field declares its own.
+fn field_finding(
+    ctx: &DocContext<'_>,
+    rule: BuiltinRule,
+    spec: Option<&FieldSpec>,
+) -> FindingBuilder {
+    let finding = ctx.finding(rule);
+    match spec.and_then(|spec| spec.severity) {
+        Some(severity) => finding.severity(severity),
+        None => finding,
+    }
+}
+
 /// Placeholder for an acceptable value of `spec`, used in `key: <…>` remedies.
 fn placeholder(spec: Option<&FieldSpec>) -> String {
     let Some(spec) = spec else {
@@ -198,7 +213,7 @@ fn required_fields(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec
         let unset = fields.named(name).next();
         let spec = schema.fields.get(name);
         findings.push(
-            ctx.finding(BuiltinRule::Fmt002)
+            field_finding(ctx, BuiltinRule::Fmt002, spec)
                 .position(unset.map_or(fallback, |entry| at_line(entry.line)))
                 .identity(FindingIdentity::FrontmatterField(name.to_owned()))
                 .message(match unset {
@@ -249,8 +264,7 @@ struct FieldCheck<'a, 'c> {
 impl FieldCheck<'_, '_> {
     fn report(&mut self, line: NonZeroUsize, problem: &str, remedy: String) {
         self.findings.push(
-            self.ctx
-                .finding(BuiltinRule::Fmt002)
+            field_finding(self.ctx, BuiltinRule::Fmt002, Some(self.spec))
                 .position(at_line(line))
                 .identity(FindingIdentity::FrontmatterField(self.name.to_owned()))
                 .message(format!("frontmatter field `{}` {problem}", self.key))
@@ -378,7 +392,8 @@ fn unknown_keys(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec<Fi
     }
 }
 
-/// `FMT004`: keys written as an alias, and deprecated fields under any spelling.
+/// `FMT004`: keys written as an alias, and deprecated fields under any spelling. The
+/// identity is the key as written; the severity is the canonical field's.
 fn renamed_keys(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec<Finding>) {
     let schema = fields.schema;
     for entry in fields.entries {
@@ -386,7 +401,8 @@ fn renamed_keys(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec<Fi
         let Some(name) = schema.canonical_key(key) else {
             continue;
         };
-        let deprecated = schema.fields.get(name).is_some_and(|spec| spec.deprecated);
+        let spec = schema.fields.get(name);
+        let deprecated = spec.is_some_and(|spec| spec.deprecated);
         let (message, remedy) = if deprecated {
             let message = format!("frontmatter field `{key}` is deprecated");
             (message, format!("remove `{key}`"))
@@ -397,7 +413,7 @@ fn renamed_keys(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec<Fi
             continue;
         };
         findings.push(
-            ctx.finding(BuiltinRule::Fmt004)
+            field_finding(ctx, BuiltinRule::Fmt004, spec)
                 .position(at_line(entry.line))
                 .identity(FindingIdentity::FrontmatterField(key.clone()))
                 .message(message)
@@ -407,8 +423,10 @@ fn renamed_keys(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec<Fi
     }
 }
 
-/// `FMT005`: the whole file name against `filename_pattern`, and the `dir_date_matches`
-/// field against the date the parent directory name starts with.
+/// `FMT005`: the whole file name against `filename_pattern`, the `dir_date_matches`
+/// field against the date the parent directory name starts with, and the
+/// `filename_date_matches` field against the date the file name starts with. The three
+/// checks are independent.
 fn naming(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec<Finding>) {
     let schema = fields.schema;
     let file_name = ctx.path.file_name();
@@ -425,25 +443,99 @@ fn naming(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec<Finding>
                 .build(),
         );
     }
-    // A document without the field has no date to compare; `required` owns that defect.
-    let Some(field) = &schema.dir_date_matches else {
-        return;
+    let parent = ctx.path.parent();
+    let directory = parent.as_ref().map_or("", RepoPath::file_name);
+    let dated = [
+        (&schema.dir_date_matches, DatedName::Directory(directory)),
+        (
+            &schema.filename_date_matches,
+            DatedName::FileName(file_name),
+        ),
+    ];
+    for (field, name) in dated {
+        if let Some(field) = field {
+            date_prefix(ctx, fields, field, name, findings);
+        }
+    }
+}
+
+/// A name that must start with the date a frontmatter field holds.
+#[derive(Debug, Clone, Copy)]
+enum DatedName<'a> {
+    /// `dir_date_matches`: the name of the parent directory.
+    Directory(&'a str),
+    /// `filename_date_matches`: the name of the file itself.
+    FileName(&'a str),
+}
+
+impl<'a> DatedName<'a> {
+    const fn text(self) -> &'a str {
+        match self {
+            Self::Directory(name) | Self::FileName(name) => name,
+        }
+    }
+
+    /// How to give the name a date prefix; `example` is the date to use, or a
+    /// placeholder when the field holds none.
+    fn rename(self, key: &str, example: &str) -> String {
+        match self {
+            Self::Directory(_) => format!(
+                "move the file into a directory named after its `{key}` date, such as `{example}-topic`"
+            ),
+            Self::FileName(name) => {
+                // A prefix that looks like a date but is none is replaced, not kept.
+                let renamed = match name.get(..10).filter(|prefix| is_date_shaped(prefix)) {
+                    Some(_) => format!("{example}{}", name.get(10..).unwrap_or_default()),
+                    None => format!("{example}-{name}"),
+                };
+                format!("rename the file to start with its `{key}` date, such as `{renamed}`")
+            }
+        }
+    }
+}
+
+impl fmt::Display for DatedName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Directory(name) => write!(f, "directory `{name}`"),
+            Self::FileName(name) => write!(f, "file name `{name}`"),
+        }
+    }
+}
+
+/// `true` for ten bytes spelled `NNNN-NN-NN`, whether or not they name a real date.
+fn is_date_shaped(text: &str) -> bool {
+    let shaped = |(at, byte): (usize, u8)| match at {
+        4 | 7 => byte == b'-',
+        _ => byte.is_ascii_digit(),
     };
+    text.len() == 10 && text.bytes().enumerate().all(shaped)
+}
+
+/// `FMT005`: the calendar date `name` starts with must equal frontmatter `field`.
+///
+/// A document without the field has no date to compare; `required` owns that defect.
+/// A name that starts with no date is reported with how to rename it, and a different
+/// date with the value the field must hold, both at the line of the field. The severity
+/// is the field's own when its spec declares one.
+fn date_prefix(
+    ctx: &DocContext<'_>,
+    fields: &Fields<'_>,
+    field: &str,
+    name: DatedName<'_>,
+    findings: &mut Vec<Finding>,
+) {
     let Some(entry) = fields.value(field) else {
         return;
     };
     let key = &entry.key;
     let written = scalar_text(&entry.value).unwrap_or_default();
-    let parent = ctx.path.parent();
-    let directory = parent.as_ref().map_or("", RepoPath::file_name);
     // `get` refuses a cut inside a multi-byte character instead of panicking.
-    let dated = directory.get(..10).filter(|date| is_calendar_date(date));
-    let (message, remedy) = match dated {
+    let dated = name.text().get(..10);
+    let (message, remedy) = match dated.filter(|date| is_calendar_date(date)) {
         Some(date) if date == written => return,
         Some(date) => (
-            format!(
-                "frontmatter `{key}` does not match the date `{date}` of directory `{directory}`"
-            ),
+            format!("frontmatter `{key}` does not match the date `{date}` of {name}"),
             format!("set `{key}: {date}`"),
         ),
         None => {
@@ -453,24 +545,27 @@ fn naming(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec<Finding>
                 "YYYY-MM-DD"
             };
             (
-                format!(
-                    "directory `{directory}` does not start with the date frontmatter `{key}` must match"
-                ),
-                format!(
-                    "move the file into a directory named after its `{key}` date, such as `{example}-topic`"
-                ),
+                format!("{name} does not start with the date frontmatter `{key}` must match"),
+                name.rename(key, example),
             )
         }
     };
+    let canonical = fields.canonical(field);
+    let identity = match name {
+        DatedName::Directory(_) => FindingIdentity::FrontmatterField(canonical.to_owned()),
+        DatedName::FileName(_) => FindingIdentity::FilenameDate(canonical.to_owned()),
+    };
     findings.push(
-        ctx.finding(BuiltinRule::Fmt005)
-            .position(at_line(entry.line))
-            .identity(FindingIdentity::FrontmatterField(
-                fields.canonical(field).to_owned(),
-            ))
-            .message(message)
-            .remedy(remedy)
-            .build(),
+        field_finding(
+            ctx,
+            BuiltinRule::Fmt005,
+            fields.schema.fields.get(canonical),
+        )
+        .position(at_line(entry.line))
+        .identity(identity)
+        .message(message)
+        .remedy(remedy)
+        .build(),
     );
 }
 

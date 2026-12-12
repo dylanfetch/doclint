@@ -343,10 +343,18 @@ required_headings = ["Decision"]
 [kinds.frontmatter]
 required_block = true
 conditionals = [{ field = "status", equals = ["superseded"], require = ["superseded_by"] }]
+# `docs/adr/2024-03-01-use-rust.md` must set `date: 2024-03-01`.
+filename_date_matches = "date"
 
 [kinds.frontmatter.fields.status]
 required = true
-enum = ["proposed", "accepted", "superseded"]"#;
+enum = ["proposed", "accepted", "superseded"]
+
+# Reported as a warning while existing documents catch up.
+[kinds.frontmatter.fields.date]
+required = true
+type = "date"
+severity = "warning""#;
     vec![
         Section {
             name: "kinds",
@@ -373,6 +381,7 @@ enum = ["proposed", "accepted", "superseded"]"#;
                 optional("allow_unknown", Type::Bool, "true", "Accept keys without a field spec; `false` reports them as `FMT003`."),
                 optional("filename_pattern", Type::Regex, "", "Pattern the whole file name must match (`FMT005`)."),
                 optional("dir_date_matches", Type::Text, "", "Date field that must equal the parent directory's `YYYY-MM-DD` prefix (`FMT005`)."),
+                optional("filename_date_matches", Type::Text, "", "Date field that must equal the file name's `YYYY-MM-DD` prefix (`FMT005`). A document without the field is not compared."),
                 optional("conditionals", Type::Tables("kinds.frontmatter.conditionals"), "[]", "Requirements that depend on another field's value."),
                 optional("fields", Type::TableMap("kinds.frontmatter.fields"), "{}", "Per-field constraints keyed by field name."),
             ],
@@ -381,7 +390,7 @@ enum = ["proposed", "accepted", "superseded"]"#;
         Section {
             name: "kinds.frontmatter.fields",
             header: "[kinds.frontmatter.fields.<name>]",
-            summary: "Constraints of one frontmatter field (`FMT002`, `FMT004`).",
+            summary: "Constraints of one frontmatter field (`FMT002`, `FMT004`, and the `FMT005` date checks).",
             fields: vec![
                 optional("required", Type::Bool, "false", "The field must be present. Contradicts `deprecated`."),
                 optional("type", vocabulary(FrontmatterType::VARIANTS, FrontmatterType::json_schema()), "", "Expected YAML type. Unset accepts any type."),
@@ -390,6 +399,7 @@ enum = ["proposed", "accepted", "superseded"]"#;
                 optional("csv", Type::Bool, "false", "The value is a comma-separated string validated item by item. Needs a string `type`."),
                 optional("pattern", Type::Regex, "", "Pattern the whole value must match."),
                 optional("deprecated", Type::Bool, "false", "Report any use of the field."),
+                optional("severity", vocabulary(Severity::VARIANTS, Severity::json_schema()), "", "Severity of every finding about this field: `FMT002`, `FMT004`, and an `FMT005` date mismatch. Unset keeps each rule's default, so a schema can be adopted field by field."),
             ],
             example: EXAMPLE,
         },

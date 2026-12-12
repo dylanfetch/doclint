@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use super::matchers::{FullMatchRegex, GlobList, require_non_blank};
 use super::raw::{RawConditional, RawField, RawFrontmatter, RawKind};
 use super::selector::{RuleSelection, SelectorResolver};
-use super::{ConfigError, DocScope, FrontmatterType};
+use super::{ConfigError, DocScope, FrontmatterType, Severity};
 
 /// One compiled `[[kinds]]` entry. The first kind whose `files` match a document wins.
 #[derive(Debug, Clone)]
@@ -71,6 +71,8 @@ pub struct FrontmatterSchema {
     pub filename_pattern: Option<FullMatchRegex>,
     /// Frontmatter date field that must equal the parent directory's date prefix (`FMT005`).
     pub dir_date_matches: Option<String>,
+    /// Frontmatter date field that must equal the file name's date prefix (`FMT005`).
+    pub filename_date_matches: Option<String>,
     /// Requirements that hold only when another field has a given value.
     pub conditionals: Vec<Conditional>,
     /// Field specs by canonical key.
@@ -86,8 +88,15 @@ impl FrontmatterSchema {
             require_non_blank(name, &field_context)?;
             fields.insert(name.clone(), FieldSpec::compile(field, &field_context)?);
         }
-        if let Some(field) = &raw.dir_date_matches {
-            require_non_blank(field, &format!("{context}.dir_date_matches"))?;
+        // Either key may name a field the schema does not declare.
+        let dated = [
+            ("dir_date_matches", &raw.dir_date_matches),
+            ("filename_date_matches", &raw.filename_date_matches),
+        ];
+        for (key, field) in dated {
+            if let Some(field) = field {
+                require_non_blank(field, &format!("{context}.{key}"))?;
+            }
         }
         Ok(Self {
             required_block: raw.required_block,
@@ -100,6 +109,7 @@ impl FrontmatterSchema {
                 })
                 .transpose()?,
             dir_date_matches: raw.dir_date_matches.clone(),
+            filename_date_matches: raw.filename_date_matches.clone(),
             conditionals: raw
                 .conditionals
                 .iter()
@@ -171,6 +181,8 @@ pub struct FieldSpec {
     pub pattern: Option<FullMatchRegex>,
     /// Whether using the field is reported as `FMT004`.
     pub deprecated: bool,
+    /// Severity of the findings about this field; `None` keeps each rule's default.
+    pub severity: Option<Severity>,
 }
 
 impl FieldSpec {
@@ -207,6 +219,7 @@ impl FieldSpec {
                 .map(|pattern| FullMatchRegex::compile(pattern, &format!("{context}.pattern")))
                 .transpose()?,
             deprecated: raw.deprecated,
+            severity: raw.severity,
         })
     }
 }
@@ -261,11 +274,12 @@ mod tests {
     fn kind_compiles_scope_requirements_and_field_schema() {
         let policy = compile_for_test(&frontmatter(
             "required_block = true\nallow_unknown = false\ndir_date_matches = 'date'\n\
+             filename_date_matches = 'published'\n\
              filename_pattern = '\\d{4}-[a-z-]+\\.md'\n\
              conditionals = [{ field = 'status', equals = ['superseded'], require = ['superseded_by'] }]\n\
              [kinds.frontmatter.fields.status]\nrequired = true\ntype = 'string'\nenum = ['accepted', 'superseded']\n\
              [kinds.frontmatter.fields.tags]\ncsv = true\npattern = '[a-z]+'\naliases = ['labels']\n\
-             [kinds.frontmatter.fields.owner]\ndeprecated = true\n",
+             [kinds.frontmatter.fields.owner]\ndeprecated = true\nseverity = 'warning'\n",
         ))
         .expect("compile");
         let kind = &policy.kinds[0];
@@ -274,6 +288,8 @@ mod tests {
         let schema = kind.frontmatter.as_ref().expect("frontmatter schema");
         assert!(schema.required_block && !schema.allow_unknown);
         assert_eq!(schema.dir_date_matches.as_deref(), Some("date"));
+        // A date key may name a field without a spec of its own.
+        assert_eq!(schema.filename_date_matches.as_deref(), Some("published"));
         assert_eq!(schema.conditionals[0].require, ["superseded_by"]);
         assert_eq!(schema.canonical_key("labels"), Some("tags"));
         assert_eq!(schema.canonical_key("tags"), Some("tags"));
@@ -288,6 +304,9 @@ mod tests {
             Some(&["accepted".to_owned(), "superseded".to_owned()][..])
         );
         assert!(schema.fields["owner"].deprecated);
+        // A field's severity is unset unless declared, so rule defaults stay in charge.
+        assert_eq!(schema.fields["owner"].severity, Some(Severity::Warning));
+        assert_eq!(status.severity, None);
 
         // Field and filename patterns must match the whole value, not a substring.
         let tag = schema.fields["tags"].pattern.as_ref().expect("pattern");
@@ -350,8 +369,20 @@ mod tests {
                 "`string`, `int`",
             ),
             (
+                "[kinds.frontmatter.fields.a]\nseverity = 'info'",
+                "expected `error` or `warning`",
+            ),
+            (
                 "filename_pattern = '['",
                 "frontmatter.filename_pattern: invalid regex",
+            ),
+            (
+                "dir_date_matches = ''",
+                "frontmatter.dir_date_matches: must not be empty",
+            ),
+            (
+                "filename_date_matches = ' '",
+                "frontmatter.filename_date_matches: must not be empty",
             ),
             (
                 "conditionals = [{ field = 'status', equals = [], require = ['x'] }]",
