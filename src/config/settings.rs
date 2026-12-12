@@ -14,6 +14,7 @@ pub const DEFAULT_INCLUDE: &[&str] = &["**/*.md"];
 /// Safe ignores applied when `settings.ignore` is unset.
 pub const DEFAULT_IGNORE: &[&str] = &[
     ".git/**",
+    ".doclint/**",
     "node_modules/**",
     "target/**",
     ".venv/**",
@@ -272,7 +273,9 @@ mod tests {
         assert!(settings.is_included(&path("docs/guide.md")));
         assert!(!settings.is_included(&path("docs/guide.txt")));
         assert!(!settings.is_included(&path("node_modules/pkg/README.md")));
+        assert!(!settings.is_included(&path(".doclint/notes.md")));
         assert!(settings.prunes_dir(&path("node_modules")));
+        assert!(settings.prunes_dir(&path(".doclint")));
         assert!(!settings.prunes_dir(&path("docs")));
     }
 

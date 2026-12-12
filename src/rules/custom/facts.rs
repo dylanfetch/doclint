@@ -121,8 +121,11 @@ impl Facts<'_> {
             {
                 continue;
             }
-            // `[[#Heading]]` names this document, never the one the field refers to.
-            let target = link.outcome.target_file().filter(|_| !link.raw.is_empty());
+            // A link to this document (`[[#Heading]]` or a named self-link) never counts.
+            let target = link
+                .outcome
+                .target_file()
+                .filter(|&target| target != self.ctx.path);
             if target.is_some_and(|target| targets.is_match(target)) {
                 continue;
             }

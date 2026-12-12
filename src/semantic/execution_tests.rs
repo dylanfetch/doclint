@@ -875,3 +875,189 @@ fn rubric_labels_are_one_per_file_and_a_defect_settles_a_case() {
         ]
     );
 }
+
+fn run_rubric_json(
+    tree: &TempTree,
+    rule_id: &str,
+    pass: &[&str],
+    fail: &[&str],
+    server: &MockServer,
+) -> (std::process::ExitCode, Value) {
+    let options = crate::RubricOptions {
+        root: tree.path().to_path_buf(),
+        rule: rule_id.to_owned(),
+        pass: pass.iter().map(|&path| path.to_owned()).collect(),
+        fail: fail.iter().map(|&path| path.to_owned()).collect(),
+        model: FREE.to_owned(),
+        max_cost: None,
+        endpoint: Some(server.origin()),
+        diff_base: None,
+        format: crate::OutputFormat::Json,
+    };
+    let output = crate::run_rubric(&options).expect("run_rubric");
+    let report: Value = serde_json::from_str(&output.stdout).expect("rubric JSON");
+    (output.exit, report)
+}
+
+fn observed_cases(report: &Value) -> Vec<(&str, &str, u64, u64)> {
+    report["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .map(|case| {
+            (
+                case["path"].as_str().expect("path"),
+                case["observed"].as_str().expect("observed"),
+                case["items"].as_u64().expect("items"),
+                case["defects"].as_u64().expect("defects"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn rubric_counts_shared_entity_pairs_for_both_members() {
+    use std::process::ExitCode;
+
+    // One shared-entity pair counts for both labeled members (`item.file` and `item.also`).
+    let pair_tree = |name: &str| {
+        let tree = TempTree::new(name);
+        tree.write(
+            "doclint.toml",
+            rule(
+                "twins",
+                "mode = 'shared_entity_pair'\nentity_field = 'team'",
+            ),
+        );
+        for (file, team) in [
+            ("a.md", "alpha"),
+            ("b.md", "alpha"),
+            ("c.md", "beta"),
+            ("d.md", "beta"),
+        ] {
+            tree.write(file, format!("---\nteam: {team}\n---\n# {file}\n"));
+        }
+        tree
+    };
+
+    // Two pairs for four labeled files: `(a.md, b.md)` fails both, `(c.md, d.md)` passes both.
+    let full_pairs = pair_tree("rubric-shared-entity");
+    let pair_server = server(vec![answer(0.9, None), answer(0.1, None)]);
+    let (exit, report) = run_rubric_json(
+        &full_pairs,
+        "twins",
+        &["c.md", "d.md"],
+        &["a.md", "b.md"],
+        &pair_server,
+    );
+    assert_eq!(exit, ExitCode::SUCCESS);
+    assert_eq!(
+        (
+            &report["verdict"],
+            &report["matched"],
+            &report["mismatched"],
+            &report["unfinished"],
+        ),
+        (&json!("pass"), &json!(4), &json!(0), &json!(0))
+    );
+    assert_eq!(report["semantic"]["cost"]["fresh"], 2);
+    assert_eq!(
+        report["cases"],
+        json!([
+            { "path": "a.md", "expected": "fail", "observed": "fail", "items": 1, "defects": 1 },
+            { "path": "b.md", "expected": "fail", "observed": "fail", "items": 1, "defects": 1 },
+            { "path": "c.md", "expected": "pass", "observed": "pass", "items": 1, "defects": 0 },
+            { "path": "d.md", "expected": "pass", "observed": "pass", "items": 1, "defects": 0 },
+        ])
+    );
+
+    // Stopping before the second pair leaves both of its members unfinished while keeping
+    // the first pair settled for both of its members.
+    let partial_pairs = pair_tree("rubric-shared-entity-partial");
+    let partial_server = server(vec![answer(0.9, None), Reply::Disconnect]);
+    let (exit, report) = run_rubric_json(
+        &partial_pairs,
+        "twins",
+        &["c.md", "d.md"],
+        &["a.md", "b.md"],
+        &partial_server,
+    );
+    assert_eq!(
+        exit,
+        ExitCode::from(crate::diagnostic::EXIT_CODE_INCOMPLETE)
+    );
+    assert_eq!(
+        (
+            &report["verdict"],
+            &report["matched"],
+            &report["unfinished"],
+        ),
+        (&json!("incomplete"), &json!(2), &json!(2))
+    );
+    assert_eq!(
+        observed_cases(&report),
+        [
+            ("a.md", "fail", 1, 1),
+            ("b.md", "fail", 1, 1),
+            ("c.md", "unfinished", 1, 0),
+            ("d.md", "unfinished", 1, 0),
+        ]
+    );
+}
+
+#[test]
+fn rubric_settles_multi_item_cases_on_defect_or_full_completion() {
+    use std::process::ExitCode;
+
+    // Multi-item partial completion: one defective item settles `fail` even when later
+    // items never finish, while one clean item stays `unfinished` until all items finish.
+    let multi_tree = |name: &str| {
+        let tree = TempTree::new(name);
+        tree.write(
+            "doclint.toml",
+            rule("links", "mode = 'linked_pair'\ntargets = ['specs/**']"),
+        );
+        tree.write("specs/one.md", "One.\n");
+        tree.write("specs/two.md", "Two.\n");
+        tree.write("bad.md", "[1](specs/one.md) [2](specs/two.md)\n");
+        tree.write("good.md", "[1](specs/one.md) [2](specs/two.md)\n");
+        tree
+    };
+
+    let defect_first = multi_tree("rubric-multi-defect-first");
+    let (exit, report) = run_rubric_json(
+        &defect_first,
+        "links",
+        &["good.md"],
+        &["bad.md"],
+        &server(vec![answer(0.9, None), Reply::Disconnect]),
+    );
+    assert_eq!(
+        exit,
+        ExitCode::from(crate::diagnostic::EXIT_CODE_INCOMPLETE)
+    );
+    assert_eq!(
+        observed_cases(&report),
+        [("bad.md", "fail", 2, 1), ("good.md", "unfinished", 2, 0)]
+    );
+
+    let clean_first = multi_tree("rubric-multi-clean-first");
+    let (exit, report) = run_rubric_json(
+        &clean_first,
+        "links",
+        &["good.md"],
+        &["bad.md"],
+        &server(vec![answer(0.1, None), Reply::Disconnect]),
+    );
+    assert_eq!(
+        exit,
+        ExitCode::from(crate::diagnostic::EXIT_CODE_INCOMPLETE)
+    );
+    assert_eq!(
+        observed_cases(&report),
+        [
+            ("bad.md", "unfinished", 2, 0),
+            ("good.md", "unfinished", 2, 0),
+        ]
+    );
+}

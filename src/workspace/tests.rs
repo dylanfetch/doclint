@@ -120,6 +120,7 @@ fn selection_follows_settings_and_ignores_gitignore() {
         ".hidden/note.md",
         "assets/logo.png",
         "drafts/idea.md",
+        ".doclint/notes.md",
         "target/fixture.md",
         "node_modules/pkg/README.md",
         "target",
@@ -149,7 +150,8 @@ fn selection_follows_settings_and_ignores_gitignore() {
         !default
             .inventory
             .iter()
-            .any(|file| file.as_str().starts_with("target/"))
+            .any(|file| file.as_str().starts_with("target/")
+                || file.as_str().starts_with(".doclint/"))
     );
     assert_eq!(default.diff, DiffScope::NotRequested);
     assert_eq!(default.frozen_changed, []);
@@ -157,6 +159,7 @@ fn selection_follows_settings_and_ignores_gitignore() {
     // An explicit empty `ignore` ignores nothing, whatever `.gitignore` says.
     let everything = select(&tree, "[settings]\nignore = []", &[]).expect("no ignores");
     for kept in [
+        ".doclint/notes.md",
         "target/fixture.md",
         "node_modules/pkg/README.md",
         "docs/plan.secret.md",
