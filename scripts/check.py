@@ -15,7 +15,11 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Literal
+
+StepStatus = Literal["PASS", "SKIP", "FAIL"]
 
 ARGS = set(sys.argv[1:])
 RUN_ALL = "--all" in ARGS or "--no-fail-fast" in ARGS
@@ -41,7 +45,7 @@ def git(args: list[str], *, cwd: Path, allow_failure: bool = False) -> subproces
     return res
 
 
-def run_cmd(cmd: list[str], *, cwd: Path) -> tuple[bool, str]:
+def run_cmd(cmd: list[str], *, cwd: Path) -> tuple[StepStatus, str]:
     env = os.environ.copy()
     cargo_bin = str(Path.home() / ".cargo" / "bin")
     if cargo_bin not in env.get("PATH", ""):
@@ -51,10 +55,10 @@ def run_cmd(cmd: list[str], *, cwd: Path) -> tuple[bool, str]:
     env["CARGO_NET_OFFLINE"] = "true"
     res = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
     out = (res.stdout + "\n" + res.stderr).strip()
-    return res.returncode == 0, out
+    return ("PASS" if res.returncode == 0 else "FAIL"), out
 
 
-def check_hygiene(root: Path) -> tuple[bool, str]:
+def check_hygiene(root: Path) -> tuple[StepStatus, str]:
     tracked = [p for p in git(["ls-files"], cwd=root).stdout.splitlines() if p]
     untracked = [
         p
@@ -79,44 +83,63 @@ def check_hygiene(root: Path) -> tuple[bool, str]:
             if pat.search(text):
                 errors.append(f"{rel}: matches forbidden secret pattern ({label})")
     if errors:
-        return False, "\n".join(errors)
-    return True, f"scanned {len(all_files)} repository file(s)"
+        return "FAIL", "\n".join(errors)
+    return "PASS", f"scanned {len(all_files)} repository file(s)"
 
 
-def check_dogfood_docs(root: Path) -> tuple[bool, str]:
+def check_dogfood_docs(root: Path) -> tuple[StepStatus, str]:
     if not (root / "doclint.toml").is_file():
-        return True, "doclint.toml not configured yet (bootstrap stage)"
+        return "SKIP", "doclint.toml not configured yet (bootstrap stage)"
     cmd = ["cargo", "run", "--quiet", "--", "check", "."]
     return run_cmd(cmd, cwd=root)
 
 
-def resolve_merge_base(root: Path) -> str:
+def resolve_merge_base(root: Path, rev: str = "HEAD") -> str | None:
     for ref in ("origin/main", "main"):
-        res = git(["merge-base", "HEAD", ref], cwd=root, allow_failure=True)
+        res = git(["merge-base", rev, ref], cwd=root, allow_failure=True)
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
-    head = git(["rev-parse", "HEAD"], cwd=root, allow_failure=True)
-    return head.stdout.strip() if head.returncode == 0 else "EMPTY"
+    return None
 
 
 def is_doc_only_path(path: str) -> bool:
-    # `README.md` is validated directly by contract tests once CLI exists, so edits select `full`.
+    # `README.md` edits select `full` mode.
     return path in ("AGENTS.md", "LICENSE") or path.startswith("docs/")
 
 
-def classify_mode(root: Path, merge_base: str) -> str:
-    if FORCE_FULL:
+def required_mode_for_paths(paths: Iterable[str]) -> str:
+    items = [p for p in paths if p]
+    if not items:
+        return "full"
+    return "docs-only" if all(is_doc_only_path(p) for p in items) else "full"
+
+
+def required_mode_for_commit(root: Path, rev: str) -> str:
+    merge_base = resolve_merge_base(root, rev)
+    if merge_base is None:
+        return "full"
+    res = git(["diff", "--name-only", f"{merge_base}...{rev}"], cwd=root, allow_failure=True)
+    if res.returncode != 0:
+        return "full"
+    return required_mode_for_paths(res.stdout.splitlines())
+
+
+def classify_mode(root: Path, merge_base: str | None) -> str:
+    if FORCE_FULL or merge_base is None:
         return "full"
     changed: set[str] = set()
-    if merge_base != "EMPTY":
-        res = git(["diff", "--name-only", f"{merge_base}...HEAD"], cwd=root, allow_failure=True)
-        changed.update(p for p in res.stdout.splitlines() if p)
-    for args in (["diff", "--name-only"], ["diff", "--cached", "--name-only"], ["ls-files", "--others", "--exclude-standard"]):
+    queries = (
+        ["diff", "--name-only", f"{merge_base}...HEAD"],
+        ["diff", "--name-only"],
+        ["diff", "--cached", "--name-only"],
+        ["ls-files", "--others", "--exclude-standard"],
+    )
+    for args in queries:
         res = git(args, cwd=root, allow_failure=True)
+        if res.returncode != 0:
+            return "full"
         changed.update(p for p in res.stdout.splitlines() if p)
-    if not changed:
-        return "full"
-    return "docs-only" if all(is_doc_only_path(p) for p in changed) else "full"
+    return required_mode_for_paths(changed)
 
 
 def main() -> int:
@@ -126,11 +149,12 @@ def main() -> int:
 
     merge_base = resolve_merge_base(root)
     mode = classify_mode(root, merge_base)
+    merge_base_label = merge_base[:12] if merge_base else "UNKNOWN"
     has_cargo = (root / "Cargo.toml").is_file()
 
-    print(f"doclint check: mode={mode} merge_base={merge_base[:12]}")
+    print(f"doclint check: mode={mode} merge_base={merge_base_label}")
 
-    steps: list[tuple[str, object]] = [
+    steps: list[tuple[str, Callable[[], tuple[StepStatus, str]]]] = [
         ("hygiene", lambda: check_hygiene(root)),
     ]
     if mode == "full" and has_cargo:
@@ -145,12 +169,11 @@ def main() -> int:
     failed = False
     for name, fn in steps:
         t0 = time.monotonic()
-        ok, detail = fn()
+        status, detail = fn()
         ms = int((time.monotonic() - t0) * 1000)
-        status = "PASS" if ok else "FAIL"
-        summary = detail.splitlines()[-1] if ok and detail else ""
+        summary = detail.splitlines()[-1] if status != "FAIL" and detail else ""
         print(f"  [{status}] {name} ({ms} ms)" + (f" — {summary}" if summary else ""))
-        if not ok:
+        if status == "FAIL":
             failed = True
             if detail:
                 print(detail)
@@ -162,7 +185,8 @@ def main() -> int:
 
     # Stamp only when working tree is clean of unstaged/untracked changes
     unstaged = git(["diff", "--quiet"], cwd=root, allow_failure=True).returncode != 0
-    untracked = bool(git(["ls-files", "--others", "--exclude-standard"], cwd=root).stdout.strip())
+    untracked_res = git(["ls-files", "--others", "--exclude-standard"], cwd=root, allow_failure=True)
+    untracked = untracked_res.returncode != 0 or bool(untracked_res.stdout.strip())
     if unstaged or untracked:
         print("Warning: working tree has unstaged or untracked files; pass stamp not written.")
         return 0
@@ -170,7 +194,7 @@ def main() -> int:
     tree = git(["write-tree"], cwd=root).stdout.strip()
     stamp_path = git_dir / "doclint-check-stamp.json"
     stamp_path.write_text(
-        json.dumps({"tree": tree, "merge_base": merge_base, "mode": mode}, indent=2) + "\n",
+        json.dumps({"tree": tree, "merge_base": merge_base or "UNKNOWN", "mode": mode}, indent=2) + "\n",
         encoding="utf-8",
     )
     print(f"Pass stamp written for tree {tree[:12]} ({mode}).")

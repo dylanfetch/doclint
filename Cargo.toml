@@ -18,7 +18,6 @@ exclude = [
     "docs/",
     "packaging/",
     "scripts/",
-    "tests/repo_contracts.rs",
 ]
 
 [dependencies]
