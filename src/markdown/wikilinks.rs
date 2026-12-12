@@ -54,14 +54,6 @@ pub(super) struct ScannedWikilink {
 }
 
 impl ScannedWikilink {
-    /// `true` when both matches spell the same link, ignoring where they were found.
-    pub fn same_link(&self, other: &Self) -> bool {
-        self.target == other.target
-            && self.fragment == other.fragment
-            && self.alias == other.alias
-            && self.embed == other.embed
-    }
-
     /// Attaches the resolved source extent.
     pub fn into_wikilink(self, span: SourceSpan) -> Wikilink {
         Wikilink {

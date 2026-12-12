@@ -173,9 +173,8 @@ pub fn is_calendar_date(text: &str) -> bool {
 pub enum SpanProvenance {
     /// The span covers the literal `[[…]]` text in the source.
     Exact,
-    /// The link only exists after YAML decoding (an escape or line fold inside
-    /// the link, or a `*alias`), so the span covers the scalar or alias token
-    /// that produced it.
+    /// Decoding or alias expansion prevents reliable literal alignment.
+    /// The span covers the scalar or alias token that produced the link.
     EnclosingValue,
 }
 
@@ -447,21 +446,27 @@ impl<'a> Mapper<'a> {
 
     /// Records the wikilinks of one decoded string scalar written at `range`.
     ///
-    /// Match by occurrence and spelling. If decoding adds or removes openers,
-    /// identical targets can no longer be paired reliably. Use the enclosing
-    /// scalar (or alias token) instead of attributing a link to the wrong span.
+    /// Map opening brackets in source order, including escaped ones. YAML
+    /// decoding can change which openers are active without changing the
+    /// number of links. If it introduces brackets or changes a link's spelling,
+    /// the enclosing scalar is the reliable source location.
     fn collect_wikilinks(&mut self, decoded: &str, range: &Range<usize>, scan: &LinkScan<'_>) {
-        let literal = match &scan.alias {
-            Some(_) => Vec::new(),
-            None => wikilinks::scan(&self.source[range.clone()]),
-        };
-        let links = wikilinks::scan(decoded);
-        let aligned = literal.len() == links.len();
-        for (ordinal, link) in links.into_iter().enumerate() {
-            let exact = literal
-                .get(ordinal)
-                .filter(|candidate| aligned && candidate.same_link(&link))
-                .map(|found| range.start + found.range.start..range.start + found.range.end);
+        let raw = &self.source[range.clone()];
+        let aligned =
+            scan.alias.is_none() && raw.matches('[').count() == decoded.matches('[').count();
+        let mut brackets = decoded.match_indices('[').zip(raw.match_indices('['));
+        for link in wikilinks::scan(decoded) {
+            let spelling = &decoded[link.range.clone()];
+            let prefix = usize::from(spelling.starts_with('!'));
+            let exact = brackets
+                .find(|((at, _), _)| *at == link.range.start + prefix)
+                .filter(|_| aligned)
+                .and_then(|(_, (at, _))| at.checked_sub(prefix))
+                .filter(|&start| {
+                    raw.get(start..)
+                        .is_some_and(|rest| rest.starts_with(spelling))
+                })
+                .map(|start| range.start + start..range.start + start + spelling.len());
             let (bytes, provenance) = match exact {
                 Some(bytes) => (bytes, SpanProvenance::Exact),
                 None => (
@@ -919,17 +924,20 @@ mod tests {
 
     #[test]
     fn escaped_openers_do_not_shift_repeated_link_positions() {
-        let source = "---\nlink: \"\\u005c[[AB]] then [[AB]]\"\n---\n";
+        let source = "---\nlink: \"\\u005c[[AB]] then [[AB]]\"\nother: \"\\u005c[[AB]] then \\u005b[AB]]\"\n---\n";
         let state = parse_doc(source);
         assert_eq!(
             links(source, &state),
-            [(
-                "link",
-                "\"\\u005c[[AB]] then [[AB]]\"",
-                2,
-                7,
-                SpanProvenance::EnclosingValue
-            )]
+            [
+                ("link", "[[AB]]", 2, 26, SpanProvenance::Exact),
+                (
+                    "other",
+                    "\"\\u005c[[AB]] then \\u005b[AB]]\"",
+                    3,
+                    8,
+                    SpanProvenance::EnclosingValue
+                ),
+            ]
         );
     }
 
