@@ -26,6 +26,13 @@ pub struct ClaimUnit {
     pub span: SourceSpan,
 }
 
+/// Standalone paragraph currently open in the event walk.
+#[derive(Debug)]
+struct OpenParagraph {
+    range: Range<usize>,
+    has_prose: bool,
+}
+
 /// List item currently open in the event walk.
 #[derive(Debug)]
 struct OpenItem {
@@ -38,19 +45,34 @@ struct OpenItem {
 /// Collects claim units from block start/end events in document order.
 #[derive(Debug, Default)]
 pub(super) struct ClaimTracker {
+    open_paragraph: Option<OpenParagraph>,
     open_items: Vec<OpenItem>,
     units: Vec<(ClaimUnitKind, Range<usize>)>,
 }
 
 impl ClaimTracker {
-    /// Records a paragraph unless an enclosing list item already covers it.
-    pub fn paragraph(&mut self, range: Range<usize>) {
+    /// Opens a paragraph unless an enclosing list item already covers it.
+    pub fn start_paragraph(&mut self, range: Range<usize>) {
         let covered_by_item = self
             .open_items
             .last()
             .is_some_and(|item| item.own_end.is_none());
         if !covered_by_item {
-            self.units.push((ClaimUnitKind::Paragraph, range));
+            self.open_paragraph = Some(OpenParagraph {
+                range,
+                has_prose: false,
+            });
+        }
+    }
+
+    /// Closes the open standalone paragraph, emitting it only if it held prose.
+    pub fn end_paragraph(&mut self) {
+        if let Some(paragraph) = self
+            .open_paragraph
+            .take()
+            .filter(|paragraph| paragraph.has_prose)
+        {
+            self.units.push((ClaimUnitKind::Paragraph, paragraph.range));
         }
     }
 
@@ -70,11 +92,15 @@ impl ClaimTracker {
         });
     }
 
-    /// Tight items may contain text without a paragraph start event.
+    /// Marks the active standalone paragraph or enclosing item as containing prose.
     pub fn text(&mut self, text: &str) {
-        if let Some(item) = self.open_items.last_mut()
+        if !text.contains(char::is_alphanumeric) {
+            return;
+        }
+        if let Some(paragraph) = &mut self.open_paragraph {
+            paragraph.has_prose = true;
+        } else if let Some(item) = self.open_items.last_mut()
             && item.own_end.is_none()
-            && text.contains(char::is_alphanumeric)
         {
             item.has_prose = true;
         }
@@ -88,21 +114,14 @@ impl ClaimTracker {
         }
     }
 
-    /// Resolves collected ranges into document-ordered units, dropping ones without prose.
+    /// Resolves collected ranges into document-ordered units.
     pub fn finish(mut self, source: &str, index: &LineIndex) -> Vec<ClaimUnit> {
         self.units.sort_by_key(|(_, range)| range.start);
         self.units
             .into_iter()
-            .map(|(kind, range)| (kind, trim_range_end(source, range)))
-            .filter(|(kind, range)| {
-                *kind == ClaimUnitKind::ListItem
-                    || source
-                        .get(range.clone())
-                        .is_some_and(|text| text.contains(char::is_alphanumeric))
-            })
             .map(|(kind, range)| ClaimUnit {
                 kind,
-                span: index.span(source, range),
+                span: index.span(source, trim_range_end(source, range)),
             })
             .collect()
     }

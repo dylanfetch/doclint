@@ -9,16 +9,16 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-pub mod custom;
-pub mod enums;
-pub mod facts;
-pub mod kinds;
-pub mod matchers;
-pub mod policy;
+mod custom;
+mod enums;
+mod facts;
+mod kinds;
+mod matchers;
+mod policy;
 mod raw;
-pub mod selector;
-pub mod semantic;
-pub mod settings;
+mod selector;
+mod semantic;
+mod settings;
 
 pub use custom::{
     CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, PrefixRoot,

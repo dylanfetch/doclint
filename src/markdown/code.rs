@@ -84,7 +84,7 @@ mod tests {
         assert!(!fence_is_closed("```\n", None));
         assert!(!fence_is_closed("~~~\ncode\n\n\n", Some(11)));
         // A shorter fence is content of the longer one, and can never close it.
-        assert!(!fence_is_closed("````\na ``` b\n```\n", Some(19)));
+        assert!(!fence_is_closed("````\na ``` b\n```\n", Some(13)));
         assert!(!fence_is_closed("````\ncode\n```", Some(10)));
         assert!(!fence_is_closed("```\ncode\n~~~", Some(9)));
         assert!(!fence_is_closed("not a fence", None));
