@@ -105,6 +105,10 @@ pub struct ParsedDoc {
     pub raw_html: Vec<SourceSpan>,
     /// Markdown links and images.
     pub links: Vec<Link>,
+    /// Where link destinations are written, sorted: inline link and image destinations,
+    /// autolink contents, and reference definition destinations. Link text is not part
+    /// of these ranges.
+    pub link_destinations: Vec<Range<usize>>,
     /// Body wikilinks and embeds outside code.
     pub wikilinks: Vec<Wikilink>,
     /// Trailing `^block-id` definitions outside code.
@@ -146,6 +150,7 @@ impl ParsedDoc {
             anchors: parts.anchors,
             raw_html: parts.raw_html,
             links: parts.links,
+            link_destinations: parts.link_destinations,
             code_blocks: parts.code_blocks,
             inline_code: parts.inline_code,
             claim_units: parts.claim_units,

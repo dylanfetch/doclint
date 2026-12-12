@@ -23,6 +23,7 @@ pub(super) struct BodyParts {
     pub anchors: Vec<Anchor>,
     pub raw_html: Vec<SourceSpan>,
     pub links: Vec<Link>,
+    pub link_destinations: Vec<Range<usize>>,
     pub code_blocks: Vec<CodeBlock>,
     pub inline_code: Vec<SourceSpan>,
     pub claim_units: Vec<ClaimUnit>,
@@ -42,6 +43,7 @@ pub(super) fn walk(
         heading: None,
         code: None,
         image_depth: 0,
+        open_links: Vec::new(),
         claims: ClaimTracker::default(),
         parts: BodyParts::default(),
     };
@@ -50,10 +52,18 @@ pub(super) fn walk(
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS;
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
-        // The one place body-relative parser offsets become document offsets.
-        walk.event(event, body.start + range.start..body.start + range.end);
+    let mut events = Parser::new_ext(text, options).into_offset_iter();
+    // The one place body-relative parser offsets become document offsets.
+    let in_document = |range: Range<usize>| body.start + range.start..body.start + range.end;
+    for (event, range) in events.by_ref() {
+        walk.event(event, in_document(range));
     }
+    for (_, definition) in events.reference_definitions().iter() {
+        walk.definition_destination(in_document(definition.span.clone()));
+    }
+    walk.parts
+        .link_destinations
+        .sort_by_key(|range| range.start);
     walk.parts.claim_units = walk.claims.finish(source, index);
     walk.parts
 }
@@ -83,6 +93,9 @@ struct Walk<'a> {
     heading: Option<OpenHeading>,
     code: Option<OpenCode>,
     image_depth: usize,
+    /// One entry per open link or image. For an inline one, the offset where the link
+    /// text read so far ends, which is where its `](destination)` tail can begin.
+    open_links: Vec<Option<usize>>,
     claims: ClaimTracker,
     parts: BodyParts,
 }
@@ -90,6 +103,11 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn event(&mut self, event: Event<'_>, range: Range<usize>) {
         self.collect_heading_text(&event, &range);
+        // Every event inside a link, a nested image included, is part of its text.
+        let closes_link = matches!(event, Event::End(TagEnd::Link | TagEnd::Image));
+        if let (false, Some(Some(text_end))) = (closes_link, self.open_links.last_mut()) {
+            *text_end = (*text_end).max(range.end);
+        }
         match event {
             Event::Start(tag) => self.start(tag, range),
             Event::End(tag) => self.end(tag, range),
@@ -152,7 +170,11 @@ impl Walk<'_> {
             TagEnd::Paragraph => self.claims.end_paragraph(),
             TagEnd::Item => self.claims.end_item(range.end),
             TagEnd::CodeBlock => self.finish_code_block(range),
-            TagEnd::Image => self.image_depth = self.image_depth.saturating_sub(1),
+            TagEnd::Link => self.inline_destination(&range),
+            TagEnd::Image => {
+                self.image_depth = self.image_depth.saturating_sub(1);
+                self.inline_destination(&range);
+            }
             _ => {}
         }
     }
@@ -290,6 +312,15 @@ impl Walk<'_> {
             .get(range.end..)
             .is_some_and(|rest| rest.starts_with("[]"));
         let end = range.end + if is_collapsed && has_suffix { 2 } else { 0 };
+        self.open_links.push(match link_type {
+            LinkType::Inline => Some(range.start + if kind == LinkKind::Image { 2 } else { 1 }),
+            _ => None,
+        });
+        if syntax != LinkSyntax::Standard && range.len() > 2 {
+            // An autolink is its destination between `<` and `>`.
+            let inner = range.start + 1..range.end - 1;
+            self.parts.link_destinations.push(inner);
+        }
         self.parts.links.push(Link {
             destination: destination.to_owned(),
             kind,
@@ -298,9 +329,70 @@ impl Walk<'_> {
         });
     }
 
+    /// Records where the destination of the inline link or image ending at `range.end`
+    /// is written: after the `](` that follows its text.
+    fn inline_destination(&mut self, range: &Range<usize>) {
+        let Some(Some(text_end)) = self.open_links.pop() else {
+            return;
+        };
+        let tail = self.source.get(text_end..range.end).unwrap_or_default();
+        let written = tail
+            .find("](")
+            .and_then(|close| destination_at(tail, close + 2));
+        if let Some(written) = written {
+            let destination = text_end + written.start..text_end + written.end;
+            self.parts.link_destinations.push(destination);
+        }
+    }
+
+    /// Records where the destination of the reference definition at `span`
+    /// (`[label]: destination "title"`) is written.
+    fn definition_destination(&mut self, span: Range<usize>) {
+        let definition = self.source.get(span.clone()).unwrap_or_default();
+        let written = definition
+            .find("]:")
+            .and_then(|close| destination_at(definition, close + 2));
+        if let Some(written) = written {
+            let destination = span.start + written.start..span.start + written.end;
+            self.parts.link_destinations.push(destination);
+        }
+    }
+
     fn span(&self, range: Range<usize>) -> SourceSpan {
         self.index.span(self.source, range)
     }
+}
+
+/// Byte range within `text` of the link destination written at or after `from`:
+/// `<angle bracketed>` without its brackets, or a bare run that ends at whitespace or at
+/// the `)` closing the link. `None` when no destination is written there.
+fn destination_at(text: &str, from: usize) -> Option<Range<usize>> {
+    let rest = text.get(from..)?;
+    let start = from + (rest.len() - rest.trim_start().len());
+    let rest = text.get(start..)?;
+    if let Some(angled) = rest.strip_prefix('<') {
+        let len = angled.find(['>', '\n'])?;
+        return angled[len..]
+            .starts_with('>')
+            .then(|| start + 1..start + 1 + len);
+    }
+    let (mut depth, mut escaped) = (0_usize, false);
+    let end = rest.char_indices().find_map(|(idx, ch)| {
+        let ends = match ch {
+            _ if escaped => false,
+            ')' if depth == 0 => true,
+            other => other.is_whitespace(),
+        };
+        match ch {
+            '(' if !escaped => depth += 1,
+            ')' if !escaped => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        escaped = ch == '\\' && !escaped;
+        ends.then_some(idx)
+    });
+    let len = end.unwrap_or(rest.len());
+    (len > 0).then(|| start..start + len)
 }
 
 const fn level_number(level: HeadingLevel) -> u8 {
