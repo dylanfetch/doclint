@@ -191,7 +191,9 @@ impl<'a> Context<'a> {
         let extras = docs.rubric_extras(index, policy, rules);
         docs.load_extras(extras, index, policy)?;
         let docs: &'a LoadedDocs = docs;
-        let diffed = |rule: &&CustomRule| matches!(rule, CustomRule::Semantic(rule) if rule.context.mode() == SemanticMode::Diff);
+        let is_diff = |rule: &SemanticRule| rule.context.mode() == SemanticMode::Diff;
+        let diffed =
+            |rule: &&CustomRule| matches!(rule, CustomRule::Semantic(rule) if is_diff(rule));
         let diff_rules: Vec<&CustomRule> = rules.iter().copied().filter(diffed).collect();
         let applies = |path: &&RepoPath| {
             let doc = policy.for_doc(path);

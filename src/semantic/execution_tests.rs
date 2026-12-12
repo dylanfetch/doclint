@@ -367,6 +367,10 @@ fn shared_entity_pair_mode_pairs_equal_typed_values_touching_a_target_once() {
         "semantic rule `twins` judged this document and `teams/a.md`, which share `team`, \
          defective: DEFECT"
     );
+    assert_eq!(
+        run.findings[0].remedy,
+        "Reconcile the two documents until this holds: CLEAN"
+    );
 }
 
 #[test]
@@ -509,6 +513,10 @@ fn diff_mode_sends_each_hunk_and_identifies_it_by_content_not_by_line() {
         run.findings[0].message,
         "semantic rule `change` judged the unstaged change `@@ -13,7 +13,7 @@` defective: DEFECT"
     );
+    assert_eq!(
+        run.findings[0].remedy,
+        "Amend the change until this holds: CLEAN"
+    );
 
     // Lines added above move the hunk: it is a new request, and the same finding.
     tree.write("log/a.md", lines("above\nabove\nabove\n", &[2, 16]));
@@ -617,6 +625,15 @@ fn reported_costs_are_summed_apart_from_omitted_ones_and_a_warm_run_is_free() {
         "3 fresh, 0 replayed; settled 0.000424 USD of --max-cost 0.01 USD (catalog 0.000336 USD; \
          reported 0.00025 USD, 1 response(s) reported no cost)"
     );
+
+    // When every answer reports its cost, the total is complete.
+    let (other, same) = documents("sem-budget-reported-all", 2);
+    let both = vec![answer(0.1, Some("0.0002")), answer(0.1, Some("0.0003"))];
+    let all = lint(&other, &same, &self::server(both), &paid("0.01"));
+    let complete = ReportedCost::Complete {
+        total_usd: usd("0.0005"),
+    };
+    assert_eq!(all.report.cost.reported_cost, complete);
 
     // Every decision replays: no credential, catalog read, reservation, or request,
     // even under a zero cap.
