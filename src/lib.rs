@@ -7,6 +7,7 @@ use config::CompiledPolicy;
 pub mod config;
 pub mod diagnostic;
 pub mod init;
+pub mod markdown;
 pub mod rules;
 pub mod schema;
 
