@@ -65,7 +65,8 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &RegistryRule, findings: &mut Ve
     }
 }
 
-/// `true` for a link that names a file inside the lint root and resolves to none.
+/// `true` for a link that names a file inside the lint root and resolves to none, or a
+/// URL of an undeclared scheme. An exempt `file:` URL is no entry at all.
 const fn leads_nowhere(outcome: &LinkOutcome) -> bool {
     matches!(
         outcome,
@@ -84,5 +85,6 @@ const fn leads_nowhere(outcome: &LinkOutcome) -> bool {
         } | LinkOutcome::WikiUnresolved { .. }
             | LinkOutcome::EscapesRoot { .. }
             | LinkOutcome::Invalid(_)
+            | LinkOutcome::UnknownScheme { .. }
     )
 }

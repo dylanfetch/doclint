@@ -305,10 +305,12 @@ fn settings_section() -> Section {
             optional("select", Type::Selectors, "", "Exact set of enabled rules: `ALL`, rule IDs, or ID prefixes. Unset enables every default-on rule."),
             optional("ignore_rules", Type::Selectors, "[]", "Rules switched off everywhere. Wins over every `select`."),
             optional("slugger", vocabulary(SluggerDialect::VARIANTS, SluggerDialect::json_schema()), "\"gfm\"", "Heading anchor slugger."),
-            optional("external_schemes", Type::Texts, &toml_list(DEFAULT_EXTERNAL_SCHEMES), "URL schemes treated as external links and not resolved."),
+            optional("external_schemes", Type::Texts, &toml_list(DEFAULT_EXTERNAL_SCHEMES), "URL schemes treated as external links and not resolved. Setting it replaces the defaults; `[]` leaves none. Any other `scheme://` link is `LNK001`."),
+            optional("extend_external_schemes", Type::Texts, "[]", "Appended to `external_schemes` or to its defaults, such as `[\"app\", \"ui\"]`."),
             optional("reserved_heading_ids", Type::Texts, "[]", "Heading IDs the rendering layout reserves; a heading that uses one is `STR001`."),
             optional("root_link_base", Type::RepoPath, "", "Directory that root-relative links (`/guide.md`) resolve against. Unset means the lint root."),
-            optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL path prefix to a directory, relative to the lint root or absolute."),
+            optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL prefix to a directory, relative to the lint root or absolute, so links below it are checked. A key is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL, which may name a host (`file://host/share`). Hosts and drive letters match in any case, the rest of the path exactly; the longest prefix wins. A relative, root-only, `.`/`..`, or `//host/share` key is rejected."),
+            optional("ignore_unmounted_file_urls", Type::Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
             optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`. The file must exist: create it with `doclint check --write-baseline PATH`."),
         ],
         example: r#"[settings]
@@ -317,9 +319,17 @@ select = ["ALL"]
 ignore_rules = ["STR003"]
 # Read by every `doclint check`, so create it first with `--write-baseline`.
 # baseline = "doclint-baseline.txt"
+# Links such as `app://open` are external, like `https://`.
+extend_external_schemes = ["app", "ui"]
+# Not mounted on this machine: skipped instead of reported.
+ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 
+# `file:` URLs below a key are checked against the directory it maps to.
 [settings.file_url_roots]
-"/home/me/vault" = ".""#,
+"/home/me/vault" = "."
+"/Z:/docs" = "docs"
+"file://wsl.localhost/Distro/home/me/vault" = "."
+"file://wsl$/Distro/home/me/vault" = ".""#,
     }
 }
 
@@ -678,6 +688,20 @@ mod tests {
         assert!(settings.contains("  baseline  (repo path; optional)"));
         assert!(settings.contains("  # baseline = \"doclint-baseline.txt\"\n"));
 
+        // Replacement and extension are told apart, and the example covers Windows/WSL.
+        assert!(settings.contains("Setting it replaces the defaults; `[]` leaves none."));
+        assert!(settings.contains("  extend_external_schemes  (list of strings; default [])"));
+        assert!(settings.contains("  ignore_unmounted_file_urls  (list of strings; default [])"));
+        assert!(settings.contains(&format!("default {}", toml_list(DEFAULT_EXTERNAL_SCHEMES))));
+        for line in [
+            "  extend_external_schemes = [\"app\", \"ui\"]\n",
+            "  \"/Z:/docs\" = \"docs\"\n",
+            "  \"file://wsl.localhost/Distro/home/me/vault\" = \".\"\n",
+            "  \"file://wsl$/Distro/home/me/vault\" = \".\"",
+        ] {
+            assert!(settings.contains(line), "{line}");
+        }
+
         // Every rule family documents that omitting `message` keeps per-finding details.
         for family in [
             "pattern",
@@ -727,6 +751,10 @@ mod tests {
             settings["file_url_roots"]["additionalProperties"]["type"],
             "string"
         );
+        for list in ["extend_external_schemes", "ignore_unmounted_file_urls"] {
+            assert_eq!(settings[list]["type"], "array", "{list}");
+            assert_eq!(settings[list]["items"]["type"], "string", "{list}");
+        }
 
         let kind = &root["properties"]["kinds"]["items"];
         assert_eq!(kind["required"], json!(["name", "files"]));

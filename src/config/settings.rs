@@ -8,6 +8,7 @@ use super::matchers::{GlobList, require_non_blank};
 use super::raw::RawSettings;
 use super::{ConfigError, SluggerDialect};
 use crate::diagnostic::{RepoPath, RepoPathError};
+use crate::link_url::{Authority, FileAddress, below};
 
 /// Globs linted when `settings.include` is unset.
 pub const DEFAULT_INCLUDE: &[&str] = &["**/*.md"];
@@ -23,6 +24,8 @@ pub const DEFAULT_IGNORE: &[&str] = &[
     "dist/**",
     "build/**",
     "__pycache__/**",
+    ".obsidian/**",
+    ".trash/**",
 ];
 
 /// URL schemes treated as external links when `settings.external_schemes` is unset.
@@ -40,10 +43,12 @@ pub enum MountTarget {
     External(PathBuf),
 }
 
-/// One `settings.file_url_roots` entry mapping a `file:` URL path prefix to a directory.
+/// One `settings.file_url_roots` entry mapping a `file:` URL prefix to a directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileUrlMount {
-    /// Normalized URL path prefix: forward slashes, one leading `/`, no trailing `/`.
+    /// Canonical URL prefix without a trailing `/`: `/path` on this machine, with an
+    /// uppercase drive letter when it starts with one, and `file://host/path` on another
+    /// host, with the host in lowercase.
     pub prefix: String,
     /// Directory the prefix maps to.
     pub target: MountTarget,
@@ -68,6 +73,9 @@ pub struct Settings {
     pub root_link_base: Option<RepoPath>,
     /// `file:` URL mounts, longest prefix first.
     pub file_url_roots: Vec<FileUrlMount>,
+    /// Canonical `file:` URL prefixes that are skipped when no mount covers them, longest
+    /// first: `/path`, `file://host/path`, or a whole host as `file://host`.
+    pub ignore_unmounted_file_urls: Vec<String>,
     /// Baseline file a lint reads when no baseline flag is given, relative to the lint root.
     pub baseline: Option<RepoPath>,
 }
@@ -84,15 +92,17 @@ impl Settings {
             .filter_map(|pattern| prunable_dir(pattern))
             .collect();
 
+        let file_url_roots = compile_mounts(raw, lint_root)?;
         Ok(Self {
             include_set: GlobList::compile(&include, "settings.include")?,
             dir_prune_set: GlobList::compile(&prunable, "settings.ignore")?,
             ignore_set,
             slugger: raw.slugger,
-            external_schemes: compile_schemes(raw.external_schemes.as_deref())?,
+            external_schemes: compile_schemes(raw)?,
             reserved_heading_ids: compile_reserved_ids(&raw.reserved_heading_ids)?,
             root_link_base: compile_root_link_base(raw.root_link_base.as_deref())?,
-            file_url_roots: compile_mounts(raw, lint_root)?,
+            ignore_unmounted_file_urls: compile_exemptions(raw, &file_url_roots)?,
+            file_url_roots,
             baseline: compile_baseline(raw.baseline.as_deref())?,
         })
     }
@@ -121,13 +131,25 @@ fn prunable_dir(pattern: &str) -> Option<&str> {
     (!dir.is_empty() && dir != "**").then_some(dir)
 }
 
-fn compile_schemes(explicit: Option<&[String]>) -> Result<BTreeSet<String>, ConfigError> {
-    let Some(schemes) = explicit else {
-        return Ok(DEFAULT_EXTERNAL_SCHEMES
+/// `external_schemes`, or its defaults when unset, plus `extend_external_schemes`.
+fn compile_schemes(raw: &RawSettings) -> Result<BTreeSet<String>, ConfigError> {
+    let mut schemes: BTreeSet<String> = match &raw.external_schemes {
+        Some(explicit) => normalize_schemes(explicit, "settings.external_schemes")?,
+        None => DEFAULT_EXTERNAL_SCHEMES
             .iter()
             .map(|&scheme| scheme.to_owned())
-            .collect());
+            .collect(),
     };
+    schemes.extend(normalize_schemes(
+        &raw.extend_external_schemes,
+        "settings.extend_external_schemes",
+    )?);
+    Ok(schemes)
+}
+
+/// Lowercases each scheme and drops a trailing `:` or `://`, naming `setting` on a
+/// spelling that is no URL scheme.
+fn normalize_schemes(schemes: &[String], setting: &str) -> Result<BTreeSet<String>, ConfigError> {
     schemes
         .iter()
         .map(|raw| {
@@ -140,7 +162,7 @@ fn compile_schemes(explicit: Option<&[String]>) -> Result<BTreeSet<String>, Conf
                 Ok(scheme.to_owned())
             } else {
                 Err(ConfigError::invalid(
-                    "settings.external_schemes",
+                    setting,
                     format!("`{raw}` is not a URL scheme such as `https`"),
                 ))
             }
@@ -182,9 +204,18 @@ fn compile_mounts(raw: &RawSettings, lint_root: &Path) -> Result<Vec<FileUrlMoun
     let mut mounts: Vec<FileUrlMount> = Vec::with_capacity(raw.file_url_roots.len());
     for (key, target) in &raw.file_url_roots {
         let context = format!("settings.file_url_roots.\"{key}\"");
-        let prefix = normalize_mount_prefix(key).ok_or_else(|| {
-            ConfigError::invalid(&context, "mount prefix must name a directory below `/`")
-        })?;
+        let address = file_prefix(key, &context)?;
+        if address.is_root() {
+            let example = match &address.authority {
+                Authority::Local => "`/home/me/vault`".to_owned(),
+                Authority::Host(host) => format!("`file://{host}/share`"),
+            };
+            return Err(ConfigError::invalid(
+                &context,
+                format!("mount prefix must name a directory below the root, such as {example}"),
+            ));
+        }
+        let prefix = address.key();
         if mounts.iter().any(|mount| mount.prefix == prefix) {
             return Err(ConfigError::invalid(
                 &context,
@@ -197,24 +228,69 @@ fn compile_mounts(raw: &RawSettings, lint_root: &Path) -> Result<Vec<FileUrlMoun
             target: resolve_mount_target(target, lint_root, &context)?,
         });
     }
-    mounts.sort_by(|a, b| {
-        b.prefix
-            .len()
-            .cmp(&a.prefix.len())
-            .then_with(|| a.prefix.cmp(&b.prefix))
-    });
+    mounts.sort_by(|a, b| longest_first(&a.prefix, &b.prefix));
     Ok(mounts)
 }
 
-/// Normalizes a `file:` URL path prefix to `/seg/seg`, or `None` when it has no segments.
-fn normalize_mount_prefix(raw: &str) -> Option<String> {
-    let unified = raw.trim().replace('\\', "/");
-    let path = unified.strip_prefix("file://").unwrap_or(&unified);
-    let segments: Vec<&str> = path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    (!segments.is_empty()).then(|| format!("/{}", segments.join("/")))
+/// Compiles `ignore_unmounted_file_urls` against the already compiled mounts.
+///
+/// A mount is tried before any exemption, so an exemption at or below a mount could never
+/// apply and is rejected. One that contains a mount is fine: it covers the rest.
+fn compile_exemptions(
+    raw: &RawSettings,
+    mounts: &[FileUrlMount],
+) -> Result<Vec<String>, ConfigError> {
+    let mut exemptions: Vec<String> = Vec::with_capacity(raw.ignore_unmounted_file_urls.len());
+    for (index, entry) in raw.ignore_unmounted_file_urls.iter().enumerate() {
+        let context = format!("settings.ignore_unmounted_file_urls[{index}]");
+        let address = file_prefix(entry, &context)?;
+        if address.is_root() && address.authority == Authority::Local {
+            return Err(ConfigError::invalid(
+                &context,
+                format!(
+                    "`{entry}` must name a directory below the root, or another host such as `file://host`"
+                ),
+            ));
+        }
+        let prefix = address.key();
+        if exemptions.contains(&prefix) {
+            return Err(ConfigError::invalid(
+                &context,
+                format!("`{entry}` duplicates the prefix `{prefix}` after normalization"),
+            ));
+        }
+        if let Some(mount) = mounts
+            .iter()
+            .find(|mount| below(&prefix, &mount.prefix).is_some())
+        {
+            let mount = &mount.prefix;
+            let reason = if *mount == prefix {
+                "is also a `settings.file_url_roots` mount".to_owned()
+            } else {
+                format!("is unreachable below the `{mount}` mount in `settings.file_url_roots`")
+            };
+            return Err(ConfigError::invalid(
+                &context,
+                format!(
+                    "`{entry}` {reason}; a mapped URL is always checked, so this entry could never apply"
+                ),
+            ));
+        }
+        exemptions.push(prefix);
+    }
+    exemptions.sort_by(|a, b| longest_first(a, b));
+    Ok(exemptions)
+}
+
+/// Parses one `file:` URL prefix, reporting a malformed one at `context`.
+fn file_prefix(raw: &str, context: &str) -> Result<FileAddress, ConfigError> {
+    FileAddress::from_config(raw)
+        .map_err(|err| ConfigError::invalid(context, format!("`{raw}` {err}")))
+}
+
+/// Orders prefixes so the most specific one is tried first.
+fn longest_first(a: &str, b: &str) -> std::cmp::Ordering {
+    b.len().cmp(&a.len()).then_with(|| a.cmp(b))
 }
 
 /// Classifies a mount target with [`RepoPath`] and joins root-escaping targets lexically.
@@ -280,6 +356,7 @@ mod tests {
         assert!(settings.reserved_heading_ids.is_empty());
         assert_eq!(settings.root_link_base, None);
         assert_eq!(settings.file_url_roots, []);
+        assert_eq!(settings.ignore_unmounted_file_urls, [""; 0]);
         assert_eq!(settings.baseline, None);
 
         assert!(settings.is_included(&path("docs/guide.md")));
@@ -289,6 +366,15 @@ mod tests {
         assert!(settings.prunes_dir(&path("node_modules")));
         assert!(settings.prunes_dir(&path(".doclint")));
         assert!(!settings.prunes_dir(&path("docs")));
+
+        // Obsidian's own folders are ignored whole; other dot directories are not.
+        for dir in [".obsidian", ".trash"] {
+            assert!(settings.prunes_dir(&path(dir)), "{dir}");
+            assert!(!settings.is_included(&path(&format!("{dir}/note.md"))));
+            assert!(settings.is_included(&path(&format!("notes/{dir}/note.md"))));
+        }
+        assert!(!settings.prunes_dir(&path(".github")));
+        assert!(settings.is_included(&path(".github/README.md")));
     }
 
     #[test]
@@ -313,6 +399,8 @@ mod tests {
                 .settings;
         assert_eq!(overridden.ignore_set.patterns(), ["drafts/**", "**/tmp/**"]);
         assert!(overridden.is_included(&path("target/doc/a.md")));
+        assert!(overridden.is_included(&path(".trash/old.md")));
+        assert!(!overridden.prunes_dir(&path(".obsidian")));
         assert!(overridden.prunes_dir(&path("docs/tmp")));
 
         let emptied = compile_for_test("[settings]\nignore = []\ninclude = []")
@@ -340,7 +428,6 @@ mod tests {
         assert_eq!(root.settings.root_link_base, None);
 
         for (toml, needle) in [
-            ("external_schemes = ['not a scheme']", "external_schemes"),
             ("reserved_heading_ids = ['']", "reserved_heading_ids"),
             (
                 "root_link_base = '../outside'",
@@ -349,6 +436,55 @@ mod tests {
             ("root_link_base = '/abs'", "must be relative"),
             ("slugger = 'github'", "gfm"),
             ("unknown_key = true", "unknown field"),
+        ] {
+            let err = compile_error(&format!("[settings]\n{toml}"));
+            assert!(err.contains(needle), "`{toml}` → {err}");
+        }
+    }
+
+    #[test]
+    fn external_schemes_replace_the_defaults_and_extend_external_schemes_adds() {
+        let schemes = |toml: &str| {
+            let policy = compile_for_test(&format!("[settings]\n{toml}")).expect("compile");
+            let schemes = policy.settings.external_schemes;
+            schemes.into_iter().collect::<Vec<_>>().join(" ")
+        };
+        let defaults = DEFAULT_EXTERNAL_SCHEMES.join(" ");
+        assert_eq!(schemes(""), defaults);
+        assert_eq!(schemes("extend_external_schemes = []"), defaults);
+        // Extending keeps every default; spellings and repeats normalize to one entry.
+        assert_eq!(
+            schemes("extend_external_schemes = ['app', 'UI://', 'App:', 'https']"),
+            "app ftp http https mailto tel ui"
+        );
+        // An explicit list replaces the defaults, down to nothing.
+        assert_eq!(schemes("external_schemes = ['obsidian']"), "obsidian");
+        assert_eq!(schemes("external_schemes = []"), "");
+        assert_eq!(
+            schemes(
+                "external_schemes = ['Obsidian:']\nextend_external_schemes = ['app', 'OBSIDIAN']"
+            ),
+            "app obsidian"
+        );
+        assert_eq!(
+            schemes("external_schemes = []\nextend_external_schemes = ['app']"),
+            "app"
+        );
+
+        for (toml, needle) in [
+            (
+                "external_schemes = ['not a scheme']",
+                "settings.external_schemes: `not a scheme` is not a URL scheme",
+            ),
+            (
+                "extend_external_schemes = ['app', '9p']",
+                "settings.extend_external_schemes: `9p` is not a URL scheme",
+            ),
+            (
+                "extend_external_schemes = ['']",
+                "settings.extend_external_schemes: `` is not a URL scheme",
+            ),
+            ("extend_external_schemes = 'app'", "invalid type"),
         ] {
             let err = compile_error(&format!("[settings]\n{toml}"));
             assert!(err.contains(needle), "`{toml}` → {err}");
@@ -414,17 +550,148 @@ mod tests {
     }
 
     #[test]
-    fn file_url_roots_reject_empty_and_duplicate_prefixes() {
+    fn file_url_roots_accept_host_and_drive_prefixes_in_one_canonical_spelling() {
+        let source = "[settings.file_url_roots]\n\
+                      'file://WSL.localhost/Ubuntu/home/me/' = '.'\n\
+                      'file://wsl$/Ubuntu/home/me' = '.'\n\
+                      'file:///z:/Docs' = 'docs'\n\
+                      'file://localhost/mnt/my%20vault' = '../vault'\n";
+        let policy =
+            CompiledPolicy::compile(source, Path::new("/work/repo")).expect("offline compile");
+        let mounts: Vec<(&str, &MountTarget)> = policy
+            .settings
+            .file_url_roots
+            .iter()
+            .map(|mount| (mount.prefix.as_str(), &mount.target))
+            .collect();
+        assert_eq!(
+            mounts,
+            [
+                // The host is lowercase and the drive letter uppercase; the path keeps its case.
+                (
+                    "file://wsl.localhost/Ubuntu/home/me",
+                    &MountTarget::LintRoot
+                ),
+                ("file://wsl$/Ubuntu/home/me", &MountTarget::LintRoot),
+                (
+                    "/mnt/my vault",
+                    &MountTarget::External("/work/vault".into())
+                ),
+                ("/Z:/Docs", &MountTarget::Repo(path("docs"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_url_roots_reject_malformed_root_only_and_duplicate_prefixes() {
+        let at = |key: &str| format!("settings.file_url_roots.\"{key}\": ");
         for (entries, needle) in [
-            ("'/' = 'docs'", "must name a directory"),
+            ("'/' = 'docs'", at("/") + "mount prefix must name a directory below the root"),
+            (
+                "'file://server' = 'docs'",
+                at("file://server") + "mount prefix must name a directory below the root, such as `file://server/share`",
+            ),
             (
                 "'/mnt/a' = 'x'\n'\\mnt\\a\\' = 'y'",
-                "duplicates the mount prefix `/mnt/a`",
+                "duplicates the mount prefix `/mnt/a`".to_owned(),
             ),
-            ("'/mnt/a' = ' '", "must not be empty"),
+            (
+                "'/z:/docs' = 'x'\n'file:///Z:/docs/' = 'y'",
+                "duplicates the mount prefix `/Z:/docs`".to_owned(),
+            ),
+            (
+                "'file://Server/share' = 'x'\n'file://server/share/' = 'y'",
+                "duplicates the mount prefix `file://server/share`".to_owned(),
+            ),
+            ("'/mnt/a' = ' '", "must not be empty".to_owned()),
+            // Every malformed key fails closed, named with its remedy.
+            ("'mnt/a' = 'x'", at("mnt/a") + "`mnt/a` is relative"),
+            (
+                "'\\\\server\\share' = 'x'",
+                "starts with two path separators, which is ambiguous; write `file://host/share` for a share on another host, or a path with one leading `/` for a local directory".to_owned(),
+            ),
+            ("'//server/share' = 'x'", "starts with two path separators".to_owned()),
+            ("'file://user@server/share' = 'x'", "names the host `user@server`".to_owned()),
+            ("'/mnt/../etc' = 'x'", "must not contain `.` or `..` segments".to_owned()),
+            ("'file:///mnt/a%zz' = 'x'", "starts no two-digit escape".to_owned()),
+            ("'smb://server/share' = 'x'", "uses the `smb:` scheme".to_owned()),
         ] {
             let err = compile_error(&format!("[settings.file_url_roots]\n{entries}"));
+            assert!(err.contains(&needle), "`{entries}` → {err}");
+        }
+    }
+
+    #[test]
+    fn unmounted_file_url_exemptions_are_canonical_and_never_shadowed_by_a_mount() {
+        let source = "[settings]\n\
+                      ignore_unmounted_file_urls = ['file://Offline/', '/mnt/other', \
+                      'file://wsl.localhost/Other', 'file://wsl.localhost', 'D:\\archive\\']\n\
+                      [settings.file_url_roots]\n\
+                      'file://wsl.localhost/Ubuntu/home/me' = '.'\n\
+                      '/mnt/vault' = 'docs'\n";
+        let settings = compile_for_test(source).expect("compile").settings;
+        // Longest first. A whole host may be exempt even though one share of it is mounted.
+        assert_eq!(
+            settings.ignore_unmounted_file_urls,
+            [
+                "file://wsl.localhost/Other",
+                "file://wsl.localhost",
+                "file://offline",
+                "/D:/archive",
+                "/mnt/other",
+            ]
+        );
+
+        let mounts = "[settings.file_url_roots]\n'/mnt/vault' = '.'\n'file://nas/share' = 'docs'\n";
+        for (entries, needle) in [
+            (
+                "'/'",
+                "[0]: `/` must name a directory below the root, or another host",
+            ),
+            (
+                "'file:///'",
+                "[0]: `file:///` must name a directory below the root",
+            ),
+            ("'/mnt/a', 'vault'", "[1]: `vault` is relative"),
+            (
+                "'//offline/share'",
+                "[0]: `//offline/share` starts with two path separators",
+            ),
+            ("'file://offline:445'", "names the host `offline:445`"),
+            (
+                "'file://offline/a#b'",
+                "must not carry a `?query` or `#fragment`",
+            ),
+            (
+                "'file://Offline', 'file://offline/'",
+                "[1]: `file://offline/` duplicates the prefix `file://offline` after normalization",
+            ),
+            (
+                "'/mnt/vault/'",
+                "[0]: `/mnt/vault/` is also a `settings.file_url_roots` mount; a mapped URL is always checked",
+            ),
+            (
+                "'/mnt/vault/old'",
+                "[0]: `/mnt/vault/old` is unreachable below the `/mnt/vault` mount in `settings.file_url_roots`",
+            ),
+            (
+                "'file://NAS/share/old'",
+                "is unreachable below the `file://nas/share` mount",
+            ),
+        ] {
+            let err = compile_error(&format!(
+                "[settings]\nignore_unmounted_file_urls = [{entries}]\n{mounts}"
+            ));
+            assert!(
+                err.contains("settings.ignore_unmounted_file_urls["),
+                "{err}"
+            );
             assert!(err.contains(needle), "`{entries}` → {err}");
         }
+        // A sibling of a mount and the mount's own host stay valid exemptions.
+        compile_for_test(&format!(
+            "[settings]\nignore_unmounted_file_urls = ['/mnt/vault2', '/mnt', 'file://nas']\n{mounts}"
+        ))
+        .expect("reachable exemptions");
     }
 }

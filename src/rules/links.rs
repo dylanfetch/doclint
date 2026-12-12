@@ -62,12 +62,24 @@ pub(super) fn check(
                 let message = format!("{} is an absolute local path", site.label());
                 (message, RELATIVE_OR_MOUNTED.to_owned())
             }),
+            LinkOutcome::UnknownScheme { scheme } => {
+                site.report(BuiltinRule::Lnk001, findings, || {
+                    let message = format!(
+                        "{} uses the URL scheme `{scheme}`, which is not an external scheme",
+                        site.label()
+                    );
+                    let remedy = format!(
+                        "correct the scheme, or add `{scheme}` to `settings.extend_external_schemes`"
+                    );
+                    (message, remedy)
+                });
+            }
         }
     }
     Ok(())
 }
 
-/// Remedy shared by the `LNK003` findings.
+/// `LNK003` remedy for an absolute path that is not a `file:` URL.
 const RELATIVE_OR_MOUNTED: &str = "use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it";
 
 /// One link occurrence being checked.
@@ -226,7 +238,8 @@ impl Site<'_> {
         });
     }
 
-    /// `LNK003` for a `file:` URL no mount covers; `LNK001` and `LNK002` for a mapped one.
+    /// `LNK003` for a `file:` URL no mount covers, unless it is exempt; `LNK001` and
+    /// `LNK002` for a mapped one.
     fn file_url(
         &self,
         url: &FileUrl,
@@ -234,15 +247,16 @@ impl Site<'_> {
         findings: &mut Vec<Finding>,
     ) -> Result<(), WorkspaceError> {
         match &url.location {
-            FileLocation::Unmounted => self.report(BuiltinRule::Lnk003, findings, || {
-                let label = self.label();
-                let message = format!("{label} is below no `settings.file_url_roots` mount");
-                (message, RELATIVE_OR_MOUNTED.to_owned())
-            }),
-            FileLocation::RemoteHost(host) => self.report(BuiltinRule::Lnk003, findings, || {
-                let message = format!("{} names the remote host `{host}`", self.label());
-                (message, RELATIVE_OR_MOUNTED.to_owned())
-            }),
+            // Exempt by `settings.ignore_unmounted_file_urls`: nothing to check.
+            FileLocation::Ignored { .. } => {}
+            FileLocation::Unmounted => {
+                self.unmounted("is an unmounted local path", &url.path, findings);
+            }
+            FileLocation::RemoteHost(host) => {
+                let root = if url.path == "/" { "" } else { &url.path };
+                let named = format!("names the unmounted host `{host}`");
+                self.unmounted(&named, &format!("file://{host}{root}"), findings);
+            }
             FileLocation::Repo { target, .. } => {
                 self.literal_space(url, findings);
                 self.repo_target(target, fragment, findings);
@@ -253,6 +267,20 @@ impl Site<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `LNK003`: no mount covers the `file:` URL at `address`, and nothing exempts it.
+    fn unmounted(&self, what: &str, address: &str, findings: &mut Vec<Finding>) {
+        self.report(BuiltinRule::Lnk003, findings, || {
+            let message = format!(
+                "{} {what}: no `settings.file_url_roots` prefix covers `{address}`",
+                self.label()
+            );
+            let remedy = format!(
+                "map a directory prefix of `{address}` in `settings.file_url_roots` so the link is checked, or list a prefix that is not mounted on this machine in `settings.ignore_unmounted_file_urls` so it is skipped"
+            );
+            (message, remedy)
+        });
     }
 
     /// `LNK001`: a mapped `file:` URL can resolve and still be spelled with a raw space.

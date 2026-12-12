@@ -207,14 +207,14 @@ define_builtin_rules! {
         severity: Severity::Error,
         summary: "Unclosed fenced code block reaching end of file",
     },
-    /// Broken relative link or mapped `file://` link target.
+    /// Broken relative link, mapped `file://` link target, or URL of an undeclared scheme.
     Lnk001 => {
         code: "LNK001",
         tier: RuleTier::Tier2,
         scope: DocScope::Live,
         default_enabled: true,
         severity: Severity::Error,
-        summary: "Broken relative link or mapped file:// link target",
+        summary: "Broken relative link, mapped file:// link target, or scheme:// link outside settings.external_schemes",
     },
     /// Broken `#anchor` heading or HTML anchor target.
     Lnk002 => {
@@ -225,14 +225,15 @@ define_builtin_rules! {
         severity: Severity::Error,
         summary: "Broken #anchor fragment target",
     },
-    /// Disallowed absolute local filesystem link.
+    /// Disallowed absolute local filesystem link, or `file://` link that is neither
+    /// mapped nor exempt.
     Lnk003 => {
         code: "LNK003",
         tier: RuleTier::Tier2,
         scope: DocScope::Live,
         default_enabled: true,
         severity: Severity::Error,
-        summary: "Disallowed absolute local link",
+        summary: "Absolute local path, or file:// link below no settings.file_url_roots mount and no settings.ignore_unmounted_file_urls prefix",
     },
     /// Broken Obsidian `[[wikilink]]`, `![[embed]]`, `#heading`, or `#^block-id`.
     Lnk004 => {

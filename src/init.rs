@@ -15,13 +15,16 @@ pub const STARTER_CONFIG: &str = r#"# doclint configuration — https://doclint.
 [settings]
 # Markdown files to lint, relative to the lint root (the directory `doclint check` runs on).
 include = ["**/*.md"]
-# Added to the default ignores (.git, .doclint, node_modules, target, .venv, dist, build, ...).
+# Added to the default ignores (.git, .doclint, node_modules, target, .venv, dist, build,
+# .obsidian, .trash, ...).
 extend_ignore = []
 # Rules switched off everywhere: rule IDs or ID prefixes such as "LNK".
 ignore_rules = []
 # Accepted findings to hide on every check, relative to the lint root. Create the file
 # first with `doclint check --write-baseline doclint-baseline.txt`, then uncomment.
 # baseline = "doclint-baseline.txt"
+# Custom URL schemes to accept as external links beside http, https, mailto, tel, and ftp.
+# extend_external_schemes = ["app"]
 "#;
 
 /// Failure to create the starter config.
@@ -91,6 +94,9 @@ mod tests {
         assert_eq!(policy.settings.include_set.patterns(), DEFAULT_INCLUDE);
         assert_eq!(policy.settings.ignore_set.patterns(), DEFAULT_IGNORE);
         assert_eq!(policy.settings.baseline, None);
+        let zero = compile_for_test("").expect("zero config").settings;
+        assert_eq!(policy.settings.external_schemes, zero.external_schemes);
+        assert!(STARTER_CONFIG.contains("\n# extend_external_schemes = [\"app\"]\n"));
         assert_eq!(
             policy.selection,
             compile_for_test("").expect("zero config").selection
