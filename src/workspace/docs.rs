@@ -97,15 +97,32 @@ impl LoadedDocs {
         self.docs.iter()
     }
 
+    /// Documents not loaded yet that the built-in rules read: for `LNK002` and
+    /// `LNK004`, the documents that links carrying a fragment lead to.
+    pub fn builtin_extras(&self, policy: &CompiledPolicy) -> BTreeSet<RepoPath> {
+        let mut extras = BTreeSet::new();
+        for (path, doc) in self.targets() {
+            let doc_policy = policy.for_doc(path);
+            let anchors = doc_policy.builtin_applies(BuiltinRule::Lnk002);
+            let wiki_anchors = doc_policy.builtin_applies(BuiltinRule::Lnk004);
+            extras.extend(linked_documents(doc, policy, |outcome| {
+                let is_wiki = matches!(outcome, LinkOutcome::Wiki { .. });
+                outcome.has_fragment() && if is_wiki { wiki_anchors } else { anchors }
+            }));
+        }
+        extras.retain(|path| !self.docs.contains_key(path));
+        extras
+    }
+
     /// Documents not loaded yet that the Tier 1 and Tier 2 rules of `check` read.
     ///
-    /// - `LNK002` / `LNK004`: Markdown targets of links that carry a fragment.
+    /// - Built-in rules: see [`LoadedDocs::builtin_extras`].
     /// - Registry rules: their index document.
     /// - Vocabulary rules with a glossary: the glossary.
     /// - Facts rules: linked Markdown documents when a check reads target frontmatter,
     ///   and the possible linkers when a check reads inbound links.
     pub fn check_extras(&self, index: &PathIndex, policy: &CompiledPolicy) -> BTreeSet<RepoPath> {
-        let mut extras = BTreeSet::new();
+        let mut extras = self.builtin_extras(policy);
         for rule in &policy.custom_rules {
             if let CustomRule::Registry(registry) = rule
                 && policy.for_doc(&registry.index).custom_applies(rule)
@@ -115,13 +132,6 @@ impl LoadedDocs {
         }
         for (path, doc) in self.targets() {
             let doc_policy = policy.for_doc(path);
-            let anchors = doc_policy.builtin_applies(BuiltinRule::Lnk002);
-            let wiki_anchors = doc_policy.builtin_applies(BuiltinRule::Lnk004);
-            extras.extend(linked_documents(doc, policy, |outcome| {
-                let is_wiki = matches!(outcome, LinkOutcome::Wiki { .. });
-                outcome.has_fragment() && if is_wiki { wiki_anchors } else { anchors }
-            }));
-
             for rule in &policy.custom_rules {
                 if !doc_policy.custom_applies(rule) {
                     continue;

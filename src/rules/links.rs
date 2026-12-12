@@ -1,0 +1,430 @@
+//! Link rules `LNK001`–`LNK004`.
+//!
+//! Every check dispatches on the stored [`LinkOccurrence`] outcome: nothing here splits,
+//! decodes, or resolves a destination again.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use super::{BuiltinRule, DocContext, MAX_SUGGESTIONS, code_list, nearest};
+use crate::diagnostic::{Finding, FindingIdentity, RepoPath};
+use crate::git::is_absent;
+use crate::markdown::{Heading, WikilinkFragment};
+use crate::workspace::{
+    FileLocation, FileUrl, InvalidTarget, LinkOccurrence, LinkOutcome, LoadedDoc, OccurrenceKind,
+    RepoTarget, WorkspaceError,
+};
+
+/// Runs the link rules that apply to the document over each of its link occurrences.
+///
+/// Fails only when a mapped external `file:` target can be neither found nor ruled out.
+pub(super) fn check(
+    ctx: &DocContext<'_>,
+    findings: &mut Vec<Finding>,
+) -> Result<(), WorkspaceError> {
+    for link in &ctx.doc.links {
+        let site = Site { ctx, link };
+        match &link.outcome {
+            LinkOutcome::External { .. } => {}
+            LinkOutcome::Repo { target, fragment } => {
+                site.repo_target(target, fragment.as_deref(), findings);
+            }
+            LinkOutcome::FileUrl { url, fragment } => {
+                site.file_url(url, fragment.as_deref(), findings)?;
+            }
+            LinkOutcome::Wiki {
+                candidates,
+                fragment,
+            } => {
+                if let (Some(target), Some(fragment)) = (candidates.first(), fragment) {
+                    site.wiki_fragment(target, fragment, findings);
+                }
+            }
+            LinkOutcome::WikiUnresolved { .. } => site.unresolved_wiki(findings),
+            LinkOutcome::EscapesRoot { .. } => site.report(site.broken_rule(), findings, || {
+                let message = format!("{} points outside the lint root", site.label());
+                (message, "link to a file inside the lint root".to_owned())
+            }),
+            LinkOutcome::Invalid(reason) => site.report(site.broken_rule(), findings, || {
+                let decoded = match reason {
+                    InvalidTarget::NullByte => "a NUL byte",
+                    InvalidTarget::InvalidUtf8 => "bytes that are not UTF-8",
+                };
+                let message = format!(
+                    "{} cannot name a file: its percent-escapes decode to {decoded}",
+                    site.label()
+                );
+                (message, "fix or remove the percent-escapes".to_owned())
+            }),
+            LinkOutcome::AbsoluteLocal { .. } => site.report(BuiltinRule::Lnk003, findings, || {
+                let message = format!("{} is an absolute local path", site.label());
+                (message, RELATIVE_OR_MOUNTED.to_owned())
+            }),
+        }
+    }
+    Ok(())
+}
+
+/// Remedy shared by the `LNK003` findings.
+const RELATIVE_OR_MOUNTED: &str = "use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it";
+
+/// One link occurrence being checked.
+struct Site<'a> {
+    ctx: &'a DocContext<'a>,
+    link: &'a LinkOccurrence,
+}
+
+impl Site<'_> {
+    const fn is_wiki(&self) -> bool {
+        matches!(
+            self.link.kind,
+            OccurrenceKind::Wikilink | OccurrenceKind::Embed
+        )
+    }
+
+    /// Rule that owns a target that cannot be resolved at all.
+    const fn broken_rule(&self) -> BuiltinRule {
+        if self.is_wiki() {
+            BuiltinRule::Lnk004
+        } else {
+            BuiltinRule::Lnk001
+        }
+    }
+
+    /// Baseline identity: the destination as written, which for a Markdown link includes
+    /// its fragment. A wikilink stores its target alone, so its typed fragment is added
+    /// back in wikilink spelling.
+    fn identity(&self) -> String {
+        let raw = &self.link.raw;
+        let fragment = match &self.link.outcome {
+            LinkOutcome::Wiki { fragment, .. } | LinkOutcome::WikiUnresolved { fragment } => {
+                fragment.as_ref()
+            }
+            _ => None,
+        };
+        match fragment {
+            None => raw.clone(),
+            Some(WikilinkFragment::Block(id)) => format!("{raw}#^{id}"),
+            // Only a decoded heading can start with `^`; the backslash keeps it apart
+            // from a block reference.
+            Some(WikilinkFragment::Heading(text)) if text.starts_with(['^', '\\']) => {
+                format!("{raw}#\\{text}")
+            }
+            Some(WikilinkFragment::Heading(text)) => format!("{raw}#{text}"),
+        }
+    }
+
+    /// The link as a message names it, such as ``link `a.md#top` `` or ``embed `![[a.png]]` ``.
+    fn label(&self) -> String {
+        let written = self.identity();
+        match self.link.kind {
+            OccurrenceKind::Link => format!("link `{written}`"),
+            OccurrenceKind::Image => format!("image `{written}`"),
+            OccurrenceKind::Wikilink => format!("wikilink `[[{written}]]`"),
+            OccurrenceKind::Embed => format!("embed `![[{written}]]`"),
+        }
+    }
+
+    /// Reports a finding of `rule` at this link when the rule applies to the document;
+    /// `describe` builds the message and remedy only then.
+    fn report(
+        &self,
+        rule: BuiltinRule,
+        findings: &mut Vec<Finding>,
+        describe: impl FnOnce() -> (String, String),
+    ) {
+        if !self.ctx.applies(rule) {
+            return;
+        }
+        let (message, remedy) = describe();
+        findings.push(
+            self.ctx
+                .finding(rule)
+                .position(self.link.position())
+                .identity(FindingIdentity::LinkTarget(self.identity()))
+                .message(message)
+                .remedy(remedy)
+                .build(),
+        );
+    }
+
+    /// `LNK001` for a missing path, `LNK002` for a fragment of an existing document.
+    fn repo_target(
+        &self,
+        target: &RepoTarget,
+        fragment: Option<&str>,
+        findings: &mut Vec<Finding>,
+    ) {
+        match (target, fragment) {
+            (RepoTarget::Missing(path), _) => self.report(BuiltinRule::Lnk001, findings, || {
+                let message = format!("{} points at `{path}`, which does not exist", self.label());
+                (message, self.missing_remedy(path))
+            }),
+            (RepoTarget::File(path), Some(fragment)) => self.anchor(path, fragment, findings),
+            (RepoTarget::File(_) | RepoTarget::Root | RepoTarget::Directory(_), _) => {}
+        }
+    }
+
+    /// Where a missing file probably went: a file of the same name elsewhere, else the
+    /// files with the most similar names.
+    fn missing_remedy(&self, missing: &RepoPath) -> String {
+        let index = self.ctx.index;
+        let moved = index.files_named(missing.file_name());
+        if !moved.is_empty() {
+            return format!(
+                "`{}` exists at {}; update the link to point there",
+                missing.file_name(),
+                code_list(moved.iter().take(MAX_SUGGESTIONS))
+            );
+        }
+        let stems = index.files().iter();
+        let stems = stems.filter_map(|file| Some((file.file_stem()?, file)));
+        let close = nearest(missing.file_stem().unwrap_or_default(), stems);
+        if close.is_empty() {
+            format!("fix the link path, or create `{missing}`")
+        } else {
+            format!("did you mean {}?", code_list(close))
+        }
+    }
+
+    /// `LNK002`: `fragment` must be an anchor of the document at `path`.
+    fn anchor(&self, path: &RepoPath, fragment: &str, findings: &mut Vec<Finding>) {
+        // Assets and other non-documents are never loaded and declare no anchors.
+        let Some(target) = self.ctx.docs.get(path) else {
+            return;
+        };
+        let anchors = &target.parsed.anchors;
+        if anchors.iter().any(|anchor| anchor.id == fragment) {
+            return;
+        }
+        self.report(BuiltinRule::Lnk002, findings, || {
+            let place = self.place(path);
+            let ids = anchors.iter().map(|anchor| anchor.id.as_str());
+            let remedy = fragment_remedy(fragment, ("anchor", "#"), ids, target, &place);
+            (
+                format!("anchor `#{fragment}` does not exist in {place}"),
+                remedy,
+            )
+        });
+    }
+
+    /// `LNK004`: the heading path or block ID must exist in the first candidate file.
+    fn wiki_fragment(
+        &self,
+        path: &RepoPath,
+        fragment: &WikilinkFragment,
+        findings: &mut Vec<Finding>,
+    ) {
+        let Some(target) = self.ctx.docs.get(path) else {
+            return;
+        };
+        let parsed = &target.parsed;
+        let block_ids = || parsed.block_ids.iter().map(|block| block.id.as_str());
+        let found = match fragment {
+            WikilinkFragment::Heading(headings) => heading_path_exists(&parsed.headings, headings),
+            WikilinkFragment::Block(id) => block_ids().any(|known| known.eq_ignore_ascii_case(id)),
+        };
+        if found {
+            return;
+        }
+        self.report(BuiltinRule::Lnk004, findings, || {
+            let place = self.place(path);
+            let (missing, remedy) = match fragment {
+                WikilinkFragment::Heading(headings) => {
+                    let visible = parsed.headings.iter().filter(|heading| !heading.is_ghost);
+                    let texts = visible.map(|heading| heading.text.as_str());
+                    let leaf = headings.rsplit('#').next().unwrap_or_default().trim();
+                    let remedy = fragment_remedy(leaf, ("heading", "#"), texts, target, &place);
+                    (format!("heading `{headings}`"), remedy)
+                }
+                WikilinkFragment::Block(id) => {
+                    let remedy =
+                        fragment_remedy(id, ("block ID", "#^"), block_ids(), target, &place);
+                    (format!("block `^{id}`"), remedy)
+                }
+            };
+            let message = format!("{}: {missing} does not exist in {place}", self.label());
+            (message, remedy)
+        });
+    }
+
+    /// `LNK004`: no file matches the wikilink target.
+    fn unresolved_wiki(&self, findings: &mut Vec<Finding>) {
+        self.report(BuiltinRule::Lnk004, findings, || {
+            let leaf = self.link.raw.rsplit(['/', '\\']).next().unwrap_or_default();
+            let stems = self.ctx.index.files().iter();
+            let stems = stems.filter_map(|file| Some((file.file_stem()?, file)));
+            let close = nearest(leaf.strip_suffix(".md").unwrap_or(leaf), stems);
+            let remedy = if close.is_empty() {
+                "fix the target name, or create the note".to_owned()
+            } else {
+                format!("did you mean {}?", code_list(close))
+            };
+            (format!("{} matches no file", self.label()), remedy)
+        });
+    }
+
+    /// `LNK003` for a `file:` URL no mount covers; `LNK001` and `LNK002` for a mapped one.
+    fn file_url(
+        &self,
+        url: &FileUrl,
+        fragment: Option<&str>,
+        findings: &mut Vec<Finding>,
+    ) -> Result<(), WorkspaceError> {
+        match &url.location {
+            FileLocation::Unmounted => self.report(BuiltinRule::Lnk003, findings, || {
+                let label = self.label();
+                let message = format!("{label} is below no `settings.file_url_roots` mount");
+                (message, RELATIVE_OR_MOUNTED.to_owned())
+            }),
+            FileLocation::RemoteHost(host) => self.report(BuiltinRule::Lnk003, findings, || {
+                let message = format!("{} names the remote host `{host}`", self.label());
+                (message, RELATIVE_OR_MOUNTED.to_owned())
+            }),
+            FileLocation::Repo { target, .. } => {
+                self.literal_space(url, findings);
+                self.repo_target(target, fragment, findings);
+            }
+            FileLocation::External { mount, path } => {
+                self.literal_space(url, findings);
+                self.external_target(mount, path, findings)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `LNK001`: a mapped `file:` URL can resolve and still be spelled with a raw space.
+    fn literal_space(&self, url: &FileUrl, findings: &mut Vec<Finding>) {
+        if url.literal_space {
+            self.report(BuiltinRule::Lnk001, findings, || {
+                let encoded = self.link.raw.replace(' ', "%20");
+                let message = format!("{} contains a literal space", self.label());
+                (message, format!("encode each space as `%20`: `{encoded}`"))
+            });
+        }
+    }
+
+    /// `LNK001`: a path below an external mount must exist on disk.
+    ///
+    /// Only an active `LNK001` touches the disk outside the lint root. A path that can be
+    /// neither found nor ruled out is an error, never a pass.
+    fn external_target(
+        &self,
+        mount: &str,
+        path: &Path,
+        findings: &mut Vec<Finding>,
+    ) -> Result<(), WorkspaceError> {
+        if !self.ctx.applies(BuiltinRule::Lnk001) {
+            return Ok(());
+        }
+        match fs::metadata(path) {
+            Ok(_) => {}
+            Err(err) if is_absent(&err) => self.report(BuiltinRule::Lnk001, findings, || {
+                let target = path.display();
+                let message = format!(
+                    "{} points at `{target}`, which does not exist",
+                    self.label()
+                );
+                let remedy = format!(
+                    "fix the URL path, or the `{mount}` mount in `settings.file_url_roots`"
+                );
+                (message, remedy)
+            }),
+            Err(source) => {
+                return Err(WorkspaceError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// How a message names the document at `path`.
+    fn place(&self, path: &RepoPath) -> String {
+        if path == self.ctx.path {
+            "this document".to_owned()
+        } else {
+            format!("`{path}`")
+        }
+    }
+}
+
+/// Remedy for a fragment that names nothing in `target`: the nearest candidates, else how
+/// many `(noun, sigil)` fragments `place` declares with a sample, plus a hint when an
+/// unclosed code fence hides the rest of the target.
+fn fragment_remedy<'a>(
+    wanted: &str,
+    (noun, sigil): (&str, &str),
+    candidates: impl Iterator<Item = &'a str>,
+    target: &LoadedDoc,
+    place: &str,
+) -> String {
+    let mut seen = BTreeSet::new();
+    let known: Vec<&str> = candidates.filter(|&name| seen.insert(name)).collect();
+    let spelled = |names: &[&str]| code_list(names.iter().map(|name| format!("{sigil}{name}")));
+    let close = nearest(wanted, known.iter().map(|&name| (name, name)));
+    let mut remedy = if !close.is_empty() {
+        format!("did you mean {}?", spelled(&close))
+    } else if known.is_empty() {
+        format!("{place} declares no {noun}s; link to the file itself, or add the {noun}")
+    } else {
+        let sample = &known[..known.len().min(MAX_SUGGESTIONS)];
+        let count = known.len();
+        format!(
+            "use one of the {count} {noun}(s) {place} declares, such as {}",
+            spelled(sample)
+        )
+    };
+    if let Some(fence) = super::structure::unclosed_fence_at_eof(target) {
+        // Writing to a `String` cannot fail.
+        let _ = write!(
+            remedy,
+            " (the code fence opened on line {} of {place} is never closed and hides everything after it)",
+            fence.span.line
+        );
+    }
+    remedy
+}
+
+/// `true` when `path` — one heading, or a nested `Parent#Child` path — names a heading.
+///
+/// The last segment must match a heading, and the segments before it must match, in
+/// order, headings among that heading's ancestors.
+fn heading_path_exists(headings: &[Heading], path: &str) -> bool {
+    let segments = path.split('#').map(heading_key);
+    let segments: Vec<String> = segments.filter(|key| !key.is_empty()).collect();
+    let Some((leaf, parents)) = segments.split_last() else {
+        return false;
+    };
+    let mut ancestors: Vec<(u8, String)> = Vec::new();
+    for heading in headings {
+        ancestors.retain(|(level, _)| *level < heading.level);
+        let key = heading_key(&heading.text);
+        if key == *leaf {
+            let mut chain = ancestors.iter().map(|(_, ancestor)| ancestor);
+            if parents
+                .iter()
+                .all(|parent| chain.any(|ancestor| ancestor == parent))
+            {
+                return true;
+            }
+        }
+        ancestors.push((heading.level, key));
+    }
+    false
+}
+
+/// Heading text as wikilinks compare it, following Obsidian: punctuation a wikilink
+/// cannot spell counts as a space, whitespace runs collapse, and case is ignored.
+fn heading_key(text: &str) -> String {
+    const SPACED: &str = "!\"#$%&()*+,.:;<=>?@^`{|}~/[]\\";
+    let spaced: String = text
+        .chars()
+        .map(|ch| if SPACED.contains(ch) { ' ' } else { ch })
+        .collect();
+    let words: Vec<&str> = spaced.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}

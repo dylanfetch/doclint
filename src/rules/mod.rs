@@ -1,4 +1,4 @@
-//! Built-in rule registry and strongly typed rule identifiers.
+//! Built-in rule registry, strongly typed rule identifiers, and the built-in checkers.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -7,9 +7,19 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::config::{DocScope, Severity};
+use crate::config::{CompiledPolicy, DocPolicy, DocScope, Settings, Severity};
+use crate::diagnostic::{Finding, FindingBuilder, RepoPath};
+use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
+
+mod frontmatter;
+mod links;
+mod structure;
+
+#[cfg(test)]
+mod tests;
 
 /// Reserved selector keyword handled by `doclint.toml` policy selectors.
 pub const RESERVED_ALL_SELECTOR: &str = "ALL";
@@ -608,8 +618,105 @@ impl<'de> Deserialize<'de> for RuleId {
     }
 }
 
+/// What the built-in checkers read about one lint target.
+#[derive(Debug, Clone, Copy)]
+struct DocContext<'a> {
+    /// Path of the document being checked.
+    path: &'a RepoPath,
+    /// The parsed document with its resolved links.
+    doc: &'a LoadedDoc,
+    /// Kind, scope, and rule applicability of the document.
+    policy: DocPolicy<'a>,
+    /// Compiled `[settings]`.
+    settings: &'a Settings,
+    /// Every loaded document, for reading what links lead to.
+    docs: &'a LoadedDocs,
+    /// Path lookups over the non-ignored inventory.
+    index: &'a PathIndex,
+}
+
+impl DocContext<'_> {
+    /// `true` when `rule` runs on this document: the single applicability gate of
+    /// every checker.
+    fn applies(&self, rule: BuiltinRule) -> bool {
+        self.policy.builtin_applies(rule)
+    }
+
+    /// Starts a finding of `rule` in this document with the registry severity.
+    fn finding(&self, rule: BuiltinRule) -> FindingBuilder {
+        Finding::for_builtin(rule, self.path.clone())
+    }
+}
+
+/// Runs every applicable built-in rule over the loaded targets and the frozen change
+/// evidence of `selection`, returning the findings unsorted.
+///
+/// Broken frontmatter never suppresses body checks: every checker runs on every target.
+/// The only failure is a mapped external `file:` target whose existence cannot be
+/// determined; the first one in path order is returned.
+pub fn check_builtins(
+    policy: &CompiledPolicy,
+    selection: &Selection,
+    index: &PathIndex,
+    docs: &LoadedDocs,
+) -> Result<Vec<Finding>, WorkspaceError> {
+    let targets: Vec<(&RepoPath, &LoadedDoc)> = docs.targets().collect();
+    let per_doc: Vec<Result<Vec<Finding>, WorkspaceError>> = targets
+        .par_iter()
+        .map(|&(path, doc)| {
+            let ctx = DocContext {
+                path,
+                doc,
+                policy: policy.for_doc(path),
+                settings: &policy.settings,
+                docs,
+                index,
+            };
+            let mut findings = Vec::new();
+            structure::check(&ctx, &mut findings);
+            frontmatter::check(&ctx, &mut findings);
+            links::check(&ctx, &mut findings)?;
+            Ok(findings)
+        })
+        .collect();
+    let mut findings = frontmatter::frozen_changes(policy, &selection.frozen_changed);
+    for doc_findings in per_doc {
+        findings.extend(doc_findings?);
+    }
+    Ok(findings)
+}
+
+/// Most candidates one remedy lists.
+const MAX_SUGGESTIONS: usize = 3;
+
+/// Jaro–Winkler similarity below which a candidate is not worth suggesting.
+const MIN_SIMILARITY: f64 = 0.8;
+
+/// Up to [`MAX_SUGGESTIONS`] of `candidates` whose text is close to `wanted`, closest
+/// first. Case is ignored and ties keep candidate order, so sorted input ranks stably.
+fn nearest<'a, T>(wanted: &str, candidates: impl IntoIterator<Item = (&'a str, T)>) -> Vec<T> {
+    let wanted = wanted.to_lowercase();
+    let mut scored: Vec<(f64, T)> = candidates
+        .into_iter()
+        .map(|(text, item)| (strsim::jaro_winkler(&wanted, &text.to_lowercase()), item))
+        .filter(|(score, _)| *score >= MIN_SIMILARITY)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.truncate(MAX_SUGGESTIONS);
+    scored.into_iter().map(|(_, item)| item).collect()
+}
+
+/// Formats items as a comma-separated list of inline code spans.
+fn code_list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> String {
+    let quoted: Vec<String> = items
+        .into_iter()
+        .map(|item| format!("`{}`", item.as_ref()))
+        .collect();
+    quoted.join(", ")
+}
+
 #[cfg(test)]
-mod tests {
+mod registry_tests {
     use std::collections::HashSet;
 
     use super::*;

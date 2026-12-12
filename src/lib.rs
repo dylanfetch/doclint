@@ -1,9 +1,19 @@
 //! `doclint` — fast, agent-first Markdown linter and typechecker for code repositories and Obsidian vaults.
 
-use std::fmt::Write as _;
+use std::error::Error;
+use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-use config::CompiledPolicy;
+use serde::Serialize;
 
+use baseline::{Baseline, BaselineError};
+use config::{CompiledPolicy, ConfigError, DocScope, RuleInfo};
+use diagnostic::{CheckReport, Finding, RepoPath};
+use rules::{BuiltinRule, RuleId};
+use workspace::{DiffScope, LoadedDocs, PathIndex, Selection, SelectionRequest, WorkspaceError};
+
+pub mod baseline;
 pub mod config;
 pub mod diagnostic;
 pub mod git;
@@ -53,6 +63,415 @@ pub fn rules_text(policy: &CompiledPolicy) -> String {
 /// Renders `doclint rules --format json` as a pretty-printed array of rule rows.
 pub fn rules_json(policy: &CompiledPolicy) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(&policy.rule_summaries())
+}
+
+/// Output syntax of `doclint check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// Human- and agent-readable text.
+    Text,
+    /// Pretty-printed JSON.
+    Json,
+}
+
+/// What `doclint check --baseline` / `--write-baseline` asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineAction {
+    /// Report every finding.
+    None,
+    /// Hide the findings the baseline at this path accepts.
+    Read(PathBuf),
+    /// Record every finding as the baseline at this path instead of reporting them.
+    Write(PathBuf),
+}
+
+/// What one `doclint check` run produces; flag combinations that make no sense together
+/// cannot be expressed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckMode {
+    /// `--list-files`: print the lint targets without parsing anything.
+    ListFiles,
+    /// `--explain`: describe the selection, kinds, and rules; `list_files` expands every
+    /// count into its paths.
+    Explain {
+        /// Whether `--list-files` was also given.
+        list_files: bool,
+    },
+    /// Lint the targets.
+    Lint {
+        /// `--summary`: report counts and verdict without individual findings.
+        summary: bool,
+        /// `--deny-warnings`: a warnings-only run exits `1` instead of `2`.
+        deny_warnings: bool,
+        /// Baseline to read or write.
+        baseline: BaselineAction,
+    },
+}
+
+/// Typed arguments of `doclint check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckOptions {
+    /// Lint root.
+    pub root: PathBuf,
+    /// Repeatable `--file` values, relative to the lint root.
+    pub files: Vec<String>,
+    /// `--diff-base` revision.
+    pub diff_base: Option<String>,
+    /// Output syntax.
+    pub format: OutputFormat,
+    /// What to produce.
+    pub mode: CheckMode,
+}
+
+/// Standard output and exit status of a finished `doclint check` run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckOutput {
+    /// Text for standard output; a lint report is returned even when the lint fails.
+    pub stdout: String,
+    /// Process exit status: `0` pass, `1` errors, `2` warnings only.
+    pub exit: ExitCode,
+}
+
+/// Failure that stops `doclint check` before it has a result to report.
+#[derive(Debug)]
+pub enum CheckError {
+    /// `doclint.toml` is unreadable or invalid.
+    Config(ConfigError),
+    /// Selecting, reading, or resolving the workspace failed.
+    Workspace(WorkspaceError),
+    /// The baseline could not be read, validated, or written.
+    Baseline(BaselineError),
+    /// The output could not be rendered as JSON.
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for CheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(source) => source.fmt(f),
+            Self::Workspace(source) => source.fmt(f),
+            Self::Baseline(source) => source.fmt(f),
+            Self::Json(source) => write!(f, "cannot render JSON output: {source}"),
+        }
+    }
+}
+
+impl Error for CheckError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Config(source) => Some(source),
+            Self::Workspace(source) => Some(source),
+            Self::Baseline(source) => Some(source),
+            Self::Json(source) => Some(source),
+        }
+    }
+}
+
+impl From<ConfigError> for CheckError {
+    fn from(source: ConfigError) -> Self {
+        Self::Config(source)
+    }
+}
+
+impl From<WorkspaceError> for CheckError {
+    fn from(source: WorkspaceError) -> Self {
+        Self::Workspace(source)
+    }
+}
+
+impl From<BaselineError> for CheckError {
+    fn from(source: BaselineError) -> Self {
+        Self::Baseline(source)
+    }
+}
+
+impl From<serde_json::Error> for CheckError {
+    fn from(source: serde_json::Error) -> Self {
+        Self::Json(source)
+    }
+}
+
+/// Runs `doclint check`.
+///
+/// The policy is loaded once and an input baseline is validated before anything is
+/// selected or parsed. `--file`, include/ignore, and `--diff-base` scoping all belong to
+/// [`Selection::select`]. The Git comparisons and the file reads are separate
+/// observations of a live work tree, not one snapshot.
+///
+/// A lint that finds defects is still `Ok`: the report and the verdict's exit status
+/// are the result. `Err` means the run could not finish.
+pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
+    let root = options.root.as_path();
+    let policy = CompiledPolicy::load(root, None)?;
+    let accepted = match &options.mode {
+        CheckMode::Lint {
+            baseline: BaselineAction::Read(path),
+            ..
+        } => Some(Baseline::read(path)?),
+        _ => None,
+    };
+    let request = SelectionRequest {
+        files: &options.files,
+        diff_base: options.diff_base.as_deref(),
+    };
+    let selection = Selection::select(root, &policy, request)?;
+    let json = options.format == OutputFormat::Json;
+    let success = |stdout| CheckOutput {
+        stdout,
+        exit: ExitCode::SUCCESS,
+    };
+
+    let (summary, deny_warnings, baseline) = match &options.mode {
+        CheckMode::ListFiles => {
+            return Ok(success(if json {
+                to_json(&selection.targets)?
+            } else {
+                selection
+                    .targets
+                    .iter()
+                    .fold(String::new(), |out, path| out + path.as_str() + "\n")
+            }));
+        }
+        CheckMode::Explain { list_files } => {
+            let explanation = Explanation::new(&policy, &selection, *list_files);
+            return Ok(success(if json {
+                to_json(&explanation)?
+            } else {
+                explanation.to_text()
+            }));
+        }
+        CheckMode::Lint {
+            summary,
+            deny_warnings,
+            baseline,
+        } => (*summary, *deny_warnings, baseline),
+    };
+
+    let findings = collect_findings(root, &policy, &selection)?;
+    if let BaselineAction::Write(path) = baseline {
+        Baseline::write(path, &findings)?;
+        let (path, count) = (path.display().to_string(), findings.len());
+        return Ok(success(if json {
+            to_json(&serde_json::json!({ "baseline": path, "findings": count }))?
+        } else {
+            format!("Wrote baseline `{path}` accepting {count} finding(s).\n")
+        }));
+    }
+    let remaining = match accepted {
+        Some(accepted) => accepted.suppress(findings),
+        None => findings,
+    };
+    let report = CheckReport::new(remaining);
+    Ok(CheckOutput {
+        stdout: if json {
+            report.to_json(summary)? + "\n"
+        } else {
+            report.to_text(summary)
+        },
+        exit: report.verdict().to_exit_code(deny_warnings),
+    })
+}
+
+fn to_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(value).map(|json| json + "\n")
+}
+
+/// Indexes, parses, and checks the targets of `selection` with every built-in rule,
+/// returning the findings in report order.
+///
+/// Only the documents the built-in rules read are loaded beside the targets.
+fn collect_findings(
+    root: &Path,
+    policy: &CompiledPolicy,
+    selection: &Selection,
+) -> Result<Vec<Finding>, WorkspaceError> {
+    let index = PathIndex::new(root, selection.inventory.clone());
+    let mut docs = LoadedDocs::load(selection, &index, policy)?;
+    let extras = docs.builtin_extras(policy);
+    docs.load_extras(extras, &index, policy)?;
+    let mut findings = rules::check_builtins(policy, selection, &index, &docs)?;
+    Finding::sort(&mut findings);
+    Ok(findings)
+}
+
+/// How one run treats a rule, as opposed to how the config enables it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Execution {
+    /// The rule is evaluated on the counted files.
+    Runs,
+    /// `FRZ001` has no change evidence to judge without `--diff-base`.
+    NeedsDiffBase,
+    /// Custom rules are matched against files but not evaluated by `check` yet.
+    NotExecuted,
+}
+
+/// One `kinds:` row of `--explain`.
+#[derive(Debug, Serialize)]
+struct KindRow<'a> {
+    /// Declared kind name; `None` for documents no kind matches.
+    kind: Option<&'a str>,
+    scope: DocScope,
+    files: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paths: Option<Vec<&'a RepoPath>>,
+}
+
+/// One `rules:` row of `--explain`: the configured state plus what this run does.
+#[derive(Debug, Serialize)]
+struct RuleRow<'a> {
+    #[serde(flatten)]
+    info: RuleInfo,
+    execution: Execution,
+    /// Selected files the rule applies to; for `FRZ001`, changed frozen paths.
+    files: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paths: Option<Vec<&'a RepoPath>>,
+}
+
+/// `--explain`: which files a run selects, how kinds classify them, and what every rule
+/// does with them.
+#[derive(Debug, Serialize)]
+struct Explanation<'a> {
+    targets: usize,
+    /// Paths changed since `--diff-base`; `None` when no diff base was given.
+    changed: Option<usize>,
+    kinds: Vec<KindRow<'a>>,
+    rules: Vec<RuleRow<'a>>,
+}
+
+impl<'a> Explanation<'a> {
+    fn new(policy: &'a CompiledPolicy, selection: &'a Selection, list_files: bool) -> Self {
+        let targets = &selection.targets;
+        // A count, and the counted paths themselves under `--list-files`.
+        let matching = |applies: &dyn Fn(&RepoPath) -> bool, paths: &'a [RepoPath]| {
+            let paths: Vec<&RepoPath> = paths.iter().filter(|path| applies(path)).collect();
+            (paths.len(), list_files.then_some(paths))
+        };
+
+        let declared = policy.kinds.iter().map(|kind| (Some(kind), kind.scope));
+        let kinds = declared
+            .chain([(None, DocScope::Live)])
+            .map(|(kind, scope)| {
+                let name = kind.map(|kind| kind.name.as_str());
+                let of_kind = |path: &RepoPath| {
+                    policy.for_doc(path).kind().map(|kind| kind.name.as_str()) == name
+                };
+                let (files, paths) = matching(&of_kind, targets);
+                KindRow {
+                    kind: name,
+                    scope,
+                    files,
+                    paths,
+                }
+            });
+
+        let has_diff = selection.diff != DiffScope::NotRequested;
+        let rules = policy.rule_summaries().into_iter().map(|info| {
+            let frozen = info.id == RuleId::Builtin(BuiltinRule::Frz001);
+            let mut custom_rules = policy.custom_rules.iter();
+            let custom = custom_rules.find(|rule| rule.header().id.as_str() == info.id.as_str());
+            let applies = |path: &RepoPath| {
+                let doc = policy.for_doc(path);
+                match (info.id.as_builtin(), custom) {
+                    (Some(rule), _) => doc.builtin_applies(rule),
+                    (None, Some(rule)) => doc.custom_applies(rule),
+                    (None, None) => false,
+                }
+            };
+            // `FRZ001` judges changed frozen paths, deleted ones included, not targets.
+            let subjects = if frozen {
+                &selection.frozen_changed
+            } else {
+                targets
+            };
+            let (files, paths) = matching(&applies, subjects);
+            let execution = match (custom, frozen && !has_diff) {
+                (Some(_), _) => Execution::NotExecuted,
+                (None, true) => Execution::NeedsDiffBase,
+                (None, false) => Execution::Runs,
+            };
+            RuleRow {
+                info,
+                execution,
+                files,
+                paths,
+            }
+        });
+
+        Self {
+            targets: targets.len(),
+            changed: match &selection.diff {
+                DiffScope::NotRequested => None,
+                DiffScope::Changed(paths) => Some(paths.len()),
+            },
+            kinds: kinds.collect(),
+            rules: rules.collect(),
+        }
+    }
+
+    fn to_text(&self) -> String {
+        let mut out = format!("targets: {} file(s)\n", self.targets);
+        // Writing to a `String` cannot fail.
+        let _ = match self.changed {
+            Some(changed) => writeln!(out, "diff base: {changed} changed path(s)"),
+            None => writeln!(
+                out,
+                "diff base: none (change state does not narrow the targets)"
+            ),
+        };
+        let listed = |out: &mut String, paths: Option<&Vec<&RepoPath>>| {
+            for path in paths.into_iter().flatten() {
+                let _ = writeln!(out, "      {path}");
+            }
+        };
+
+        out.push_str("\nkinds:\n");
+        let name = |row: &KindRow<'_>| row.kind.unwrap_or("(unclassified)").to_owned();
+        let width = self.kinds.iter().map(|row| name(row).len()).max();
+        let width = width.unwrap_or(0);
+        for row in &self.kinds {
+            let (name, scope) = (name(row), row.scope.as_str());
+            let _ = writeln!(out, "  {name:<width$}  {scope:<7}  {} file(s)", row.files);
+            listed(&mut out, row.paths.as_ref());
+        }
+
+        out.push_str("\nrules:\n");
+        let states: Vec<String> = self
+            .rules
+            .iter()
+            .map(|row| single_line(&row.info.state.to_string()))
+            .collect();
+        let id_width = self
+            .rules
+            .iter()
+            .map(|row| row.info.id.as_str().len())
+            .max();
+        let state_width = states.iter().map(String::len).max();
+        let (id_width, state_width) = (id_width.unwrap_or(0), state_width.unwrap_or(0));
+        for (row, state) in self.rules.iter().zip(&states) {
+            let frozen = row.info.id == RuleId::Builtin(BuiltinRule::Frz001);
+            let subject = if frozen {
+                "changed frozen path(s)"
+            } else {
+                "file(s)"
+            };
+            let execution = match row.execution {
+                Execution::Runs => format!("runs on {} {subject}", row.files),
+                Execution::NeedsDiffBase => "not run without --diff-base".to_owned(),
+                Execution::NotExecuted => {
+                    format!(
+                        "matches {} {subject}; custom rules are not executed yet",
+                        row.files
+                    )
+                }
+            };
+            let id = row.info.id.as_str();
+            let _ = writeln!(out, "  {id:<id_width$}  {state:<state_width$}  {execution}");
+            listed(&mut out, row.paths.as_ref());
+        }
+        out
+    }
 }
 
 #[cfg(test)]

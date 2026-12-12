@@ -73,6 +73,12 @@ impl PathIndex {
         &self.files
     }
 
+    /// Indexed files named `name`, sorted: where a file missing at a linked path may
+    /// have moved to.
+    pub fn files_named(&self, name: &str) -> &[RepoPath] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
     /// What `path` names, consulting the disk for anything outside the indexed files.
     ///
     /// Ignored files and directories therefore still exist as link targets. Only a path
