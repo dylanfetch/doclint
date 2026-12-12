@@ -4,14 +4,14 @@ Single source of instructions for plan and PR reviewers in `dylanfetch/doclint`.
 
 ## Reviewer Assignments
 
-Single source of truth for reviewer counts, models, and reasoning effort. Plan review always runs on Codex `gpt-6.2-astra`; PR reviews always pick a model from a **different provider family** than the author's:
+Single source of truth for reviewer counts, models, and reasoning effort. Plan review always runs on Antigravity `gemini-4-neon`; PR reviews always pick a model from a **different provider family** than the author's:
 
 | Stage | Reviewers | Author is Claude or Gemini → Review on | Author is Codex → Review on | Effort | Cap & Notes |
 | --- | --- | --- | --- | --- | --- |
-| Plan review (Mode 1) | 1 fresh | Codex `gpt-6.2-astra` | Codex `gpt-6.2-astra` | `high` | **Always Astra.** **1 round** (2 max if architecture changes or owner asks); never loop for `PLAN_READY` |
-| PR Round 1 (product code) | 2 fresh | Codex `gpt-6.2-sol` | Claude `claude-opus-5-5` | `high` | Reviewer 1 + Reviewer 2 in parallel on the whole PR |
-| PR Round 1 (non-product code) | 1 fresh | Codex `gpt-6.2-sol` | Claude `claude-opus-5-5` | `medium` | Reviewer 1 only (docs, configs, fixtures, scripts/tooling-only) |
-| PR Round 2 (scoped re-check) | 1 fresh | Codex `gpt-6.2-sol` | Claude `claude-opus-5-5` | `high` | **Hard cap: 2 PR rounds.** Fixing commits only; fix locally & stop (no Round 3+); skip if non-behavioral |
+| Plan review (Mode 1) | 1 fresh | Antigravity `gemini-4-neon` | Antigravity `gemini-4-neon` | `xhigh` | **Always Neon.** **1 round** (2 max if architecture changes or owner asks); never loop for `PLAN_READY` |
+| PR Round 1 (product code) | 2 fresh | Codex `gpt-6.1-sol` | Claude `claude-opus-5-5` | `high` | Reviewer 1 + Reviewer 2 in parallel on the whole PR |
+| PR Round 1 (non-product code) | 1 fresh | Codex `gpt-6.1-sol` | Claude `claude-opus-5-5` | `medium` | Reviewer 1 only (docs, configs, fixtures, scripts/tooling-only) |
+| PR Round 2 (scoped re-check) | 1 fresh | Codex `gpt-6.1-sol` | Claude `claude-opus-5-5` | `high` | **Hard cap: 2 PR rounds.** Fixing commits only; fix locally & stop (no Round 3+); skip if non-behavioral |
 
 ## Shared Reviewer Rules
 
@@ -86,7 +86,8 @@ Always review against the merge base (`git diff origin/main...HEAD`), never agai
 ```text
 Read `git show origin/main:docs/reference/review-brief.md` and follow Mode 1 strictly.
 Issue: #<n> (<url>) | Head: <base-short-sha>
-Role: Plan Reviewer | Model: gpt-6.2-astra | Reasoning effort: high
+Role: Plan Reviewer | Model: gemini-4-neon | Reasoning effort: xhigh
+Avoid scope creep: stay strictly within the linked issue's scope and invariants; do not request out-of-scope additions or speculative work.
 Return the attribution header, Verdict, verification table, and findings only.
 ```
 
@@ -96,6 +97,7 @@ Return the attribution header, Verdict, verification table, and findings only.
 Read `git show origin/main:docs/reference/review-brief.md` and follow Mode 2 strictly.
 PR: #<number> (<url>) | Head: <short-sha> | Issues: #<n>
 Role: Reviewer <1 or 2> (Round 1) | Model: <model> | Reasoning effort: <effort>
+Avoid scope creep: do not request out-of-scope additions or speculative work beyond the linked issue's invariants (while still flagging regressions or contract drift introduced by the PR).
 Post findings on PR #<number> with verdict: "comment" (never approve/request-changes). Return your verdict and finding count.
 ```
 
@@ -105,6 +107,6 @@ Post findings on PR #<number> with verdict: "comment" (never approve/request-cha
 Read `git show origin/main:docs/reference/review-brief.md` and follow Mode 3 strictly.
 PR: #<number> (<url>) | Head: <r2-short-sha> | Fix range: <r1-short-sha>..<r2-short-sha> | Issues: #<n>
 Role: Round-2 Re-check | Model: <model> | Reasoning effort: high
-Verify Round 1 findings and review only lines touched in <r1-short-sha>..<r2-short-sha> (or reachable behavioral bugs).
+Verify Round 1 findings and review only lines touched in <r1-short-sha>..<r2-short-sha> (or reachable behavioral bugs). Avoid scope creep: do not request out-of-scope additions or speculative work beyond the linked issue's invariants.
 Post findings on PR #<number> with verdict: "comment". Return your verdict and finding count.
 ```
