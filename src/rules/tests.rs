@@ -910,11 +910,11 @@ ignore_rules = ['LNK']
 [[rules.facts]]
 id = 'notes'
 foreign_key = { field = 'project', targets = ['projects/*.md'] }
-require_links_to = ['decisions/**']
+require_links_to = ['decisions/**', 'notes/selfish.md']
 forbid_target_frontmatter = { status = ['superseded', 'retired'] }
 target_replacement_field = 'superseded_by'
-forbid_links_to = ['archive/**']
-require_inbound_from = ['hubs/*.md']
+forbid_links_to = ['archive/**', 'notes/selfish.md']
+require_inbound_from = ['hubs/*.md', 'notes/selfish.md']
 date_order = ['created', 'reviewed', 'updated']
 date_within_linked = { field = 'date', targets = ['sprints/*.md'], start = 'starts', end = 'ends' }
 ";
@@ -960,6 +960,11 @@ fn facts_rules_check_links_frontmatter_and_dates_across_documents() {
         "notes/lonely.md",
         "---\nbroken: [\n---\n[jump](#x) [again]() [bad](bad.md)\n",
     );
+    // Every glob of the link checks matches this document, but it only links to itself.
+    tree.write(
+        "notes/selfish.md",
+        "## Top\n\n[jump](#top) [[#Top]] [me](selfish.md)\n",
+    );
     // Dates equal to a range end are inside it, and equal dates are in order.
     tree.write(
         "notes/good.md",
@@ -973,14 +978,27 @@ fn facts_rules_check_links_frontmatter_and_dates_across_documents() {
         format!("notes notes/{location} fact:{edge} => {remedy}")
     };
     let old = "link to `[[d1]]` instead, which `superseded_by` of `decisions/old.md` names as its replacement";
+    let inbound = |note: &str| {
+        let remedy = format!(
+            "link to `notes/{note}` from a document matching `hubs/*.md`, `notes/selfish.md`"
+        );
+        fact(
+            note,
+            "require_inbound_from:hubs/*.md, notes/selfish.md",
+            &remedy,
+        )
+    };
+    let outbound = |note: &str| {
+        fact(
+            note,
+            "require_links_to:decisions/**, notes/selfish.md",
+            "add a link to a document matching `decisions/**`, `notes/selfish.md`",
+        )
+    };
     assert_eq!(
         lint(&tree, FACTS),
         [
-            fact(
-                "bad.md",
-                "require_inbound_from:hubs/*.md",
-                "link to `notes/bad.md` from a document matching `hubs/*.md`",
-            ),
+            inbound("bad.md"),
             fact("bad.md:2:12", "foreign_key.project:ada", project),
             fact("bad.md:2:23", "foreign_key.project:Nope", project),
             fact("bad.md:2:35", "foreign_key.project:#Local", project),
@@ -997,7 +1015,7 @@ fn facts_rules_check_links_frontmatter_and_dates_across_documents() {
             fact(
                 "bad.md:11:27",
                 "forbid_links_to:archive/a.md",
-                "remove the link, or link to a document outside `archive/**`",
+                "remove the link, or link to a document outside `archive/**`, `notes/selfish.md`",
             ),
             fact("bad.md:12:1", "forbid_target_frontmatter.status:decisions/old.md", old),
             fact(
@@ -1006,22 +1024,16 @@ fn facts_rules_check_links_frontmatter_and_dates_across_documents() {
                 "link to a document whose `status` is not `retired`, or remove the link",
             ),
             fact("bad.md:12:61", "forbid_target_frontmatter.status:decisions/old.md", old),
-            fact(
-                "lonely.md",
-                "require_inbound_from:hubs/*.md",
-                "link to `notes/lonely.md` from a document matching `hubs/*.md`",
-            ),
-            fact(
-                "lonely.md",
-                "require_links_to:decisions/**",
-                "add a link to a document matching `decisions/**`",
-            ),
+            inbound("lonely.md"),
+            outbound("lonely.md"),
             "FMT001 notes/lonely.md:3:1 doc => make the block one YAML mapping of `key: value` lines closed by `---`".to_owned(),
+            inbound("selfish.md"),
+            outbound("selfish.md"),
         ]
     );
 
     // `good.md` is clean although its own `status` is forbidden: it only jumps to itself.
-    for seeded in ["notes/bad.md", "notes/lonely.md"] {
+    for seeded in ["notes/bad.md", "notes/lonely.md", "notes/selfish.md"] {
         std::fs::remove_file(tree.path().join(seeded)).expect("remove seeded file");
     }
     assert_eq!(lint(&tree, FACTS), NONE);
