@@ -233,6 +233,8 @@ rule_table!(RawFacts {
     #[serde(default)]
     forbid_links_to: Option<Vec<String>>,
     #[serde(default)]
+    allow_links_to: Option<Vec<String>>,
+    #[serde(default)]
     forbid_target_frontmatter: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default)]
     target_replacement_field: Option<String>,

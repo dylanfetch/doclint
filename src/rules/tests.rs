@@ -768,6 +768,66 @@ fn vocabulary_rules_flag_avoided_spellings_but_not_preferred_text() {
 }
 
 #[test]
+fn vocabulary_rules_skip_schemeless_addresses_and_parts_of_hyphenated_slugs() {
+    let config = format!(
+        "{NO_LINK_RULES}\n[[rules.vocabulary]]\nid = 'terms'\nfiles = ['seeded.md']\n\
+         terms = [\n  {{ prefer = 'repository', avoid = ['repo'] }},\n  \
+         {{ prefer = 'email', avoid = ['e-mail'] }},\n  {{ prefer = 'utility', avoid = ['tool'] }},\n]\n\n\
+         [[rules.vocabulary]]\nid = 'glossary'\nfrom_markdown = 'glossary.md'\nfiles = ['listed.md']\n\n\
+         [[rules.pattern]]\nid = 'no-repo'\npattern = '\\brepo\\b'\nfiles = ['pattern.md']\n"
+    );
+    let tree = TempTree::new("rules-vocabulary-addresses");
+    tree.write("glossary.md", "**repository**: A store. _Avoid_: repo\n");
+    // An address without a scheme is skipped up to the end of its path, which a table
+    // cell and a wikilink alias end. A version or an abbreviation is no host. A term
+    // that is one hyphen-joined part of a slug is not a term of its own, while a
+    // configured spelling with a hyphen of its own is matched whole.
+    tree.write(
+        "seeded.md",
+        "See example.com/org/repo and github.com/org/repo-tools.\n\
+         | example.com/a/repo|repo |\n\
+         [[example.com/a/repo|repo]] and [repo](https://example.com/x)\n\
+         In v1.2/repo and e.g./repo the term stands.\n\
+         Slugs: tool-5-upgrade, my-repo, repo-sync, and repo_tool-x.\n\
+         Positives: repo, (repo). \"tool\"; an e-mail and a tool - really.\n",
+    );
+    tree.write("listed.md", "example.com/org/repo, my-repo, and a repo.\n");
+    // A pattern rule keeps its own notion of a URL: only `scheme://` is skipped.
+    tree.write(
+        "pattern.md",
+        "See example.com/org/repo and https://example.com/repo.\n",
+    );
+    let hit = |at: &str, written: &str, prefer: &str| {
+        format!("terms seeded.md:{at} match:{written} => write `{prefer}`")
+    };
+    assert_eq!(
+        lint(&tree, &config),
+        [
+            "glossary listed.md:1:38 match:repo => write `repository`".to_owned(),
+            "no-repo pattern.md:1:21 match:repo => remove or rewrite `repo`".to_owned(),
+            hit("2:22", "repo", "repository"),
+            hit("3:22", "repo", "repository"),
+            hit("3:34", "repo", "repository"),
+            hit("4:9", "repo", "repository"),
+            hit("4:23", "repo", "repository"),
+            hit("6:12", "repo", "repository"),
+            hit("6:19", "repo", "repository"),
+            hit("6:27", "tool", "utility"),
+            hit("6:37", "e-mail", "email"),
+            hit("6:50", "tool", "utility"),
+        ]
+    );
+
+    tree.write(
+        "seeded.md",
+        "See example.com/org/repo, tool-5-upgrade, and the repository utility.\n",
+    );
+    tree.write("listed.md", "example.com/org/repo and my-repo.\n");
+    tree.write("pattern.md", "See https://example.com/repo.\n");
+    assert_eq!(lint(&tree, &config), NONE);
+}
+
+#[test]
 fn vocabulary_glossaries_are_read_lazily_and_validated() {
     let config = "[[rules.vocabulary]]\nid = 'glossary'\nfrom_markdown = 'glossary.md'\nfiles = ['docs/**', 'glossary.md']\n";
     let tree = TempTree::new("rules-glossary");
@@ -1285,6 +1345,52 @@ fn generated_rules_require_a_complete_section_between_marker_lines() {
         "README.md",
         format!("Ünï ✓ intro\n\n{start}\n- [a][a-ref]\n- [b](docs/b%20c.md)\n{end}\n\n[a-ref]: docs/a.md\n"),
     );
+    assert_eq!(lint(&tree, config), NONE);
+}
+
+#[test]
+fn facts_allowlists_report_every_link_to_a_file_outside_the_allowed_targets() {
+    let config = "[settings]\ninclude = ['hubs/**']\nignore_rules = ['LNK']\n\n\
+                  [[rules.facts]]\nid = 'hub'\nallow_links_to = ['notes/*.md', 'img/*.png']\n";
+    let tree = TempTree::new("rules-facts-allow");
+    for file in [
+        "notes/a.md",
+        "archive/old.md",
+        "img/logo.png",
+        "img/raw.svg",
+    ] {
+        tree.write(file, "");
+    }
+    // A frontmatter wikilink, a repeated link, and an image all count; a link to this
+    // document, a broken link, and an external URL lead to no other file.
+    tree.write(
+        "hubs/bad.md",
+        "---\nrelated: \"[[old]]\"\n---\n## Top\n\n\
+         [a](../notes/a.md) [old](../archive/old.md) [old again](../archive/old.md#x)\n\
+         ![logo](../img/logo.png) ![raw](../img/raw.svg)\n\
+         [self](#top) [[#Top]] [me](bad.md) [gone](../notes/gone.md) [web](https://example.com/archive/old.md)\n",
+    );
+    let outside = |at: &str, target: &str| {
+        format!(
+            "hub hubs/bad.md:{at} fact:allow_links_to:{target} => remove the link, or link to a file matching `notes/*.md`, `img/*.png`"
+        )
+    };
+    assert_eq!(
+        lint(&tree, config),
+        [
+            outside("2:11", "archive/old.md"),
+            outside("6:20", "archive/old.md"),
+            outside("6:45", "archive/old.md"),
+            outside("7:26", "img/raw.svg"),
+        ]
+    );
+
+    // An allowlist demands no link, so a document without any is clean.
+    tree.write(
+        "hubs/bad.md",
+        "---\nrelated: \"[[a]]\"\n---\n[a](../notes/a.md) ![logo](../img/logo.png)\n",
+    );
+    tree.write("hubs/empty.md", "No links.\n");
     assert_eq!(lint(&tree, config), NONE);
 }
 

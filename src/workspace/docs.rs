@@ -310,6 +310,7 @@ fn fact_extras<'a>(
         FactCheck::ForeignKey { .. }
         | FactCheck::RequireLinks { .. }
         | FactCheck::ForbidLinksTo { .. }
+        | FactCheck::AllowLinksTo { .. }
         | FactCheck::DateOrder { .. } => Box::new(std::iter::empty()),
     }
 }

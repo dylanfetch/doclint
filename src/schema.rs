@@ -572,18 +572,24 @@ forbid_target_frontmatter = { status = ["superseded"] }
 target_replacement_field = "superseded_by"
 date_order = ["created", "updated"]
 foreign_key = { field = "owner", targets = ["people/*.md"] }
-date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "starts", end = "ends" }"#;
+date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "starts", end = "ends" }
+
+[[rules.facts]]
+id = "hub-links"
+files = ["docs/hub.md"]
+allow_links_to = ["docs/adr/*.md", "people/*.md"]"#;
     vec![
         Section {
             name: "rules.facts",
             header: "[[rules.facts]]",
-            summary: "Typed cross-document checks. Each check key below adds one check; a rule needs at least one. A document's links to itself never count.",
+            summary: "Typed cross-document checks. Each check key below adds one check, and checks run and are summarized in the order listed here; a rule needs at least one. A document's links to itself never count.",
             fields: doc_rule_fields(vec![
                 optional("foreign_key", Type::Table("rules.facts.foreign_key"), "", "Wikilinks in a frontmatter field must resolve to matching documents."),
                 optional("require_links_to", Type::Globs, "", "The document must link to at least one matching document."),
-                optional("forbid_links_to", Type::Globs, "", "The document must not link to any matching document."),
                 optional("forbid_target_frontmatter", Type::TextListMap, "", "The document must not link to targets whose frontmatter field has one of the listed values."),
                 optional("target_replacement_field", Type::Text, "", "Target field naming the replacement to suggest. Needs `forbid_target_frontmatter`."),
+                optional("forbid_links_to", Type::Globs, "", "The document must not link to any matching document."),
+                optional("allow_links_to", Type::Globs, "", "Every link to another file must lead to a matching one, so a hub names its allowed targets instead of every forbidden file. It requires no link, and external URLs and broken links are not its concern."),
                 optional("require_inbound_from", Type::Globs, "", "The document must be linked from at least one matching document."),
                 optional("date_order", Type::Texts, "", "Two or more date fields that must not decrease in the listed order; absent or invalid dates are skipped."),
                 optional("date_within_linked", Type::Table("rules.facts.date_within_linked"), "", "A date field must fall within a linked document's date range."),
@@ -662,6 +668,46 @@ mod tests {
             accepted.sort_unstable();
             assert_eq!(documented, accepted, "section `{}`", section.name);
         }
+    }
+
+    #[test]
+    fn facts_checks_are_documented_in_the_order_they_run() {
+        use crate::config::{CustomRule, FactCheck};
+
+        let policy = compile_for_test(
+            "[[rules.facts]]\nid = 'all'\n\
+             date_within_linked = { field = 'd', targets = ['a/**'], start = 's', end = 'e' }\n\
+             date_order = ['a', 'b']\nrequire_inbound_from = ['a/**']\nallow_links_to = ['a/**']\n\
+             forbid_links_to = ['b/**']\nforbid_target_frontmatter = { status = ['x'] }\n\
+             require_links_to = ['a/**']\nforeign_key = { field = 'f', targets = ['a/**'] }\n",
+        )
+        .expect("compile");
+        let CustomRule::Facts(rule) = &policy.custom_rules[0] else {
+            panic!("expected a facts rule");
+        };
+        let run: Vec<&str> = rule
+            .checks
+            .iter()
+            .map(|check| match check {
+                FactCheck::ForeignKey { .. } => "foreign_key",
+                FactCheck::RequireLinks { .. } => "require_links_to",
+                FactCheck::ForbidTargetFrontmatter { .. } => "forbid_target_frontmatter",
+                FactCheck::ForbidLinksTo { .. } => "forbid_links_to",
+                FactCheck::AllowLinksTo { .. } => "allow_links_to",
+                FactCheck::RequireInboundFrom { .. } => "require_inbound_from",
+                FactCheck::DateOrder { .. } => "date_order",
+                FactCheck::DateWithinLinked { .. } => "date_within_linked",
+            })
+            .collect();
+        let sections = sections();
+        let facts = find(&sections, "rules.facts").expect("facts section");
+        let documented: Vec<&str> = facts
+            .fields
+            .iter()
+            .map(|field| field.name)
+            .filter(|name| run.contains(name))
+            .collect();
+        assert_eq!(documented, run);
     }
 
     #[test]

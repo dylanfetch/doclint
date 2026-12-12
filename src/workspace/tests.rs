@@ -1302,7 +1302,8 @@ fn fact_extras_follow_each_check_instead_of_every_link() {
 
     // Checks over stored links or the document's own frontmatter read no other document.
     let own = "foreign_key = { field = 'owner', targets = ['other/**'] }\nrequire_links_to = ['other/**']\n\
-               forbid_links_to = ['other/**']\ndate_order = ['created', 'updated']\n";
+               forbid_links_to = ['other/**']\nallow_links_to = ['sprints/**']\n\
+               date_order = ['created', 'updated']\n";
     assert_eq!(loaded(own).0, [""; 0]);
     // A date range comes from the linked documents its `targets` match, so the unreadable
     // `other/blob.md` is never opened; inbound links from the indexed sources.
