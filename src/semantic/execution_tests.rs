@@ -685,8 +685,8 @@ fn a_model_without_a_cost_bound_or_a_credential_stops_before_any_request() {
         (&Endpoint::openrouter(), usd("0"))
     );
     let run = lint_with(&tree, &config, &FREE_RUN, &openrouter, None);
-    let detail = "decision request not sent: OpenRouter inference needs an API key; set \
-                  `OPENROUTER_API_KEY`";
+    let detail = "decision request not sent: OpenRouter inference needs an API key; run \
+                  `doclint auth login` or set `OPENROUTER_API_KEY`";
     assert_eq!(
         run.stop(),
         (IncompleteReason::PreconditionFailed, detail, false)

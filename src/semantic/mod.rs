@@ -18,6 +18,7 @@ use ureq::http::Uri;
 use crate::config::Criteria;
 use crate::diagnostic::{IncompleteReason, SemanticOutcome, SemanticReport};
 
+pub(crate) mod auth;
 mod budget;
 mod cache;
 mod catalog;
@@ -28,6 +29,10 @@ pub(crate) mod rubric;
 #[cfg(test)]
 mod execution_tests;
 
+pub use auth::{
+    AuthError, AuthLoginOptions, AuthSource, AuthStatus, AuthStatusOptions, CredentialProblem,
+    StoredFileStatus,
+};
 pub use budget::{Accounting, ReportedCost};
 pub use cache::{CACHE_FILE, CacheError, DecisionCache};
 pub use catalog::{

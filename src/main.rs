@@ -10,7 +10,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use doclint::config::{CONFIG_FILE_NAME, CompiledPolicy};
 use doclint::{
-    BaselineAction, CheckMode, CheckOptions, ModelsOptions, OutputFormat, RubricOptions,
+    AuthLoginOptions, AuthStatusOptions, BaselineAction, CheckMode, CheckOptions, ModelsOptions,
+    OutputFormat, RubricOptions,
 };
 use doclint::{Tier3Flags, init, schema};
 
@@ -57,6 +58,29 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
+    /// Authenticate with OpenRouter for Tier 3 semantic checks.
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Authenticate with OpenRouter via browser OAuth PKCE and store the API key locally.
+    Login {
+        /// Print the authorization URL without attempting to open a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Show whether OpenRouter authentication is configured and which source is active.
+    Status {
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Text)]
+        format: Format,
+    },
+    /// Remove locally stored OpenRouter credentials.
+    Logout,
 }
 
 /// Flags that only shape a lint report, so they contradict `--list-files` and `--explain`.
@@ -275,6 +299,21 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
             };
             doclint::run_models(&options).map_err(|err| err.to_string())
         }
+        Command::Auth { action } => match action {
+            AuthCommand::Login { no_browser } => {
+                let options = AuthLoginOptions { no_browser };
+                let mut stdout = std::io::stdout();
+                doclint::run_auth_login(options, &mut stdout).map_err(|err| err.to_string())?;
+                return Ok((String::new(), ExitCode::SUCCESS));
+            }
+            AuthCommand::Status { format } => {
+                let options = AuthStatusOptions {
+                    format: format.into(),
+                };
+                doclint::run_auth_status(options).map_err(|err| err.to_string())
+            }
+            AuthCommand::Logout => doclint::run_auth_logout().map_err(|err| err.to_string()),
+        },
         Command::Schema { section, format } => match format {
             Format::Text => schema::render_text(section.as_deref()),
             Format::Json => schema::render_json(section.as_deref()),

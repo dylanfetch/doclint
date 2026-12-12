@@ -1,11 +1,12 @@
-//! End-to-end contracts of the `schema`, `rules`, `init`, `check`, `lint-rubric`, and
-//! `models` commands.
+//! End-to-end contracts of the `schema`, `rules`, `init`, `check`, `lint-rubric`, `models`,
+//! and `auth` commands.
 
 use std::fs;
-use std::io::ErrorKind;
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -1113,4 +1114,245 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
         "{unfinished}"
     );
     assert_eq!(server.requests().len(), 4);
+}
+
+/// Runs `doclint` with isolated user config directories (`XDG_CONFIG_HOME`, `HOME`,
+/// `APPDATA`) and `OPENROUTER_API_KEY` removed unless overridden in `env`.
+fn doclint_auth_cmd(dir: &Path, cfg_root: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
+    let home = cfg_root.join("home");
+    let _ = fs::create_dir_all(&home);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_doclint"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env("XDG_CONFIG_HOME", cfg_root)
+        .env("HOME", &home)
+        .env("APPDATA", cfg_root)
+        .env_remove("OPENROUTER_API_KEY")
+        .envs(env.iter().copied());
+    cmd
+}
+
+fn doclint_auth(dir: &Path, cfg_root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    doclint_auth_cmd(dir, cfg_root, args, env)
+        .output()
+        .expect("run doclint auth")
+}
+
+#[test]
+fn auth_status_and_logout_report_sources_without_leaking_keys() {
+    let dir = workdir("auth-status-logout");
+    let cfg = dir.join("user-config");
+    fs::create_dir_all(&cfg).expect("create isolated config dir");
+    // Auth commands must ignore repository `doclint.toml` (even a broken one) and never
+    // create `.doclint/` inside the working directory.
+    fs::write(dir.join("doclint.toml"), "[broken\n").expect("write broken config");
+
+    // 1. Unauthenticated (text & JSON).
+    let unauth_text = stdout(&doclint_auth(&dir, &cfg, &["auth", "status"], &[]));
+    assert!(unauth_text.contains("authenticated: no"), "{unauth_text}");
+    assert!(unauth_text.contains("source: none"), "{unauth_text}");
+    assert!(unauth_text.contains("doclint auth login"), "{unauth_text}");
+
+    let unauth_json: Value = serde_json::from_str(&stdout(&doclint_auth(
+        &dir,
+        &cfg,
+        &["auth", "status", "--format", "json"],
+        &[],
+    )))
+    .expect("unauth json");
+    assert_eq!(unauth_json["authenticated"], false);
+    assert_eq!(unauth_json["source"], "none");
+    assert_eq!(unauth_json["stored_file"]["state"], "absent");
+
+    // 2. Stored credentials file.
+    let auth_file = cfg.join("doclint").join("auth.json");
+    fs::create_dir_all(auth_file.parent().expect("parent")).expect("create doclint cfg");
+    let file_key = "sk-or-test-CLIFILESENTINEL";
+    fs::write(
+        &auth_file,
+        format!("{{\"version\":1,\"openrouter_api_key\":\"{file_key}\"}}\n"),
+    )
+    .expect("write auth.json");
+
+    let stored_text = stdout(&doclint_auth(&dir, &cfg, &["auth", "status"], &[]));
+    assert!(stored_text.contains("authenticated: yes"), "{stored_text}");
+    assert!(stored_text.contains("source: stored file"), "{stored_text}");
+    assert!(!stored_text.contains(file_key), "{stored_text}");
+
+    let stored_json: Value = serde_json::from_str(&stdout(&doclint_auth(
+        &dir,
+        &cfg,
+        &["auth", "status", "--format", "json"],
+        &[],
+    )))
+    .expect("stored json");
+    assert_eq!(stored_json["authenticated"], true);
+    assert_eq!(stored_json["source"], "stored_file");
+    assert_eq!(stored_json["stored_file"]["state"], "present");
+    assert!(!stored_json.to_string().contains(file_key));
+
+    // 3. `OPENROUTER_API_KEY` overrides stored file without leaking either key.
+    let env_key = "sk-or-test-CLIENVSENTINEL";
+    let env_override = [("OPENROUTER_API_KEY", env_key)];
+    let env_text = stdout(&doclint_auth(
+        &dir,
+        &cfg,
+        &["auth", "status"],
+        &env_override,
+    ));
+    assert!(env_text.contains("authenticated: yes"), "{env_text}");
+    assert!(
+        env_text.contains("source: OPENROUTER_API_KEY (environment variable)"),
+        "{env_text}"
+    );
+    assert!(
+        env_text.contains("overridden by OPENROUTER_API_KEY"),
+        "{env_text}"
+    );
+    assert!(!env_text.contains(env_key) && !env_text.contains(file_key));
+
+    let env_json: Value = serde_json::from_str(&stdout(&doclint_auth(
+        &dir,
+        &cfg,
+        &["auth", "status", "--format", "json"],
+        &env_override,
+    )))
+    .expect("env json");
+    assert_eq!(env_json["authenticated"], true);
+    assert_eq!(env_json["source"], "env_var");
+    assert_eq!(env_json["stored_file"]["state"], "present");
+    assert!(!env_json.to_string().contains(env_key));
+    assert!(!env_json.to_string().contains(file_key));
+
+    // 4. `auth logout` removes stored file, notes env var, and is idempotent.
+    let logged_out = stdout(&doclint_auth(
+        &dir,
+        &cfg,
+        &["auth", "logout"],
+        &env_override,
+    ));
+    assert!(
+        logged_out.contains("Removed stored OpenRouter credentials"),
+        "{logged_out}"
+    );
+    assert!(logged_out.contains("OPENROUTER_API_KEY"), "{logged_out}");
+    assert!(!logged_out.contains(env_key) && !logged_out.contains(file_key));
+    assert!(!auth_file.exists());
+
+    let repeat = stdout(&doclint_auth(&dir, &cfg, &["auth", "logout"], &[]));
+    assert!(repeat.contains("Not logged in"), "{repeat}");
+
+    // 5. Corrupt stored file and invalid env var fail closed on stderr without leaking values.
+    fs::write(&auth_file, "{corrupt CORRUPTSENTINEL").expect("write corrupt");
+    let corrupt_err = failure(&doclint_auth(&dir, &cfg, &["auth", "status"], &[]));
+    assert!(corrupt_err.contains("are invalid"), "{corrupt_err}");
+    assert!(!corrupt_err.contains("CORRUPTSENTINEL"), "{corrupt_err}");
+
+    let invalid_env = [("OPENROUTER_API_KEY", "sk-or-test\nBADENVSENTINEL")];
+    let bad_env_err = failure(&doclint_auth(&dir, &cfg, &["auth", "status"], &invalid_env));
+    assert!(bad_env_err.contains("OPENROUTER_API_KEY"), "{bad_env_err}");
+    assert!(!bad_env_err.contains("BADENVSENTINEL"), "{bad_env_err}");
+
+    assert!(!dir.join(".doclint").exists());
+}
+
+#[test]
+fn auth_login_no_browser_prints_openrouter_url_and_rejects_denied_callback_offline() {
+    let dir = workdir("auth-login-offline");
+    let cfg = dir.join("user-config");
+    fs::create_dir_all(&cfg).expect("create isolated config dir");
+
+    let mut child = doclint_auth_cmd(&dir, &cfg, &["auth", "login", "--no-browser"], &[])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn doclint auth login");
+
+    let child_stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(child_stdout);
+    let mut auth_url = None;
+    let mut line = String::new();
+    while reader.read_line(&mut line).expect("read stdout line") > 0 {
+        let trimmed = line.trim();
+        if trimmed.starts_with("https://openrouter.ai/auth?") {
+            auth_url = Some(trimmed.to_owned());
+        }
+        if trimmed.starts_with("Waiting for authorization callback") {
+            break;
+        }
+        line.clear();
+    }
+
+    let url = auth_url.expect("printed OpenRouter auth URL");
+    assert!(
+        url.contains("callback_url=http%3A%2F%2F127.0.0.1%3A"),
+        "{url}"
+    );
+    assert!(url.contains("%2Fcallback&"), "{url}");
+    assert!(url.contains("&code_challenge="), "{url}");
+    assert!(url.contains("&code_challenge_method=S256&"), "{url}");
+    assert!(url.contains("&state="), "{url}");
+    assert!(url.contains("&key_label=doclint"), "{url}");
+
+    // Extract the ephemeral loopback port and simulate OpenRouter's denial redirect.
+    let port_start =
+        url.find("127.0.0.1%3A").expect("encoded loopback host") + "127.0.0.1%3A".len();
+    let port_end = url[port_start..]
+        .find("%2Fcallback")
+        .expect("encoded callback path")
+        + port_start;
+    let port: u16 = url[port_start..port_end].parse().expect("callback port");
+
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).expect("connect to CLI callback server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    stream
+        .write_all(b"GET /callback?error=access_denied HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .expect("send denial callback");
+    stream.flush().expect("flush");
+    let mut http_reply = String::new();
+    stream
+        .read_to_string(&mut http_reply)
+        .expect("read HTTP 400");
+    assert!(
+        http_reply.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "{http_reply}"
+    );
+
+    let status = child.wait().expect("wait for doclint auth login");
+    assert_eq!(status.code(), Some(1));
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    assert!(
+        stderr.contains("OpenRouter authorization was denied or cancelled"),
+        "{stderr}"
+    );
+    assert!(!cfg.join("doclint").join("auth.json").exists());
+}
+
+#[test]
+fn semantic_check_missing_credentials_guides_to_auth_login_and_env_var() {
+    let dir = semantic_dir("semantic-missing-auth", TONE_RULE);
+    let cfg = dir.join("empty-config");
+    fs::create_dir_all(&cfg).expect("create isolated config dir");
+
+    let output = doclint_auth(
+        &dir,
+        &cfg,
+        &["check", "--semantic", "--model", "local/free"],
+        &[],
+    );
+    let text = report(&output, 75);
+    assert!(
+        text.contains("OpenRouter inference needs an API key; run `doclint auth login` or set `OPENROUTER_API_KEY`"),
+        "{text}"
+    );
+    assert!(!text.contains("billing uncertain"), "{text}");
 }
