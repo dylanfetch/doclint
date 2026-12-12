@@ -439,7 +439,7 @@ terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
         Section {
             name: "rules.pattern",
             header: "[[rules.pattern]]",
-            summary: "Bans a regex in the document body, or requires it at least once per document. A match counts where it starts, so one that starts in skipped text is ignored.",
+            summary: "Bans a regex in the document body, or requires it at least once per document. A match that overlaps skipped text is ignored.",
             fields: doc_rule_fields(vec![
                 required("pattern", Type::Regex, "Regex searched in the document body; frontmatter is not searched."),
                 optional("require", Type::Bool, "false", "`true` demands at least one match per document instead of banning matches."),

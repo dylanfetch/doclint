@@ -550,6 +550,29 @@ fn pattern_rules_ban_and_require_text_outside_skipped_spans() {
         "Owner: ann\n\n`TODO` [docs](https://example.com/TODO) [[TODO]]\n\n```\nTODO\n```\n",
     );
     assert_eq!(found(""), NONE);
+
+    // Matches that start in prose but overlap excluded code or link destinations cannot
+    // trigger a ban or satisfy a requirement, while a real prose match still counts.
+    let line_config = format!(
+        "{NO_LINK_RULES}\n[[rules.pattern]]\nid = 'ban-line'\npattern = '(?m)^.*TODO.*$'\n\
+         [[rules.pattern]]\nid = 'req-line'\npattern = '(?m)^.*NEED.*$'\nrequire = true\n"
+    );
+    tree.write(
+        "seeded.md",
+        "Example: `TODO` and [link](docs/TODO.md)\nAlso: `NEED` and [link](docs/NEED.md)\n",
+    );
+    assert_eq!(
+        lint(&tree, &line_config),
+        ["req-line seeded.md match:(?m)^.*NEED.*$ => add text that matches `(?m)^.*NEED.*$`"]
+    );
+    tree.write(
+        "seeded.md",
+        "Example: `TODO` and [link](docs/TODO.md)\nReal TODO line\nReal NEED line\n",
+    );
+    assert_eq!(
+        lint(&tree, &line_config),
+        ["ban-line seeded.md:2:1 match:Real TODO line => remove or rewrite `Real TODO line`"]
+    );
 }
 
 const VOCABULARY_TERMS: &str = "\
@@ -682,15 +705,15 @@ fenced_flags = ['paths']
 '@app' = 'packages/app/src'
 ";
 
-/// Tree with one document full of path references; `build/` and `*.log` are in `.gitignore`.
+/// Tree with one document full of path references; `build/`, `*.log`, and `_*` are in `.gitignore`.
 fn path_refs_tree(tree: TempTree) -> TempTree {
-    tree.write(".gitignore", "build/\n*.log\n");
+    tree.write(".gitignore", "build/\n*.log\n_*\n");
     tree.write("src/lib.rs", "");
     tree.write("packages/app/src/main.rs", "");
     tree.write(
         "docs/guide.md",
         "See `src/lib.rs`, `src/libs.rs`, and `src/libs.rs` again.\n\
-         Ignored `build/out.bin` and `debug/app.log`; dirs `src/` `srcs/` `src/lib.rs/`.\n\
+         Ignored `build/out.bin`, `build/`, and `debug/app.log`; dirs `src/` `srcs/` `docs/missing/` `src/lib.rs/`.\n\
          Shorthand `@app/main.rs` `@app/gone.rs` `@app/../x.rs` `@app`.\n\
          Not paths: `cargo test`, `docs/<name>.md`, `src/**/*.rs`, `https://example.com/a.md`.\n\n\
          ```paths\nsrc/lib.rs src/fenced-gone.rs\n```\n\n\
@@ -706,16 +729,22 @@ fn path_ref_rules_flag_missing_paths_unless_git_ignores_them() {
         format!("paths docs/guide.md:{at} path_ref:{written} => {remedy}")
     };
     // Each site of a repeated reference is reported; the escape needs no disk query.
+    // `build/` matches `.gitignore` `build/`, whereas `docs/missing/` is not exempted by `_*`.
     let expected = [
         missing("1:19", "src/libs.rs", "did you mean `src/lib.rs`?"),
         missing("1:38", "src/libs.rs", "did you mean `src/lib.rs`?"),
         missing(
-            "2:58",
+            "2:69",
             "srcs/",
             "fix the path, or create the directory `srcs`",
         ),
         missing(
-            "2:66",
+            "2:77",
+            "docs/missing/",
+            "fix the path, or create the directory `docs/missing`",
+        ),
+        missing(
+            "2:93",
             "src/lib.rs/",
             "drop the trailing `/`, or name the directory",
         ),
@@ -737,14 +766,22 @@ fn path_ref_rules_flag_missing_paths_unless_git_ignores_them() {
     ];
     assert_eq!(lint(&tree, PATH_REFS), expected);
 
-    // Outside a Git work tree nothing is ignored, so the two ignored paths are missing too.
+    // Outside a Git work tree nothing is ignored, so the ignored paths are missing too.
     let plain = path_refs_tree(TempTree::new("rules-path-refs-plain"));
     let mut unignored = expected.to_vec();
     let create = |path: &str| format!("fix the reference path, or create `{path}`");
     unignored.insert(2, missing("2:9", "build/out.bin", &create("build/out.bin")));
     unignored.insert(
         3,
-        missing("2:29", "debug/app.log", &create("debug/app.log")),
+        missing(
+            "2:26",
+            "build/",
+            "fix the path, or create the directory `build`",
+        ),
+    );
+    unignored.insert(
+        4,
+        missing("2:40", "debug/app.log", &create("debug/app.log")),
     );
     assert_eq!(lint(&plain, PATH_REFS), unignored);
 

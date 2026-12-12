@@ -81,11 +81,11 @@ impl<'a> SearchText<'a> {
         self.body
     }
 
-    /// Matches of `regex` that start in searched text, in body order.
+    /// Matches of `regex` that do not overlap any skipped range, in body order.
     ///
-    /// A match belongs to the text it starts in: one that starts inside a skipped range
-    /// is dropped and the search resumes where that range ends, so it cannot swallow a
-    /// later match in searched text.
+    /// A match that starts inside or crosses into a skipped range is dropped and the
+    /// search resumes where that range ends, so excluded code or URLs cannot trigger a
+    /// ban or satisfy a requirement.
     pub(super) fn matches<'s>(&'s self, regex: &'s Regex) -> impl Iterator<Item = Match<'a>> + 's {
         let mut at = 0;
         std::iter::from_fn(move || {
@@ -94,11 +94,13 @@ impl<'a> SearchText<'a> {
                 let next = self
                     .skipped
                     .partition_point(|range| range.end <= found.start());
-                if let Some(range) = self
-                    .skipped
-                    .get(next)
-                    .filter(|range| range.start <= found.start())
-                {
+                if let Some(range) = self.skipped.get(next).filter(|range| {
+                    if found.is_empty() {
+                        range.start <= found.start()
+                    } else {
+                        range.start < found.end()
+                    }
+                }) {
                     at = range.end;
                     continue;
                 }

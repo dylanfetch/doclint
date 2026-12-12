@@ -117,6 +117,29 @@ pub enum IgnoreStatus {
     InSubmodule,
 }
 
+/// One entry queried against `git check-ignore`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct IgnoreQuery {
+    /// Normalized path relative to the lint root.
+    pub path: RepoPath,
+    /// When `true`, query with a trailing `/` so directory-only rules (e.g., `build/`)
+    /// match missing directories without inventing a synthetic child path.
+    pub as_dir: bool,
+}
+
+impl IgnoreQuery {
+    pub(crate) const fn path(path: RepoPath) -> Self {
+        Self {
+            path,
+            as_dir: false,
+        }
+    }
+
+    pub(crate) const fn dir(path: RepoPath) -> Self {
+        Self { path, as_dir: true }
+    }
+}
+
 /// Git work tree containing the lint root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitContext {
@@ -186,29 +209,46 @@ impl GitContext {
         &self,
         paths: &[RepoPath],
     ) -> Result<BTreeMap<RepoPath, IgnoreStatus>, GitError> {
+        let queries: Vec<IgnoreQuery> = paths.iter().cloned().map(IgnoreQuery::path).collect();
+        let statuses = self.check_ignore_queries(&queries)?;
+        Ok(statuses
+            .into_iter()
+            .map(|(query, status)| (query.path, status))
+            .collect())
+    }
+
+    /// Classifies `queries` (plain paths and/or trailing-slash directory spellings) in one
+    /// `git check-ignore --stdin -z` call.
+    pub(crate) fn check_ignore_queries(
+        &self,
+        queries: &[IgnoreQuery],
+    ) -> Result<BTreeMap<IgnoreQuery, IgnoreStatus>, GitError> {
         let mut statuses = BTreeMap::new();
-        if paths.is_empty() {
+        if queries.is_empty() {
             return Ok(statuses);
         }
         let gitlinks = self.gitlinks()?;
         let mut symlinks = BTreeMap::new();
         let mut batch = Vec::new();
-        for path in paths {
-            if statuses.contains_key(path) {
+        for query in queries {
+            if statuses.contains_key(query) {
                 continue;
             }
-            let status = if ancestors(path).any(|dir| gitlinks.contains(&dir)) {
+            let status = if ancestors(&query.path).any(|dir| gitlinks.contains(&dir)) {
                 IgnoreStatus::InSubmodule
-            } else if self.is_beyond_symlink(path, &mut symlinks)? {
+            } else if self.is_beyond_symlink(&query.path, query.as_dir, &mut symlinks)? {
                 IgnoreStatus::BeyondSymlink
             } else {
                 // `./` keeps a leading `:` from being read as pathspec magic.
                 batch.extend_from_slice(b"./");
-                batch.extend_from_slice(path.as_str().as_bytes());
+                batch.extend_from_slice(query.path.as_str().as_bytes());
+                if query.as_dir {
+                    batch.push(b'/');
+                }
                 batch.push(0);
                 IgnoreStatus::NotIgnored
             };
-            statuses.insert(path.clone(), status);
+            statuses.insert(query.clone(), status);
         }
         if batch.is_empty() {
             return Ok(statuses);
@@ -220,8 +260,18 @@ impl GitContext {
         for record in nul_records(&stdout) {
             let status = std::str::from_utf8(record)
                 .ok()
-                .and_then(|echoed| RepoPath::parse(echoed.strip_prefix("./")?).ok())
-                .and_then(|path| statuses.get_mut(&path))
+                .and_then(|echoed| echoed.strip_prefix("./"))
+                .and_then(|echoed| {
+                    let (trimmed, as_dir) = match echoed.strip_suffix('/') {
+                        Some(path) => (path, true),
+                        None => (echoed, false),
+                    };
+                    Some(IgnoreQuery {
+                        path: RepoPath::parse(trimmed).ok()?,
+                        as_dir,
+                    })
+                })
+                .and_then(|query| statuses.get_mut(&query))
                 .ok_or_else(|| {
                     let echoed = String::from_utf8_lossy(record);
                     malformed(&args, &format!("`{echoed}` was not in the batch"))
@@ -252,17 +302,22 @@ impl GitContext {
         Ok(gitlinks)
     }
 
-    /// `true` when a parent directory of `path` is a symbolic link on disk.
+    /// `true` when a parent directory of `path` (or `path` itself when `include_self` is
+    /// `true`, as for trailing-slash directory queries) is a symbolic link on disk.
     ///
     /// Ancestors are inspected from the lint root outward so a symlink is recognized
     /// before descending through it into a target directory that may be unreadable.
     fn is_beyond_symlink(
         &self,
         path: &RepoPath,
+        include_self: bool,
         cache: &mut BTreeMap<RepoPath, bool>,
     ) -> Result<bool, GitError> {
         let mut dirs: Vec<RepoPath> = ancestors(path).collect();
         dirs.reverse();
+        if include_self {
+            dirs.push(path.clone());
+        }
         for dir in dirs {
             let is_symlink = if let Some(&known) = cache.get(&dir) {
                 known

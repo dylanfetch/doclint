@@ -9,7 +9,7 @@ use std::path::Path;
 use super::{Report, finding};
 use crate::config::{PathRefsRule, RuleHeader};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathError};
-use crate::git::{GitContext, IgnoreStatus};
+use crate::git::{GitContext, IgnoreQuery, IgnoreStatus};
 use crate::markdown::CodeBlockKind;
 use crate::rules::DocContext;
 use crate::rules::links::missing_remedy;
@@ -217,20 +217,14 @@ fn starts_at_lint_root(path: &str) -> bool {
     !(rooted_elsewhere || host_like || path.starts_with("path/to/"))
 }
 
-/// A path below directory `dir`, whose ignore status answers for the directory: Git
-/// matches a `dir/` pattern against a missing directory only through a path inside it.
-fn inside(dir: &RepoPath) -> Option<RepoPath> {
-    dir.join("_").ok()
-}
-
 /// Reports the gathered references that name nothing, or a file where a directory is
 /// spelled.
 ///
-/// Distinct paths are classified with at most one `git check-ignore` batch, and only a
-/// path Git ignores is exempt: it may legitimately be absent from a checkout. A
-/// reference that may name a directory is also exempt when Git ignores what would be
-/// inside it. Outside a Git work tree every path is checked. Only a confirmed absence is
-/// a finding; a failed Git or disk query is an error.
+/// Distinct paths — plus trailing-slash directory spellings for references that may name
+/// a directory — are classified in at most one `git check-ignore` batch, and only a path
+/// Git ignores is exempt: it may legitimately be absent from a checkout. Outside a Git
+/// work tree every path is checked. Only a confirmed absence is a finding; a failed Git
+/// or disk query is an error.
 pub(super) fn settle(
     index: &PathIndex,
     sites: &[Site<'_>],
@@ -240,21 +234,29 @@ pub(super) fn settle(
         return Ok(());
     }
     let may_be_directory = |site: &Site<'_>| site.spelling != Spelling::File;
-    let mut asked: BTreeSet<RepoPath> = sites.iter().map(|site| site.target.clone()).collect();
-    let directories = sites.iter().filter(|site| may_be_directory(site));
-    asked.extend(directories.filter_map(|site| inside(&site.target)));
-    let asked: Vec<RepoPath> = asked.into_iter().collect();
+    let mut asked: BTreeSet<IgnoreQuery> = BTreeSet::new();
+    for site in sites {
+        asked.insert(IgnoreQuery::path(site.target.clone()));
+        if may_be_directory(site) {
+            asked.insert(IgnoreQuery::dir(site.target.clone()));
+        }
+    }
+    let asked: Vec<IgnoreQuery> = asked.into_iter().collect();
     let statuses = match GitContext::discover(index.root())? {
-        Some(git) => git.check_ignore(&asked)?,
+        Some(git) => git.check_ignore_queries(&asked)?,
         None => BTreeMap::new(),
     };
-    let ignored = |path: &RepoPath| statuses.get(path) == Some(&IgnoreStatus::Ignored);
+    let is_ignored = |path: &RepoPath, as_dir: bool| {
+        statuses.get(&IgnoreQuery {
+            path: path.clone(),
+            as_dir,
+        }) == Some(&IgnoreStatus::Ignored)
+    };
 
     let mut kinds: BTreeMap<&RepoPath, PathKind> = BTreeMap::new();
     for site in sites {
         let (written, target) = (site.written, &site.target);
-        let contents_ignored = || inside(target).is_some_and(|below| ignored(&below));
-        if ignored(target) || (may_be_directory(site) && contents_ignored()) {
+        if is_ignored(target, false) || (may_be_directory(site) && is_ignored(target, true)) {
             continue;
         }
         let kind = if let Some(&kind) = kinds.get(target) {
