@@ -19,6 +19,7 @@ Shared routing layer for every agent working in `dylanfetch/doclint`. Keep this 
 
 | Task | Read before acting |
 | --- | --- |
+| Reviewing the codebase for cleanup or accumulated maintenance work | [Periodic cleanup reviews](docs/reference/cleanup.md) |
 | Taking a change from issue to merged PR (planning, branching, PRs, review, merging, cleanup) | [Development workflow](docs/reference/development-workflow.md), [Architecture](docs/architecture.md) |
 | Writing or modifying Rust code | [Rust standards](docs/reference/rust-standards.md), [Architecture](docs/architecture.md) |
 | Reviewing a plan or pull request | [Review brief](docs/reference/review-brief.md) *(read from `origin/main`)* |
