@@ -24,6 +24,7 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `doclint.toml` |
 | `doclint lint-rubric [ROOT] --rule ID --pass PATH --fail PATH --model ID [flags]` | Calibrates one `[[rules.semantic]]` rule: checks that its criteria decide labeled documents as labeled |
 | `doclint models [--format json]` | Lists the pay-as-you-go decision models Tier 3 can use, with context length and prices |
+| `doclint auth <login\|status\|logout>` | Authenticates with OpenRouter via OAuth PKCE, shows credential source, or removes stored credentials |
 
 Without a `doclint.toml`, every command uses zero-config defaults. Command failures exit `1`.
 
@@ -64,7 +65,7 @@ Without a `doclint.toml`, every command uses zero-config defaults. Command failu
 | `claim_citation` | One paragraph or list item and one document it links to, narrowed by `targets` | At the paragraph or list item, identified by a digest of its text and the cited path |
 
 - **Data sent:** the state of a request is JSON holding the mode, root-relative paths, and the text above, beside the rule's two criteria and a fixed instruction. Ignored files, non-document assets, and documents not reached as a matched link or shared-entity peer are never sent to a decision model (for `shared_entity_pair`, eligible candidate documents are read locally to discover matching `entity_field` values, and deterministic link checks may still read ignored fragment targets). Remote requests always carry `provider.data_collection = "deny"`.
-- **Endpoint:** OpenRouter by default, which needs `OPENROUTER_API_KEY`. `--endpoint` accepts a loopback origin only (`127.0.0.1`, `localhost`, `[::1]`), which gets no key and serves both the catalog and the decisions.
+- **Endpoint:** OpenRouter by default, which uses `OPENROUTER_API_KEY` or credentials stored by `doclint auth login`. `--endpoint` accepts a loopback origin only (`127.0.0.1`, `localhost`, `[::1]`), which gets no key and serves both the catalog and the decisions.
 - **Budget:** before a request is sent, its worst case at catalog prices is reserved against `--max-cost`: the model's whole context length as input and again as output, plus the request fee. A request that does not fit is not sent. The default cap of `0` therefore fits only cache replays and models without any charge; a per-token model without a stated context length cannot be used. Nothing is estimated from text length. After the answer, the greater of its catalog cost and the cost the provider reported is charged and the rest of the reservation is released.
 - **Cache replay:** a decision already in `.doclint/cache/decisions.jsonl` is replayed without a key, a catalog read, a reservation, or a request, so a repeated run costs nothing. `.doclint/**` is ignored by default; add `.doclint/` to `.gitignore` in repositories that use Tier 3.
 - **Incomplete runs:** a run that cannot finish (budget exhausted, missing key or price, unusable cache, failed request) stops at the first such item, prints what it finished, and exits `75`; it never writes a baseline, and no baseline or `--deny-warnings` turns it into another exit code. The report's `semantic` lines (a `semantic` object in JSON) state the reason, whether a sent request may have been billed, and the cost evidence: requests answered and replayed, catalog cost, reported cost, and any amount still reserved.
@@ -89,9 +90,21 @@ Without a `doclint.toml`, every command uses zero-config defaults. Command failu
 **Tier 3 privacy and billing guardrails**, enforced by the decision client behind `--semantic` and `lint-rubric`:
 
 - Remote endpoints must be HTTPS and every remote request sends `provider.data_collection = "deny"`; plain HTTP is accepted for loopback servers only.
-- `OPENROUTER_API_KEY` is sent only with inference requests to `https://openrouter.ai`: never to the catalog, a loopback server, or any other origin.
+- OpenRouter credentials (`OPENROUTER_API_KEY` or stored `auth.json`) are sent only with inference requests to `https://openrouter.ai`: never to the catalog, a loopback server, or any other origin.
 - Redirects are refused and an inference request is sent once, never retried; a failure after it was sent is reported as possibly billed.
 - Answers are replayed from `.doclint/cache/decisions.jsonl`, which stores only a SHA-256 digest and the score of each inference, never document text or prompts.
+
+## `doclint auth`
+
+Authenticate once with OpenRouter via browser OAuth PKCE instead of exporting `OPENROUTER_API_KEY` in every project:
+
+- `doclint auth login [--no-browser]` — starts an ephemeral loopback callback (`http://127.0.0.1:<port>/callback`), prints the OpenRouter OAuth PKCE (`S256`) authorization URL, opens a browser best-effort unless `--no-browser` is passed (for WSL, SSH, or headless sessions), exchanges the code via `POST https://openrouter.ai/api/v1/auth/keys`, and writes credentials atomically to `$XDG_CONFIG_HOME/doclint/auth.json` (fallback `~/.config/doclint/auth.json`; `%APPDATA%\doclint\auth.json` on Windows) with `0600` file permissions (`0700` directory) on Unix.
+- `doclint auth status [--format text|json]` — reports whether OpenRouter authentication is configured, the active credential source (`env_var`, `stored_file`, or `none`), and the stored file's state without ever printing the key.
+- `doclint auth logout` — removes the stored credentials file idempotently and notes if `OPENROUTER_API_KEY` is still set in the environment.
+
+**Credential precedence:** (1) `OPENROUTER_API_KEY` environment variable (highest precedence, for CI and headless overrides), (2) stored `auth.json`, (3) unauthenticated. A non-empty invalid `OPENROUTER_API_KEY` or a corrupt/unreadable `auth.json` fails closed on OpenRouter preflight rather than falling back silently.
+
+**Security:** `code`, `code_verifier`, and API keys are never printed, logged, or embedded in errors or `Debug` output. Stored credentials live only in the user's config directory — never inside a repository or `.doclint/`. `doclint auth` never reads `doclint.toml`.
 
 ## Status
 
