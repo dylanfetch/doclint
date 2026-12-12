@@ -1,7 +1,114 @@
-//! Configuration domain types and policy vocabularies.
+//! `doclint.toml` configuration: strict raw input, compiled policy, and policy vocabularies.
+//!
+//! [`CompiledPolicy::compile`] is the only path from TOML text to usable policy. The raw
+//! serde input types stay private to this module, so rules and commands can only consume
+//! validated settings, kinds, custom rules, and precompiled matchers.
 
+use std::error::Error;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+pub mod custom;
 pub mod enums;
+pub mod facts;
+pub mod kinds;
+pub mod matchers;
+pub mod policy;
+mod raw;
+pub mod selector;
+pub mod semantic;
+pub mod settings;
 
+pub use custom::{
+    CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, PrefixRoot,
+    RegistryRule, RuleHeader, VocabEntry, VocabularyRule, VocabularySource,
+};
 pub use enums::{
     DocScope, EnumVariant, FrontmatterType, ParseEnumError, SemanticMode, Severity, SluggerDialect,
 };
+pub use facts::{FactCheck, FactNeeds, FactsRule};
+pub use kinds::{Conditional, FieldSpec, FrontmatterSchema, Kind};
+pub use matchers::{DocMatcher, FullMatchRegex, GlobList};
+pub use policy::{CONFIG_FILE_NAME, CompiledPolicy, DocPolicy, RuleInfo};
+pub use selector::{OffReason, RuleSelection, RuleSet};
+pub use semantic::{Criteria, SemanticContext, SemanticRule};
+pub use settings::{
+    DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, FileUrlMount, MountTarget, Settings,
+};
+
+/// Failure to read, parse, or compile a `doclint.toml`.
+#[derive(Debug)]
+pub enum ConfigError {
+    /// The config file exists but could not be read, or an explicit path is missing.
+    Read {
+        /// Path that was read.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        source: io::Error,
+    },
+    /// The text is not valid TOML or uses an unknown key, wrong type, or unknown enum value.
+    Parse {
+        /// Parser message including line and column.
+        message: String,
+    },
+    /// The TOML is well-formed but declares an invalid or contradictory policy.
+    Invalid {
+        /// Dotted location of the offending value (for example `kinds[0].frontmatter`).
+        context: String,
+        /// What is wrong and how to fix it.
+        message: String,
+    },
+}
+
+impl ConfigError {
+    pub(crate) fn invalid(context: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Invalid {
+            context: context.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => {
+                write!(f, "cannot read config `{}`: {source}", path.display())
+            }
+            Self::Parse { message } => write!(f, "invalid config: {}", message.trim_end()),
+            Self::Invalid { context, message } => {
+                write!(f, "invalid config at {context}: {message}")
+            }
+        }
+    }
+}
+
+impl Error for ConfigError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            Self::Parse { .. } | Self::Invalid { .. } => None,
+        }
+    }
+}
+
+/// Compiles `source` against the lint root `.` for unit tests across the config modules.
+#[cfg(test)]
+pub(crate) fn compile_for_test(source: &str) -> Result<CompiledPolicy, ConfigError> {
+    CompiledPolicy::compile(source, std::path::Path::new("."))
+}
+
+/// Returns the rendered compile error for `source`, panicking when it compiles.
+#[cfg(test)]
+pub(crate) fn compile_error(source: &str) -> String {
+    compile_for_test(source)
+        .expect_err("config must be rejected")
+        .to_string()
+}
+
+/// Lists the keys the private raw table for `section` accepts, for schema sync tests.
+#[cfg(test)]
+pub(crate) fn accepted_keys(section: &str) -> Vec<String> {
+    raw::accepted_keys(section)
+}
