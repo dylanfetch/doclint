@@ -116,7 +116,7 @@ impl Walk<'_> {
                     has_image: false,
                 });
             }
-            Tag::Paragraph => self.claims.paragraph(range),
+            Tag::Paragraph => self.claims.start_paragraph(range),
             Tag::List(_) => self.claims.start_list(range.start),
             Tag::Item => self.claims.start_item(range.start),
             Tag::CodeBlock(kind) => {
@@ -149,6 +149,7 @@ impl Walk<'_> {
     fn end(&mut self, tag: TagEnd, range: Range<usize>) {
         match tag {
             TagEnd::Heading(_) => self.finish_heading(range),
+            TagEnd::Paragraph => self.claims.end_paragraph(),
             TagEnd::Item => self.claims.end_item(range.end),
             TagEnd::CodeBlock => self.finish_code_block(range),
             TagEnd::Image => self.image_depth = self.image_depth.saturating_sub(1),

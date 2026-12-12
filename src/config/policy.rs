@@ -40,14 +40,21 @@ pub struct CompiledPolicy {
 impl CompiledPolicy {
     /// Loads the policy for `lint_root`.
     ///
-    /// Without `explicit`, `<lint_root>/doclint.toml` is read and a missing file yields the
-    /// zero-config defaults. An `explicit` path must exist. Any other failure is an error.
+    /// Without `explicit`, `<lint_root>/doclint.toml` is read and a genuinely absent file yields
+    /// the zero-config defaults; broken symlinks and other read failures still return
+    /// [`ConfigError::Read`]. An `explicit` path must exist.
     pub fn load(lint_root: &Path, explicit: Option<&Path>) -> Result<Self, ConfigError> {
         let path = explicit.map_or_else(|| lint_root.join(CONFIG_FILE_NAME), Path::to_path_buf);
         match fs::read_to_string(&path) {
             Ok(source) => Self::compile(&source, lint_root),
             Err(err) if explicit.is_none() && err.kind() == io::ErrorKind::NotFound => {
-                Self::compile("", lint_root)
+                match fs::symlink_metadata(&path) {
+                    Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
+                        Self::compile("", lint_root)
+                    }
+                    Ok(_) => Err(ConfigError::Read { path, source: err }),
+                    Err(source) => Err(ConfigError::Read { path, source }),
+                }
             }
             Err(source) => Err(ConfigError::Read { path, source }),
         }
@@ -357,6 +364,57 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
             CompiledPolicy::load(root, Some(&explicit)).expect_err("explicit path must exist");
         assert!(matches!(&err, ConfigError::Read { path, .. } if *path == explicit));
         assert!(err.to_string().contains("custom.toml"));
+
+        let dir_root =
+            std::env::temp_dir().join(format!("doclint-policy-dir-{}", std::process::id()));
+        let default_dir = dir_root.join(CONFIG_FILE_NAME);
+        let _ = fs::remove_dir_all(&dir_root);
+        fs::create_dir_all(&default_dir).expect("create directory at default config path");
+        let dir_err = CompiledPolicy::load(&dir_root, None)
+            .expect_err("unreadable default path must not fall back to zero config");
+        let _ = fs::remove_dir_all(&dir_root);
+        assert!(matches!(&dir_err, ConfigError::Read { path, .. } if *path == default_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_dangling_default_symlink_and_follows_valid_symlink() {
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("doclint-policy-symlink-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&dir.0);
+        fs::create_dir_all(&dir.0).expect("create temp dir");
+
+        let default_path = dir.0.join(CONFIG_FILE_NAME);
+        let missing_target = dir.0.join("missing.toml");
+        symlink(&missing_target, &default_path).expect("create dangling symlink");
+
+        let err = CompiledPolicy::load(&dir.0, None)
+            .expect_err("dangling default symlink must not fall back to zero config");
+        assert!(matches!(&err, ConfigError::Read { path, .. } if *path == default_path));
+
+        let real_target = dir.0.join("real.toml");
+        fs::write(
+            &real_target,
+            "[[kinds]]\nname = 'adr'\nfiles = ['adr/**']\n",
+        )
+        .expect("write target");
+        fs::remove_file(&default_path).expect("remove dangling symlink");
+        symlink(&real_target, &default_path).expect("create valid symlink");
+
+        let policy = CompiledPolicy::load(&dir.0, None).expect("valid symlink loads");
+        assert_eq!(policy.kinds.len(), 1);
+        assert_eq!(policy.kinds[0].name, "adr");
     }
 
     #[test]
