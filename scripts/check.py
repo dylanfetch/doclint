@@ -95,10 +95,9 @@ def check_dogfood_docs(root: Path) -> tuple[StepStatus, str]:
 
 
 def resolve_merge_base(root: Path, rev: str = "HEAD") -> str | None:
-    for ref in ("origin/main", "main"):
-        res = git(["merge-base", rev, ref], cwd=root, allow_failure=True)
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
+    res = git(["merge-base", rev, "origin/main"], cwd=root, allow_failure=True)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
     return None
 
 
