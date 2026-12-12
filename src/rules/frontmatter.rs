@@ -93,7 +93,7 @@ pub(super) fn frozen_changes(policy: &CompiledPolicy, changed: &[RepoPath]) -> V
 }
 
 /// Position of a frontmatter line; YAML entries carry a line but no column.
-const fn at_line(line: NonZeroUsize) -> Position {
+pub(super) const fn at_line(line: NonZeroUsize) -> Position {
     Position::at(line, NonZeroUsize::MIN)
 }
 
@@ -163,7 +163,7 @@ impl<'a> Fields<'a> {
 }
 
 /// Text of a scalar value as schema constraints compare it; `None` for lists, maps, and null.
-fn scalar_text(value: &FrontmatterValue) -> Option<Cow<'_, str>> {
+pub(super) fn scalar_text(value: &FrontmatterValue) -> Option<Cow<'_, str>> {
     match value {
         FrontmatterValue::String(text) => Some(Cow::Borrowed(text)),
         FrontmatterValue::Bool(value) => Some(Cow::Owned(value.to_string())),

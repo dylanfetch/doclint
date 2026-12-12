@@ -1,9 +1,10 @@
-//! Seeded-failure and clean-document tests for every built-in rule.
+//! Seeded-failure and clean-document tests for every built-in rule and custom rule family.
 //!
 //! Each test lints a throwaway tree through the same pipeline as `doclint check` and
 //! compares every finding as one line: `CODE location identity => remedy`.
 
-use crate::config::CompiledPolicy;
+use crate::CheckError;
+use crate::config::{CompiledPolicy, CustomRule, Severity};
 use crate::testutil::TempTree;
 use crate::workspace::{Selection, SelectionRequest, WorkspaceError};
 
@@ -11,7 +12,7 @@ fn try_lint(
     tree: &TempTree,
     config: &str,
     diff_base: Option<&str>,
-) -> Result<Vec<String>, WorkspaceError> {
+) -> Result<Vec<String>, CheckError> {
     let policy = CompiledPolicy::compile(config, tree.path()).expect("valid config");
     let request = SelectionRequest {
         files: &[],
@@ -20,13 +21,25 @@ fn try_lint(
     let selection = Selection::select(tree.path(), &policy, request)?;
     let findings = crate::collect_findings(tree.path(), &policy, &selection)?;
     let line = |finding: &crate::diagnostic::Finding| {
-        let rule = finding.code.as_builtin().expect("built-in rule");
-        assert_eq!(finding.severity, rule.default_severity(), "{rule}");
+        // A built-in reports its registry severity; a custom rule the severity its header
+        // declares, which is `error` unless a test says otherwise.
+        let expected = match finding.code.as_builtin() {
+            Some(rule) => rule.default_severity(),
+            None => custom_severity(&policy, finding.code.as_str()),
+        };
+        assert_eq!(finding.severity, expected, "{}", finding.code);
         assert!(!finding.message.is_empty() && !finding.message.contains('\n'));
-        let (location, identity) = (finding.location_display(), &finding.identity);
-        format!("{rule} {location} {identity} => {}", finding.remedy)
+        let (code, location, identity) =
+            (&finding.code, finding.location_display(), &finding.identity);
+        format!("{code} {location} {identity} => {}", finding.remedy)
     };
     Ok(findings.iter().map(line).collect())
+}
+
+fn custom_severity(policy: &CompiledPolicy, id: &str) -> Severity {
+    let mut headers = policy.custom_rules.iter().map(CustomRule::header);
+    let header = headers.find(|header| header.id.as_str() == id);
+    header.expect("finding of a configured rule").severity
 }
 
 fn lint(tree: &TempTree, config: &str) -> Vec<String> {
@@ -197,7 +210,8 @@ fn file_urls_are_checked_below_mounts_and_rejected_elsewhere() {
     tree.write("docs/a.md", unreadable);
     if cfg!(unix) {
         let err = try_lint(&tree, &mounted, None).expect_err("name too long");
-        assert!(matches!(err, WorkspaceError::Io { .. }), "{err}");
+        let io = matches!(err, CheckError::Workspace(WorkspaceError::Io { .. }));
+        assert!(io, "{err}");
     }
     let disabled = mounted.replacen("include", "ignore_rules = ['LNK001']\ninclude", 1);
     assert_eq!(lint(&tree, &disabled), NONE);
@@ -467,4 +481,597 @@ fn frozen_rule_reports_every_changed_frozen_path_under_a_diff_base() {
         try_lint(&tree, &ignored, Some("HEAD")).expect("lint"),
         [live]
     );
+}
+
+/// Keeps the built-in link rules out of a custom rule's expected findings.
+const NO_LINK_RULES: &str = "[settings]\nignore_rules = ['LNK']\n";
+
+#[test]
+fn pattern_rules_ban_and_require_text_outside_skipped_spans() {
+    let config = |toggles: &str| {
+        format!(
+            "{NO_LINK_RULES}\n[[rules.pattern]]\nid = 'no-todo'\npattern = '\\bTODO\\b'\n{toggles}\n\
+             [[rules.pattern]]\nid = 'owner'\npattern = '(?m)^Owner: \\S+'\nrequire = true\n"
+        )
+    };
+    let tree = TempTree::new("rules-pattern");
+    tree.write(
+        "seeded.md",
+        "---\ntitle: TODO\n---\n\
+         Ünï TODO prose\n\
+         `TODO` inline, then TODO after\n\
+         [TODO label](TODO.md) ![TODO alt](img/TODO.png)\n\
+         <https://example.com/TODO> and https://example.com/TODO.\n\
+         [ref TODO][r] [[TODO note|TODO alias]]\n\n\
+         \x20   TODO indented\n\n\
+         ```\nTODO fenced\nOwner: fenced\n```\n\n\
+         [r]: TODO.md\n\n\
+         `x`Owner: inline\n",
+    );
+    let found = |toggles: &str| lint(&tree, &config(toggles));
+    let todo = |location: &str| {
+        format!("no-todo seeded.md:{location} match:TODO => remove or rewrite `TODO`")
+    };
+    // Frontmatter is not body text. Link text, image alt text, and wikilink aliases are
+    // searched; code, destinations, and URLs are not. The required line start is neither
+    // the start of a fenced line nor the text after a skipped code span.
+    let owner =
+        "owner seeded.md match:(?m)^Owner%3A \\S+ => add text that matches `(?m)^Owner: \\S+`";
+    let prose = ["4:5", "5:21", "6:2", "6:25", "8:6", "8:27"].map(todo);
+    let expect = |extra: &[&str]| {
+        let mut lines: Vec<String> = prose
+            .iter()
+            .cloned()
+            .chain(extra.iter().map(|at| todo(at)))
+            .collect();
+        lines.sort_by_key(|line| {
+            let at = line
+                .split([':', ' '])
+                .filter_map(|part| part.parse::<usize>().ok());
+            at.take(2).collect::<Vec<usize>>()
+        });
+        lines.insert(0, owner.to_owned());
+        lines
+    };
+    assert_eq!(found(""), expect(&[]));
+    // Each exclusion is switched off on its own.
+    assert_eq!(
+        found("exclude_code_blocks = false"),
+        expect(&["10:5", "13:1"])
+    );
+    assert_eq!(found("exclude_inline_code = false"), expect(&["5:2"]));
+    assert_eq!(
+        found("exclude_urls = false"),
+        expect(&["6:14", "6:39", "7:22", "7:52", "8:17", "17:6"])
+    );
+
+    tree.write(
+        "seeded.md",
+        "Owner: ann\n\n`TODO` [docs](https://example.com/TODO) [[TODO]]\n\n```\nTODO\n```\n",
+    );
+    assert_eq!(found(""), NONE);
+
+    // Matches that start in prose but overlap excluded code or link destinations cannot
+    // trigger a ban or satisfy a requirement, while a real prose match still counts.
+    let line_config = format!(
+        "{NO_LINK_RULES}\n[[rules.pattern]]\nid = 'ban-line'\npattern = '(?m)^.*TODO.*$'\n\
+         [[rules.pattern]]\nid = 'req-line'\npattern = '(?m)^.*NEED.*$'\nrequire = true\n"
+    );
+    tree.write(
+        "seeded.md",
+        "Example: `TODO` and [link](docs/TODO.md)\nAlso: `NEED` and [link](docs/NEED.md)\n",
+    );
+    assert_eq!(
+        lint(&tree, &line_config),
+        ["req-line seeded.md match:(?m)^.*NEED.*$ => add text that matches `(?m)^.*NEED.*$`"]
+    );
+    tree.write(
+        "seeded.md",
+        "Example: `TODO` and [link](docs/TODO.md)\nReal TODO line\nReal NEED line\n",
+    );
+    assert_eq!(
+        lint(&tree, &line_config),
+        ["ban-line seeded.md:2:1 match:Real TODO line => remove or rewrite `Real TODO line`"]
+    );
+}
+
+const VOCABULARY_TERMS: &str = "\
+terms = [
+  { prefer = 'GitHub', avoid = ['Github', 'git hub'] },
+  { prefer = 'command line interface', avoid = ['command line', 'CLI tool'] },
+  { prefer = 'email', avoid = ['e-mail'] },
+  { prefer = 'message', avoid = ['mail'] },
+  { prefer = 'single sign-on', avoid = ['SSO'] },
+  { prefer = 'Kubernetes', avoid = ['k8s', 'kube'] },
+]
+";
+
+#[test]
+fn vocabulary_rules_flag_avoided_spellings_but_not_preferred_text() {
+    let config = |toggles: &str| {
+        format!(
+            "{NO_LINK_RULES}\n[[rules.vocabulary]]\nid = 'terms'\n\
+             skip = ['Single Sign-On', 'K8S']\n{toggles}\n{VOCABULARY_TERMS}"
+        )
+    };
+    let tree = TempTree::new("rules-vocabulary");
+    tree.write(
+        "seeded.md",
+        "Push to github, Github, or git hub; GitHub is fine.\n\
+         Use the command line or a CLI tool; the command line interface is preferred.\n\
+         Send an e-mail, not mail.\n\
+         SSO and k8s are skipped, kube is not.\n\
+         `github` and https://github.com/x and [github docs](https://example.com/github)\n\n\
+         ```\ngithub\n```\n",
+    );
+    let hit = |at: &str, written: &str, prefer: &str| {
+        format!("terms seeded.md:{at} match:{written} => write `{prefer}`")
+    };
+    // A case-only miss is a finding and the exact preferred spelling is not; the longest
+    // avoided spelling wins inside one entry (`git hub`) and across entries (`e-mail`
+    // over `mail`); `skip` drops a whole entry by its preferred term or one spelling.
+    let prose = [
+        hit("1:9", "github", "GitHub"),
+        hit("1:17", "Github", "GitHub"),
+        hit("1:28", "git hub", "GitHub"),
+        hit("2:9", "command line", "command line interface"),
+        hit("2:27", "CLI tool", "command line interface"),
+        hit("3:9", "e-mail", "email"),
+        hit("3:21", "mail", "message"),
+        hit("4:26", "kube", "Kubernetes"),
+    ];
+    let label = hit("5:40", "github", "GitHub");
+    let found = |toggles: &str| lint(&tree, &config(toggles));
+    let expect = |code: &[String]| [&prose[..], code, std::slice::from_ref(&label)].concat();
+    assert_eq!(found(""), expect(&[]));
+    // URLs are always skipped; the two kinds of code are switched on independently.
+    let inline = expect(&[hit("5:2", "github", "GitHub")]);
+    assert_eq!(found("exclude_inline_code = false"), inline);
+    let mut fenced = expect(&[]);
+    fenced.push(hit("8:1", "github", "GitHub"));
+    assert_eq!(found("exclude_code_blocks = false"), fenced);
+
+    tree.write(
+        "seeded.md",
+        "GitHub, the command line interface, email, and Kubernetes.\n\n`git hub` <https://github.com>\n",
+    );
+    assert_eq!(found(""), NONE);
+}
+
+#[test]
+fn vocabulary_glossaries_are_read_lazily_and_validated() {
+    let config = "[[rules.vocabulary]]\nid = 'glossary'\nfrom_markdown = 'glossary.md'\nfiles = ['docs/**', 'glossary.md']\n";
+    let tree = TempTree::new("rules-glossary");
+    // The glossary is where the avoided spellings are written, so it is not checked.
+    tree.write(
+        "glossary.md",
+        "# Glossary\n\n**GitHub**:\nThe forge we use.\n_Avoid_: Github, git hub\n\n\
+         - **Kubernetes**: Orchestrator. *Avoid*: k8s\n\n\
+         **Plain**: A definition without avoided spellings.\n\n\
+         ```\n**Fenced**: an example. _Avoid_: forge\n```\n",
+    );
+    tree.write("notes.md", "Outside `files`: github and k8s.\n");
+    assert_eq!(lint(&tree, config), NONE);
+
+    tree.write("docs/a.md", "The forge is on github, deployed to k8s.\n");
+    assert_eq!(
+        lint(&tree, config),
+        [
+            "glossary docs/a.md:1:17 match:github => write `GitHub`",
+            "glossary docs/a.md:1:37 match:k8s => write `Kubernetes`",
+        ]
+    );
+    tree.write("docs/a.md", "GitHub and Kubernetes.\n");
+    assert_eq!(lint(&tree, config), NONE);
+
+    // An entry that cannot be compiled, and a glossary that declares nothing to avoid,
+    // fail the run instead of checking nothing.
+    let invalid = |glossary: &str| {
+        tree.write("glossary.md", glossary);
+        let err = try_lint(&tree, config, None).expect_err("invalid glossary");
+        assert!(matches!(err, CheckError::Config(_)), "{err}");
+        err.to_string()
+    };
+    let empty_list = invalid("**GitHub**: The forge.\n\n_Avoid_:\n");
+    assert!(
+        empty_list.contains("glossary `glossary.md` line 3 (`GitHub`).avoid: must not be empty"),
+        "{empty_list}"
+    );
+    assert!(invalid("**GitHub**: _Avoid_: GitHub\n").contains("both preferred and avoided"));
+    let no_entries = invalid("**GitHub**: The forge.\n");
+    assert!(
+        no_entries.contains("glossary `glossary.md`: found no"),
+        "{no_entries}"
+    );
+
+    // A missing glossary only matters to a rule that applies to some target.
+    std::fs::remove_file(tree.path().join("glossary.md")).expect("remove glossary");
+    let err = try_lint(&tree, config, None).expect_err("missing glossary");
+    assert!(
+        matches!(err, CheckError::Workspace(WorkspaceError::Io { .. })),
+        "{err}"
+    );
+    std::fs::remove_file(tree.path().join("docs/a.md")).expect("remove target");
+    assert_eq!(lint(&tree, config), NONE);
+}
+
+const PATH_REFS: &str = "\
+[[rules.path_refs]]
+id = 'paths'
+files = ['docs/**']
+check_dirs = true
+fenced_flags = ['paths']
+[rules.path_refs.prefix_roots]
+'@app' = 'packages/app/src'
+";
+
+/// Tree with one document full of path references; `build/`, `*.log`, and `_*` are in `.gitignore`.
+fn path_refs_tree(tree: TempTree) -> TempTree {
+    tree.write(".gitignore", "build/\n*.log\n_*\n");
+    tree.write("src/lib.rs", "");
+    tree.write("packages/app/src/main.rs", "");
+    tree.write(
+        "docs/guide.md",
+        "See `src/lib.rs`, `src/libs.rs`, and `src/libs.rs` again.\n\
+         Ignored `build/out.bin`, `build/`, and `debug/app.log`; dirs `src/` `srcs/` `docs/missing/` `src/lib.rs/`.\n\
+         Shorthand `@app/main.rs` `@app/gone.rs` `@app/../x.rs` `@app`.\n\
+         Not paths: `cargo test`, `docs/<name>.md`, `src/**/*.rs`, `https://example.com/a.md`.\n\n\
+         ```paths\nsrc/lib.rs src/fenced-gone.rs\n```\n\n\
+         ```sh\ncat src/unflagged-gone.rs\n```\n",
+    );
+    tree
+}
+
+#[test]
+fn path_ref_rules_flag_missing_paths_unless_git_ignores_them() {
+    let tree = path_refs_tree(TempTree::repo("rules-path-refs"));
+    let missing = |at: &str, written: &str, remedy: &str| {
+        format!("paths docs/guide.md:{at} path_ref:{written} => {remedy}")
+    };
+    // Each site of a repeated reference is reported; the escape needs no disk query.
+    // `build/` matches `.gitignore` `build/`, whereas `docs/missing/` is not exempted by `_*`.
+    let expected = [
+        missing("1:19", "src/libs.rs", "did you mean `src/lib.rs`?"),
+        missing("1:38", "src/libs.rs", "did you mean `src/lib.rs`?"),
+        missing(
+            "2:69",
+            "srcs/",
+            "fix the path, or create the directory `srcs`",
+        ),
+        missing(
+            "2:77",
+            "docs/missing/",
+            "fix the path, or create the directory `docs/missing`",
+        ),
+        missing(
+            "2:93",
+            "src/lib.rs/",
+            "drop the trailing `/`, or name the directory",
+        ),
+        missing(
+            "3:26",
+            "@app/gone.rs",
+            "fix the reference path, or create `packages/app/src/gone.rs`",
+        ),
+        missing(
+            "3:41",
+            "@app/../x.rs",
+            "write a path that stays inside `packages/app/src`",
+        ),
+        missing(
+            "7:12",
+            "src/fenced-gone.rs",
+            "fix the reference path, or create `src/fenced-gone.rs`",
+        ),
+    ];
+    assert_eq!(lint(&tree, PATH_REFS), expected);
+
+    // Outside a Git work tree nothing is ignored, so the ignored paths are missing too.
+    let plain = path_refs_tree(TempTree::new("rules-path-refs-plain"));
+    let mut unignored = expected.to_vec();
+    let create = |path: &str| format!("fix the reference path, or create `{path}`");
+    unignored.insert(2, missing("2:9", "build/out.bin", &create("build/out.bin")));
+    unignored.insert(
+        3,
+        missing(
+            "2:26",
+            "build/",
+            "fix the path, or create the directory `build`",
+        ),
+    );
+    unignored.insert(
+        4,
+        missing("2:40", "debug/app.log", &create("debug/app.log")),
+    );
+    assert_eq!(lint(&plain, PATH_REFS), unignored);
+
+    // A work tree Git cannot read leaves "ignored or missing?" unanswered: the run fails,
+    // but only when there is a reference to ask about.
+    plain.write(".git", "gitdir: ./no-such-git-dir\n");
+    let err = try_lint(&plain, PATH_REFS, None).expect_err("unreadable repository");
+    assert!(
+        matches!(err, CheckError::Workspace(WorkspaceError::Git(_))),
+        "{err}"
+    );
+    plain.write("docs/guide.md", "No references, only `cargo test`.\n");
+    assert_eq!(lint(&plain, PATH_REFS), NONE);
+
+    tree.write(
+        "docs/guide.md",
+        "`src/lib.rs` `./src/` `@app` `@app/main.rs` `build/` `notes.log`\n\n```paths\nsrc/lib.rs\n```\n",
+    );
+    assert_eq!(lint(&tree, PATH_REFS), NONE);
+}
+
+#[test]
+fn registry_rules_compare_index_links_with_source_files() {
+    let config = |extra: &str| {
+        format!(
+            "{NO_LINK_RULES}\n[[rules.registry]]\nid = 'adr-index'\nindex = 'adr/README.md'\n\
+             source_glob = 'adr/0*.md'\n{extra}"
+        )
+    };
+    let tree = TempTree::new("rules-registry");
+    for file in [
+        "adr/0001-first.md",
+        "adr/0002-second.md",
+        "adr/0003-third.md",
+        "guides/0003-third.md",
+        "other/notes.md",
+    ] {
+        tree.write(file, "");
+    }
+    // `0001` is listed twice, `0009` is gone (twice), a valid link leaves the glob, `0003`
+    // is listed by a file of the same stem elsewhere, and the `0002` entry is stale.
+    tree.write(
+        "adr/README.md",
+        "# ADRs\n\n\
+         - [First](0001-first.md) and again [First](0001-first.md#top)\n\
+         - [Gone](0009-gone.md) and [Gone again](0009-gone.md)\n\
+         - [Notes](../other/notes.md) [web](https://example.com) [self](#adrs)\n\
+         - [Third elsewhere](../guides/0003-third.md)\n\
+         - [Old second](../old/0002-second.md)\n",
+    );
+    let stale = "point the entry at an existing file, or remove it";
+    let gone = format!("adr-index adr/README.md:4:3 registry:0009-gone.md => {stale}");
+    let old = format!("adr-index adr/README.md:7:3 registry:../old/0002-second.md => {stale}");
+    let unlisted = |key: &str, link: &str| {
+        format!(
+            "adr-index adr/README.md registry:{key} => add a link to `{link}`, or remove the file"
+        )
+    };
+    assert_eq!(
+        lint(&tree, &config("")),
+        [
+            unlisted("adr/0002-second.md", "0002-second.md"),
+            unlisted("adr/0003-third.md", "0003-third.md"),
+            gone.clone(),
+            old.clone(),
+        ]
+    );
+    // By stem, a file elsewhere lists `0003`, but the missing `0002` link lists nothing.
+    assert_eq!(
+        lint(&tree, &config("match_by_stem = true")),
+        [unlisted("0002-second", "0002-second.md"), gone, old]
+    );
+
+    tree.write(
+        "adr/README.md",
+        "[First](0001-first.md) [[0002-second]] ![Third](<0003-third.md>) [Notes](../other/notes.md)\n",
+    );
+    assert_eq!(lint(&tree, &config("")), NONE);
+    assert_eq!(lint(&tree, &config("match_by_stem = true")), NONE);
+}
+
+#[test]
+fn generated_rules_require_a_complete_section_between_marker_lines() {
+    let config = "[[rules.generated]]\nid = 'toc'\nfiles = ['*.md']\nstart_marker = '<!-- toc:start -->'\n\
+                  end_marker = '<!-- toc:end -->'\nsource_glob = 'docs/*.md'\n";
+    let tree = TempTree::new("rules-generated");
+    tree.write("docs/a.md", "");
+    tree.write("docs/b c.md", "");
+    let (start, end) = ("<!-- toc:start -->", "<!-- toc:end -->");
+    // A fenced example of the markers is not a section.
+    tree.write(
+        "absent.md",
+        format!("Example:\n\n```md\n{start}\n- [a](docs/a.md)\n{end}\n```\n"),
+    );
+    tree.write(
+        "reversed.md",
+        format!("{end}\n\n{start}\n- [a](docs/a.md)\n"),
+    );
+    tree.write(
+        "unclosed.md",
+        format!("Intro.\n\n{start}\n- [a](docs/a.md)\n"),
+    );
+    tree.write("empty.md", format!("{start}\n\n  \n{end}\n"));
+    // `b c.md` is linked, but only outside the section.
+    tree.write(
+        "outside.md",
+        format!("[a](docs/a.md) [b](docs/b%20c.md)\n\n  {start}\n- [a](docs/a.md)\n{end}\n"),
+    );
+    let finding = |location: &str, item: &str, remedy: &str| {
+        format!("toc {location} generated:<!-- toc%3Astart -->{item} => {remedy}")
+    };
+    assert_eq!(
+        lint(&tree, config),
+        [
+            finding(
+                "absent.md",
+                "",
+                "add a `<!-- toc:start -->` line and a `<!-- toc:end -->` line, and generate the section between them",
+            ),
+            finding("empty.md:1:1", "", "regenerate the section"),
+            finding(
+                "outside.md:3:1",
+                ":docs/b c.md",
+                "regenerate the section, or add a link to `docs/b c.md` inside it",
+            ),
+            finding(
+                "reversed.md:3:1",
+                "",
+                "put the `<!-- toc:end -->` line after the `<!-- toc:start -->` line",
+            ),
+            finding(
+                "unclosed.md:3:1",
+                "",
+                "add a `<!-- toc:end -->` line where the generated section ends",
+            ),
+        ]
+    );
+
+    for seeded in [
+        "absent.md",
+        "reversed.md",
+        "unclosed.md",
+        "empty.md",
+        "outside.md",
+    ] {
+        std::fs::remove_file(tree.path().join(seeded)).expect("remove seeded file");
+    }
+    // Links are taken from the stored occurrences by byte span: multi-byte text before the
+    // section, a percent-encoded destination, and a reference definition after it.
+    tree.write(
+        "README.md",
+        format!("Ünï ✓ intro\n\n{start}\n- [a][a-ref]\n- [b](docs/b%20c.md)\n{end}\n\n[a-ref]: docs/a.md\n"),
+    );
+    assert_eq!(lint(&tree, config), NONE);
+}
+
+/// Only `notes/` is linted, so every other document is context loaded on demand.
+const FACTS: &str = "\
+[settings]
+include = ['notes/**']
+ignore_rules = ['LNK']
+
+[[rules.facts]]
+id = 'notes'
+foreign_key = { field = 'project', targets = ['projects/*.md'] }
+require_links_to = ['decisions/**', 'notes/selfish.md']
+forbid_target_frontmatter = { status = ['superseded', 'retired'] }
+target_replacement_field = 'superseded_by'
+forbid_links_to = ['archive/**', 'notes/selfish.md']
+require_inbound_from = ['hubs/*.md', 'notes/selfish.md']
+date_order = ['created', 'reviewed', 'updated']
+date_within_linked = { field = 'date', targets = ['sprints/*.md'], start = 'starts', end = 'ends' }
+";
+
+#[test]
+fn facts_rules_check_links_frontmatter_and_dates_across_documents() {
+    let tree = TempTree::new("rules-facts");
+    for (file, frontmatter) in [
+        ("projects/apollo.md", ""),
+        ("people/ada.md", ""),
+        ("archive/a.md", ""),
+        ("decisions/d1.md", "status: accepted\n"),
+        (
+            "decisions/old.md",
+            "status: superseded\nsuperseded_by: \"[[d1]]\"\n",
+        ),
+        ("decisions/tagged.md", "status: [draft, retired]\n"),
+        ("sprints/s1.md", "starts: 2024-03-01\nends: 2024-03-10\n"),
+        ("sprints/s2.md", "starts: 2024-03-10\nends: 2024-03-20\n"),
+        ("sprints/open.md", "starts: 2024-01-01\nends: soon\n"),
+    ] {
+        tree.write(file, format!("---\n{frontmatter}---\n"));
+    }
+    tree.write("hubs/index.md", "[good](../notes/good.md) [self](#top)\n");
+    tree.write(
+        "notes/bad.md",
+        "---\n\
+         project: [\"[[ada]]\", \"[[Nope]]\", \"[[#Local]]\", \"[[apollo]]\"]\n\
+         related: \"[[Nowhere]]\"\n\
+         created: 2024-03-05\n\
+         reviewed: 2024-03-01\n\
+         updated: 2024-03-03\n\
+         date: 2024-03-15\n\
+         ---\n\
+         ## Local\n\n\
+         [self](#local) [[#Local]] [archived](../archive/a.md)\n\
+         [old](../decisions/old.md) [tagged](../decisions/tagged.md) [old again](../decisions/old.md)\n\
+         [s1](../sprints/s1.md) [s2](../sprints/s2.md) [open](../sprints/open.md)\n",
+    );
+    // Broken YAML hides the frontmatter checks only: the link checks still run. Its link
+    // to `bad.md` comes from the wrong place to satisfy `require_inbound_from`.
+    tree.write(
+        "notes/lonely.md",
+        "---\nbroken: [\n---\n[jump](#x) [again]() [bad](bad.md)\n",
+    );
+    // Every glob of the link checks matches this document, but it only links to itself.
+    tree.write(
+        "notes/selfish.md",
+        "## Top\n\n[jump](#top) [[#Top]] [me](selfish.md)\n",
+    );
+    // Dates equal to a range end are inside it, and equal dates are in order.
+    tree.write(
+        "notes/good.md",
+        "---\nproject: \"[[apollo]]\"\ncreated: 2024-03-01\nreviewed: 2024-03-01\n\
+         updated: 2024-03-02\ndate: 2024-03-10\nstatus: superseded\n---\n## Top\n\n\
+         [top](#top) [d1](../decisions/d1.md) [s1](../sprints/s1.md) [s2](../sprints/s2.md)\n\
+         [open](../sprints/open.md)\n",
+    );
+    let project = "set `project` to a `[[link]]` to a document matching `projects/*.md`";
+    let fact = |location: &str, edge: &str, remedy: &str| {
+        format!("notes notes/{location} fact:{edge} => {remedy}")
+    };
+    let old = "link to `[[d1]]` instead, which `superseded_by` of `decisions/old.md` names as its replacement";
+    let inbound = |note: &str| {
+        let remedy = format!(
+            "link to `notes/{note}` from a document matching `hubs/*.md`, `notes/selfish.md`"
+        );
+        fact(
+            note,
+            "require_inbound_from:hubs/*.md, notes/selfish.md",
+            &remedy,
+        )
+    };
+    let outbound = |note: &str| {
+        fact(
+            note,
+            "require_links_to:decisions/**, notes/selfish.md",
+            "add a link to a document matching `decisions/**`, `notes/selfish.md`",
+        )
+    };
+    assert_eq!(
+        lint(&tree, FACTS),
+        [
+            inbound("bad.md"),
+            fact("bad.md:2:12", "foreign_key.project:ada", project),
+            fact("bad.md:2:23", "foreign_key.project:Nope", project),
+            fact("bad.md:2:35", "foreign_key.project:#Local", project),
+            fact(
+                "bad.md:5:1",
+                "date_order:created,reviewed",
+                "set `reviewed` to 2024-03-05 or later, or correct `created`",
+            ),
+            fact(
+                "bad.md:7:1",
+                "date_within_linked.date:sprints/s1.md",
+                "set `date` to a date within 2024-03-01..2024-03-10, or link a document whose range contains it",
+            ),
+            fact(
+                "bad.md:11:27",
+                "forbid_links_to:archive/a.md",
+                "remove the link, or link to a document outside `archive/**`, `notes/selfish.md`",
+            ),
+            fact("bad.md:12:1", "forbid_target_frontmatter.status:decisions/old.md", old),
+            fact(
+                "bad.md:12:28",
+                "forbid_target_frontmatter.status:decisions/tagged.md",
+                "link to a document whose `status` is not `retired`, or remove the link",
+            ),
+            fact("bad.md:12:61", "forbid_target_frontmatter.status:decisions/old.md", old),
+            inbound("lonely.md"),
+            outbound("lonely.md"),
+            "FMT001 notes/lonely.md:3:1 doc => make the block one YAML mapping of `key: value` lines closed by `---`".to_owned(),
+            inbound("selfish.md"),
+            outbound("selfish.md"),
+        ]
+    );
+
+    // `good.md` is clean although its own `status` is forbidden: it only jumps to itself.
+    for seeded in ["notes/bad.md", "notes/lonely.md", "notes/selfish.md"] {
+        std::fs::remove_file(tree.path().join(seeded)).expect("remove seeded file");
+    }
+    assert_eq!(lint(&tree, FACTS), NONE);
 }

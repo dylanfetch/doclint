@@ -207,6 +207,36 @@ fn check_ignore_keeps_symlink_and_submodule_paths_out_of_the_batch() {
         ["link", "real/note.md", "vendor/module"]
     );
 
+    // Trailing-slash directory queries classify a symlink itself as `BeyondSymlink`
+    // (avoiding Git's fatal error on `./link/`), while matching directory-only rules
+    // without inventing a child path that could hit `_*`.
+    repo.write(".gitignore", "*.log\nbuild/\n_*\n");
+    let dir_queries = [
+        IgnoreQuery::dir(path("link")),
+        IgnoreQuery::dir(path("build")),
+        IgnoreQuery::path(path("build")),
+        IgnoreQuery::dir(path("docs/missing")),
+    ];
+    let dir_statuses = context(&repo)
+        .check_ignore_queries(&dir_queries)
+        .expect("directory queries");
+    assert_eq!(
+        dir_statuses[&IgnoreQuery::dir(path("link"))],
+        IgnoreStatus::BeyondSymlink
+    );
+    assert_eq!(
+        dir_statuses[&IgnoreQuery::dir(path("build"))],
+        IgnoreStatus::Ignored
+    );
+    assert_eq!(
+        dir_statuses[&IgnoreQuery::path(path("build"))],
+        IgnoreStatus::NotIgnored
+    );
+    assert_eq!(
+        dir_statuses[&IgnoreQuery::dir(path("docs/missing"))],
+        IgnoreStatus::NotIgnored
+    );
+
     // Inspecting ancestors from the root outward classifies `alias/deep/note.md` as
     // `BeyondSymlink` without traversing into an unreadable target directory, while a
     // direct unreadable directory still surfaces `GitError::Io(PermissionDenied)`.

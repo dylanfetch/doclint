@@ -1,0 +1,15 @@
+# doclint configuration for the doclint repository itself (dogfood).
+#
+# `python3 scripts/check.py` runs `doclint check .` with this file on every gate run.
+# `doclint schema` lists every section and `doclint rules` shows every rule's state.
+
+[settings]
+# Markdown files to lint, relative to this file's directory.
+include = ["**/*.md"]
+
+# AGENTS.md is the routing table for agents: every doc under docs/ must be reachable
+# from it, and every file link in it must lead to an existing file.
+[[rules.registry]]
+id = "agent-guide-index"
+index = "AGENTS.md"
+source_glob = "docs/**/*.md"

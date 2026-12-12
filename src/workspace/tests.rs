@@ -925,3 +925,58 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
         "{err}"
     );
 }
+
+#[test]
+fn fact_extras_follow_each_check_instead_of_every_link() {
+    let tree = TempTree::new("ws-fact-extras");
+    tree.write(
+        "notes/a.md",
+        "[self](#top) [s1](../sprints/s1.md) [doc](../other/doc.md) [blob](../other/blob.md)\n\
+         [again](../sprints/s1.md) [logo](../hubs/logo.png)\n",
+    );
+    for file in [
+        "sprints/s1.md",
+        "sprints/s2.md",
+        "other/doc.md",
+        "hubs/h.md",
+        "hubs/logo.png",
+    ] {
+        tree.write(file, "");
+    }
+    tree.write("other/blob.md", [0xff, 0xfe]);
+    let loaded = |checks: &str| {
+        let config = format!(
+            "[settings]\ninclude = ['notes/**']\n\n[[rules.facts]]\nid = 'facts'\n{checks}"
+        );
+        let (index, policy, mut docs) = load(&tree, &config);
+        let extras = docs.check_extras(&index, &policy);
+        let requested: Vec<String> = extras.iter().map(ToString::to_string).collect();
+        (requested, docs.load_extras(extras, &index, &policy))
+    };
+
+    // Checks over stored links or the document's own frontmatter read no other document.
+    let own = "foreign_key = { field = 'owner', targets = ['other/**'] }\nrequire_links_to = ['other/**']\n\
+               forbid_links_to = ['other/**']\ndate_order = ['created', 'updated']\n";
+    assert_eq!(loaded(own).0, [""; 0]);
+    // A date range comes from the linked documents its `targets` match, so the unreadable
+    // `other/blob.md` is never opened; inbound links from the indexed sources.
+    let within = "date_within_linked = { field = 'date', targets = ['sprints/*.md'], start = 'starts', end = 'ends' }\n";
+    let (requested, result) = loaded(within);
+    assert_eq!(requested, ["sprints/s1.md"]);
+    result.expect("only the matching target is read");
+    assert_eq!(
+        loaded("require_inbound_from = ['hubs/**']\n").0,
+        ["hubs/h.md"]
+    );
+    // Target frontmatter is read from every linked document, so here the load fails closed.
+    let (requested, result) = loaded("forbid_target_frontmatter = { status = ['retired'] }\n");
+    assert_eq!(
+        requested,
+        ["other/blob.md", "other/doc.md", "sprints/s1.md"]
+    );
+    let err = result.expect_err("unreadable linked document");
+    assert!(
+        matches!(&err, WorkspaceError::Io { path, .. } if path.ends_with("blob.md")),
+        "{err}"
+    );
+}

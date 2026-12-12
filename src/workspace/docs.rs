@@ -117,10 +117,13 @@ impl LoadedDocs {
     /// Documents not loaded yet that the Tier 1 and Tier 2 rules of `check` read.
     ///
     /// - Built-in rules: see [`LoadedDocs::builtin_extras`].
-    /// - Registry rules: their index document.
+    /// - Registry rules: their index document, so a missing index fails the load even
+    ///   when it is not a lint target.
     /// - Vocabulary rules with a glossary: the glossary.
-    /// - Facts rules: linked Markdown documents when a check reads target frontmatter,
-    ///   and the possible linkers when a check reads inbound links.
+    /// - Facts rules, per check: every linked document for `forbid_target_frontmatter`,
+    ///   the linked documents matching its `targets` for `date_within_linked`, and the
+    ///   indexed documents matching its sources for `require_inbound_from`. The other
+    ///   checks read stored links and the target's own frontmatter only.
     pub fn check_extras(&self, index: &PathIndex, policy: &CompiledPolicy) -> BTreeSet<RepoPath> {
         let mut extras = self.builtin_extras(policy);
         for rule in &policy.custom_rules {
@@ -143,13 +146,8 @@ impl LoadedDocs {
                         }
                     }
                     CustomRule::Facts(facts) => {
-                        if facts.needs().target_frontmatter {
-                            extras.extend(linked_documents(doc, policy, |_| true));
-                        }
                         for check in &facts.checks {
-                            if let FactCheck::RequireInboundFrom { sources } = check {
-                                extras.extend(matching_documents(index, policy, sources));
-                            }
+                            extras.extend(fact_extras(check, doc, index, policy));
                         }
                     }
                     _ => {}
@@ -206,6 +204,31 @@ impl LoadedDocs {
 /// `settings.include`. Images, PDFs, and other assets are never loaded as documents.
 fn is_document(policy: &CompiledPolicy, path: &RepoPath) -> bool {
     is_markdown(path) || policy.settings.include_set.is_match(path)
+}
+
+/// Documents one fact check of a rule applying to `doc` reads beyond `doc` itself.
+fn fact_extras<'a>(
+    check: &'a FactCheck,
+    doc: &'a LoadedDoc,
+    index: &'a PathIndex,
+    policy: &'a CompiledPolicy,
+) -> Box<dyn Iterator<Item = RepoPath> + 'a> {
+    match check {
+        FactCheck::ForbidTargetFrontmatter { .. } => {
+            Box::new(linked_documents(doc, policy, |_| true))
+        }
+        FactCheck::DateWithinLinked { targets, .. } => {
+            let linked = linked_documents(doc, policy, |_| true);
+            Box::new(linked.filter(|path| targets.is_match(path)))
+        }
+        FactCheck::RequireInboundFrom { sources } => {
+            Box::new(matching_documents(index, policy, sources))
+        }
+        FactCheck::ForeignKey { .. }
+        | FactCheck::RequireLinks { .. }
+        | FactCheck::ForbidLinksTo { .. }
+        | FactCheck::DateOrder { .. } => Box::new(std::iter::empty()),
+    }
 }
 
 /// Existing documents that the links of `doc` accepted by `wanted` lead to.

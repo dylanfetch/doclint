@@ -1,4 +1,5 @@
-//! Built-in rule registry, strongly typed rule identifiers, and the built-in checkers.
+//! Built-in rule registry, strongly typed rule identifiers, and the built-in and custom
+//! checkers.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -14,6 +15,7 @@ use crate::config::{CompiledPolicy, DocPolicy, DocScope, Settings, Severity};
 use crate::diagnostic::{Finding, FindingBuilder, RepoPath};
 use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
 
+pub(crate) mod custom;
 mod frontmatter;
 mod links;
 mod structure;
@@ -618,7 +620,7 @@ impl<'de> Deserialize<'de> for RuleId {
     }
 }
 
-/// What the built-in checkers read about one lint target.
+/// What the built-in and custom checkers read about one lint target.
 #[derive(Debug, Clone, Copy)]
 struct DocContext<'a> {
     /// Path of the document being checked.
@@ -635,9 +637,26 @@ struct DocContext<'a> {
     index: &'a PathIndex,
 }
 
-impl DocContext<'_> {
+impl<'a> DocContext<'a> {
+    /// Context of the lint target `doc` at `path`.
+    fn new(
+        policy: &'a CompiledPolicy,
+        index: &'a PathIndex,
+        docs: &'a LoadedDocs,
+        (path, doc): (&'a RepoPath, &'a LoadedDoc),
+    ) -> Self {
+        Self {
+            path,
+            doc,
+            policy: policy.for_doc(path),
+            settings: &policy.settings,
+            docs,
+            index,
+        }
+    }
+
     /// `true` when `rule` runs on this document: the single applicability gate of
-    /// every checker.
+    /// every built-in checker.
     fn applies(&self, rule: BuiltinRule) -> bool {
         self.policy.builtin_applies(rule)
     }
@@ -663,15 +682,8 @@ pub fn check_builtins(
     let targets: Vec<(&RepoPath, &LoadedDoc)> = docs.targets().collect();
     let per_doc: Vec<Result<Vec<Finding>, WorkspaceError>> = targets
         .par_iter()
-        .map(|&(path, doc)| {
-            let ctx = DocContext {
-                path,
-                doc,
-                policy: policy.for_doc(path),
-                settings: &policy.settings,
-                docs,
-                index,
-            };
+        .map(|&target| {
+            let ctx = DocContext::new(policy, index, docs, target);
             let mut findings = Vec::new();
             structure::check(&ctx, &mut findings);
             frontmatter::check(&ctx, &mut findings);

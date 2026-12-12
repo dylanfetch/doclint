@@ -230,6 +230,35 @@ fn links_and_images_keep_destination_syntax_and_span() {
 }
 
 #[test]
+fn link_destinations_cover_only_the_written_destination() {
+    let source = "---\ntitle: é\n---\n\
+                  Ünï [label (a)](docs/a%20(b).md#frag \"title\") ![alt](<img/my p.png>)\n\
+                  [![badge](b.svg)](outer.md) <https://example.com/x> <team@example.com>\n\
+                  [full][ref] [ref] [empty]() `[code](skipped.md)`\n\n\
+                  [ref]: ../target.md 'Title'\n\n\
+                  > [quoted]: <q r.md>\n";
+    let doc = parse(source);
+    let written: Vec<&str> = doc
+        .link_destinations
+        .iter()
+        .map(|range| &source[range.clone()])
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "docs/a%20(b).md#frag",
+            "img/my p.png",
+            "b.svg",
+            "outer.md",
+            "https://example.com/x",
+            "team@example.com",
+            "../target.md",
+            "q r.md",
+        ]
+    );
+}
+
+#[test]
 fn code_blocks_record_kind_info_and_fence_closure() {
     let source = "```rust title=\"a.rs\"\nfn main() {}\n```\n\n\
                   > ~~~\n> quoted\n> ~~~\n\n\

@@ -1,0 +1,239 @@
+//! Custom rule engine: runs the deterministic `[[rules.*]]` families of `doclint check`.
+//!
+//! [`check`] prepares what active rules share across documents (compiled glossaries and
+//! the inbound-link map), runs every applicable rule on every lint target in parallel,
+//! and then settles the batched path references. Only lint targets receive findings, and
+//! `[[rules.semantic]]` rules are skipped: they belong to Tier 3.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use rayon::prelude::*;
+
+use super::{DocContext, RuleId};
+use crate::CheckError;
+use crate::config::{
+    CompiledPolicy, CustomRule, GlobList, RuleHeader, VocabEntry, VocabularyRule, VocabularySource,
+};
+use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
+use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex};
+
+mod facts;
+mod generated;
+mod path_refs;
+mod pattern;
+mod registry;
+mod vocabulary;
+
+/// Runs every applicable custom rule over the loaded targets, returning the findings
+/// unsorted.
+///
+/// Fails when a glossary an active rule reads is invalid, or when Git or the disk
+/// cannot say whether a referenced path exists.
+pub(crate) fn check(
+    policy: &CompiledPolicy,
+    index: &PathIndex,
+    docs: &LoadedDocs,
+) -> Result<Vec<Finding>, CheckError> {
+    if policy.custom_rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let targets: Vec<(&RepoPath, &LoadedDoc)> = docs.targets().collect();
+    let shared = Shared::prepare(policy, docs, &targets)?;
+    let per_doc: Vec<(Vec<Finding>, Vec<path_refs::Site<'_>>)> = targets
+        .par_iter()
+        .map(|&target| {
+            let ctx = DocContext::new(policy, index, docs, target);
+            let (mut findings, mut sites) = (Vec::new(), Vec::new());
+            let rules = policy.custom_rules.iter();
+            for rule in rules.filter(|rule| ctx.policy.custom_applies(rule)) {
+                match rule {
+                    CustomRule::Pattern(rule) => pattern::check(&ctx, rule, &mut findings),
+                    CustomRule::Vocabulary(rule) => {
+                        vocabulary::check(&ctx, rule, shared.entries(rule), &mut findings);
+                    }
+                    CustomRule::PathRefs(rule) => {
+                        path_refs::collect(&ctx, rule, &mut sites, &mut findings);
+                    }
+                    CustomRule::Registry(rule) => registry::check(&ctx, rule, &mut findings),
+                    CustomRule::Generated(rule) => generated::check(&ctx, rule, &mut findings),
+                    CustomRule::Facts(rule) => {
+                        facts::check(&ctx, rule, &shared.inbound, &mut findings);
+                    }
+                    CustomRule::Semantic(_) => {}
+                }
+            }
+            (findings, sites)
+        })
+        .collect();
+
+    let (mut findings, mut sites) = (Vec::new(), Vec::new());
+    for (doc_findings, doc_sites) in per_doc {
+        findings.extend(doc_findings);
+        sites.extend(doc_sites);
+    }
+    path_refs::settle(index, &sites, &mut findings)?;
+    Ok(findings)
+}
+
+/// What active rules share across documents, prepared once per run.
+struct Shared<'a> {
+    /// Compiled entries of every glossary an active vocabulary rule reads.
+    glossaries: BTreeMap<&'a RepoPath, Vec<VocabEntry>>,
+    /// Loaded documents that link to each document; empty unless an active facts rule
+    /// checks inbound links.
+    inbound: facts::Inbound<'a>,
+}
+
+impl<'a> Shared<'a> {
+    /// Compiles each glossary once and builds the inbound map, both only when a rule
+    /// that applies to some target reads them.
+    fn prepare(
+        policy: &'a CompiledPolicy,
+        docs: &'a LoadedDocs,
+        targets: &[(&'a RepoPath, &'a LoadedDoc)],
+    ) -> Result<Self, CheckError> {
+        let mut glossaries = BTreeMap::new();
+        let mut needs_inbound = false;
+        for &(path, _) in targets {
+            let doc_policy = policy.for_doc(path);
+            let rules = policy.custom_rules.iter();
+            for rule in rules.filter(|rule| doc_policy.custom_applies(rule)) {
+                match rule {
+                    CustomRule::Vocabulary(VocabularyRule {
+                        source: VocabularySource::Glossary(glossary),
+                        ..
+                    }) if !glossaries.contains_key(glossary) => {
+                        glossaries.insert(glossary, vocabulary::glossary_entries(glossary, docs)?);
+                    }
+                    CustomRule::Facts(facts) => needs_inbound |= facts.needs().inbound_links,
+                    _ => {}
+                }
+            }
+        }
+        let inbound = if needs_inbound {
+            facts::inbound(docs)
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self {
+            glossaries,
+            inbound,
+        })
+    }
+
+    /// Terms `rule` enforces: its inline terms, or the entries of its glossary.
+    fn entries<'s>(&'s self, rule: &'s VocabularyRule) -> &'s [VocabEntry] {
+        match &rule.source {
+            VocabularySource::Inline(entries) => entries,
+            VocabularySource::Glossary(glossary) => {
+                self.glossaries.get(glossary).map_or(&[], Vec::as_slice)
+            }
+        }
+    }
+}
+
+/// What a rule family reports about one defect, in its own default wording.
+struct Report {
+    position: Position,
+    identity: FindingIdentity,
+    message: String,
+    remedy: String,
+}
+
+/// Builds a finding of the custom rule `header` in `file`.
+///
+/// The rule's ID and severity come from the header, whose `message` and `remedy` each
+/// replace the family's wording when set.
+fn finding(header: &RuleHeader, file: &RepoPath, report: Report) -> Finding {
+    Finding::builder(
+        RuleId::Custom(header.id.clone()),
+        header.severity,
+        file.clone(),
+    )
+    .position(report.position)
+    .identity(report.identity)
+    .message(header.message.clone().unwrap_or(report.message))
+    .remedy(header.remedy.clone().unwrap_or(report.remedy))
+    .build()
+}
+
+/// Indexed files matching `sources` other than `doc` itself: what a registry index or a
+/// generated section in `doc` must link.
+fn source_files<'a>(
+    index: &'a PathIndex,
+    sources: &'a GlobList,
+    doc: &'a RepoPath,
+) -> impl Iterator<Item = &'a RepoPath> + 'a {
+    let files = index.files().iter();
+    files.filter(move |&file| file != doc && sources.is_match(file))
+}
+
+/// Relative link from the directory of `from` to the file `to`.
+fn relative_link(from: &RepoPath, to: &RepoPath) -> String {
+    let parent = from.parent();
+    let dirs: Vec<&str> = parent
+        .iter()
+        .flat_map(|dir| dir.as_str().split('/'))
+        .collect();
+    let target: Vec<&str> = to.as_str().split('/').collect();
+    let shared = dirs.iter().zip(&target).take_while(|(a, b)| a == b);
+    // The file name of `to` is never a shared directory.
+    let shared = shared.count().min(target.len().saturating_sub(1));
+    let ups = std::iter::repeat_n("..", dirs.len() - shared);
+    let parts: Vec<&str> = ups.chain(target.iter().skip(shared).copied()).collect();
+    parts.join("/")
+}
+
+/// Body lines of `doc` outside code blocks, each with its byte range in the document
+/// (line break included).
+fn prose_lines(doc: &LoadedDoc) -> impl Iterator<Item = (Range<usize>, &str)> {
+    let parsed = &doc.parsed;
+    let body = doc.source.get(parsed.body.clone()).unwrap_or_default();
+    let mut start = parsed.body.start;
+    body.split_inclusive('\n').filter_map(move |line| {
+        let range = start..start + line.len();
+        start = range.end;
+        let blocks = parsed.code_blocks.iter().map(|block| &block.span.bytes);
+        let mut in_code = blocks.filter(|code| code.start < range.end && range.start < code.end);
+        in_code.next().is_none().then_some((range, line))
+    })
+}
+
+/// First line of `text`, shortened to fit a one-line message.
+fn excerpt(text: &str) -> String {
+    const MAX_CHARS: usize = 60;
+    let line = text.lines().next().unwrap_or_default();
+    let mut shown: String = line.chars().take(MAX_CHARS).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_links_climb_to_the_shared_directory() {
+        let path = |raw: &str| RepoPath::parse(raw).expect("valid repo path");
+        for (from, to, expected) in [
+            ("AGENTS.md", "docs/a.md", "docs/a.md"),
+            ("docs/index.md", "docs/a.md", "a.md"),
+            ("docs/adr/README.md", "docs/guide/a.md", "../guide/a.md"),
+            ("a/b/c.md", "top.md", "../../top.md"),
+            // A directory named like the target file is not shared with it.
+            ("docs/a/index.md", "docs/a", "../a"),
+        ] {
+            assert_eq!(relative_link(&path(from), &path(to)), expected, "{from}");
+        }
+    }
+
+    #[test]
+    fn excerpts_stay_on_one_short_line() {
+        assert_eq!(excerpt("TODO"), "TODO");
+        assert_eq!(excerpt("first\nsecond"), "first…");
+        assert_eq!(excerpt(&"é".repeat(80)), format!("{}…", "é".repeat(60)));
+    }
+}
