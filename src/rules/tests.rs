@@ -855,6 +855,103 @@ fn path_ref_rules_flag_missing_paths_unless_git_ignores_them() {
     assert_eq!(lint(&tree, PATH_REFS), NONE);
 }
 
+/// Tree where every missing reference has somewhere it could have moved to: `generated/`
+/// is in `.gitignore`, `vendor/` is ignored by the settings, and one `node_modules`
+/// directory sits below a package.
+fn moved_files_tree(tree: TempTree) -> TempTree {
+    tree.write(".gitignore", "generated/\n");
+    for file in [
+        "a/tsconfig.json",
+        "b/tsconfig.json",
+        "c/tsconfig.json",
+        "packages/x/control/tsconfig.json",
+        "packages/x/node_modules/dep/control/tsconfig.json",
+        "generated/control/tsconfig.json",
+        "vendor/control/tsconfig.json",
+        "src/app.rs",
+        "src/sub/x.rs",
+        "generated/apq.rs",
+        "generated/only.txt",
+    ] {
+        tree.write(file, "");
+    }
+    tree.write(
+        "docs/guide.md",
+        "Moved `control/tsconfig.json`, typo `src/ap.rs`, gone `docs/only.txt`.\n\
+         Dirs `src/sub`, `src/missing`, `@app/widgets`.\n\
+         Noise `N/A` `origin/main` `org/repo` `text/html` `@org/pkg`.\n\
+         [moved](control/tsconfig.json)\n",
+    );
+    tree
+}
+
+#[test]
+fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
+    let config = format!("[settings]\nextend_ignore = ['vendor/**']\n\n{PATH_REFS}");
+    let moved = |places: &str, reference: &str| {
+        format!("`tsconfig.json` exists at {places}; update the {reference} to point there")
+    };
+    let create = |path: &str| format!("fix the reference path, or create `{path}`");
+    let expect = |tsconfig: &str, typo: &str, only: &str| {
+        let finding = |at: &str, written: &str, remedy: &str| {
+            format!("paths docs/guide.md:{at} path_ref:{written} => {remedy}")
+        };
+        // A link never asks Git, so it still names the Git-ignored copy; neither rule
+        // suggests a file below `node_modules` or one the settings ignore.
+        let link = moved(
+            "`generated/control/tsconfig.json`, `packages/x/control/tsconfig.json`, `a/tsconfig.json`",
+            "link",
+        );
+        [
+            finding("1:7", "control/tsconfig.json", tsconfig),
+            finding("1:37", "src/ap.rs", typo),
+            finding("1:55", "docs/only.txt", only),
+            finding("2:17", "src/missing", &create("src/missing")),
+            finding("2:32", "@app/widgets", &create("packages/app/src/widgets")),
+            format!("LNK001 docs/guide.md:4:1 link:control/tsconfig.json => {link}"),
+        ]
+    };
+
+    // The copy that shares `control/` comes first although three paths sort before it,
+    // and equally close copies keep path order. A Git-ignored file is never suggested:
+    // the next name match, the next similar name, or the plain fix takes its place. A
+    // bare `a/b` is checked only below an existing directory, so `src/missing` is a
+    // finding while `N/A` and `origin/main` are not.
+    let tree = moved_files_tree(TempTree::repo("rules-path-remedies"));
+    assert_eq!(
+        lint(&tree, &config),
+        expect(
+            &moved(
+                "`packages/x/control/tsconfig.json`, `a/tsconfig.json`, `b/tsconfig.json`",
+                "reference"
+            ),
+            "did you mean `src/app.rs`?",
+            &create("docs/only.txt"),
+        )
+    );
+
+    // Outside a Git work tree nothing is Git-ignored, so those candidates stand.
+    let plain = moved_files_tree(TempTree::new("rules-path-remedies-plain"));
+    assert_eq!(
+        lint(&plain, &config),
+        expect(
+            &moved(
+                "`generated/control/tsconfig.json`, `packages/x/control/tsconfig.json`, `a/tsconfig.json`",
+                "reference"
+            ),
+            "did you mean `generated/apq.rs`, `src/app.rs`?",
+            "`only.txt` exists at `generated/only.txt`; update the reference to point there",
+        )
+    );
+
+    tree.write(
+        "docs/guide.md",
+        "`packages/x/control/tsconfig.json` `src/app.rs` `src/sub` `./src/sub/` `generated/gone` `N/A`\n\
+         [moved](../packages/x/control/tsconfig.json)\n",
+    );
+    assert_eq!(lint(&tree, &config), NONE);
+}
+
 #[test]
 fn registry_rules_compare_index_links_with_source_files() {
     let config = |extra: &str| {

@@ -432,6 +432,40 @@ fn path_index_reports_disk_state_beyond_the_inventory() {
 }
 
 #[test]
+fn remedy_files_leave_out_git_and_dependency_directories_at_any_depth() {
+    // An explicit `ignore` can put these directories back into the inventory.
+    let inventory = [
+        ".git/config.json",
+        "config.json",
+        "docs/node_modules",
+        "node_modules/pkg/config.json",
+        "packages/x/config.json",
+        "packages/x/node_modules/dep/config.json",
+        "packages/x/sub/.git/config.json",
+    ];
+    let index = PathIndex::new(
+        std::path::Path::new("."),
+        inventory.iter().map(|raw| path(raw)).collect(),
+    );
+    assert_eq!(
+        names(index.remedy_files()),
+        ["config.json", "docs/node_modules", "packages/x/config.json"]
+    );
+    assert_eq!(
+        names(index.remedy_files_named("config.json")),
+        ["config.json", "packages/x/config.json"]
+    );
+    // A file that merely has such a name is an ordinary file.
+    assert_eq!(
+        names(index.remedy_files_named("node_modules")),
+        ["docs/node_modules"]
+    );
+    assert_eq!(names(index.remedy_files_named("absent.json")), [""; 0]);
+    // The view narrows suggestions only: every file is still indexed.
+    assert_eq!(names(index.files()), inventory);
+}
+
+#[test]
 fn wikilinks_resolve_deterministically_to_markdown_first() {
     let tree = TempTree::new("ws-wiki-index");
     for file in [

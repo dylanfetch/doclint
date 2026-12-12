@@ -1,7 +1,8 @@
 //! `[[rules.path_refs]]`: backticked repository paths must exist.
 //!
 //! [`collect`] gathers the references of one document; [`settle`] then answers all of
-//! them with one batched Git ignore query and one existence check per distinct path.
+//! them with one existence check per distinct path and one batched Git ignore query,
+//! which also covers the few files a remedy may suggest.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -12,7 +13,7 @@ use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathEr
 use crate::git::{GitContext, IgnoreQuery, IgnoreStatus};
 use crate::markdown::CodeBlockKind;
 use crate::rules::DocContext;
-use crate::rules::links::missing_remedy;
+use crate::rules::links::MovedCandidates;
 use crate::workspace::{PathIndex, PathKind, WorkspaceError};
 
 /// One written path reference waiting for its existence check.
@@ -32,8 +33,13 @@ pub(super) struct Site<'a> {
 enum Spelling {
     /// The last segment has an extension: a file.
     File,
-    /// No extension: a file or a directory.
+    /// No extension, in a path that is explicit about being one (`./bin/tool`, or below
+    /// a shorthand): a file or a directory.
     Either,
+    /// No extension, and only a `/` suggests a path, as in `bin/tool` but also `N/A`,
+    /// `origin/main`, and `text/html`: a file or a directory when its first component
+    /// is an existing directory, and otherwise no reference at all.
+    Unanchored,
     /// A trailing `/`, or a shorthand on its own: a directory.
     Directory,
 }
@@ -146,7 +152,8 @@ fn split_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
 /// The first matching `prefix_roots` shorthand wins; they are sorted longest first.
 /// Otherwise the text must be spelled as a path from the lint root. Placeholders, globs,
 /// URLs, and commands are never references. A path without a file extension may be a
-/// directory, so it is checked only under `check_dirs`.
+/// directory, so it is checked only under `check_dirs`, and unless it ends in `/`,
+/// starts with `./`, or uses a shorthand, only once [`settle`] finds its first directory.
 fn classify<'a>(written: &str, rule: &'a PathRefsRule) -> Option<Reference<'a>> {
     let mut roots = rule.prefix_roots.iter();
     let shorthand = roots.find_map(|root| Some((&root.root, below(written, &root.prefix)?)));
@@ -173,8 +180,10 @@ fn classify<'a>(written: &str, rule: &'a PathRefsRule) -> Option<Reference<'a>> 
         Spelling::Directory
     } else if is_file {
         Spelling::File
-    } else {
+    } else if root.is_some() || written.starts_with("./") {
         Spelling::Either
+    } else {
+        Spelling::Unanchored
     };
     if spelling != Spelling::File && !rule.check_dirs {
         return None;
@@ -221,29 +230,22 @@ fn starts_at_lint_root(path: &str) -> bool {
 /// spelled.
 ///
 /// Distinct paths — plus trailing-slash directory spellings for references that may name
-/// a directory — are classified in at most one `git check-ignore` batch, and only a path
-/// Git ignores is exempt: it may legitimately be absent from a checkout. Outside a Git
-/// work tree every path is checked. Only a confirmed absence is a finding; a failed Git
-/// or disk query is an error.
+/// a directory, and the files a remedy may suggest for a missing one — are classified in
+/// at most one `git check-ignore` batch. Only a path Git ignores is exempt, since it may
+/// legitimately be absent from a checkout, and only such a file is withheld from a
+/// remedy. Outside a Git work tree every path is checked and every candidate stands.
+/// Only a confirmed absence is a finding; a failed Git or disk query is an error.
 pub(super) fn settle(
     index: &PathIndex,
     sites: &[Site<'_>],
     findings: &mut Vec<Finding>,
 ) -> Result<(), WorkspaceError> {
-    if sites.is_empty() {
+    let mut survey = Survey::new(index, sites)?;
+    if survey.sites.is_empty() {
         return Ok(());
     }
-    let may_be_directory = |site: &Site<'_>| site.spelling != Spelling::File;
-    let mut asked: BTreeSet<IgnoreQuery> = BTreeSet::new();
-    for site in sites {
-        asked.insert(IgnoreQuery::path(site.target.clone()));
-        if may_be_directory(site) {
-            asked.insert(IgnoreQuery::dir(site.target.clone()));
-        }
-    }
-    let asked: Vec<IgnoreQuery> = asked.into_iter().collect();
     let statuses = match GitContext::discover(index.root())? {
-        Some(git) => git.check_ignore_queries(&asked)?,
+        Some(git) => git.check_ignore_queries(&survey.queries())?,
         None => BTreeMap::new(),
     };
     let is_ignored = |path: &RepoPath, as_dir: bool| {
@@ -253,28 +255,28 @@ pub(super) fn settle(
         }) == Some(&IgnoreStatus::Ignored)
     };
 
-    let mut kinds: BTreeMap<&RepoPath, PathKind> = BTreeMap::new();
-    for site in sites {
+    for site in &survey.sites {
         let (written, target) = (site.written, &site.target);
-        if is_ignored(target, false) || (may_be_directory(site) && is_ignored(target, true)) {
+        if is_ignored(target, false) || (site.may_be_directory() && is_ignored(target, true)) {
             continue;
         }
-        let kind = if let Some(&kind) = kinds.get(target) {
-            kind
-        } else {
-            let kind = index.kind(target)?;
-            kinds.insert(target, kind);
-            kind
-        };
+        if let Some(unknown) = survey.unknown.remove(target) {
+            return Err(unknown);
+        }
+        let kind = survey.kinds.get(target).copied();
         let (problem, remedy) = match (kind, site.spelling) {
-            (PathKind::Missing, Spelling::Directory) => (
+            (Some(PathKind::Missing), Spelling::Directory) => (
                 "does not exist",
                 format!("fix the path, or create the directory `{target}`"),
             ),
-            (PathKind::Missing, _) => {
-                ("does not exist", missing_remedy(index, target, "reference"))
+            (Some(PathKind::Missing), _) => {
+                let Some(moved) = survey.moved.get(target) else {
+                    continue;
+                };
+                let offered = |candidate: &RepoPath| !is_ignored(candidate, false);
+                ("does not exist", moved.remedy(target, "reference", offered))
             }
-            (PathKind::File, Spelling::Directory) => (
+            (Some(PathKind::File), Spelling::Directory) => (
                 "is a file, not a directory",
                 "drop the trailing `/`, or name the directory".to_owned(),
             ),
@@ -297,10 +299,101 @@ pub(super) fn settle(
     Ok(())
 }
 
+impl Site<'_> {
+    const fn may_be_directory(&self) -> bool {
+        !matches!(self.spelling, Spelling::File)
+    }
+}
+
+/// What the index and the disk say about the gathered sites: everything [`settle`]
+/// learns before it asks Git.
+struct Survey<'a> {
+    /// The sites that are references: all but the unanchored ones whose first component
+    /// is no existing directory.
+    sites: Vec<&'a Site<'a>>,
+    /// What each distinct target names.
+    kinds: BTreeMap<&'a RepoPath, PathKind>,
+    /// Targets whose existence could not be determined. One fails the run unless Git
+    /// ignores it.
+    unknown: BTreeMap<&'a RepoPath, WorkspaceError>,
+    /// Where each missing target that may be a file could have moved to.
+    moved: BTreeMap<&'a RepoPath, MovedCandidates<'a>>,
+}
+
+impl<'a> Survey<'a> {
+    /// Looks up each distinct first directory and each distinct target once, and gathers
+    /// the candidates of every missing file.
+    ///
+    /// Fails when the disk cannot say whether a first directory exists.
+    fn new(index: &'a PathIndex, gathered: &'a [Site<'a>]) -> Result<Self, WorkspaceError> {
+        let mut first_dirs: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut sites = Vec::with_capacity(gathered.len());
+        for site in gathered {
+            if site.spelling == Spelling::Unanchored {
+                let first = site.target.as_str().split('/').next().unwrap_or_default();
+                let exists = if let Some(&known) = first_dirs.get(first) {
+                    known
+                } else {
+                    let exists = match RepoPath::parse(first) {
+                        Ok(dir) => index.kind(&dir)? == PathKind::Directory,
+                        Err(_) => false,
+                    };
+                    first_dirs.insert(first, exists);
+                    exists
+                };
+                if !exists {
+                    continue;
+                }
+            }
+            sites.push(site);
+        }
+
+        let (mut kinds, mut unknown) = (BTreeMap::new(), BTreeMap::new());
+        let mut moved = BTreeMap::new();
+        for site in &sites {
+            let target = &site.target;
+            if !kinds.contains_key(target) && !unknown.contains_key(target) {
+                match index.kind(target) {
+                    Ok(kind) => kinds.insert(target, kind).map(|_| ()),
+                    Err(err) => unknown.insert(target, err).map(|_| ()),
+                };
+            }
+            let missing = kinds.get(target) == Some(&PathKind::Missing);
+            if missing && site.spelling != Spelling::Directory && !moved.contains_key(target) {
+                moved.insert(target, MovedCandidates::of(index, target));
+            }
+        }
+        Ok(Self {
+            sites,
+            kinds,
+            unknown,
+            moved,
+        })
+    }
+
+    /// The one deduplicated ignore batch: each target, its trailing-slash spelling where
+    /// it may be a directory, and the candidates of each missing file. An existing path
+    /// has no candidates, so the batch never grows with the size of the repository.
+    fn queries(&self) -> Vec<IgnoreQuery> {
+        let mut asked: BTreeSet<IgnoreQuery> = BTreeSet::new();
+        for site in &self.sites {
+            asked.insert(IgnoreQuery::path(site.target.clone()));
+            if site.may_be_directory() {
+                asked.insert(IgnoreQuery::dir(site.target.clone()));
+            }
+        }
+        let candidates = self.moved.values().flat_map(MovedCandidates::paths);
+        asked.extend(candidates.cloned().map(IgnoreQuery::path));
+        asked.into_iter().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{CustomRule, compile_for_test};
+    use crate::testutil::TempTree;
+    use crate::workspace::{Selection, SelectionRequest};
 
     fn rule(body: &str) -> PathRefsRule {
         let config = format!("[[rules.path_refs]]\nid = 'paths'\n{body}");
@@ -311,8 +404,8 @@ mod tests {
         }
     }
 
-    /// `file <path>`, `either <path>`, `dir <path>`, `escapes`, or `-` for text that is
-    /// no reference.
+    /// `file <path>`, `either <path>`, `unanchored <path>`, `dir <path>`, `escapes`, or
+    /// `-` for text that is no reference.
     fn show(written: &str, rule: &PathRefsRule) -> String {
         match classify(written, rule) {
             None => "-".to_owned(),
@@ -321,6 +414,7 @@ mod tests {
                 let spelling = match spelling {
                     Spelling::File => "file",
                     Spelling::Either => "either",
+                    Spelling::Unanchored => "unanchored",
                     Spelling::Directory => "dir",
                 };
                 format!("{spelling} {target}")
@@ -360,15 +454,113 @@ mod tests {
             assert_eq!(show(written, &files_only), expected, "`{written}`");
         }
 
+        // A trailing `/` or a leading `./` says "path"; a bare `a/b` only might be one.
         let with_dirs = rule("check_dirs = true");
         for (written, expected) in [
-            ("src/rules", "either src/rules"),
             ("src/rules/", "dir src/rules"),
-            ("bin/tool", "either bin/tool"),
+            ("./src/rules", "either src/rules"),
+            ("./bin/tool/", "dir bin/tool"),
+            ("src/rules", "unanchored src/rules"),
+            ("bin/tool", "unanchored bin/tool"),
+            ("N/A", "unanchored N/A"),
+            ("origin/main", "unanchored origin/main"),
+            ("text/html", "unanchored text/html"),
+            ("@org/pkg", "unanchored @org/pkg"),
+            ("origin/main.rs", "file origin/main.rs"),
             ("rules", "-"),
         ] {
             assert_eq!(show(written, &with_dirs), expected, "`{written}`");
         }
+        for noise in ["N/A", "origin/main", "org/repo", "text/html", "@org/pkg"] {
+            assert_eq!(show(noise, &files_only), "-", "`{noise}`");
+        }
+    }
+
+    /// The words of `written` that [`Survey`] keeps as references, and the ignore batch
+    /// it plans for them, with a trailing `/` on a directory spelling.
+    fn surveyed(
+        tree: &TempTree,
+        rule: &PathRefsRule,
+        written: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        let policy = compile_for_test("").expect("compile");
+        let selection = Selection::select(tree.path(), &policy, SelectionRequest::default());
+        let index = PathIndex::new(tree.path(), selection.expect("selection").inventory);
+        let file = RepoPath::parse("doc.md").expect("valid repo path");
+        let sites: Vec<Site<'_>> = written
+            .iter()
+            .filter_map(|&written| match classify(written, rule)? {
+                Reference::Path { target, spelling } => Some(Site {
+                    header: &rule.header,
+                    file: &file,
+                    position: Position::Document,
+                    written,
+                    target,
+                    spelling,
+                }),
+                Reference::Escapes(_) => None,
+            })
+            .collect();
+        let survey = Survey::new(&index, &sites).expect("survey");
+        let kept = survey.sites.iter().map(|site| site.written.to_owned());
+        let asked = survey.queries().into_iter().map(|query| {
+            let slash = if query.as_dir { "/" } else { "" };
+            format!("{}{slash}", query.path)
+        });
+        (kept.collect(), asked.collect())
+    }
+
+    #[test]
+    fn slash_noise_is_dropped_and_only_missing_files_bring_candidates_to_the_batch() {
+        let tree = TempTree::new("path-refs-survey");
+        for file in [
+            "src/lib.rs",
+            "src/rules/mod.rs",
+            "docs/notes.md",
+            "docs/rules.md",
+            "lib/notes.md",
+        ] {
+            tree.write(file, "");
+        }
+        std::fs::create_dir(tree.path().join("empty")).expect("create empty directory");
+        let rule = rule("check_dirs = true");
+        let written = [
+            "src/rules",
+            "empty/sub",
+            "src/notes.md",
+            "./gone/dir",
+            "gone/",
+            "N/A",
+            "origin/main",
+            "org/repo",
+            "text/html",
+            "@org/pkg",
+        ];
+        let (kept, asked) = surveyed(&tree, &rule, &written);
+        // A bare `a/b` is a reference only below an existing first directory, which an
+        // empty one is too; an explicit spelling is one even when nothing exists.
+        assert_eq!(kept, written[..5]);
+        // `src/rules` exists, so the like-named `docs/rules.md` is never sent to Git.
+        // Only the missing `src/notes.md` has anywhere it could have moved to.
+        assert_eq!(
+            asked,
+            [
+                "docs/notes.md",
+                "empty/sub",
+                "empty/sub/",
+                "gone",
+                "gone/",
+                "gone/dir",
+                "gone/dir/",
+                "lib/notes.md",
+                "src/notes.md",
+                "src/rules",
+                "src/rules/",
+            ]
+        );
+        // With nothing left to ask about, nothing is surveyed at all.
+        let (kept, asked) = surveyed(&tree, &rule, &["N/A", "text/html"]);
+        assert_eq!((kept.len(), asked.len()), (0, 0));
     }
 
     #[test]
