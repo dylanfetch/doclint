@@ -292,10 +292,8 @@ fn code_blocks_record_kind_info_and_fence_closure() {
         .map(|span| span.slice(source))
         .collect();
     assert_eq!(inline, ["`one`", "`` two ` ``"]);
-    assert_eq!(
-        doc.unclosed_fence().map(|block| block.span.line.get()),
-        Some(9)
-    );
+    // The unclosed fence inside the list item stops before the indented block, not at EOF.
+    assert_eq!(doc.unclosed_fence_at_eof(source), None);
 }
 
 #[test]
@@ -308,7 +306,7 @@ fn unclosed_fence_at_eof_is_reported_and_closed_fences_are_not() {
         "Intro\r\n\r\n```\r\ncode\r\n",
     ] {
         let doc = parse(unclosed);
-        let block = doc.unclosed_fence();
+        let block = doc.unclosed_fence_at_eof(unclosed);
         assert_eq!(
             block.map(|block| block.span.line.get()),
             Some(3),
@@ -326,10 +324,15 @@ fn unclosed_fence_at_eof_is_reported_and_closed_fences_are_not() {
         "```\n```\n",
         "~~~\ncode\n~~~~\n",
         "```\r\ncode\r\n```\r\n",
+        "> ```\n> quoted\n\n## After\n",
         "    indented only\n",
         "No code at all.\n",
     ] {
-        assert_eq!(parse(closed).unclosed_fence(), None, "`{closed}`");
+        assert_eq!(
+            parse(closed).unclosed_fence_at_eof(closed),
+            None,
+            "`{closed}`"
+        );
     }
 }
 

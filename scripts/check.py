@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
 
-StepStatus = Literal["PASS", "SKIP", "FAIL"]
+StepStatus = Literal["PASS", "FAIL"]
 
 ARGS = set(sys.argv[1:])
 RUN_ALL = "--all" in ARGS or "--no-fail-fast" in ARGS
@@ -89,7 +89,7 @@ def check_hygiene(root: Path) -> tuple[StepStatus, str]:
 
 def check_dogfood_docs(root: Path) -> tuple[StepStatus, str]:
     if not (root / "doclint.toml").is_file():
-        return "SKIP", "doclint.toml not configured yet (bootstrap stage)"
+        return "FAIL", "missing required root doclint.toml for dogfood check"
     cmd = ["cargo", "run", "--quiet", "--", "check", "."]
     return run_cmd(cmd, cwd=root)
 

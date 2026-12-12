@@ -162,13 +162,18 @@ impl ParsedDoc {
         self.headings.iter().filter(|heading| heading.level == 1)
     }
 
-    /// First fenced code block that has no closing fence (`STR005`).
+    /// First fenced code block that has no closing fence and reaches EOF (`STR005`).
     ///
-    /// Such a block swallows the rest of its container — normally the rest of
-    /// the document — so headings and links after it are not parsed.
-    pub fn unclosed_fence(&self) -> Option<&CodeBlock> {
-        self.code_blocks
-            .iter()
-            .find(|block| block.is_unclosed_fence())
+    /// Container-ended unclosed fences (such as an unclosed fence inside a blockquote
+    /// or list item followed by normal Markdown) stop with their container instead of
+    /// swallowing the rest of the document, so only a fence with whitespace-only
+    /// trailing text in `source` is returned.
+    pub fn unclosed_fence_at_eof(&self, source: &str) -> Option<&CodeBlock> {
+        self.code_blocks.iter().find(|block| {
+            block.is_unclosed_fence()
+                && source
+                    .get(block.span.bytes.end..)
+                    .is_some_and(|tail| tail.trim().is_empty())
+        })
     }
 }

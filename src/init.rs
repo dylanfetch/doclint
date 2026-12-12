@@ -15,7 +15,7 @@ pub const STARTER_CONFIG: &str = r#"# doclint configuration — https://doclint.
 [settings]
 # Markdown files to lint, relative to this file's directory.
 include = ["**/*.md"]
-# Added to the default ignores (.git, node_modules, target, .venv, dist, build, ...).
+# Added to the default ignores (.git, .doclint, node_modules, target, .venv, dist, build, ...).
 extend_ignore = []
 # Rules switched off everywhere: rule IDs or ID prefixes such as "LNK".
 ignore_rules = []

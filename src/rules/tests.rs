@@ -946,7 +946,7 @@ ignore_rules = ['LNK']
 
 [[rules.facts]]
 id = 'notes'
-foreign_key = { field = 'project', targets = ['projects/*.md'] }
+foreign_key = { field = 'project', targets = ['projects/*.md', 'notes/selfish.md'] }
 require_links_to = ['decisions/**', 'notes/selfish.md']
 forbid_target_frontmatter = { status = ['superseded', 'retired'] }
 target_replacement_field = 'superseded_by'
@@ -1000,7 +1000,7 @@ fn facts_rules_check_links_frontmatter_and_dates_across_documents() {
     // Every glob of the link checks matches this document, but it only links to itself.
     tree.write(
         "notes/selfish.md",
-        "## Top\n\n[jump](#top) [[#Top]] [me](selfish.md)\n",
+        "---\nproject: \"[[selfish]]\"\n---\n## Top\n\n[jump](#top) [[#Top]] [me](selfish.md)\n",
     );
     // Dates equal to a range end are inside it, and equal dates are in order.
     tree.write(
@@ -1010,7 +1010,8 @@ fn facts_rules_check_links_frontmatter_and_dates_across_documents() {
          [top](#top) [d1](../decisions/d1.md) [s1](../sprints/s1.md) [s2](../sprints/s2.md)\n\
          [open](../sprints/open.md)\n",
     );
-    let project = "set `project` to a `[[link]]` to a document matching `projects/*.md`";
+    let project =
+        "set `project` to a `[[link]]` to a document matching `projects/*.md`, `notes/selfish.md`";
     let fact = |location: &str, edge: &str, remedy: &str| {
         format!("notes notes/{location} fact:{edge} => {remedy}")
     };
@@ -1066,6 +1067,7 @@ fn facts_rules_check_links_frontmatter_and_dates_across_documents() {
             "FMT001 notes/lonely.md:3:1 doc => make the block one YAML mapping of `key: value` lines closed by `---`".to_owned(),
             inbound("selfish.md"),
             outbound("selfish.md"),
+            fact("selfish.md:2:11", "foreign_key.project:selfish", project),
         ]
     );
 

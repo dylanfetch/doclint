@@ -6,22 +6,7 @@ use std::num::NonZeroUsize;
 
 use super::{BuiltinRule, DocContext};
 use crate::diagnostic::{Finding, FindingIdentity};
-use crate::markdown::{CodeBlock, Heading};
-use crate::workspace::LoadedDoc;
-
-/// First unclosed fenced code block that actually reaches EOF.
-///
-/// Container-ended fences (such as an unclosed fence inside a blockquote followed by
-/// normal Markdown) stop with their container instead of swallowing the rest of the file.
-pub(super) fn unclosed_fence_at_eof(doc: &LoadedDoc) -> Option<&CodeBlock> {
-    doc.parsed.code_blocks.iter().find(|block| {
-        block.is_unclosed_fence()
-            && doc
-                .source
-                .get(block.span.bytes.end..)
-                .is_some_and(|tail| tail.trim().is_empty())
-    })
-}
+use crate::markdown::Heading;
 
 /// Runs the structure rules that apply to the document.
 pub(super) fn check(ctx: &DocContext<'_>, findings: &mut Vec<Finding>) {
@@ -68,7 +53,7 @@ pub(super) fn check(ctx: &DocContext<'_>, findings: &mut Vec<Finding>) {
         }
     }
     if ctx.applies(BuiltinRule::Str005)
-        && let Some(block) = unclosed_fence_at_eof(ctx.doc)
+        && let Some(block) = parsed.unclosed_fence_at_eof(&ctx.doc.source)
     {
         let opening = block.span.slice(&ctx.doc.source).trim_start();
         let fence_char = opening.chars().next().unwrap_or('`');
