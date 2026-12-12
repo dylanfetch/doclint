@@ -6,10 +6,13 @@ use config::CompiledPolicy;
 
 pub mod config;
 pub mod diagnostic;
+pub mod git;
 pub mod init;
 pub mod markdown;
 pub mod rules;
 pub mod schema;
+#[cfg(test)]
+mod testutil;
 
 /// Crate version reported by the CLI.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
