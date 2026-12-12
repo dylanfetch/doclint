@@ -51,45 +51,6 @@ impl fmt::Display for RuleTier {
     }
 }
 
-/// Exhaustive enumeration of all built-in `doclint` rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BuiltinRule {
-    /// Duplicate custom heading ID or reserved layout ID collision.
-    Str001,
-    /// Empty ghost heading with no visible title text.
-    Str002,
-    /// Raw HTML in Markdown body (opt-in).
-    Str003,
-    /// Level-1 heading in document body (opt-in).
-    Str004,
-    /// Unclosed fenced code block reaching end of file.
-    Str005,
-    /// Broken relative link or mapped `file://` link target.
-    Lnk001,
-    /// Broken `#anchor` heading or HTML anchor target.
-    Lnk002,
-    /// Disallowed absolute local filesystem link.
-    Lnk003,
-    /// Broken Obsidian `[[wikilink]]`, `![[embed]]`, `#heading`, or `#^block-id`.
-    Lnk004,
-    /// Missing required frontmatter block or invalid YAML frontmatter.
-    Fmt001,
-    /// Missing required frontmatter field or schema violation (type/enum/pattern/csv/conditional).
-    Fmt002,
-    /// Unknown frontmatter key when `allow_unknown = false`.
-    Fmt003,
-    /// Deprecated or alias frontmatter key used.
-    Fmt004,
-    /// Directory date prefix (`dir_date_matches`) or `filename_pattern` mismatch.
-    Fmt005,
-    /// Missing required heading declared on a document kind.
-    Knd001,
-    /// Missing required phrase declared on a document kind.
-    Knd002,
-    /// Modified, deleted, or renamed document in a frozen scope under `--diff-base`.
-    Frz001,
-}
-
 /// Static specification owned by [`BUILTIN_RULES`] for one built-in rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinRuleSpec {
@@ -121,208 +82,229 @@ impl BuiltinRuleSpec {
     }
 }
 
-/// Single-source metadata registry for all built-in `doclint` rules.
-pub const BUILTIN_RULES: &[BuiltinRuleSpec] = &[
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Str001,
+macro_rules! define_builtin_rules {
+    (
+        $(
+            $(#[$meta:meta])*
+            $variant:ident => {
+                code: $code:literal,
+                tier: $tier:expr,
+                scope: $scope:expr,
+                default_enabled: $enabled:literal,
+                severity: $severity:expr,
+                summary: $summary:literal,
+            }
+        ),+ $(,)?
+    ) => {
+        /// Exhaustive enumeration of all built-in `doclint` rules.
+        ///
+        /// Generated together with [`BUILTIN_RULES`], [`BuiltinRule::ALL`], and
+        /// [`BuiltinRule::spec`] from a single declaration so variants and registry
+        /// metadata cannot drift.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum BuiltinRule {
+            $(
+                $(#[$meta])*
+                $variant,
+            )+
+        }
+
+        /// Single-source metadata registry for all built-in `doclint` rules.
+        pub const BUILTIN_RULES: &[BuiltinRuleSpec] = &[
+            $(
+                BuiltinRuleSpec {
+                    rule: BuiltinRule::$variant,
+                    code: $code,
+                    tier: $tier,
+                    required_scope: $scope,
+                    default_enabled: $enabled,
+                    default_severity: $severity,
+                    summary: $summary,
+                },
+            )+
+        ];
+
+        impl BuiltinRule {
+            /// All built-in rules in canonical registry order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            /// Returns the static metadata specification for this built-in rule.
+            pub const fn spec(self) -> &'static BuiltinRuleSpec {
+                match self {
+                    $(
+                        Self::$variant => &BuiltinRuleSpec {
+                            rule: Self::$variant,
+                            code: $code,
+                            tier: $tier,
+                            required_scope: $scope,
+                            default_enabled: $enabled,
+                            default_severity: $severity,
+                            summary: $summary,
+                        },
+                    )+
+                }
+            }
+        }
+    };
+}
+
+define_builtin_rules! {
+    /// Duplicate custom heading ID or reserved layout ID collision.
+    Str001 => {
         code: "STR001",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Duplicate custom heading ID or reserved layout ID collision",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Str002,
+    /// Empty ghost heading with no visible title text.
+    Str002 => {
         code: "STR002",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Warning,
+        severity: Severity::Warning,
         summary: "Empty ghost heading with no visible text",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Str003,
+    /// Raw HTML in Markdown body (opt-in).
+    Str003 => {
         code: "STR003",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: false,
-        default_severity: Severity::Warning,
+        severity: Severity::Warning,
         summary: "Raw HTML in Markdown body",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Str004,
+    /// Level-1 heading in document body (opt-in).
+    Str004 => {
         code: "STR004",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: false,
-        default_severity: Severity::Warning,
+        severity: Severity::Warning,
         summary: "Level-1 heading inside document body",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Str005,
+    /// Unclosed fenced code block reaching end of file.
+    Str005 => {
         code: "STR005",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Unclosed fenced code block reaching end of file",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Lnk001,
+    /// Broken relative link or mapped `file://` link target.
+    Lnk001 => {
         code: "LNK001",
         tier: RuleTier::Tier2,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Broken relative link or mapped file:// link target",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Lnk002,
+    /// Broken `#anchor` heading or HTML anchor target.
+    Lnk002 => {
         code: "LNK002",
         tier: RuleTier::Tier2,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Broken #anchor fragment target",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Lnk003,
+    /// Disallowed absolute local filesystem link.
+    Lnk003 => {
         code: "LNK003",
         tier: RuleTier::Tier2,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Disallowed absolute local link",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Lnk004,
+    /// Broken Obsidian `[[wikilink]]`, `![[embed]]`, `#heading`, or `#^block-id`.
+    Lnk004 => {
         code: "LNK004",
         tier: RuleTier::Tier2,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Broken Obsidian wikilink, embed, heading, or block-id reference",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Fmt001,
+    /// Missing required frontmatter block or invalid YAML frontmatter.
+    Fmt001 => {
         code: "FMT001",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Missing required frontmatter block or invalid YAML frontmatter",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Fmt002,
+    /// Missing required frontmatter field or schema violation (type/enum/pattern/csv/conditional).
+    Fmt002 => {
         code: "FMT002",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Missing required frontmatter field or schema validation mismatch",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Fmt003,
+    /// Unknown frontmatter key when `allow_unknown = false`.
+    Fmt003 => {
         code: "FMT003",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Warning,
+        severity: Severity::Warning,
         summary: "Unknown frontmatter key under closed-world allow_unknown = false",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Fmt004,
+    /// Deprecated or alias frontmatter key used.
+    Fmt004 => {
         code: "FMT004",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Warning,
+        severity: Severity::Warning,
         summary: "Deprecated or alias frontmatter field name used",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Fmt005,
+    /// Directory date prefix (`dir_date_matches`) or `filename_pattern` mismatch.
+    Fmt005 => {
         code: "FMT005",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Directory date prefix or filename pattern mismatch",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Knd001,
+    /// Missing required heading declared on a document kind.
+    Knd001 => {
         code: "KND001",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Missing required heading declared on document kind",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Knd002,
+    /// Missing required phrase declared on a document kind.
+    Knd002 => {
         code: "KND002",
         tier: RuleTier::Tier1,
-        required_scope: DocScope::Live,
+        scope: DocScope::Live,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Missing required phrase declared on document kind",
     },
-    BuiltinRuleSpec {
-        rule: BuiltinRule::Frz001,
+    /// Modified, deleted, or renamed document in a frozen scope under `--diff-base`.
+    Frz001 => {
         code: "FRZ001",
         tier: RuleTier::Tier2,
-        required_scope: DocScope::Frozen,
+        scope: DocScope::Frozen,
         default_enabled: true,
-        default_severity: Severity::Error,
+        severity: Severity::Error,
         summary: "Modified, deleted, or renamed document inside a frozen scope",
     },
-];
+}
 
 impl BuiltinRule {
-    /// All built-in rules in canonical registry order.
-    pub const ALL: &'static [Self] = &[
-        Self::Str001,
-        Self::Str002,
-        Self::Str003,
-        Self::Str004,
-        Self::Str005,
-        Self::Lnk001,
-        Self::Lnk002,
-        Self::Lnk003,
-        Self::Lnk004,
-        Self::Fmt001,
-        Self::Fmt002,
-        Self::Fmt003,
-        Self::Fmt004,
-        Self::Fmt005,
-        Self::Knd001,
-        Self::Knd002,
-        Self::Frz001,
-    ];
-
-    /// Returns the static metadata specification for this built-in rule.
-    pub const fn spec(self) -> &'static BuiltinRuleSpec {
-        match self {
-            Self::Str001 => &BUILTIN_RULES[0],
-            Self::Str002 => &BUILTIN_RULES[1],
-            Self::Str003 => &BUILTIN_RULES[2],
-            Self::Str004 => &BUILTIN_RULES[3],
-            Self::Str005 => &BUILTIN_RULES[4],
-            Self::Lnk001 => &BUILTIN_RULES[5],
-            Self::Lnk002 => &BUILTIN_RULES[6],
-            Self::Lnk003 => &BUILTIN_RULES[7],
-            Self::Lnk004 => &BUILTIN_RULES[8],
-            Self::Fmt001 => &BUILTIN_RULES[9],
-            Self::Fmt002 => &BUILTIN_RULES[10],
-            Self::Fmt003 => &BUILTIN_RULES[11],
-            Self::Fmt004 => &BUILTIN_RULES[12],
-            Self::Fmt005 => &BUILTIN_RULES[13],
-            Self::Knd001 => &BUILTIN_RULES[14],
-            Self::Knd002 => &BUILTIN_RULES[15],
-            Self::Frz001 => &BUILTIN_RULES[16],
-        }
-    }
-
     /// Canonical rule code string (e.g. `"LNK001"`).
     pub const fn code(self) -> &'static str {
         self.spec().code
@@ -623,56 +605,181 @@ mod tests {
 
     use super::*;
 
+    const EXPECTED_BUILTIN_RULES: &[(BuiltinRule, &str, RuleTier, DocScope, bool, Severity)] = &[
+        (
+            BuiltinRule::Str001,
+            "STR001",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Str002,
+            "STR002",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Warning,
+        ),
+        (
+            BuiltinRule::Str003,
+            "STR003",
+            RuleTier::Tier1,
+            DocScope::Live,
+            false,
+            Severity::Warning,
+        ),
+        (
+            BuiltinRule::Str004,
+            "STR004",
+            RuleTier::Tier1,
+            DocScope::Live,
+            false,
+            Severity::Warning,
+        ),
+        (
+            BuiltinRule::Str005,
+            "STR005",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Lnk001,
+            "LNK001",
+            RuleTier::Tier2,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Lnk002,
+            "LNK002",
+            RuleTier::Tier2,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Lnk003,
+            "LNK003",
+            RuleTier::Tier2,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Lnk004,
+            "LNK004",
+            RuleTier::Tier2,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Fmt001,
+            "FMT001",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Fmt002,
+            "FMT002",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Fmt003,
+            "FMT003",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Warning,
+        ),
+        (
+            BuiltinRule::Fmt004,
+            "FMT004",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Warning,
+        ),
+        (
+            BuiltinRule::Fmt005,
+            "FMT005",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Knd001,
+            "KND001",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Knd002,
+            "KND002",
+            RuleTier::Tier1,
+            DocScope::Live,
+            true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Frz001,
+            "FRZ001",
+            RuleTier::Tier2,
+            DocScope::Frozen,
+            true,
+            Severity::Error,
+        ),
+    ];
+
     #[test]
-    fn builtin_rules_table_is_exhaustive_and_unique() {
+    fn builtin_rules_table_is_exhaustive_unique_and_matches_contract() {
         assert_eq!(BUILTIN_RULES.len(), BuiltinRule::ALL.len());
-        assert_eq!(BUILTIN_RULES.len(), 17);
+        assert_eq!(BUILTIN_RULES.len(), EXPECTED_BUILTIN_RULES.len());
 
         let mut seen_rules = HashSet::new();
         let mut seen_codes = HashSet::new();
 
-        for (&variant, spec) in BuiltinRule::ALL.iter().zip(BUILTIN_RULES.iter()) {
-            assert_eq!(variant, spec.rule);
+        for ((&variant, spec), &(exp_rule, exp_code, exp_tier, exp_scope, exp_enabled, exp_sev)) in
+            BuiltinRule::ALL
+                .iter()
+                .zip(BUILTIN_RULES.iter())
+                .zip(EXPECTED_BUILTIN_RULES.iter())
+        {
+            assert_eq!(variant, exp_rule);
+            assert_eq!(spec.rule, exp_rule);
             assert_eq!(variant.spec(), spec);
+            assert_eq!(spec.code, exp_code);
+            assert_eq!(spec.tier, exp_tier);
+            assert_eq!(spec.required_scope, exp_scope);
+            assert_eq!(spec.default_enabled, exp_enabled);
+            assert_eq!(spec.default_severity, exp_sev);
             assert!(seen_rules.insert(spec.rule));
             assert!(seen_codes.insert(spec.code));
-            assert_eq!(BuiltinRule::from_code(spec.code), Some(spec.rule));
-            assert_eq!(spec.code.len(), 6);
-            assert!(spec.code[..3].bytes().all(|b| b.is_ascii_uppercase()));
-            assert!(spec.code[3..].bytes().all(|b| b.is_ascii_digit()));
+            assert_eq!(BuiltinRule::from_code(exp_code), Some(exp_rule));
             assert_ne!(spec.summary.trim(), "");
 
+            assert!(spec.applies_to_scope(exp_scope));
+            for other_scope in [DocScope::Live, DocScope::Archive, DocScope::Frozen] {
+                assert_eq!(spec.applies_to_scope(other_scope), other_scope == exp_scope);
+            }
+
             let json = serde_json::to_string(&variant).expect("serialize builtin");
-            assert_eq!(json, format!("\"{}\"", spec.code));
+            assert_eq!(json, format!("\"{exp_code}\""));
             let decoded: BuiltinRule = serde_json::from_str(&json).expect("deserialize builtin");
             assert_eq!(decoded, variant);
-        }
-    }
-
-    #[test]
-    fn builtin_rule_defaults_and_scopes_match_architecture() {
-        // Opt-in structure rules
-        assert!(!BuiltinRule::Str003.default_enabled());
-        assert!(!BuiltinRule::Str004.default_enabled());
-        // Default-on unclosed fence rule
-        assert!(BuiltinRule::Str005.default_enabled());
-        assert_eq!(BuiltinRule::Str005.default_severity(), Severity::Error);
-        // Closed-world unknown frontmatter key is warning
-        assert_eq!(BuiltinRule::Fmt003.default_severity(), Severity::Warning);
-        // FRZ001 requires Frozen scope; all other built-ins require Live scope
-        for spec in BUILTIN_RULES {
-            if spec.rule == BuiltinRule::Frz001 {
-                assert_eq!(spec.required_scope, DocScope::Frozen);
-                assert!(spec.applies_to_scope(DocScope::Frozen));
-                assert!(!spec.applies_to_scope(DocScope::Live));
-                assert!(!spec.applies_to_scope(DocScope::Archive));
-                assert_eq!(spec.tier, RuleTier::Tier2);
-            } else {
-                assert_eq!(spec.required_scope, DocScope::Live);
-                assert!(spec.applies_to_scope(DocScope::Live));
-                assert!(!spec.applies_to_scope(DocScope::Frozen));
-                assert!(!spec.applies_to_scope(DocScope::Archive));
-            }
         }
     }
 
