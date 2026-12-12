@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::error::Error;
 use std::ffi::OsStr;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
@@ -354,7 +354,7 @@ pub enum IdentityParseError {
     UnknownTag(String),
     /// Variant received the wrong number of colon-delimited fields.
     WrongArity,
-    /// A component contained an unescaped reserved delimiter (`|`, `\r`, `\n`, `\0`).
+    /// A component contained an unescaped reserved delimiter (`:`, `|`, `\r`, `\n`, `\0`).
     UnescapedDelimiter,
     /// A percent-escape sequence was truncated, non-canonical, or outside the emitted set.
     InvalidEscape,
@@ -503,7 +503,9 @@ impl FindingIdentity {
     }
 }
 
-fn encode_component(raw: &str) -> String {
+/// Percent-escapes the delimiters of baseline records and identities (`%`, `:`, `|`,
+/// CR, LF, NUL) so an encoded component never contains one of them raw.
+pub(crate) fn encode_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -519,13 +521,16 @@ fn encode_component(raw: &str) -> String {
     out
 }
 
-fn decode_component(encoded: &str) -> Result<String, IdentityParseError> {
+/// Inverse of [`encode_component`]; accepts only the exact spelling it emits.
+pub(crate) fn decode_component(encoded: &str) -> Result<String, IdentityParseError> {
     let mut out = String::with_capacity(encoded.len());
     let mut rest = encoded;
 
     while let Some(ch) = rest.chars().next() {
         match ch {
-            '|' | '\r' | '\n' | '\0' => return Err(IdentityParseError::UnescapedDelimiter),
+            ':' | '|' | '\r' | '\n' | '\0' => {
+                return Err(IdentityParseError::UnescapedDelimiter);
+            }
             '%' => {
                 let Some((seq, tail)) = rest.split_at_checked(3) else {
                     return Err(IdentityParseError::InvalidEscape);
@@ -962,6 +967,98 @@ impl Verdict {
 impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Result of one deterministic `doclint check` run.
+///
+/// The counts and the verdict are derived from the findings at construction, so a
+/// report can never disagree with what it lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckReport {
+    findings: Vec<Finding>,
+    errors: usize,
+    warnings: usize,
+    verdict: Verdict,
+}
+
+/// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out.
+#[derive(Serialize)]
+struct CheckReportWire<'a> {
+    verdict: Verdict,
+    errors: usize,
+    warnings: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    findings: Option<&'a [Finding]>,
+}
+
+impl CheckReport {
+    /// Builds the report for `findings`, which are reported in the order given.
+    pub fn new(findings: Vec<Finding>) -> Self {
+        let errors = findings
+            .iter()
+            .filter(|finding| finding.severity == Severity::Error)
+            .count();
+        let warnings = findings.len() - errors;
+        Self {
+            verdict: Verdict::from_counts(errors, warnings, None),
+            findings,
+            errors,
+            warnings,
+        }
+    }
+
+    /// Reported findings.
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
+    /// Number of error findings.
+    pub const fn errors(&self) -> usize {
+        self.errors
+    }
+
+    /// Number of warning findings.
+    pub const fn warnings(&self) -> usize {
+        self.warnings
+    }
+
+    /// Verdict of the run.
+    pub const fn verdict(&self) -> Verdict {
+        self.verdict
+    }
+
+    /// Renders every finding followed by the verdict line; `summary` keeps only that line.
+    pub fn to_text(&self, summary: bool) -> String {
+        let mut out = String::new();
+        if !summary {
+            for finding in &self.findings {
+                out.push_str(&finding.format_text());
+                out.push_str("\n\n");
+            }
+        }
+        let plural = |count: usize| if count == 1 { "" } else { "s" };
+        // Writing to a `String` cannot fail.
+        let _ = writeln!(
+            out,
+            "verdict: {} ({} error{}, {} warning{})",
+            self.verdict,
+            self.errors,
+            plural(self.errors),
+            self.warnings,
+            plural(self.warnings),
+        );
+        out
+    }
+
+    /// Renders the report as pretty-printed JSON; `summary` omits the `findings` array.
+    pub fn to_json(&self, summary: bool) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(&CheckReportWire {
+            verdict: self.verdict,
+            errors: self.errors,
+            warnings: self.warnings,
+            findings: (!summary).then_some(self.findings.as_slice()),
+        })
     }
 }
 

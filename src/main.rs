@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use doclint::config::{CONFIG_FILE_NAME, CompiledPolicy};
-use doclint::{init, schema};
+use doclint::{BaselineAction, CheckMode, CheckOptions, OutputFormat, init, schema};
 
 /// Fast, agent-first Markdown linter and typechecker.
 #[derive(Debug, Parser)]
@@ -44,6 +44,92 @@ enum Command {
         #[arg(long, value_name = "PATH", default_value = CONFIG_FILE_NAME)]
         path: PathBuf,
     },
+    /// Lint the Markdown documents below ROOT with every built-in rule.
+    Check(CheckArgs),
+}
+
+/// Flags that only shape a lint report, so they contradict `--list-files` and `--explain`.
+const REPORT_FLAGS: [&str; 4] = ["summary", "deny_warnings", "baseline", "write_baseline"];
+
+#[derive(Debug, clap::Args)]
+struct CheckArgs {
+    /// Lint root holding the documents and `doclint.toml`.
+    #[arg(default_value = ".")]
+    root: PathBuf,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
+    /// Lint only files changed since the merge base with this revision.
+    #[arg(long, value_name = "REV")]
+    diff_base: Option<String>,
+    /// Lint only this file, relative to ROOT; repeatable.
+    #[arg(long = "file", value_name = "PATH")]
+    files: Vec<String>,
+    #[command(flatten)]
+    report: ReportArgs,
+    #[command(flatten)]
+    inspect: InspectArgs,
+}
+
+/// Flags of a lint report.
+#[derive(Debug, clap::Args)]
+struct ReportArgs {
+    /// Report only the counts and the verdict.
+    #[arg(long)]
+    summary: bool,
+    /// Exit 1 instead of 2 when warnings are the only findings.
+    #[arg(long)]
+    deny_warnings: bool,
+    /// Hide the findings this baseline file accepts.
+    #[arg(long, value_name = "PATH", conflicts_with = "write_baseline")]
+    baseline: Option<PathBuf>,
+    /// Record every current finding in this baseline file and exit 0.
+    #[arg(long, value_name = "PATH")]
+    write_baseline: Option<PathBuf>,
+}
+
+/// Flags that describe a run instead of linting.
+#[derive(Debug, clap::Args)]
+struct InspectArgs {
+    /// Print the files that would be linted, without parsing them.
+    #[arg(long, conflicts_with_all = REPORT_FLAGS)]
+    list_files: bool,
+    /// Describe the selected files, their kinds, and what every rule runs on.
+    #[arg(long, conflicts_with_all = REPORT_FLAGS)]
+    explain: bool,
+}
+
+impl CheckArgs {
+    fn into_options(self) -> CheckOptions {
+        let (report, inspect) = (self.report, self.inspect);
+        let mode = if inspect.explain {
+            CheckMode::Explain {
+                list_files: inspect.list_files,
+            }
+        } else if inspect.list_files {
+            CheckMode::ListFiles
+        } else {
+            CheckMode::Lint {
+                summary: report.summary,
+                deny_warnings: report.deny_warnings,
+                baseline: match (report.baseline, report.write_baseline) {
+                    (Some(path), _) => BaselineAction::Read(path),
+                    (None, Some(path)) => BaselineAction::Write(path),
+                    (None, None) => BaselineAction::None,
+                },
+            }
+        };
+        CheckOptions {
+            root: self.root,
+            files: self.files,
+            diff_base: self.diff_base,
+            format: match self.format {
+                Format::Text => OutputFormat::Text,
+                Format::Json => OutputFormat::Json,
+            },
+            mode,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -62,9 +148,9 @@ fn main() -> ExitCode {
         }
     };
     match run(cli.command) {
-        Ok(output) => {
+        Ok((output, exit)) => {
             print!("{output}");
-            ExitCode::SUCCESS
+            exit
         }
         Err(message) => {
             eprintln!("doclint: error: {message}");
@@ -73,8 +159,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<String, String> {
-    match command {
+/// Runs `command`, returning its standard output and exit status; only `check` ever
+/// succeeds with a status other than 0.
+fn run(command: Command) -> Result<(String, ExitCode), String> {
+    let output = match command {
+        Command::Check(args) => {
+            let output = doclint::run(&args.into_options()).map_err(|err| err.to_string())?;
+            return Ok((output.stdout, output.exit));
+        }
         Command::Schema { section, format } => match format {
             Format::Text => schema::render_text(section.as_deref()),
             Format::Json => schema::render_json(section.as_deref()),
@@ -97,5 +189,6 @@ fn run(command: Command) -> Result<String, String> {
                 path.display()
             ))
         }
-    }
+    };
+    output.map(|output| (output, ExitCode::SUCCESS))
 }
