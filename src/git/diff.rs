@@ -73,6 +73,7 @@ impl GitContext {
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--unified=3",
+            "--inter-hunk-context=0",
         ];
         let mut pending: Vec<&str> = Vec::new();
         let mut pending_bytes = 0;

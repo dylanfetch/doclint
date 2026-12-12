@@ -5,6 +5,7 @@
 //! percent-decoded exactly once here; link rules, preloaders, registries, facts, and
 //! semantic context builders read the stored occurrences instead of resolving again.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -264,19 +265,29 @@ struct Resolver<'a> {
 
 impl Resolver<'_> {
     fn wikilink(&self, link: &Wikilink, origin: LinkOrigin) -> LinkOccurrence {
-        let fragment = link.fragment.clone();
-        let mut found = if link.target.is_empty() {
-            WikiMatch::Candidates(vec![self.source.clone()])
-        } else {
-            self.index.resolve_wikilink(self.source, &link.target)
-        };
-        // Body text may spell a file name with character references (`&amp;`); YAML does not.
-        if found == WikiMatch::Unresolved && origin == LinkOrigin::BodyWikilink {
-            let decoded = decode_html_entities(&link.target);
-            if decoded != link.target {
-                found = self.index.resolve_wikilink(self.source, &decoded);
+        let is_body = origin == LinkOrigin::BodyWikilink;
+        let fragment = link
+            .fragment
+            .as_ref()
+            .map(|fragment| decode_wikilink_fragment(fragment, is_body));
+        let outcome = if link.target.is_empty() {
+            LinkOutcome::Wiki {
+                candidates: vec![self.source.clone()],
+                fragment,
             }
-        }
+        } else {
+            match decode_wikilink_text(&link.target, is_body).0 {
+                Ok(decoded) => match self.index.resolve_wikilink(self.source, &decoded) {
+                    WikiMatch::Candidates(candidates) => LinkOutcome::Wiki {
+                        candidates,
+                        fragment,
+                    },
+                    WikiMatch::Unresolved => LinkOutcome::WikiUnresolved { fragment },
+                    WikiMatch::EscapesRoot => LinkOutcome::EscapesRoot { decoded },
+                },
+                Err(invalid) => LinkOutcome::Invalid(invalid),
+            }
+        };
         LinkOccurrence {
             origin,
             kind: if link.embed {
@@ -286,16 +297,7 @@ impl Resolver<'_> {
             },
             raw: link.target.clone(),
             span: link.span.clone(),
-            outcome: match found {
-                WikiMatch::Candidates(candidates) => LinkOutcome::Wiki {
-                    candidates,
-                    fragment,
-                },
-                WikiMatch::Unresolved => LinkOutcome::WikiUnresolved { fragment },
-                WikiMatch::EscapesRoot => LinkOutcome::EscapesRoot {
-                    decoded: link.target.clone(),
-                },
-            },
+            outcome,
         }
     }
 
@@ -434,6 +436,29 @@ impl Resolver<'_> {
             }),
             Err(outcome) => Ok(outcome),
         }
+    }
+}
+
+/// Decodes one wikilink piece once: HTML entities first for body links, then percent escapes.
+fn decode_wikilink_text(raw: &str, is_body: bool) -> (Result<String, InvalidTarget>, Cow<'_, str>) {
+    // Body text may spell characters with HTML references (`&amp;`); YAML does not.
+    let unescaped = if is_body {
+        decode_html_entities(raw)
+    } else {
+        Cow::Borrowed(raw)
+    };
+    (percent_decode(&unescaped), unescaped)
+}
+
+/// Decodes a wikilink `#heading` or `#^block-id` fragment once.
+fn decode_wikilink_fragment(fragment: &WikilinkFragment, is_body: bool) -> WikilinkFragment {
+    let decode = |raw: &str| {
+        let (decoded, unescaped) = decode_wikilink_text(raw, is_body);
+        decoded.unwrap_or_else(|_| unescaped.into_owned())
+    };
+    match fragment {
+        WikilinkFragment::Heading(text) => WikilinkFragment::Heading(decode(text)),
+        WikilinkFragment::Block(id) => WikilinkFragment::Block(decode(id)),
     }
 }
 

@@ -131,15 +131,27 @@ impl GitContext {
     /// failure — `git` missing, an unreadable or corrupt repository, a bare repository —
     /// is an error, because it leaves the question unanswered.
     pub fn discover(root: &Path) -> Result<Option<Self>, GitError> {
-        let args = ["rev-parse", "--show-prefix"];
+        let args = ["rev-parse", "--is-inside-work-tree", "--show-prefix"];
         let (output, _) = collect(root, &args, None)?;
         if output.status.success() {
-            let prefix = String::from_utf8(output.stdout)
+            let stdout = String::from_utf8(output.stdout)
                 .map_err(|_| malformed(&args, "the work-tree prefix is not UTF-8"))?;
-            return Ok(Some(Self {
-                root: root.to_path_buf(),
-                prefix: prefix.trim_end_matches(['\r', '\n']).to_owned(),
-            }));
+            let (inside, prefix) = stdout
+                .split_once('\n')
+                .ok_or_else(|| malformed(&args, "expected work-tree flag and prefix"))?;
+            return match inside.trim_end_matches('\r') {
+                "true" => Ok(Some(Self {
+                    root: root.to_path_buf(),
+                    prefix: prefix.trim_end_matches(['\r', '\n']).to_owned(),
+                })),
+                "false" => Err(GitError::NotARepository {
+                    root: root.to_path_buf(),
+                }),
+                other => Err(malformed(
+                    &args,
+                    &format!("unexpected `--is-inside-work-tree` value `{other}`"),
+                )),
+            };
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         // A broken `.git` pointer reports `not a git repository: <path>` and stays an error.
@@ -241,12 +253,17 @@ impl GitContext {
     }
 
     /// `true` when a parent directory of `path` is a symbolic link on disk.
+    ///
+    /// Ancestors are inspected from the lint root outward so a symlink is recognized
+    /// before descending through it into a target directory that may be unreadable.
     fn is_beyond_symlink(
         &self,
         path: &RepoPath,
         cache: &mut BTreeMap<RepoPath, bool>,
     ) -> Result<bool, GitError> {
-        for dir in ancestors(path) {
+        let mut dirs: Vec<RepoPath> = ancestors(path).collect();
+        dirs.reverse();
+        for dir in dirs {
             let is_symlink = if let Some(&known) = cache.get(&dir) {
                 known
             } else {

@@ -61,6 +61,15 @@ fn discover_separates_repository_non_repository_and_failure() {
     );
     let missing = GitContext::discover(&plain.path().join("absent")).expect_err("missing root");
     assert!(matches!(missing, GitError::Io { .. }), "{missing}");
+
+    // A bare repository has no work tree and is rejected rather than accepted.
+    let bare = TempTree::new("git-bare");
+    bare.git(&["init", "--quiet", "--bare"]);
+    let bare_err = GitContext::discover(bare.path()).expect_err("bare repository");
+    assert!(
+        matches!(&bare_err, GitError::NotARepository { root } if root == bare.path()),
+        "{bare_err}"
+    );
 }
 
 #[test]
@@ -155,6 +164,8 @@ fn check_ignore_classifies_from_a_nested_root_and_reports_no_matches() {
 #[cfg(unix)]
 #[test]
 fn check_ignore_keeps_symlink_and_submodule_paths_out_of_the_batch() {
+    use std::os::unix::fs::PermissionsExt;
+
     let repo = TempTree::repo("git-ignore-boundaries");
     repo.write(".gitignore", "*.log\n");
     repo.write("real/note.md", "");
@@ -195,6 +206,40 @@ fn check_ignore_keeps_symlink_and_submodule_paths_out_of_the_batch() {
         with_status(&statuses, IgnoreStatus::NotIgnored),
         ["link", "real/note.md", "vendor/module"]
     );
+
+    // Inspecting ancestors from the root outward classifies `alias/deep/note.md` as
+    // `BeyondSymlink` without traversing into an unreadable target directory, while a
+    // direct unreadable directory still surfaces `GitError::Io(PermissionDenied)`.
+    repo.write("locked/deep/note.md", "");
+    std::os::unix::fs::symlink("locked", repo.path().join("alias")).expect("locked symlink");
+    let locked = repo.path().join("locked");
+    let set_mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode));
+    set_mode(0o000).expect("lock directory");
+    let via_symlink = context(&repo).check_ignore(&paths(&["alias/deep/note.md", "real/note.md"]));
+    let direct_unreadable = fs::symlink_metadata(locked.join("deep")).is_err();
+    let direct = if direct_unreadable {
+        Some(context(&repo).check_ignore(&paths(&["locked/deep/note.md", "real/note.md"])))
+    } else {
+        None
+    };
+    set_mode(0o755).expect("unlock directory");
+
+    let via_symlink = via_symlink.expect("symlink ancestor short-circuits unreadable target");
+    assert_eq!(
+        with_status(&via_symlink, IgnoreStatus::BeyondSymlink),
+        ["alias/deep/note.md"]
+    );
+    assert_eq!(
+        with_status(&via_symlink, IgnoreStatus::NotIgnored),
+        ["real/note.md"]
+    );
+    if let Some(direct) = direct {
+        let err = direct.expect_err("unreadable non-symlink ancestor fails closed");
+        assert!(
+            matches!(&err, GitError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -372,6 +417,7 @@ fn diff_hunks_report_exact_ranges_despite_hostile_config() {
         ("diff.external", "false"),
         ("diff.renames", "copies"),
         ("diff.context", "0"),
+        ("diff.interHunkContext", "30"),
         ("color.ui", "always"),
         ("core.quotePath", "true"),
     ] {

@@ -688,15 +688,18 @@ fn file_urls_resolve_through_mounts_at_path_boundaries() {
 #[test]
 fn wikilinks_embeds_and_frontmatter_links_share_one_occurrence_list() {
     let tree = TempTree::new("ws-wikilinks");
-    let source = "---\nrelated: \"[[guide]]\"\nup: \"[[missing note|Alias]]\"\n---\n\
+    let source = "---\nrelated: \"[[guide]]\"\nup: \"[[missing note|Alias]]\"\nencoded: \"[[My%20Note#A%20%26%20B]]\"\nraw_entity: \"[[My Note#A &amp; B]]\"\n---\n\
                   [[guide|The Guide]] ![[arch.png]] [[guide#Setup]] [[#Local]] [[guide#^blk]]\n\
-                  [[A &amp; B]] `[[in code]]` [[../../escape]] [md](guide.md)\n";
+                  [[A &amp; B]] [[My%20Note]] [[file%2520name]] [[My Note#A%20%26%20B]] [[My Note#A &amp; B]]\n\
+                  `[[in code]]` [[../../escape]] [[..%2F..%2Fescape]] [[bad%00]] [md](guide.md)\n";
     tree.write("notes/index.md", source);
     for file in [
         "notes/guide.md",
         "archive/guide.md",
         "assets/arch.png",
         "notes/A & B.md",
+        "notes/My Note.md",
+        "notes/file%20name.md",
     ] {
         tree.write(file, "");
     }
@@ -720,14 +723,22 @@ fn wikilinks_embeds_and_frontmatter_links_share_one_occurrence_list() {
         [
             "2: Wikilink wiki notes/guide.md | archive/guide.md",
             "3: Wikilink unresolved",
-            "5: Wikilink wiki notes/guide.md | archive/guide.md",
-            "5: Embed wiki assets/arch.png",
-            "5: Wikilink wiki notes/guide.md | archive/guide.md #Setup",
-            "5: Wikilink wiki notes/index.md #Local",
-            "5: Wikilink wiki notes/guide.md | archive/guide.md ^blk",
-            "6: Wikilink wiki notes/A & B.md",
-            "6: Wikilink escapes ../../escape",
-            "6: Link file notes/guide.md",
+            "4: Wikilink wiki notes/My Note.md #A & B",
+            "5: Wikilink wiki notes/My Note.md #A &amp; B",
+            "7: Wikilink wiki notes/guide.md | archive/guide.md",
+            "7: Embed wiki assets/arch.png",
+            "7: Wikilink wiki notes/guide.md | archive/guide.md #Setup",
+            "7: Wikilink wiki notes/index.md #Local",
+            "7: Wikilink wiki notes/guide.md | archive/guide.md ^blk",
+            "8: Wikilink wiki notes/A & B.md",
+            "8: Wikilink wiki notes/My Note.md",
+            "8: Wikilink wiki notes/file%20name.md",
+            "8: Wikilink wiki notes/My Note.md #A & B",
+            "8: Wikilink wiki notes/My Note.md #A & B",
+            "9: Wikilink escapes ../../escape",
+            "9: Wikilink escapes ../../escape",
+            "9: Wikilink invalid NullByte",
+            "9: Link file notes/guide.md",
         ]
     );
 
@@ -737,16 +748,19 @@ fn wikilinks_embeds_and_frontmatter_links_share_one_occurrence_list() {
     };
     assert_eq!(doc.links[0].origin, frontmatter("related"));
     assert_eq!(doc.links[1].origin, frontmatter("up"));
-    assert_eq!(doc.links[2].origin, LinkOrigin::BodyWikilink);
-    assert_eq!(doc.links[9].origin, LinkOrigin::BodyLink);
+    assert_eq!(doc.links[2].origin, frontmatter("encoded"));
+    assert_eq!(doc.links[2].raw, "My%20Note");
+    assert_eq!(doc.links[4].origin, LinkOrigin::BodyWikilink);
+    assert_eq!(doc.links[10].raw, "My%20Note");
+    assert_eq!(doc.links[17].origin, LinkOrigin::BodyLink);
     assert_eq!(doc.links[0].span.slice(source), "[[guide]]");
     assert_eq!(doc.links[1].raw, "missing note");
-    assert_eq!(doc.links[3].span.slice(source), "![[arch.png]]");
+    assert_eq!(doc.links[5].span.slice(source), "![[arch.png]]");
     assert_eq!(
-        doc.links[4].outcome.target_file(),
+        doc.links[6].outcome.target_file(),
         Some(&path("notes/guide.md"))
     );
-    assert!(doc.links[5].outcome.has_fragment() && !doc.links[1].outcome.has_fragment());
+    assert!(doc.links[7].outcome.has_fragment() && !doc.links[1].outcome.has_fragment());
 
     // Broken frontmatter loses its own links only; the body still resolves.
     tree.write(
