@@ -447,25 +447,21 @@ impl<'a> Mapper<'a> {
 
     /// Records the wikilinks of one decoded string scalar written at `range`.
     ///
-    /// Links are found in the decoded value, then located in the raw scalar text
-    /// in order: each raw occurrence is consumed by at most one decoded link, so
-    /// nothing is counted twice. A decoded link with no literal counterpart falls
-    /// back to the enclosing scalar (or alias token) as its span.
+    /// Match by occurrence and spelling. If decoding adds or removes openers,
+    /// identical targets can no longer be paired reliably. Use the enclosing
+    /// scalar (or alias token) instead of attributing a link to the wrong span.
     fn collect_wikilinks(&mut self, decoded: &str, range: &Range<usize>, scan: &LinkScan<'_>) {
         let literal = match &scan.alias {
             Some(_) => Vec::new(),
             None => wikilinks::scan(&self.source[range.clone()]),
         };
-        let mut unclaimed = literal.as_slice();
-        for link in wikilinks::scan(decoded) {
-            let exact = unclaimed
-                .iter()
-                .position(|candidate| candidate.same_link(&link))
-                .map(|at| {
-                    let found = &unclaimed[at].range;
-                    unclaimed = &unclaimed[at + 1..];
-                    range.start + found.start..range.start + found.end
-                });
+        let links = wikilinks::scan(decoded);
+        let aligned = literal.len() == links.len();
+        for (ordinal, link) in links.into_iter().enumerate() {
+            let exact = literal
+                .get(ordinal)
+                .filter(|candidate| aligned && candidate.same_link(&link))
+                .map(|found| range.start + found.range.start..range.start + found.range.end);
             let (bytes, provenance) = match exact {
                 Some(bytes) => (bytes, SpanProvenance::Exact),
                 None => (
@@ -918,6 +914,22 @@ mod tests {
                 "AB",
                 "Literal"
             ]
+        );
+    }
+
+    #[test]
+    fn escaped_openers_do_not_shift_repeated_link_positions() {
+        let source = "---\nlink: \"\\u005c[[AB]] then [[AB]]\"\n---\n";
+        let state = parse_doc(source);
+        assert_eq!(
+            links(source, &state),
+            [(
+                "link",
+                "\"\\u005c[[AB]] then [[AB]]\"",
+                2,
+                7,
+                SpanProvenance::EnclosingValue
+            )]
         );
     }
 

@@ -378,6 +378,14 @@ fn claim_units_split_paragraphs_and_list_items_once_each() {
 }
 
 #[test]
+fn code_blocks_alone_do_not_make_list_items_claims() {
+    let source = "- ```rust\n  let x = 1;\n  ```\n- actual claim\n";
+    let doc = parse(source);
+    assert_eq!(doc.claim_units.len(), 1);
+    assert_eq!(doc.claim_units[0].span.slice(source), "- actual claim");
+}
+
+#[test]
 fn item_text_after_a_nested_list_becomes_its_own_paragraph_unit() {
     let source = "- parent\n\n  - child\n\n  trailing parent text\n";
     let doc = parse(source);

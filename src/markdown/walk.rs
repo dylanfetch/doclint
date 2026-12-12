@@ -93,9 +93,11 @@ impl Walk<'_> {
         match event {
             Event::Start(tag) => self.start(tag, range),
             Event::End(tag) => self.end(tag, range),
-            Event::Text(_) => {
+            Event::Text(text) => {
                 if let Some(code) = &mut self.code {
                     code.content_end = Some(range.end);
+                } else if self.heading.is_none() && self.image_depth == 0 {
+                    self.claims.text(&text);
                 }
             }
             Event::Code(_) => self.parts.inline_code.push(self.span(range)),

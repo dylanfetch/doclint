@@ -32,6 +32,7 @@ struct OpenItem {
     start: usize,
     /// Start of the first nested list, where the item's own text ends.
     own_end: Option<usize>,
+    has_prose: bool,
 }
 
 /// Collects claim units from block start/end events in document order.
@@ -65,12 +66,23 @@ impl ClaimTracker {
         self.open_items.push(OpenItem {
             start,
             own_end: None,
+            has_prose: false,
         });
+    }
+
+    /// Tight items may contain text without a paragraph start event.
+    pub fn text(&mut self, text: &str) {
+        if let Some(item) = self.open_items.last_mut()
+            && item.own_end.is_none()
+            && text.contains(char::is_alphanumeric)
+        {
+            item.has_prose = true;
+        }
     }
 
     /// Closes the innermost item, emitting its own text as one unit.
     pub fn end_item(&mut self, end: usize) {
-        if let Some(item) = self.open_items.pop() {
+        if let Some(item) = self.open_items.pop().filter(|item| item.has_prose) {
             let range = item.start..item.own_end.unwrap_or(end);
             self.units.push((ClaimUnitKind::ListItem, range));
         }
@@ -83,15 +95,10 @@ impl ClaimTracker {
             .into_iter()
             .map(|(kind, range)| (kind, trim_range_end(source, range)))
             .filter(|(kind, range)| {
-                let text = source.get(range.clone()).unwrap_or_default();
-                // The number in an empty ordered item is part of its marker.
-                let prose = match kind {
-                    ClaimUnitKind::Paragraph => text,
-                    ClaimUnitKind::ListItem => {
-                        text.trim_start_matches(|ch: char| ch.is_ascii_digit())
-                    }
-                };
-                prose.contains(char::is_alphanumeric)
+                *kind == ClaimUnitKind::ListItem
+                    || source
+                        .get(range.clone())
+                        .is_some_and(|text| text.contains(char::is_alphanumeric))
             })
             .map(|(kind, range)| ClaimUnit {
                 kind,
