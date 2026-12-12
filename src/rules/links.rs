@@ -378,7 +378,7 @@ fn fragment_remedy<'a>(
             spelled(sample)
         )
     };
-    if let Some(fence) = target.parsed.unclosed_fence() {
+    if let Some(fence) = super::structure::unclosed_fence_at_eof(target) {
         // Writing to a `String` cannot fail.
         let _ = write!(
             remedy,

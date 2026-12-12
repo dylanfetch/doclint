@@ -61,11 +61,37 @@ fn structure_rules_flag_ids_ghosts_html_h1s_and_unclosed_fences() {
     let codes: Vec<&str> = default.iter().map(|line| &line[..6]).collect();
     assert_eq!(codes, ["STR001", "STR001", "STR002", "STR005"]);
 
-    // Headings, IDs, and HTML inside code are text; repeated titles get distinct slugs,
-    // and template braces are no ID marker.
+    // Custom/generated heading-ID collisions are caught in both orders.
     tree.write(
         "seeded.md",
-        "## Top {#one}\n\n## Again {#two}\n\n## Search results\n\n## Top\n\n## {{title}} {like this}\n\nInline `<br>` and `{#one}`.\n\n```html\n# Search {#one}\n<div>\n```\n",
+        "## Intro\n\n## Other {#intro}\n\n## Custom {#alpha}\n\n## Alpha\n",
+    );
+    assert_eq!(
+        lint(&tree, reserved),
+        [
+            "STR001 seeded.md:3:1 heading:intro => give this heading an ID other than `intro`",
+            "STR001 seeded.md:7:1 heading:alpha => rename this heading or change `{#alpha}` on line 5 so their IDs differ",
+        ]
+    );
+
+    // A container-ended fence (e.g., inside a blockquote) stops with its container and is
+    // not an EOF STR005 defect; a later fence that reaches EOF still triggers STR005.
+    tree.write("seeded.md", "> ```\n> quoted\n\n## After\n\n[ok](#after)\n");
+    assert_eq!(lint(&tree, reserved), NONE);
+    tree.write(
+        "seeded.md",
+        "> ```\n> quoted\n\n## After\n\n```\n## Swallowed\n",
+    );
+    assert_eq!(
+        lint(&tree, reserved),
+        ["STR005 seeded.md:6:1 doc => add a closing ``` line where the code ends"]
+    );
+
+    // Headings, IDs, and HTML inside code are text; repeated titles get distinct slugs,
+    // explicit self-matching IDs do not collide, and template braces are no ID marker.
+    tree.write(
+        "seeded.md",
+        "## Top {#one}\n\n## Again {#two}\n\n## Self {#self}\n\n## Search results\n\n## Top\n\n## {{title}} {like this}\n\nInline `<br>` and `{#one}`.\n\n```html\n# Search {#one}\n<div>\n```\n",
     );
     assert_eq!(lint(&tree, &all), NONE);
 }
@@ -79,6 +105,7 @@ fn link_tree(name: &str) -> TempTree {
     );
     tree.write("ref/spec notes.md", "plain text\n");
     tree.write("ref/broken.md", "## Before\n\n```\n## After\n");
+    tree.write("ref/quoted.md", "> ```\n> quoted\n\n## After\n");
     tree.write("img/logo.png", [0x89, b'P', b'N', b'G']);
     tree
 }
@@ -97,6 +124,7 @@ fn link_rules_flag_missing_targets_broken_anchors_and_absolute_paths() {
          [near](../ref/guide.md#instal)\n\
          [far](../ref/guide.md#zzz)\n\
          [fenced](../ref/broken.md#after)\n\
+         [quoted](../ref/quoted.md#missing)\n\
          [empty](<../ref/spec notes.md#x>)\n\
          [abs](C:\\notes\\a.md)\n\
          [up](../../outside.md)\n\
@@ -112,10 +140,11 @@ fn link_rules_flag_missing_targets_broken_anchors_and_absolute_paths() {
             "LNK002 docs/a.md:5:1 link:../ref/guide.md#instal => did you mean `#install`?",
             "LNK002 docs/a.md:6:1 link:../ref/guide.md#zzz => use one of the 5 anchor(s) `ref/guide.md` declares, such as `#guide`, `#install`, `#linux`",
             "LNK002 docs/a.md:7:1 link:../ref/broken.md#after => use one of the 1 anchor(s) `ref/broken.md` declares, such as `#before` (the code fence opened on line 3 of `ref/broken.md` is never closed and hides everything after it)",
-            "LNK002 docs/a.md:8:1 link:../ref/spec notes.md#x => `ref/spec notes.md` declares no anchors; link to the file itself, or add the anchor",
-            "LNK003 docs/a.md:9:1 link:C%3A\\notes\\a.md => use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it",
-            "LNK001 docs/a.md:10:1 link:../../outside.md => link to a file inside the lint root",
-            "LNK001 docs/a.md:11:1 link:bad%2500.md => fix or remove the percent-escapes",
+            "LNK002 docs/a.md:8:1 link:../ref/quoted.md#missing => use one of the 1 anchor(s) `ref/quoted.md` declares, such as `#after`",
+            "LNK002 docs/a.md:9:1 link:../ref/spec notes.md#x => `ref/spec notes.md` declares no anchors; link to the file itself, or add the anchor",
+            "LNK003 docs/a.md:10:1 link:C%3A\\notes\\a.md => use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it",
+            "LNK001 docs/a.md:11:1 link:../../outside.md => link to a file inside the lint root",
+            "LNK001 docs/a.md:12:1 link:bad%2500.md => fix or remove the percent-escapes",
         ]
     );
 
