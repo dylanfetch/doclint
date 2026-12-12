@@ -438,6 +438,74 @@ fn check_scopes_repeated_files_by_a_real_diff() {
 }
 
 #[test]
+fn a_changed_source_runs_its_registry_rule_on_an_unchanged_index() {
+    let dir = workdir("check-registry-diff");
+    git(&dir, &["init", "--quiet"]);
+    fs::write(
+        dir.join("doclint.toml"),
+        "[[rules.registry]]\nid = 'index'\nindex = 'README.md'\nsource_glob = 'docs/*.md'\n\
+         exclude = ['docs/draft.md']\n",
+    )
+    .expect("write config");
+    fs::create_dir(dir.join("docs")).expect("create directory");
+    fs::write(dir.join("README.md"), "[a](docs/a.md)\n").expect("write index");
+    fs::write(dir.join("docs/a.md"), "Fine.\n").expect("write document");
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    fs::write(dir.join("docs/b.md"), "Fine.\n").expect("add document");
+    fs::write(dir.join("docs/draft.md"), "Fine.\n").expect("add excluded document");
+
+    // The index did not change and is no lint target, yet the new document it does not
+    // list is reported on it; the excluded draft is owed no link.
+    let diff = ["check", "--diff-base", "HEAD"];
+    let unlisted = "error[index] README.md: `docs/b.md` matches `docs/*.md` but this index does not link to it\n  \
+                    remedy: add a link to `docs/b.md`, or remove the file\n\n\
+                    verdict: fail (1 error, 0 warnings)\n";
+    assert_eq!(report(&doclint(&dir, &diff), 1), unlisted);
+    let listed = stdout(&doclint(&dir, &[&diff[..], &["--list-files"]].concat()));
+    assert_eq!(listed, "docs/b.md\ndocs/draft.md\n");
+
+    // `--explain` names the index the rule runs on, and `--file` bounds where a finding
+    // may land: the changed document alone cannot reach the index.
+    let row = |scope: &[&str]| {
+        let args = [
+            &diff[..],
+            &["--explain", "--list-files", "--format", "json"],
+            scope,
+        ]
+        .concat();
+        let explained: Value = serde_json::from_str(&stdout(&doclint(&dir, &args))).expect("JSON");
+        let rows = explained["rules"].as_array().expect("rules");
+        let row = rows.iter().find(|row| row["id"] == "index").expect("row");
+        (
+            row["files"].clone(),
+            row["paths"].clone(),
+            row["detail"].clone(),
+        )
+    };
+    let detail = "index: README.md; exclude: docs/draft.md";
+    assert_eq!(
+        row(&[]),
+        (1.into(), serde_json::json!(["README.md"]), detail.into())
+    );
+    let source_only = ["--file", "docs/b.md"];
+    assert_eq!(
+        row(&source_only),
+        (0.into(), serde_json::json!([]), detail.into())
+    );
+    let scoped = doclint(&dir, &[&diff[..], &source_only].concat());
+    assert_eq!(report(&scoped, 0), "verdict: pass (0 errors, 0 warnings)\n");
+    let index_only = [&diff[..], &["--file", "README.md"]].concat();
+    assert_eq!(report(&doclint(&dir, &index_only), 1), unlisted);
+
+    fs::write(dir.join("README.md"), "[a](docs/a.md) [b](docs/b.md)\n").expect("repair index");
+    assert_eq!(
+        report(&doclint(&dir, &diff), 0),
+        "verdict: pass (0 errors, 0 warnings)\n"
+    );
+}
+
+#[test]
 fn check_writes_and_reads_occurrence_counted_baselines() {
     let dir = workdir("check-baseline");
     fs::write(dir.join("a.md"), BROKEN_LINK).expect("write document");

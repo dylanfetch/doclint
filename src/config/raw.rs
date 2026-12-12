@@ -204,6 +204,8 @@ rule_table!(RawRegistry {
     index: String,
     source_glob: String,
     #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
     match_by_stem: bool,
 });
 

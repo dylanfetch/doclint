@@ -1019,6 +1019,124 @@ fn registry_rules_compare_index_links_with_source_files() {
 }
 
 #[test]
+fn registry_exclusions_lift_the_duty_to_list_but_not_broken_entries() {
+    let config = "[settings]\nignore_rules = ['LNK']\n\n\
+                  [[rules.registry]]\nid = 'adr-index'\nindex = 'adr/README.md'\n\
+                  source_glob = 'adr/*.md'\nexclude = ['adr/0000-*.md', 'adr/drafts/**']\n";
+    let tree = TempTree::new("rules-registry-exclude");
+    for file in [
+        "adr/0000-template.md",
+        "adr/0001-first.md",
+        "adr/0002-second.md",
+    ] {
+        tree.write(file, "");
+    }
+    // The template is not owed a link, yet an entry for a missing excluded file is as
+    // broken as any other.
+    tree.write(
+        "adr/README.md",
+        "[First](0001-first.md) [Old template](0000-old.md)\n",
+    );
+    assert_eq!(
+        lint(&tree, config),
+        [
+            "adr-index adr/README.md registry:adr/0002-second.md => add a link to `0002-second.md`, or remove the file",
+            "adr-index adr/README.md:1:24 registry:0000-old.md => point the entry at an existing file, or remove it",
+        ]
+    );
+    // Listing an excluded file anyway is allowed.
+    tree.write(
+        "adr/README.md",
+        "[First](0001-first.md) [Second](0002-second.md) [Template](0000-template.md)\n",
+    );
+    assert_eq!(lint(&tree, config), NONE);
+}
+
+#[test]
+fn registry_rules_check_an_unchanged_index_when_a_source_changed() {
+    let config = "[[rules.registry]]\nid = 'adr-index'\nindex = 'adr/README.md'\n\
+                  source_glob = 'adr/0*.md'\nexclude = ['adr/0000-template.md']\n\n\
+                  [[rules.registry]]\nid = 'diagrams'\nindex = 'adr/README.md'\n\
+                  source_glob = 'adr/img/*.svg'\n";
+    let diff = |tree: &TempTree| try_lint(tree, config, Some("HEAD")).expect("lint");
+    let unlisted = |rule: &str, source: &str, link: &str| {
+        format!(
+            "{rule} adr/README.md registry:{source} => add a link to `{link}`, or remove the file"
+        )
+    };
+    let stale = |rule: &str, at: &str, entry: &str| {
+        format!(
+            "{rule} adr/README.md:{at} registry:{entry} => point the entry at an existing file, or remove it"
+        )
+    };
+    let tree = TempTree::repo("rules-registry-diff");
+    // The index carries a broken link that is no entry of the changed kind: as long as
+    // the index is not a lint target, only a selected registry rule may report on it.
+    tree.write("adr/README.md", "[First](0001-first.md) [gone](gone.md)\n");
+    tree.write("adr/0001-first.md", "Fine.\n");
+    tree.write("adr/0000-template.md", "Fine.\n");
+    tree.write("notes.md", "Fine.\n");
+    tree.commit_all("base");
+    assert_eq!(diff(&tree), NONE);
+
+    // An excluded source and an unrelated document select no rule.
+    tree.write("adr/0000-template.md", "Edited.\n");
+    tree.write("notes.md", "Edited.\n");
+    assert_eq!(diff(&tree), NONE);
+
+    // A new document that the unchanged index does not list: the rule checks the whole
+    // index once, and no other rule reports on it.
+    tree.write("adr/0002-second.md", "Fine.\n");
+    let adr_gone = stale("adr-index", "1:24", "gone.md");
+    assert_eq!(
+        diff(&tree),
+        [
+            unlisted("adr-index", "adr/0002-second.md", "0002-second.md"),
+            adr_gone.clone(),
+        ]
+    );
+
+    // A source that is no document selects its own rule; rules sharing an index stay
+    // independent, so each reports the broken entry under its own ID.
+    tree.write("adr/img/flow.svg", "<svg/>");
+    assert_eq!(
+        diff(&tree),
+        [
+            unlisted("adr-index", "adr/0002-second.md", "0002-second.md"),
+            unlisted("diagrams", "adr/img/flow.svg", "img/flow.svg"),
+            adr_gone,
+            stale("diagrams", "1:24", "gone.md"),
+        ]
+    );
+
+    // Both sides changed: the index is now a target, so the link rule sees it as well,
+    // and each registry rule still runs exactly once.
+    tree.write(
+        "adr/README.md",
+        "[First](0001-first.md) [Second](0002-second.md) ![Flow](img/flow.svg) [gone](gone.md)\n",
+    );
+    assert_eq!(
+        diff(&tree),
+        [
+            "LNK001 adr/README.md:1:71 link:gone.md => fix the link path, or create `adr/gone.md`"
+                .to_owned(),
+            stale("adr-index", "1:71", "gone.md"),
+            stale("diagrams", "1:71", "gone.md"),
+        ]
+    );
+    tree.write(
+        "adr/README.md",
+        "[First](0001-first.md) [Second](0002-second.md) ![Flow](img/flow.svg)\n",
+    );
+    assert_eq!(diff(&tree), NONE);
+
+    // Deleting a listed document leaves a stale entry in the again unchanged index.
+    tree.commit_all("listed");
+    tree.git(&["rm", "--quiet", "adr/0001-first.md"]);
+    assert_eq!(diff(&tree), [stale("adr-index", "1:1", "0001-first.md")]);
+}
+
+#[test]
 fn generated_rules_require_a_complete_section_between_marker_lines() {
     let config = "[[rules.generated]]\nid = 'toc'\nfiles = ['*.md']\nstart_marker = '<!-- toc:start -->'\n\
                   end_marker = '<!-- toc:end -->'\nsource_glob = 'docs/*.md'\n";

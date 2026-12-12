@@ -118,7 +118,8 @@ impl LoadedDocs {
     ///
     /// - Built-in rules: see [`LoadedDocs::builtin_extras`].
     /// - Registry rules: their index document, so a missing index fails the load even
-    ///   when it is not a lint target.
+    ///   when it is not a lint target, and so the rule can run on an index that did not
+    ///   change itself when `Selection::registries` selects it.
     /// - Vocabulary rules with a glossary: the glossary.
     /// - Facts rules, per check: every linked document for `forbid_target_frontmatter`,
     ///   the linked documents matching its `targets` for `date_within_linked`, and the

@@ -1,11 +1,14 @@
 //! Custom rule engine: runs the deterministic `[[rules.*]]` families of `doclint check`.
 //!
 //! [`check`] prepares what active rules share across documents (compiled glossaries and
-//! the inbound-link map), runs every applicable rule on every lint target in parallel,
-//! and then settles the batched path references. Only lint targets receive findings, and
-//! `[[rules.semantic]]` rules are skipped: Tier 3 evaluates them in `crate::semantic`.
+//! the inbound-link map), runs every applicable document rule on every lint target in
+//! parallel, settles the batched path references, and runs each selected registry rule
+//! once on its index. A finding lands on a lint target, or on the index of a selected
+//! registry rule. `[[rules.semantic]]` rules are skipped: Tier 3 evaluates them in
+//! `crate::semantic`.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::ops::Range;
 
 use rayon::prelude::*;
@@ -13,10 +16,10 @@ use rayon::prelude::*;
 use super::{DocContext, RuleId};
 use crate::CheckError;
 use crate::config::{
-    CompiledPolicy, CustomRule, GlobList, RuleHeader, VocabEntry, VocabularyRule, VocabularySource,
+    CompiledPolicy, CustomRule, RuleHeader, VocabEntry, VocabularyRule, VocabularySource,
 };
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
-use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex};
+use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
 
 mod facts;
 mod generated;
@@ -25,13 +28,18 @@ mod pattern;
 mod registry;
 mod vocabulary;
 
-/// Runs every applicable custom rule over the loaded targets, returning the findings
-/// unsorted.
+/// Runs every applicable custom rule over the loaded targets, and every registry rule
+/// `selection` selected on its loaded index, returning the findings unsorted.
 ///
-/// Fails when a glossary an active rule reads is invalid, or when Git or the disk
-/// cannot say whether a referenced path exists.
+/// A registry rule is no document rule: the selection decides whether it runs, so its
+/// index is checked once even when it is no lint target, and it never receives the
+/// findings of any other rule on that account.
+///
+/// Fails when a glossary an active rule reads is invalid, when Git or the disk cannot
+/// say whether a referenced path exists, or when a selected index was not loaded.
 pub(crate) fn check(
     policy: &CompiledPolicy,
+    selection: &Selection,
     index: &PathIndex,
     docs: &LoadedDocs,
 ) -> Result<Vec<Finding>, CheckError> {
@@ -55,12 +63,11 @@ pub(crate) fn check(
                     CustomRule::PathRefs(rule) => {
                         path_refs::collect(&ctx, rule, &mut sites, &mut findings);
                     }
-                    CustomRule::Registry(rule) => registry::check(&ctx, rule, &mut findings),
                     CustomRule::Generated(rule) => generated::check(&ctx, rule, &mut findings),
                     CustomRule::Facts(rule) => {
                         facts::check(&ctx, rule, &shared.inbound, &mut findings);
                     }
-                    CustomRule::Semantic(_) => {}
+                    CustomRule::Registry(_) | CustomRule::Semantic(_) => {}
                 }
             }
             (findings, sites)
@@ -73,6 +80,23 @@ pub(crate) fn check(
         sites.extend(doc_sites);
     }
     path_refs::settle(index, &sites, &mut findings)?;
+
+    for rule in &policy.custom_rules {
+        let CustomRule::Registry(rule) = rule else {
+            continue;
+        };
+        if !selection.registries.contains(&rule.header.id) {
+            continue;
+        }
+        let Some(doc) = docs.get(&rule.index) else {
+            return Err(CheckError::Workspace(WorkspaceError::Io {
+                path: rule.index.as_path().to_path_buf(),
+                source: io::Error::new(io::ErrorKind::NotFound, "the index was not loaded"),
+            }));
+        };
+        let ctx = DocContext::new(policy, index, docs, (&rule.index, doc));
+        registry::check(&ctx, rule, &mut findings);
+    }
     Ok(findings)
 }
 
@@ -158,15 +182,15 @@ pub(crate) fn finding(header: &RuleHeader, file: &RepoPath, report: Report) -> F
     .build()
 }
 
-/// Indexed files matching `sources` other than `doc` itself: what a registry index or a
-/// generated section in `doc` must link.
+/// Indexed files `is_source` accepts other than `doc` itself, in path order: what a
+/// registry index or a generated section in `doc` must link.
 fn source_files<'a>(
     index: &'a PathIndex,
-    sources: &'a GlobList,
+    is_source: impl Fn(&RepoPath) -> bool + 'a,
     doc: &'a RepoPath,
 ) -> impl Iterator<Item = &'a RepoPath> + 'a {
     let files = index.files().iter();
-    files.filter(move |&file| file != doc && sources.is_match(file))
+    files.filter(move |&file| file != doc && is_source(file))
 }
 
 /// Relative link from the directory of `from` to the file `to`.

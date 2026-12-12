@@ -498,6 +498,7 @@ fn corpus_rule_sections() -> Vec<Section> {
     registry.extend([
         required("index", Type::RepoPath, "Markdown index document."),
         required("source_glob", Type::Glob, "Files the index must link, other than the index itself."),
+        optional("exclude", Type::Globs, "[]", "Files matching `source_glob` that the index need not link. A change to one does not run the rule under `--diff-base`."),
         optional("match_by_stem", Type::Bool, "false", "Compare file stems instead of paths, so a link to a file of the same stem elsewhere lists a source."),
     ]);
     let mut generated = header_fields();
@@ -528,13 +529,14 @@ check_dirs = true
         Section {
             name: "rules.registry",
             header: "[[rules.registry]]",
-            summary: "Every file matching `source_glob` is linked from the body of `index`, and every file link there leads to an existing file. Runs when `index` is a lint target.",
+            summary: "Every file matching `source_glob` is linked from the body of `index`, and every file link there leads to an existing file. Runs once on `index` when it is a lint target and, under `--diff-base`, also when it did not change but a file matching `source_glob` was added, edited, deleted, or renamed.",
             fields: registry,
             example: r#"[[rules.registry]]
 id = "adr-index"
 description = "Every ADR is listed in the ADR index"
 index = "docs/adr/README.md"
-source_glob = "docs/adr/[0-9]*.md""#,
+source_glob = "docs/adr/*.md"
+exclude = ["docs/adr/0000-template.md"]"#,
         },
         Section {
             name: "rules.generated",

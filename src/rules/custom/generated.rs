@@ -112,7 +112,7 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &GeneratedRule, findings: &mut V
     let linked: BTreeSet<&RepoPath> = inside
         .filter_map(|link| link.outcome.target_file())
         .collect();
-    for source in source_files(ctx.index, sources, ctx.path) {
+    for source in source_files(ctx.index, |file| sources.is_match(file), ctx.path) {
         if !linked.contains(source) {
             let message = format!("generated section does not link `{source}`");
             let link = relative_link(ctx.path, source);

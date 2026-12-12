@@ -609,7 +609,8 @@ struct Tier3<'a> {
 /// run executes. Returns the findings in report order beside the Tier 3 report.
 ///
 /// One index and one parse of the targets serve both. Only the documents a rule reads
-/// are loaded beside the targets, and only the targets receive findings. The semantic
+/// are loaded beside the targets, and only the targets receive findings, except that a
+/// registry rule `selection` selected reports on its index either way. The semantic
 /// rules run last, so nothing is sent when a deterministic rule cannot be evaluated; a
 /// run that stops incomplete keeps the findings of the items it finished.
 fn collect_findings(
@@ -623,7 +624,7 @@ fn collect_findings(
     let extras = docs.check_extras(&index, policy);
     docs.load_extras(extras, &index, policy)?;
     let mut findings = rules::check_builtins(policy, selection, &index, &docs)?;
-    findings.extend(rules::custom::check(policy, &index, &docs)?);
+    findings.extend(rules::custom::check(policy, selection, &index, &docs)?);
 
     let report = match tier3 {
         Some(tier3) => {
@@ -693,7 +694,7 @@ struct RuleRow<'a> {
     info: RuleInfo,
     execution: Execution,
     /// Selected files the rule applies to, which are the files it runs on; for `FRZ001`,
-    /// changed frozen paths.
+    /// changed frozen paths; for a registry rule, its index when this run evaluates it.
     files: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     paths: Option<Vec<&'a RepoPath>>,
@@ -721,9 +722,9 @@ impl<'a> Explanation<'a> {
     ) -> Self {
         let targets = &selection.targets;
         // A count, and the counted paths themselves under `--list-files`.
+        let counted = |paths: Vec<&'a RepoPath>| (paths.len(), list_files.then_some(paths));
         let matching = |applies: &dyn Fn(&RepoPath) -> bool, paths: &'a [RepoPath]| {
-            let paths: Vec<&RepoPath> = paths.iter().filter(|path| applies(path)).collect();
-            (paths.len(), list_files.then_some(paths))
+            counted(paths.iter().filter(|path| applies(path)).collect())
         };
 
         let declared = policy.kinds.iter().map(|kind| (Some(kind), kind.scope));
@@ -762,7 +763,15 @@ impl<'a> Explanation<'a> {
             } else {
                 targets
             };
-            let (files, paths) = matching(&applies, subjects);
+            // A registry rule runs once on its index when the selection selected it,
+            // which under `--diff-base` does not need the index to be a target.
+            let (files, paths) = match custom {
+                Some(CustomRule::Registry(rule)) => {
+                    let selected = selection.registries.contains(&rule.header.id);
+                    counted(selected.then_some(&rule.index).into_iter().collect())
+                }
+                _ => matching(&applies, subjects),
+            };
             let execution = match (custom, frozen && !has_diff) {
                 (Some(CustomRule::Semantic(rule)), _) => {
                     semantic_execution(rule, semantic, has_diff)

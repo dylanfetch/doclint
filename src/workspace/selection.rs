@@ -8,9 +8,10 @@ use std::path::Path;
 use ignore::WalkBuilder;
 
 use super::WorkspaceError;
-use crate::config::{CompiledPolicy, DocScope, Settings};
+use crate::config::{CompiledPolicy, CustomRule, DocScope, Settings};
 use crate::diagnostic::RepoPath;
 use crate::git::{GitContext, is_absent};
+use crate::rules::CustomRuleId;
 
 /// Command-line scoping of a run.
 #[derive(Debug, Clone, Copy, Default)]
@@ -44,6 +45,14 @@ pub struct Selection {
     /// Changed paths of `frozen` scope inside the `--file` scope, sorted. Deleted and
     /// renamed-away paths stay listed, and whether `FRZ001` is enabled plays no part.
     pub frozen_changed: Vec<RepoPath>,
+    /// `[[rules.registry]]` rules this run evaluates, each once on its index.
+    ///
+    /// The rule must apply to its index, and the index must be an indexed, included file
+    /// inside the `--file` scope. Without a diff base that makes the index a target.
+    /// Under one, the rule also runs when the index did not change but a path the index
+    /// must list did: added, edited, deleted, or renamed, and whether or not it is a
+    /// document. The index then receives the findings of this rule and of no other.
+    pub registries: BTreeSet<CustomRuleId>,
 }
 
 impl Selection {
@@ -98,11 +107,34 @@ impl Selection {
             .filter(|path| in_scope(path) && policy.for_doc(path).scope() == DocScope::Frozen)
             .map(|&path| path.clone())
             .collect();
+        let registries = policy
+            .custom_rules
+            .iter()
+            .filter_map(|custom| {
+                let CustomRule::Registry(rule) = custom else {
+                    return None;
+                };
+                let index = &rule.index;
+                let eligible = inventory.contains(index)
+                    && in_scope(index)
+                    && policy.for_doc(index).custom_applies(custom);
+                // Evidence is any changed path the settings do not ignore: `include`
+                // and whether the path still exists play no part.
+                let evidence = |path: &RepoPath| {
+                    path == index || (!settings.ignore_set.is_match(path) && rule.is_source(path))
+                };
+                let triggered = changed
+                    .as_ref()
+                    .is_none_or(|changed| changed.iter().any(|path| evidence(path)));
+                (eligible && triggered).then(|| rule.header.id.clone())
+            })
+            .collect();
         Ok(Self {
             inventory,
             targets,
             diff,
             frozen_changed,
+            registries,
         })
     }
 }

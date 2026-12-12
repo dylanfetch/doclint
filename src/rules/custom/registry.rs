@@ -12,14 +12,16 @@ use crate::workspace::{FileLocation, FileUrl, LinkOrigin, LinkOutcome, RepoTarge
 
 /// Checks the index document in both directions.
 ///
-/// - Every indexed file matching `source_glob`, other than the index itself, must be the
-///   target of a body link that resolves to an existing file. Targets are compared by
-///   path, or by file stem under `match_by_stem`.
+/// - Every indexed file matching `source_glob` and no `exclude` glob, other than the
+///   index itself, must be the target of a body link that resolves to an existing file.
+///   Targets are compared by path, or by file stem under `match_by_stem`.
 /// - Every body link that names a file must lead to one. A link to a missing file never
 ///   counts as an entry, so it cannot hide an unlisted file that shares its stem.
 ///
 /// External links, links to this document, and existing files outside the glob are not
-/// entries and are left alone. A repeated broken entry is reported once.
+/// entries and are left alone, and so is a link to an excluded file: an exclusion lifts
+/// the duty to list a file, not the duty of an entry to lead somewhere. A repeated
+/// broken entry is reported once.
 pub(super) fn check(ctx: &DocContext<'_>, rule: &RegistryRule, findings: &mut Vec<Finding>) {
     let key = |path: &RepoPath| {
         let stem = path.file_stem().filter(|_| rule.match_by_stem);
@@ -49,7 +51,7 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &RegistryRule, findings: &mut Ve
     }
 
     let globs = rule.sources.patterns().join(", ");
-    for source in source_files(ctx.index, &rule.sources, ctx.path) {
+    for source in source_files(ctx.index, |file| rule.is_source(file), ctx.path) {
         let key = key(source);
         if listed.contains(&key) {
             continue;
