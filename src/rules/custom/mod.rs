@@ -3,7 +3,7 @@
 //! [`check`] prepares what active rules share across documents (compiled glossaries and
 //! the inbound-link map), runs every applicable rule on every lint target in parallel,
 //! and then settles the batched path references. Only lint targets receive findings, and
-//! `[[rules.semantic]]` rules are skipped: they belong to Tier 3.
+//! `[[rules.semantic]]` rules are skipped: Tier 3 evaluates them in `crate::semantic`.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -134,18 +134,18 @@ impl<'a> Shared<'a> {
 }
 
 /// What a rule family reports about one defect, in its own default wording.
-struct Report {
-    position: Position,
-    identity: FindingIdentity,
-    message: String,
-    remedy: String,
+pub(crate) struct Report {
+    pub(crate) position: Position,
+    pub(crate) identity: FindingIdentity,
+    pub(crate) message: String,
+    pub(crate) remedy: String,
 }
 
 /// Builds a finding of the custom rule `header` in `file`.
 ///
 /// The rule's ID and severity come from the header, whose `message` and `remedy` each
 /// replace the family's wording when set.
-fn finding(header: &RuleHeader, file: &RepoPath, report: Report) -> Finding {
+pub(crate) fn finding(header: &RuleHeader, file: &RepoPath, report: Report) -> Finding {
     Finding::builder(
         RuleId::Custom(header.id.clone()),
         header.severity,
@@ -201,7 +201,7 @@ fn prose_lines(doc: &LoadedDoc) -> impl Iterator<Item = (Range<usize>, &str)> {
 }
 
 /// First line of `text`, shortened to fit a one-line message.
-fn excerpt(text: &str) -> String {
+pub(crate) fn excerpt(text: &str) -> String {
     const MAX_CHARS: usize = 60;
     let line = text.lines().next().unwrap_or_default();
     let mut shown: String = line.chars().take(MAX_CHARS).collect();

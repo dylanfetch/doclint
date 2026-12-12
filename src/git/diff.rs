@@ -22,6 +22,18 @@ pub enum Comparison {
     Untracked,
 }
 
+impl Comparison {
+    /// Lowercase name of the comparison.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::Staged => "staged",
+            Self::Unstaged => "unstaged",
+            Self::Untracked => "untracked",
+        }
+    }
+}
+
 /// Line extent of one side of a hunk, as written in its `@@` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineRange {

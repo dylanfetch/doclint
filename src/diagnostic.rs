@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::config::{SemanticMode, Severity};
 use crate::rules::{BuiltinRule, RuleId};
+use crate::semantic::Accounting;
 
 /// Validation failure when normalizing a [`RepoPath`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -970,41 +971,89 @@ impl fmt::Display for Verdict {
     }
 }
 
-/// Result of one deterministic `doclint check` run.
+/// Tier 3 part of a report: whether the semantic run completed, and its cost evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SemanticReport {
+    /// Completion state; an incomplete run makes the whole report incomplete.
+    #[serde(flatten)]
+    pub outcome: SemanticOutcome,
+    /// What the run spent, reserved, and replayed.
+    pub cost: Accounting,
+}
+
+impl SemanticReport {
+    /// Two lines: the completion state with its safe detail, then the cost evidence.
+    pub fn to_text(&self) -> String {
+        let state = match &self.outcome {
+            SemanticOutcome::Complete => "complete".to_owned(),
+            SemanticOutcome::Incomplete {
+                reason,
+                detail,
+                billing_uncertain,
+            } => {
+                let billing = if *billing_uncertain {
+                    ", billing uncertain"
+                } else {
+                    ""
+                };
+                format!("incomplete ({reason}{billing}): {detail}")
+            }
+        };
+        format!("semantic: {state}\nsemantic cost: {}\n", self.cost)
+    }
+}
+
+/// Result of one `doclint check` run.
 ///
-/// The counts and the verdict are derived from the findings at construction, so a
-/// report can never disagree with what it lists.
+/// The counts and the verdict are derived from the findings and the Tier 3 outcome at
+/// construction, so a report can never disagree with what it lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
     findings: Vec<Finding>,
     errors: usize,
     warnings: usize,
+    semantic: Option<SemanticReport>,
     verdict: Verdict,
 }
 
-/// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out.
+/// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, and `semantic` is
+/// present only when Tier 3 was requested.
 #[derive(Serialize)]
 struct CheckReportWire<'a> {
     verdict: Verdict,
     errors: usize,
     warnings: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    semantic: Option<&'a SemanticReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     findings: Option<&'a [Finding]>,
 }
 
 impl CheckReport {
-    /// Builds the report for `findings`, which are reported in the order given.
+    /// Builds the report of a deterministic run for `findings`, reported in the order given.
     pub fn new(findings: Vec<Finding>) -> Self {
+        Self::build(findings, None)
+    }
+
+    /// Builds the report of a run that requested Tier 3. An incomplete `semantic`
+    /// outcome makes the verdict incomplete whatever was found.
+    pub fn with_semantic(findings: Vec<Finding>, semantic: SemanticReport) -> Self {
+        Self::build(findings, Some(semantic))
+    }
+
+    fn build(findings: Vec<Finding>, semantic: Option<SemanticReport>) -> Self {
         let errors = findings
             .iter()
             .filter(|finding| finding.severity == Severity::Error)
             .count();
         let warnings = findings.len() - errors;
+        let outcome = semantic.as_ref().map(|semantic| &semantic.outcome);
         Self {
-            verdict: Verdict::from_counts(errors, warnings, None),
+            verdict: Verdict::from_counts(errors, warnings, outcome),
             findings,
             errors,
             warnings,
+            semantic,
         }
     }
 
@@ -1023,12 +1072,18 @@ impl CheckReport {
         self.warnings
     }
 
+    /// Tier 3 outcome and cost; `None` when Tier 3 was not requested.
+    pub const fn semantic(&self) -> Option<&SemanticReport> {
+        self.semantic.as_ref()
+    }
+
     /// Verdict of the run.
     pub const fn verdict(&self) -> Verdict {
         self.verdict
     }
 
-    /// Renders every finding followed by the verdict line; `summary` keeps only that line.
+    /// Renders every finding, the Tier 3 lines of a semantic run, and the verdict line;
+    /// `summary` leaves the findings out.
     pub fn to_text(&self, summary: bool) -> String {
         let mut out = String::new();
         if !summary {
@@ -1036,6 +1091,9 @@ impl CheckReport {
                 out.push_str(&finding.format_text());
                 out.push_str("\n\n");
             }
+        }
+        if let Some(semantic) = &self.semantic {
+            out.push_str(&semantic.to_text());
         }
         let plural = |count: usize| if count == 1 { "" } else { "s" };
         // Writing to a `String` cannot fail.
@@ -1057,8 +1115,151 @@ impl CheckReport {
             verdict: self.verdict,
             errors: self.errors,
             warnings: self.warnings,
+            semantic: self.semantic.as_ref(),
             findings: (!summary).then_some(self.findings.as_slice()),
         })
+    }
+}
+
+/// Label of a `lint-rubric` case: what the rule should decide about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RubricLabel {
+    /// Free of the defect: every item must be judged clean.
+    Pass,
+    /// Has the defect: at least one item must be judged defective.
+    Fail,
+}
+
+impl RubricLabel {
+    /// Canonical lowercase wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+/// What a `lint-rubric` run decided about a case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RubricObserved {
+    /// Every item of the case was judged clean.
+    Pass,
+    /// At least one item was judged defective.
+    Fail,
+    /// The run stopped before the case was settled; this is not a pass.
+    Unfinished,
+}
+
+impl RubricObserved {
+    /// Canonical lowercase wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Unfinished => "unfinished",
+        }
+    }
+}
+
+/// One labeled case of a `lint-rubric` run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RubricCase {
+    /// The labeled document.
+    pub path: RepoPath,
+    /// Its label.
+    pub expected: RubricLabel,
+    /// What the rule decided.
+    pub observed: RubricObserved,
+    /// Items the rule assembles from the case.
+    pub items: usize,
+    /// Finished items judged defective.
+    pub defects: usize,
+}
+
+impl RubricCase {
+    /// `Some(true)` for a match, `Some(false)` for a mismatch, `None` while unfinished.
+    const fn matched(&self) -> Option<bool> {
+        match (self.expected, self.observed) {
+            (_, RubricObserved::Unfinished) => None,
+            (RubricLabel::Pass, RubricObserved::Pass)
+            | (RubricLabel::Fail, RubricObserved::Fail) => Some(true),
+            _ => Some(false),
+        }
+    }
+}
+
+/// Result of one `doclint lint-rubric` run: expected against observed, case by case.
+///
+/// A mismatch fails the calibration whatever the rule's severity, and an incomplete
+/// Tier 3 outcome makes the verdict incomplete whatever matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RubricReport {
+    verdict: Verdict,
+    rule: RuleId,
+    matched: usize,
+    mismatched: usize,
+    unfinished: usize,
+    cases: Vec<RubricCase>,
+    semantic: SemanticReport,
+}
+
+impl RubricReport {
+    /// Builds the report of `rule` for `cases`, reported in the order given.
+    pub fn new(rule: RuleId, cases: Vec<RubricCase>, semantic: SemanticReport) -> Self {
+        let count = |wanted| cases.iter().filter(|case| case.matched() == wanted).count();
+        let (matched, mismatched, unfinished) =
+            (count(Some(true)), count(Some(false)), count(None));
+        Self {
+            verdict: Verdict::from_counts(mismatched, 0, Some(&semantic.outcome)),
+            rule,
+            matched,
+            mismatched,
+            unfinished,
+            cases,
+            semantic,
+        }
+    }
+
+    /// Verdict of the calibration: `pass`, `fail` on any mismatch, or `incomplete`.
+    pub const fn verdict(&self) -> Verdict {
+        self.verdict
+    }
+
+    /// One line per case, the Tier 3 lines, and the verdict line.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for case in &self.cases {
+            let status = match case.matched() {
+                Some(true) => "match",
+                Some(false) => "MISMATCH",
+                None => "unfinished",
+            };
+            // Writing to a `String` cannot fail.
+            let _ = writeln!(
+                out,
+                "{status:<10}  {}: expected {}, observed {} ({} of {} item(s) defective)",
+                case.path,
+                case.expected.as_str(),
+                case.observed.as_str(),
+                case.defects,
+                case.items,
+            );
+        }
+        out.push_str(&self.semantic.to_text());
+        let _ = writeln!(
+            out,
+            "verdict: {} (rule `{}`: {} matched, {} mismatched, {} unfinished)",
+            self.verdict, self.rule, self.matched, self.mismatched, self.unfinished,
+        );
+        out
+    }
+
+    /// Renders the report as pretty-printed JSON.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
     }
 }
 

@@ -599,12 +599,12 @@ criteria = { true = "The document contradicts the linked spec.", false = "The do
         Section {
             name: "rules.semantic",
             header: "[[rules.semantic]]",
-            summary: "Binary decision-model check that runs only with `--semantic`. Keys of another mode are rejected.",
+            summary: "Binary decision-model check, run only by `doclint check --semantic` and calibrated with `doclint lint-rubric`. A score of at least 0.5 is a finding. Keys of another mode are rejected.",
             fields: doc_rule_fields(vec![
-                optional("mode", vocabulary(SemanticMode::VARIANTS, SemanticMode::json_schema()), "\"doc\"", "How model inputs are assembled."),
+                optional("mode", vocabulary(SemanticMode::VARIANTS, SemanticMode::json_schema()), "\"doc\"", "What one request holds: a document, a changed hunk (needs `--diff-base`), or a pair."),
                 required("criteria", Type::Table("rules.semantic.criteria"), "Contrastive description of the defect."),
-                optional("targets", Type::Globs, "", "Restricts linked or cited documents. Only for `linked_pair` and `claim_citation`."),
-                optional("entity_field", Type::Text, "", "Frontmatter field whose shared value pairs documents. Required for, and only for, `shared_entity_pair`."),
+                optional("targets", Type::Globs, "", "Restricts the linked or cited documents that are read and sent. Only for `linked_pair` and `claim_citation`."),
+                optional("entity_field", Type::Text, "", "Frontmatter field whose equal scalar value, of the same YAML type, pairs documents. Required for, and only for, `shared_entity_pair`."),
             ]),
             example: EXAMPLE,
         },

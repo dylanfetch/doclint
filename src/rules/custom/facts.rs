@@ -16,7 +16,7 @@ use crate::markdown::{FrontmatterState, FrontmatterValue, is_calendar_date};
 use crate::rules::frontmatter::{at_line, scalar_text};
 use crate::rules::links::written;
 use crate::rules::{DocContext, code_list};
-use crate::workspace::{LinkOccurrence, LinkOrigin, LoadedDoc, LoadedDocs};
+use crate::workspace::{LinkOccurrence, LinkOrigin, LoadedDocs, links_elsewhere};
 
 /// Loaded documents that link to each document.
 pub(super) type Inbound<'a> = BTreeMap<&'a RepoPath, BTreeSet<&'a RepoPath>>;
@@ -30,18 +30,6 @@ pub(super) fn inbound(docs: &LoadedDocs) -> Inbound<'_> {
         }
     }
     linkers
-}
-
-/// Links of the document at `path` that lead to another existing file.
-fn links_elsewhere<'a>(
-    path: &'a RepoPath,
-    doc: &'a LoadedDoc,
-) -> impl Iterator<Item = (&'a LinkOccurrence, &'a RepoPath)> {
-    let links = doc.links.iter();
-    links.filter_map(move |link| {
-        let target = link.outcome.target_file()?;
-        (target != path).then_some((link, target))
-    })
 }
 
 /// Runs the checks of `rule` on the document in schema order.

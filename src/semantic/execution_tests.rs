@@ -1,0 +1,877 @@
+//! Offline proofs of Tier 3 execution against a scripted loopback server: the exact
+//! state every context mode sends, the findings a defect verdict becomes, and what the
+//! budget reserves, settles, and refuses.
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::config::{CompiledPolicy, Severity};
+use crate::diagnostic::{Finding, Position, RepoPath};
+use crate::git::GitContext;
+use crate::testutil::{MockServer, Reply, TempTree};
+use crate::workspace::{Selection, SelectionRequest};
+use crate::{Tier3, collect_findings};
+
+/// Free without a context length; priced per token with a 1000-token window, so one
+/// request reserves 1000 × 0.000001 + 1000 × 0.000002 + 0.0001 = 0.0031 USD; and three
+/// models whose prices cannot bound a request.
+const CATALOG: &str = r#"{"data":[
+    {"id":"local/free","architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0","completion":"0"}},
+    {"id":"local/paid","context_length":1000,"architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0.000001","completion":"0.000002","request":"0.0001"}},
+    {"id":"local/unbounded","architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0.000001","completion":"0"}},
+    {"id":"local/unpriced","context_length":1000,"architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0","completion":"0","input_cache_write":"0.1"}},
+    {"id":"local/huge","context_length":18446744073709551615,
+     "architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"100000000","completion":"0"}}
+]}"#;
+const FREE: &str = "local/free";
+const PAID: &str = "local/paid";
+/// Catalog cost of the 10 input tokens and 1 output token every scripted answer meters.
+const METERED: &str = "0.000112";
+
+fn usd(text: &str) -> Picodollars {
+    Picodollars::parse(text).expect("amount")
+}
+
+/// An answer metering `input_tokens` and reporting `cost` when one is given.
+fn answer_with(noul: f64, input_tokens: u64, cost: Option<&str>) -> Reply {
+    let cost = cost.map_or_else(String::new, |cost| format!(r#","cost":"{cost}""#));
+    Reply::json(&format!(
+        r#"{{"answers":{{"defect":{{"type":"noul","noul":{noul}}}}},"usage":{{"input_tokens":{input_tokens},"output_tokens":1{cost}}}}}"#
+    ))
+}
+
+fn answer(noul: f64, cost: Option<&str>) -> Reply {
+    answer_with(noul, 10, cost)
+}
+
+/// Server that serves the catalog to the first miss of one run, then `answers`.
+fn server(answers: Vec<Reply>) -> MockServer {
+    let catalog = [Reply::json(CATALOG)];
+    MockServer::start(catalog.into_iter().chain(answers).collect())
+}
+
+/// What one `check --semantic` run reported, and everything its server has received.
+struct Lint {
+    findings: Vec<Finding>,
+    report: SemanticReport,
+    /// Total requests the server has seen, catalog reads included.
+    requests: usize,
+    /// JSON bodies of the inference requests the server has seen.
+    posts: Vec<Value>,
+}
+
+impl Lint {
+    /// `code location identity` of every finding, in report order.
+    fn lines(&self) -> Vec<String> {
+        let line = |finding: &Finding| {
+            let (code, identity) = (&finding.code, &finding.identity);
+            format!("{code} {} {identity}", finding.location_display())
+        };
+        self.findings.iter().map(line).collect()
+    }
+
+    /// Decoded request states, in dispatch order.
+    fn states(&self) -> Vec<Value> {
+        let state = |post: &Value| {
+            serde_json::from_str(post["state"].as_str().expect("state")).expect("JSON state")
+        };
+        self.posts.iter().map(state).collect()
+    }
+
+    fn stop(&self) -> (IncompleteReason, &str, bool) {
+        match &self.report.outcome {
+            SemanticOutcome::Incomplete {
+                reason,
+                detail,
+                billing_uncertain,
+            } => (*reason, detail.as_str(), *billing_uncertain),
+            SemanticOutcome::Complete => panic!("the run completed"),
+        }
+    }
+}
+
+/// A run's scope and Tier 3 flags.
+struct Flags<'a> {
+    files: &'a [&'a str],
+    diff_base: Option<&'a str>,
+    model: &'a str,
+    cap: &'a str,
+}
+
+/// The free model under a zero cap over every target: what the context tests use.
+const FREE_RUN: Flags<'static> = Flags {
+    files: &[],
+    diff_base: None,
+    model: FREE,
+    cap: "0",
+};
+
+fn paid(cap: &str) -> Flags<'_> {
+    Flags {
+        model: PAID,
+        cap,
+        ..FREE_RUN
+    }
+}
+
+/// Lints `tree` under `config` through the pipeline of `doclint check --semantic`.
+fn lint(tree: &TempTree, config: &str, server: &MockServer, flags: &Flags<'_>) -> Lint {
+    let origin = server.origin();
+    let setup = SemanticSetup::from_flags(flags.model, Some(flags.cap), Some(&origin));
+    lint_with(tree, config, flags, &setup.expect("setup"), Some(server))
+}
+
+fn lint_with(
+    tree: &TempTree,
+    config: &str,
+    flags: &Flags<'_>,
+    setup: &SemanticSetup,
+    server: Option<&MockServer>,
+) -> Lint {
+    let policy = CompiledPolicy::compile(config, tree.path()).expect("valid config");
+    let files: Vec<String> = flags.files.iter().map(|&file| file.to_owned()).collect();
+    let request = SelectionRequest {
+        files: &files,
+        diff_base: flags.diff_base,
+    };
+    let selection = Selection::select(tree.path(), &policy, request).expect("selection");
+    let tier3 = Tier3 {
+        setup,
+        client: DecisionClient::new(None),
+        diff_base: flags.diff_base,
+    };
+    let (findings, report) =
+        collect_findings(tree.path(), &policy, &selection, Some(&tier3)).expect("lint");
+    let requests = server.map_or_default(MockServer::requests);
+    let posted = requests.iter().filter_map(|request| {
+        let (head, body) = request.split_once("\r\n\r\n")?;
+        let post = head.starts_with("POST /api/alpha/decisions ");
+        post.then(|| serde_json::from_str(body).expect("JSON body"))
+    });
+    Lint {
+        findings,
+        report: report.expect("semantic report"),
+        posts: posted.collect(),
+        requests: requests.len(),
+    }
+}
+
+/// A `[[rules.semantic]]` table with the criteria every fixture shares.
+fn rule(id: &str, keys: &str) -> String {
+    format!(
+        "[[rules.semantic]]\nid = '{id}'\n{keys}\ncriteria = {{ true = 'DEFECT', false = 'CLEAN' }}\n\n"
+    )
+}
+
+/// A tree of `count` one-line documents and a `doc` rule over all of them.
+fn documents(name: &str, count: usize) -> (TempTree, String) {
+    let tree = TempTree::new(name);
+    for number in 1..=count {
+        tree.write(&format!("d{number}.md"), format!("Document {number}.\n"));
+    }
+    (tree, rule("tone", ""))
+}
+
+#[test]
+fn doc_mode_sends_each_matched_document_whole_and_reports_at_the_boundary() {
+    let tree = TempTree::new("sem-doc");
+    tree.write("notes/a.md", "---\ntitle: A\n---\nBody A.\n");
+    tree.write("notes/b.md", "Body B.\n");
+    tree.write("notes/drafts/c.md", "Draft.\n");
+    tree.write("other/d.md", "Elsewhere.\n");
+    let config =
+        "[[kinds]]\nname = 'drafts'\nfiles = ['notes/drafts/**']\nignore_rules = ['tone']\n\n"
+            .to_owned()
+            + &rule(
+                "tone",
+                "files = ['notes/**']\nseverity = 'warning'\nremedy = 'Soften it.'",
+            );
+    // A score of exactly one half is the defect; anything below it is clean.
+    let server = server(vec![answer(0.5, None), answer(0.49, None)]);
+    let run = lint(&tree, &config, &server, &FREE_RUN);
+
+    // Serialization is deterministic: the mode tag, then the fields in declaration order.
+    assert_eq!(
+        run.posts[0]["state"],
+        r#"{"mode":"doc","document":{"path":"notes/a.md","content":"---\ntitle: A\n---\nBody A.\n"}}"#
+    );
+    let whole = |path: &str, content: &str| json!({ "mode": "doc", "document": { "path": path, "content": content } });
+    assert_eq!(
+        run.states(),
+        [
+            whole("notes/a.md", "---\ntitle: A\n---\nBody A.\n"),
+            whole("notes/b.md", "Body B.\n")
+        ]
+    );
+    let question = &run.posts[0]["questions"]["defect"];
+    assert_eq!(
+        question["criteria"],
+        json!({ "true": "DEFECT", "false": "CLEAN" })
+    );
+    assert_eq!(run.posts[0]["model"], FREE);
+    assert!(
+        question["instructions"]
+            .as_str()
+            .is_some_and(|text| text.contains("`document`"))
+    );
+
+    assert_eq!(run.lines(), ["tone notes/a.md semantic:doc:document"]);
+    let finding = &run.findings[0];
+    assert_eq!(
+        (finding.severity, finding.position),
+        (Severity::Warning, Position::Document)
+    );
+    assert_eq!(
+        finding.message,
+        "semantic rule `tone` judged this document defective: DEFECT"
+    );
+    // The header's remedy replaces the mode's own, which names the clean criterion.
+    assert_eq!(finding.remedy, "Soften it.");
+    assert!(run.report.outcome.is_complete());
+    assert_eq!((run.report.cost.fresh, run.report.cost.replayed), (2, 0));
+}
+
+#[test]
+fn linked_pair_mode_pairs_each_distinct_indexed_document_target_once() {
+    let tree = TempTree::new("sem-linked");
+    tree.write(
+        "guides/g.md",
+        "# Top\n\nSee [spec](../specs/api.md), [again](../specs/api.md#auth), [[plain]],\n\
+         [self](#top), [img](../assets/pic.png), [vendored](../vendor/lib.md), and\n\
+         [other](../other/o.md).\n",
+    );
+    tree.write("specs/api.md", "# Auth\n");
+    tree.write("specs/plain.md", "Plain.\n");
+    tree.write("other/o.md", "Other.\n");
+    tree.write("vendor/lib.md", "Vendored.\n");
+    tree.write("assets/pic.png", "");
+    let drift = rule(
+        "spec-drift",
+        "mode = 'linked_pair'\nfiles = ['guides/**']\ntargets = ['specs/api.md']",
+    );
+    let config = "[settings]\nextend_ignore = ['vendor/**']\n\n".to_owned()
+        + &rule("pairs", "mode = 'linked_pair'\nfiles = ['guides/**']")
+        + &drift.replace("DEFECT", "DRIFT");
+    let verdicts = [0.9, 0.1, 0.1, 0.9].map(|noul| answer(noul, None));
+    let run = lint(&tree, &config, &server(verdicts.into()), &FREE_RUN);
+
+    let source = std::fs::read_to_string(tree.path().join("guides/g.md")).expect("source");
+    let pair = |path: &str, content: &str| {
+        json!({
+            "mode": "linked_pair",
+            "source": { "path": "guides/g.md", "content": source },
+            "linked": { "path": path, "content": content },
+        })
+    };
+    // Rule order, then first-link order. A repeated link, a link to the document itself,
+    // an asset, and an ignored file add nothing; `targets` narrows the second rule.
+    assert_eq!(
+        run.states(),
+        [
+            pair("specs/api.md", "# Auth\n"),
+            pair("specs/plain.md", "Plain.\n"),
+            pair("other/o.md", "Other.\n"),
+            pair("specs/api.md", "# Auth\n"),
+        ]
+    );
+    assert_eq!(
+        run.posts[3]["questions"]["defect"]["criteria"]["true"],
+        "DRIFT"
+    );
+    assert_eq!(
+        run.lines(),
+        [
+            "pairs guides/g.md:3:5 semantic:linked_pair:specs/api.md",
+            "spec-drift guides/g.md:3:5 semantic:linked_pair:specs/api.md",
+        ]
+    );
+    assert_eq!(
+        run.findings[0].message,
+        "semantic rule `pairs` judged this document and the linked `specs/api.md` defective: DEFECT"
+    );
+    assert_eq!(
+        run.findings[0].remedy,
+        "Reconcile the two documents until this holds: CLEAN"
+    );
+}
+
+#[test]
+fn shared_entity_pair_mode_pairs_equal_typed_values_touching_a_target_once() {
+    let tree = TempTree::new("sem-entity");
+    let member = |file: &str, value: &str| {
+        tree.write(
+            file,
+            format!("---\nteam: {value}\n---\n# {file}\n\n[v](../vendor/x.md#x)\n"),
+        );
+    };
+    member("teams/a.md", "core");
+    member("teams/b.md", "core");
+    // YAML types stay distinct, and compound, blank, and null values name no entity.
+    member("teams/c.md", "'1'");
+    member("teams/d.md", "1");
+    member("teams/e.md", "1");
+    member("teams/f.md", "[core]");
+    member("teams/g.md", "''");
+    member("teams/h.md", "");
+    tree.write("teams/i.md", "No frontmatter.\n");
+    // Ignored, yet loaded for `LNK002` because the targets link into it.
+    tree.write("vendor/x.md", "---\nteam: core\n---\n# X\n");
+    let config = "[settings]\nextend_ignore = ['vendor/**']\n\n".to_owned()
+        + &rule(
+            "twins",
+            "mode = 'shared_entity_pair'\nentity_field = 'team'\nfiles = ['teams/**', 'vendor/**']",
+        );
+    let flags = Flags {
+        files: &["teams/b.md", "teams/d.md", "teams/e.md"],
+        ..FREE_RUN
+    };
+    let server = server(vec![answer(0.9, None), answer(0.9, None)]);
+    let run = lint(&tree, &config, &server, &flags);
+
+    let states = run.states();
+    let paths = |state: &Value| {
+        let documents = state["documents"].as_array().expect("documents");
+        let paths = documents
+            .iter()
+            .map(|doc| doc["path"].as_str().expect("path"));
+        paths.map(str::to_owned).collect::<Vec<_>>()
+    };
+    // Both documents in path order, whichever member is the target.
+    assert_eq!(
+        states.iter().map(paths).collect::<Vec<_>>(),
+        [["teams/a.md", "teams/b.md"], ["teams/d.md", "teams/e.md"]]
+    );
+    assert_eq!(
+        (&states[0]["mode"], &states[0]["entity_field"]),
+        (&json!("shared_entity_pair"), &json!("team"))
+    );
+    assert_eq!(
+        states[0]["documents"][0]["content"],
+        "---\nteam: core\n---\n# teams/a.md\n\n[v](../vendor/x.md#x)\n"
+    );
+    // Reported on the first member that is a lint target, naming the other one.
+    assert_eq!(
+        run.lines(),
+        [
+            "twins teams/b.md semantic:shared_entity_pair:teams/a.md",
+            "twins teams/d.md semantic:shared_entity_pair:teams/e.md",
+        ]
+    );
+    assert_eq!(
+        run.findings[0].message,
+        "semantic rule `twins` judged this document and `teams/a.md`, which share `team`, \
+         defective: DEFECT"
+    );
+    assert_eq!(
+        run.findings[0].remedy,
+        "Reconcile the two documents until this holds: CLEAN"
+    );
+}
+
+#[test]
+fn claim_citation_mode_sends_each_claim_unit_with_each_document_it_cites() {
+    let tree = TempTree::new("sem-claims");
+    let intro =
+        "Intro cites [one](../src/one.md), [one again](../src/one.md), and [two](../src/two.md).";
+    let bullet = "- Bullet cites [[one]].";
+    let nested = "- Nested cites [two](../src/two.md).";
+    tree.write(
+        "papers/p.md",
+        format!(
+            "{intro}\n\n{bullet}\n  {nested}\n\n# Heading links [three](../src/three.md)\n\n\
+             `[code](../src/one.md)` is code.\n\n{intro}\n"
+        ),
+    );
+    tree.write("src/one.md", "One.\n");
+    tree.write("src/two.md", "Two.\n");
+    // Linked from a heading only, which is no claim unit: an unreadable file proves
+    // that it is never opened.
+    tree.write("src/three.md", [0xff, 0xfe]);
+    let config = "[settings]\ninclude = ['papers/**']\n\n".to_owned()
+        + &rule("cited", "mode = 'claim_citation'");
+    let verdicts = [0.9, 0.1, 0.1, 0.9].map(|noul| answer(noul, None));
+    let run = lint(&tree, &config, &server(verdicts.into()), &FREE_RUN);
+
+    let cited = |claim: &str, path: &str, content: &str| {
+        json!({
+            "mode": "claim_citation",
+            "path": "papers/p.md",
+            "claim": claim,
+            "cited": { "path": path, "content": content },
+        })
+    };
+    // One request per unit and distinct cited document; a nested bullet is its own unit.
+    assert_eq!(
+        run.states(),
+        [
+            cited(intro, "src/one.md", "One.\n"),
+            cited(intro, "src/two.md", "Two.\n"),
+            cited(bullet, "src/one.md", "One.\n"),
+            cited(nested, "src/two.md", "Two.\n"),
+        ]
+    );
+    // The repeated paragraph is a separate occurrence with the same identity, and its
+    // two decisions replay from the cache the first occurrence filled.
+    let subject = |claim: &str, path: &str| digest(&[claim, path]);
+    assert_eq!(
+        run.lines(),
+        [
+            format!(
+                "cited papers/p.md:1:1 semantic:claim_citation:{}",
+                subject(intro, "src/one.md")
+            ),
+            format!(
+                "cited papers/p.md:4:3 semantic:claim_citation:{}",
+                subject(nested, "src/two.md")
+            ),
+            format!(
+                "cited papers/p.md:10:1 semantic:claim_citation:{}",
+                subject(intro, "src/one.md")
+            ),
+        ]
+    );
+    assert_eq!((run.report.cost.fresh, run.report.cost.replayed), (4, 2));
+    assert_eq!(
+        run.findings[1].message,
+        "semantic rule `cited` judged the claim `- Nested cites [two](../src/two.md).` citing \
+         `src/two.md` defective: DEFECT"
+    );
+    assert_eq!(
+        run.findings[1].remedy,
+        "Correct the claim or its citation until this holds: CLEAN"
+    );
+}
+
+#[test]
+fn diff_mode_sends_each_hunk_and_identifies_it_by_content_not_by_line() {
+    let tree = TempTree::repo("sem-diff");
+    let lines = |prefix: &str, changed: &[usize]| {
+        let line = |number: usize| {
+            let suffix = if changed.contains(&number) {
+                " changed"
+            } else {
+                ""
+            };
+            format!("line {number}{suffix}\n")
+        };
+        prefix.to_owned() + &(1..=20).map(line).collect::<String>()
+    };
+    tree.write("log/a.md", lines("", &[]));
+    tree.write("log/same.md", "Unchanged.\n");
+    tree.commit_all("base");
+    tree.git(&["tag", "base"]);
+    tree.write("log/a.md", lines("", &[2]));
+    tree.commit_all("committed change");
+    tree.write("log/a.md", lines("", &[2, 16]));
+    tree.write("log/new.md", "Fresh.\n");
+    let config = rule("change", "mode = 'diff'\nfiles = ['log/**']");
+    let verdicts = [0.1, 0.9, 0.1].map(|noul| answer(noul, None));
+    let moved = [Reply::json(CATALOG), answer(0.1, None), answer(0.9, None)];
+    let server = server(verdicts.into_iter().chain(moved).collect());
+    let flags = Flags {
+        diff_base: Some("base"),
+        ..FREE_RUN
+    };
+
+    // Without a diff base the rule assembles nothing, so nothing is read or sent.
+    let idle = lint(&tree, &config, &server, &FREE_RUN);
+    assert!(idle.report.outcome.is_complete() && idle.findings.is_empty());
+    assert_eq!(idle.requests, 0);
+
+    let run = lint(&tree, &config, &server, &flags);
+    let paths = ["log/a.md", "log/new.md"].map(|path| RepoPath::parse(path).expect("path"));
+    let git = GitContext::require(tree.path()).expect("git");
+    let hunks = git.diff_hunks("base", &paths).expect("hunks");
+    let expected: Vec<Value> = hunks
+        .iter()
+        .flat_map(|(path, hunks)| hunks.iter().map(move |hunk| (path, hunk)))
+        .map(|(path, hunk)| {
+            let comparison = hunk.comparison.as_str();
+            json!({ "mode": "diff", "path": path, "comparison": comparison, "patch": hunk.patch })
+        })
+        .collect();
+    // The exact patch of every hunk, in Git helper order; the unchanged file has none.
+    assert_eq!(run.states(), expected);
+    let comparisons: Vec<&Value> = expected.iter().map(|state| &state["comparison"]).collect();
+    assert_eq!(comparisons, ["committed", "unstaged", "untracked"]);
+
+    let unstaged = &hunks[&paths[0]][1];
+    let (header, body) = unstaged.patch.split_once('\n').expect("hunk header");
+    assert!(header.starts_with("@@ -13,7 +13,7 @@"), "{header}");
+    let identity = format!(
+        "change log/a.md semantic:diff:{}",
+        digest(&["unstaged", body])
+    );
+    assert_eq!(run.lines(), [identity.as_str()]);
+    assert_eq!(run.findings[0].position, Position::Document);
+    assert_eq!(
+        run.findings[0].message,
+        "semantic rule `change` judged the unstaged change `@@ -13,7 +13,7 @@` defective: DEFECT"
+    );
+    assert_eq!(
+        run.findings[0].remedy,
+        "Amend the change until this holds: CLEAN"
+    );
+
+    // Lines added above move the hunk: it is a new request, and the same finding.
+    tree.write("log/a.md", lines("above\nabove\nabove\n", &[2, 16]));
+    let again = lint(&tree, &config, &server, &flags);
+    assert_eq!(again.posts.len(), 5);
+    assert!(
+        again.posts[4]["state"]
+            .as_str()
+            .is_some_and(|state| state.contains("@@ -13,7 +16,7 @@"))
+    );
+    assert_eq!(again.lines(), [identity.as_str()]);
+    assert_eq!(
+        (again.report.cost.fresh, again.report.cost.replayed),
+        (2, 2)
+    );
+}
+
+#[test]
+fn a_request_is_reserved_at_the_catalog_worst_case_before_it_is_sent() {
+    // Exact fit: the reservation equals the cap, and the metered surplus is released.
+    let (tree, config) = documents("sem-budget-fit", 1);
+    let run = lint(
+        &tree,
+        &config,
+        &server(vec![answer(0.9, None)]),
+        &paid("0.0031"),
+    );
+    assert!(run.report.outcome.is_complete());
+    let settled = Accounting {
+        max_cost_usd: usd("0.0031"),
+        replayed: 0,
+        fresh: 1,
+        catalog_cost_usd: usd(METERED),
+        // The answer reported no cost, which is not a cost of zero.
+        reported_cost: ReportedCost::Partial {
+            total_usd: usd("0"),
+            omitted_responses: 1,
+        },
+        settled_usd: usd(METERED),
+        unresolved_reservation_usd: None,
+    };
+    assert_eq!(run.report.cost, settled);
+
+    // One picodollar short: the catalog is read, and no request is sent.
+    let (tree, config) = documents("sem-budget-short", 1);
+    let run = lint(&tree, &config, &server(vec![]), &paid("0.003099999999"));
+    assert_eq!((run.requests, run.posts.len()), (1, 0));
+    let detail = "the next request may cost up to 0.0031 USD, but 0.003099999999 USD of \
+                  `--max-cost 0.003099999999` is left; raise `--max-cost` to finish";
+    assert_eq!(
+        run.stop(),
+        (IncompleteReason::BudgetExhausted, detail, false)
+    );
+    assert_eq!(
+        (run.report.cost.fresh, run.report.cost.settled_usd),
+        (0, usd("0"))
+    );
+
+    // A reported cost above the catalog cost is what is charged, and what is left of
+    // the cap no longer covers a second worst case: the run stops with its first finding.
+    let (tree, config) = documents("sem-budget-cumulative", 2);
+    let server = server(vec![answer(0.9, Some("0.0005"))]);
+    let run = lint(&tree, &config, &server, &paid("0.0032"));
+    assert_eq!((run.requests, run.posts.len()), (2, 1));
+    assert_eq!(run.lines(), ["tone d1.md semantic:doc:document"]);
+    assert_eq!(run.stop().0, IncompleteReason::BudgetExhausted);
+    assert!(
+        run.stop().1.contains("but 0.0027 USD of"),
+        "{:?}",
+        run.stop()
+    );
+    let cost = run.report.cost;
+    assert_eq!(
+        (cost.catalog_cost_usd, cost.settled_usd),
+        (usd(METERED), usd("0.0005"))
+    );
+    let reported = ReportedCost::Complete {
+        total_usd: usd("0.0005"),
+    };
+    assert_eq!(cost.reported_cost, reported);
+}
+
+#[test]
+fn reported_costs_are_summed_apart_from_omitted_ones_and_a_warm_run_is_free() {
+    let (tree, config) = documents("sem-budget-reported", 3);
+    let answers = vec![
+        answer(0.9, Some("0.0002")),
+        answer(0.1, None),
+        answer(0.1, Some("0.00005")),
+    ];
+    let server = server(answers);
+    let cold = lint(&tree, &config, &server, &paid("0.01"));
+    assert!(cold.report.outcome.is_complete());
+    assert_eq!((cold.requests, cold.posts.len()), (4, 3));
+    let cost = cold.report.cost;
+    assert_eq!((cost.fresh, cost.catalog_cost_usd), (3, usd("0.000336")));
+    let partial = ReportedCost::Partial {
+        total_usd: usd("0.00025"),
+        omitted_responses: 1,
+    };
+    assert_eq!(cost.reported_cost, partial);
+    // Per request, the greater of the catalog cost and the reported cost.
+    assert_eq!(cost.settled_usd, usd("0.000424"));
+    assert_eq!(
+        cost.to_string(),
+        "3 fresh, 0 replayed; settled 0.000424 USD of --max-cost 0.01 USD (catalog 0.000336 USD; \
+         reported 0.00025 USD, 1 response(s) reported no cost)"
+    );
+
+    // When every answer reports its cost, the total is complete.
+    let (other, same) = documents("sem-budget-reported-all", 2);
+    let both = vec![answer(0.1, Some("0.0002")), answer(0.1, Some("0.0003"))];
+    let all = lint(&other, &same, &self::server(both), &paid("0.01"));
+    let complete = ReportedCost::Complete {
+        total_usd: usd("0.0005"),
+    };
+    assert_eq!(all.report.cost.reported_cost, complete);
+
+    // Every decision replays: no credential, catalog read, reservation, or request,
+    // even under a zero cap.
+    let warm = lint(&tree, &config, &server, &paid("0"));
+    assert!(warm.report.outcome.is_complete());
+    assert_eq!(warm.requests, 4);
+    assert_eq!(warm.lines(), cold.lines());
+    let cost = warm.report.cost;
+    assert_eq!((cost.fresh, cost.replayed), (0, 3));
+    assert_eq!(
+        (cost.reported_cost, cost.settled_usd),
+        (ReportedCost::NoFreshCalls, usd("0"))
+    );
+}
+
+#[test]
+fn a_model_without_a_cost_bound_or_a_credential_stops_before_any_request() {
+    for (model, needle) in [
+        ("local/unbounded", "no context length"),
+        ("local/unpriced", "no usable price"),
+        ("local/huge", "too large to represent"),
+        ("local/absent", "does not list this model"),
+    ] {
+        let (tree, config) = documents("sem-budget-unpriced", 1);
+        let flags = Flags {
+            model,
+            cap: "1000",
+            ..FREE_RUN
+        };
+        let run = lint(&tree, &config, &server(vec![]), &flags);
+        assert_eq!((run.requests, run.posts.len()), (1, 0), "{model}");
+        let (reason, detail, billing_uncertain) = run.stop();
+        assert_eq!(
+            (reason, billing_uncertain),
+            (IncompleteReason::PreconditionFailed, false)
+        );
+        assert!(
+            detail.starts_with("decision request not sent: ") && detail.contains(needle),
+            "{detail}"
+        );
+        assert!(run.findings.is_empty() && run.report.cost.unresolved_reservation_usd.is_none());
+    }
+
+    // OpenRouter inference needs a key, which is checked before the catalog is read.
+    let (tree, config) = documents("sem-budget-keyless", 1);
+    let openrouter = SemanticSetup::from_flags(FREE, None, None).expect("setup");
+    assert_eq!(
+        (&openrouter.endpoint, openrouter.cap),
+        (&Endpoint::openrouter(), usd("0"))
+    );
+    let run = lint_with(&tree, &config, &FREE_RUN, &openrouter, None);
+    let detail = "decision request not sent: OpenRouter inference needs an API key; set \
+                  `OPENROUTER_API_KEY`";
+    assert_eq!(
+        run.stop(),
+        (IncompleteReason::PreconditionFailed, detail, false)
+    );
+}
+
+#[test]
+fn an_answer_that_contradicts_its_bound_or_never_arrives_is_uncertain_and_final() {
+    let uncertain = |name: &str, flags: &Flags<'_>, reply: Reply, reserved: &str| {
+        let (tree, config) = documents(name, 2);
+        let server = server(vec![reply]);
+        let run = lint(&tree, &config, &server, flags);
+        // One request: the second document is never sent, and nothing is retried.
+        assert_eq!((run.requests, run.posts.len()), (2, 1), "{name}");
+        assert!(run.findings.is_empty() && run.stop().2, "{name}");
+        let cost = run.report.cost;
+        assert_eq!(
+            (cost.fresh, cost.unresolved_reservation_usd),
+            (0, Some(usd(reserved)))
+        );
+        // Whatever came back was not cached: a rerun has to ask again.
+        let stored = std::fs::read_to_string(tree.path().join(CACHE_FILE));
+        assert!(stored.is_err(), "{name}");
+        (run.stop().0, run.stop().1.to_owned())
+    };
+
+    // A free model that reports a charge, and a metered model that exceeds its window.
+    let charged = answer(0.9, Some("0.01"));
+    let (reason, detail) = uncertain("sem-contradicted-cost", &FREE_RUN, charged, "0");
+    assert_eq!(reason, IncompleteReason::UpstreamError);
+    assert!(detail.contains("metered more than the 0 USD"), "{detail}");
+    let oversized = answer_with(0.9, 1001, None);
+    let (reason, _) = uncertain("sem-contradicted-tokens", &paid("1"), oversized, "0.0031");
+    assert_eq!(reason, IncompleteReason::UpstreamError);
+    let (reason, detail) = uncertain("sem-dropped", &paid("1"), Reply::Disconnect, "0.0031");
+    assert_eq!(reason, IncompleteReason::TransportError);
+    assert!(detail.ends_with("(it was not retried and may have been billed)"));
+}
+
+#[test]
+fn a_corrupt_cache_stops_the_run_before_anything_is_sent() {
+    let (tree, config) = documents("sem-cache-corrupt", 1);
+    tree.write(CACHE_FILE, "not a record\n");
+    let run = lint(&tree, &config, &server(vec![]), &paid("1"));
+    assert_eq!(run.requests, 0);
+    let (reason, detail, billing_uncertain) = run.stop();
+    assert_eq!(
+        (reason, billing_uncertain),
+        (IncompleteReason::PreconditionFailed, false)
+    );
+    assert!(
+        detail.contains("invalid record on line 1; delete the file"),
+        "{detail}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_decision_that_cannot_be_cached_is_kept_and_ends_the_run_without_resending() {
+    use std::fs::{Permissions, create_dir, set_permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tree, config) = documents("sem-cache-unwritable", 2);
+    // A missing cache file reads as empty, and its directory cannot be created.
+    let locked = tree.path().join(".doclint");
+    create_dir(&locked).expect("cache parent");
+    set_permissions(&locked, Permissions::from_mode(0o555)).expect("read-only");
+    let run = lint(&tree, &config, &server(vec![answer(0.9, None)]), &paid("1"));
+    set_permissions(&locked, Permissions::from_mode(0o755)).expect("writable");
+
+    assert_eq!((run.requests, run.posts.len()), (2, 1));
+    assert_eq!(run.lines(), ["tone d1.md semantic:doc:document"]);
+    let (reason, detail, billing_uncertain) = run.stop();
+    assert_eq!(
+        (reason, billing_uncertain),
+        (IncompleteReason::PreconditionFailed, false)
+    );
+    assert!(detail.contains("the decision was kept"), "{detail}");
+    let cost = run.report.cost;
+    assert_eq!((cost.fresh, cost.settled_usd), (1, usd(METERED)));
+    assert_eq!(cost.unresolved_reservation_usd, None);
+}
+
+#[test]
+fn execution_flags_are_validated_without_echoing_them() {
+    let setup = |model, cap, endpoint| SemanticSetup::from_flags(model, cap, endpoint);
+    let local = setup(PAID, Some("0.01"), Some("http://LOCALHOST:8080/")).expect("setup");
+    assert_eq!(local.endpoint.origin(), "http://localhost:8080");
+    assert_eq!((local.model.as_str(), local.cap), (PAID, usd("0.01")));
+
+    let rejected = |model, cap, endpoint| setup(model, cap, endpoint).expect_err("rejected");
+    assert!(matches!(
+        rejected("claude-max/judge", None, None),
+        SetupError::Model(_)
+    ));
+    // A limit is never rounded up, so a finer amount than a picodollar is refused.
+    for cap in ["0.0000000000001", "-1", "1e30", "ten"] {
+        assert_eq!(rejected(PAID, Some(cap), None), SetupError::MaxCost);
+    }
+    for origin in [
+        "https://decisions.example.com",
+        "https://user:SECRETSENTINEL@localhost",
+    ] {
+        let shown = rejected(PAID, None, Some(origin)).to_string();
+        assert!(shown.starts_with("invalid `--endpoint`: "), "{shown}");
+        assert!(!shown.contains("SECRETSENTINEL") && !shown.contains("example.com"));
+    }
+}
+
+#[test]
+fn rubric_labels_are_one_per_file_and_a_defect_settles_a_case() {
+    use crate::diagnostic::{RubricLabel, RubricObserved};
+    use rubric::{check_diff_base, labels};
+
+    let owned = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|&path| path.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let (pass, fail) = (owned(&["b.md", "./a.md"]), owned(&["c.md"]));
+    let cases = labels(&pass, &fail).expect("labels");
+    let labeled: Vec<_> = cases
+        .iter()
+        .map(|(path, label)| (path.as_str(), *label))
+        .collect();
+    let (clean, defective) = (RubricLabel::Pass, RubricLabel::Fail);
+    assert_eq!(
+        labeled,
+        [("a.md", clean), ("b.md", clean), ("c.md", defective)]
+    );
+    assert_eq!(labels(&pass, &[]), Err(RubricError::MissingLabel));
+    let twice = labels(&pass, &owned(&["docs/../a.md"])).expect_err("duplicate");
+    assert_eq!(
+        twice.to_string(),
+        "case `a.md` is given more than once; label each file once"
+    );
+    let outside = labels(&pass, &owned(&["../x.md"])).expect_err("outside the root");
+    assert!(matches!(outside, RubricError::InvalidCase { .. }));
+
+    let config = rule("tone", "") + &rule("change", "mode = 'diff'");
+    let policy = crate::config::compile_for_test(&config).expect("config");
+    let (_, tone) = rubric::find_rule(&policy, "tone").expect("semantic rule");
+    let (_, change) = rubric::find_rule(&policy, "change").expect("semantic rule");
+    assert_eq!(check_diff_base(tone, None), Ok(()));
+    assert_eq!(check_diff_base(change, Some("main")), Ok(()));
+    assert_eq!(
+        check_diff_base(change, None),
+        Err(RubricError::NeedsDiffBase)
+    );
+    let unexpected = check_diff_base(tone, Some("main")).expect_err("non-diff rule");
+    assert!(unexpected.to_string().contains("this rule has mode `doc`"));
+    for (id, error) in [
+        ("LNK001", RubricError::NotSemantic("LNK001".to_owned())),
+        ("nope", RubricError::UnknownRule("nope".to_owned())),
+    ] {
+        assert_eq!(rubric::find_rule(&policy, id).map(|_| ()), Err(error));
+    }
+
+    // Three one-item cases with the run stopped after the second: the third is
+    // unfinished, not passed.
+    let paths = ["a.md", "b.md", "c.md"].map(|path| RepoPath::parse(path).expect("path"));
+    let item = |file| context::Item {
+        rule: tone,
+        file,
+        also: None,
+        position: Position::Document,
+        subject: "document".to_owned(),
+        input: context::Input::Diff {
+            path: file,
+            comparison: "unstaged",
+            patch: "",
+        },
+    };
+    let items: Vec<_> = paths.iter().map(item).collect();
+    let observed: Vec<_> = rubric::compare(&cases, &items, &[false, true])
+        .iter()
+        .map(|case| (case.observed, case.items, case.defects))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (RubricObserved::Pass, 1, 0),
+            (RubricObserved::Fail, 1, 1),
+            (RubricObserved::Unfinished, 1, 0),
+        ]
+    );
+}

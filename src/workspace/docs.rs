@@ -7,13 +7,13 @@ use rayon::prelude::*;
 
 use super::WorkspaceError;
 use super::index::{PathIndex, is_markdown};
-use super::links::{LinkOccurrence, LinkOutcome, resolve_links};
+use super::links::{LinkOccurrence, LinkOrigin, LinkOutcome, resolve_links};
 use super::selection::Selection;
 use crate::config::{
     CompiledPolicy, CustomRule, FactCheck, GlobList, SemanticContext, VocabularySource,
 };
 use crate::diagnostic::RepoPath;
-use crate::markdown::ParsedDoc;
+use crate::markdown::{ClaimUnit, ParsedDoc};
 use crate::rules::BuiltinRule;
 
 /// One document read from disk, parsed once, with its links resolved once.
@@ -158,46 +158,128 @@ impl LoadedDocs {
         extras
     }
 
-    /// Documents not loaded yet that the Tier 3 context builders read.
+    /// Documents not loaded yet that the Tier 3 context builders read for `rules`: the
+    /// active semantic rules of `check`, or the one rule `lint-rubric` calibrates.
     ///
-    /// `linked_pair` and `claim_citation` rules read the Markdown documents their
-    /// matched documents link to, narrowed by the rule's `targets`. A
-    /// `shared_entity_pair` rule reads every document it matches. `doc` and `diff` rules
-    /// read nothing else.
-    pub fn rubric_extras(&self, index: &PathIndex, policy: &CompiledPolicy) -> BTreeSet<RepoPath> {
+    /// `linked_pair` and `claim_citation` rules read the peers [`semantic_peers`] names,
+    /// and a `shared_entity_pair` rule that applies to some target reads every document
+    /// [`entity_members`] names. `doc` and `diff` rules read nothing else.
+    pub fn rubric_extras(
+        &self,
+        index: &PathIndex,
+        policy: &CompiledPolicy,
+        rules: &[&CustomRule],
+    ) -> BTreeSet<RepoPath> {
         let mut extras = BTreeSet::new();
-        for (path, doc) in self.targets() {
-            let doc_policy = policy.for_doc(path);
-            for rule in &policy.custom_rules {
-                let CustomRule::Semantic(semantic) = rule else {
-                    continue;
-                };
-                if !doc_policy.custom_applies(rule) {
+        for &rule in rules {
+            let CustomRule::Semantic(semantic) = rule else {
+                continue;
+            };
+            let mut applies = false;
+            for (path, doc) in self.targets() {
+                if !policy.for_doc(path).custom_applies(rule) {
                     continue;
                 }
-                match &semantic.context {
-                    SemanticContext::Doc | SemanticContext::Diff => {}
-                    SemanticContext::LinkedPair { targets }
-                    | SemanticContext::ClaimCitation { targets } => {
-                        let linked = linked_documents(doc, policy, |_| true);
-                        extras.extend(linked.filter(|path| {
-                            targets
-                                .as_ref()
-                                .is_none_or(|targets| targets.is_match(path))
-                        }));
-                    }
-                    SemanticContext::SharedEntityPair { .. } => {
-                        let peers = index.files().iter().filter(|peer| {
-                            is_document(policy, peer) && policy.for_doc(peer).custom_applies(rule)
-                        });
-                        extras.extend(peers.cloned());
-                    }
-                }
+                applies = true;
+                let peers = semantic_peers(index, policy, path, doc, &semantic.context);
+                extras.extend(peers.into_iter().map(|peer| peer.peer.clone()));
+            }
+            if applies && matches!(semantic.context, SemanticContext::SharedEntityPair { .. }) {
+                extras.extend(entity_members(index, policy, rule).cloned());
             }
         }
         extras.retain(|path| !self.docs.contains_key(path));
         extras
     }
+}
+
+/// Links of the document at `path` that lead to another existing file.
+pub(crate) fn links_elsewhere<'a>(
+    path: &'a RepoPath,
+    doc: &'a LoadedDoc,
+) -> impl Iterator<Item = (&'a LinkOccurrence, &'a RepoPath)> {
+    let links = doc.links.iter();
+    links.filter_map(move |link| {
+        let target = link.outcome.target_file()?;
+        (target != path).then_some((link, target))
+    })
+}
+
+/// One document a link-following semantic rule pairs with the document that links to it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SemanticPeer<'a> {
+    /// First link to the peer: in the document for `linked_pair`, in `unit` for
+    /// `claim_citation`.
+    pub link: &'a LinkOccurrence,
+    /// The linked document.
+    pub peer: &'a RepoPath,
+    /// Paragraph or list item that cites the peer; `None` for `linked_pair`.
+    pub unit: Option<&'a ClaimUnit>,
+}
+
+/// Peers a `linked_pair` or `claim_citation` `context` pairs with `doc`, the document at
+/// `path`, in source order; empty for every other mode.
+///
+/// This is the one eligibility gate of the extras loader and the context builders, so a
+/// document is opened exactly when it is sent. A peer is another indexed document
+/// (never an ignored file, an asset, or the document itself) that matches the rule's
+/// `targets`. `linked_pair` keeps one peer per document. `claim_citation` keeps one per
+/// claim unit, and only for a body link written entirely inside that unit.
+pub(crate) fn semantic_peers<'a>(
+    index: &PathIndex,
+    policy: &CompiledPolicy,
+    path: &'a RepoPath,
+    doc: &'a LoadedDoc,
+    context: &SemanticContext,
+) -> Vec<SemanticPeer<'a>> {
+    let (targets, cited) = match context {
+        SemanticContext::LinkedPair { targets } => (targets, false),
+        SemanticContext::ClaimCitation { targets } => (targets, true),
+        SemanticContext::Doc | SemanticContext::Diff | SemanticContext::SharedEntityPair { .. } => {
+            return Vec::new();
+        }
+    };
+    let units = &doc.parsed.claim_units;
+    let mut seen = BTreeSet::new();
+    let mut peers = Vec::new();
+    for (link, peer) in links_elsewhere(path, doc) {
+        let wanted = targets.as_ref().is_none_or(|globs| globs.is_match(peer));
+        if !wanted || !index.files().contains(peer) || !is_document(policy, peer) {
+            continue;
+        }
+        let unit = if cited {
+            let body = matches!(link.origin, LinkOrigin::BodyLink | LinkOrigin::BodyWikilink);
+            let holds = |unit: &ClaimUnit| {
+                let (inside, bytes) = (&unit.span.bytes, link.bytes());
+                inside.start <= bytes.start && bytes.end <= inside.end
+            };
+            let Some(unit) = units.iter().position(holds).filter(|_| body) else {
+                continue;
+            };
+            Some(unit)
+        } else {
+            None
+        };
+        if seen.insert((unit, peer)) {
+            peers.push(SemanticPeer {
+                link,
+                peer,
+                unit: unit.and_then(|unit| units.get(unit)),
+            });
+        }
+    }
+    peers
+}
+
+/// Indexed documents `rule` applies to: the candidates a `shared_entity_pair` rule
+/// pairs. Ignored files are not indexed, so they are never paired.
+pub(crate) fn entity_members<'a>(
+    index: &'a PathIndex,
+    policy: &'a CompiledPolicy,
+    rule: &'a CustomRule,
+) -> impl Iterator<Item = &'a RepoPath> + 'a {
+    let files = index.files().iter();
+    files.filter(move |path| is_document(policy, path) && policy.for_doc(path).custom_applies(rule))
 }
 
 /// `true` for a file that can be parsed as a document: Markdown by name, or matched by

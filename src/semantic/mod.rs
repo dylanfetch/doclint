@@ -1,12 +1,14 @@
-//! Tier 3 decision-model boundary: guarded model IDs, validated endpoints, prepared
-//! requests with their replay key, the wire client, the priced catalog, and the replay cache.
+//! Tier 3 decision-model engine: guarded model IDs, validated endpoints, prepared
+//! requests with their replay key, the wire client, the priced catalog, the replay cache,
+//! and the budgeted run that `check --semantic` and `lint-rubric` share.
 //!
-//! Nothing here assembles context, interprets a score, or enforces a budget. A caller
-//! prepares a [`DecisionRequest`], replays it from the [`DecisionCache`], and dispatches
-//! it only on a miss; [`resolve`] owns that order.
+//! [`execute`] drives the items [`context`] assembles: each is replayed from the
+//! [`DecisionCache`] or, on a miss, dispatched once through the [`budget`] reservation.
+//! The first item that cannot finish stops the run fail-closed.
 
 use std::error::Error;
 use std::fmt;
+use std::path::Path;
 
 use serde::Serialize;
 use serde_json::json;
@@ -14,11 +16,19 @@ use sha2::{Digest, Sha256};
 use ureq::http::Uri;
 
 use crate::config::Criteria;
+use crate::diagnostic::{IncompleteReason, SemanticOutcome, SemanticReport};
 
+mod budget;
 mod cache;
 mod catalog;
 mod client;
+pub(crate) mod context;
+pub(crate) mod rubric;
 
+#[cfg(test)]
+mod execution_tests;
+
+pub use budget::{Accounting, ReportedCost};
 pub use cache::{CACHE_FILE, CacheError, DecisionCache};
 pub use catalog::{
     Catalog, CatalogModel, ModelPricing, Picodollars, PricingGap, QuoteError, Rates,
@@ -26,6 +36,7 @@ pub use catalog::{
 pub use client::{
     API_KEY_ENV, ApiKey, ClientError, Decision, DecisionClient, Failure, Stage, Usage,
 };
+pub use rubric::RubricError;
 
 /// Provider namespaces that bill a subscription seat or exist only inside an agent
 /// product, so no catalog price can bound their cost.
@@ -322,6 +333,23 @@ impl fmt::Display for InferenceKey {
     }
 }
 
+/// SHA-256 of `fields`, each prefixed with its length so that adjacent fields never
+/// share a boundary.
+fn framed_sha256(fields: &[&str]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for field in fields {
+        hasher.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// Lowercase hexadecimal [`framed_sha256`] of `fields`: a stable finding subject for an
+/// item that has no shorter name.
+pub(crate) fn digest(fields: &[&str]) -> String {
+    InferenceKey(framed_sha256(fields)).to_string()
+}
+
 impl fmt::Debug for InferenceKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "InferenceKey({self})")
@@ -370,7 +398,7 @@ impl<'a> DecisionRequest<'a> {
 
     /// Replay key; equal keys are the same inference.
     pub fn inference_key(&self) -> InferenceKey {
-        let fields = [
+        InferenceKey(framed_sha256(&[
             INFERENCE_KEY_VERSION,
             self.endpoint.origin(),
             self.model.as_str(),
@@ -381,14 +409,7 @@ impl<'a> DecisionRequest<'a> {
             &self.criteria.when_false,
             self.state,
             self.data_collection().unwrap_or(""),
-        ];
-        let mut hasher = Sha256::new();
-        // Length prefixes keep adjacent fields from sharing a boundary.
-        for field in fields {
-            hasher.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_le_bytes());
-            hasher.update(field.as_bytes());
-        }
-        InferenceKey(hasher.finalize().into())
+        ]))
     }
 
     /// JSON body of `POST /api/alpha/decisions`; [`Self::inference_key`] hashes the same fields.
@@ -458,16 +479,198 @@ pub fn resolve(
     cache: &mut DecisionCache,
     request: &DecisionRequest<'_>,
 ) -> Result<Resolution, ClientError> {
+    resolve_with(cache, request, || client.decide(request))
+}
+
+/// Cache-first resolver behind [`resolve`] and the budgeted run: `on_miss` is called at
+/// most once, only when `cache` has no score for `request`, and only its success is recorded.
+fn resolve_with<E>(
+    cache: &mut DecisionCache,
+    request: &DecisionRequest<'_>,
+    on_miss: impl FnOnce() -> Result<Decision, E>,
+) -> Result<Resolution, E> {
     let key = request.inference_key();
     if let Some(score) = cache.lookup(&key) {
         return Ok(Resolution::Replayed(score));
     }
-    let decision = client.decide(request)?;
+    let decision = on_miss()?;
     let cache_write = cache.record(key, decision.score);
     Ok(Resolution::Fresh {
         decision,
         cache_write,
     })
+}
+
+/// Why a `--model`, `--endpoint`, or `--max-cost` value is rejected. No variant carries
+/// the rejected text, which may hold credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupError {
+    /// `--model` failed the non-subscription guard.
+    Model(ModelRejection),
+    /// `--endpoint` is not a loopback origin.
+    Endpoint(EndpointError),
+    /// `--max-cost` is not an exact, non-negative picodollar amount.
+    MaxCost,
+}
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Model(rejection) => write!(f, "invalid `--model`: {rejection}"),
+            Self::Endpoint(error) => write!(f, "invalid `--endpoint`: {error}"),
+            Self::MaxCost => f.write_str(
+                "invalid `--max-cost`: write a non-negative decimal USD amount with at most 12 \
+                 fractional digits, such as `0.01`",
+            ),
+        }
+    }
+}
+
+impl Error for SetupError {}
+
+/// Validated execution settings of one Tier 3 run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticSetup {
+    /// Decision server: OpenRouter, or the loopback server `--endpoint` names.
+    pub endpoint: Endpoint,
+    /// Decision model every item is sent to.
+    pub model: ModelId,
+    /// Hard spending cap of the run.
+    pub cap: Picodollars,
+}
+
+impl SemanticSetup {
+    /// Validates the raw flag values without any I/O.
+    ///
+    /// The cap defaults to zero, so paid work needs an explicit allowance, and the
+    /// endpoint defaults to OpenRouter; an override must be a loopback origin.
+    pub fn from_flags(
+        model: &str,
+        max_cost: Option<&str>,
+        endpoint: Option<&str>,
+    ) -> Result<Self, SetupError> {
+        Ok(Self {
+            endpoint: match endpoint {
+                Some(origin) => Endpoint::parse_loopback(origin).map_err(SetupError::Endpoint)?,
+                None => Endpoint::openrouter(),
+            },
+            model: ModelId::parse(model).map_err(SetupError::Model)?,
+            cap: match max_cost {
+                Some(amount) => Picodollars::parse_exact(amount).ok_or(SetupError::MaxCost)?,
+                None => Picodollars(0),
+            },
+        })
+    }
+}
+
+/// Fail-closed stop of a run: what [`SemanticOutcome::Incomplete`] carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop {
+    /// Typed category of the stop.
+    pub reason: IncompleteReason,
+    /// Safe description: fixed vocabulary, amounts, and local paths only.
+    pub detail: String,
+    /// `true` when a dispatched request may have been billed.
+    pub billing_uncertain: bool,
+}
+
+impl Stop {
+    /// A stop before anything was sent, so nothing can have been billed.
+    fn precondition(detail: String) -> Self {
+        Self {
+            reason: IncompleteReason::PreconditionFailed,
+            detail,
+            billing_uncertain: false,
+        }
+    }
+}
+
+impl From<Stop> for SemanticOutcome {
+    fn from(stop: Stop) -> Self {
+        Self::Incomplete {
+            reason: stop.reason,
+            detail: stop.detail,
+            billing_uncertain: stop.billing_uncertain,
+        }
+    }
+}
+
+/// Decision boundary shared by `check --semantic` and `lint-rubric`: a score of at least
+/// one half is the defect.
+const DEFECT_THRESHOLD: f64 = 0.5;
+
+/// What a run finished before it completed or stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Run {
+    /// Whether each finished item has the defect. Items finish in order, so this is a
+    /// prefix of the items given to [`execute`], and all of them when the run completed.
+    pub defects: Vec<bool>,
+    /// Completion and cost evidence.
+    pub report: SemanticReport,
+}
+
+/// Decides `items` in order, replaying the cache under `root` and dispatching each miss
+/// once within the budget of `setup`.
+///
+/// The cache is opened only when there is work, and credentials, the catalog, and a
+/// reservation only on a miss. The first item that cannot finish stops the run; a
+/// decision that was obtained but could not be cached is kept and stops it as well, so
+/// nothing is ever sent twice.
+pub(crate) fn execute(
+    root: &Path,
+    setup: &SemanticSetup,
+    client: &DecisionClient,
+    items: &[context::Item<'_>],
+) -> Run {
+    let mut budget = budget::Budget::new(client, setup);
+    let mut defects = Vec::with_capacity(items.len());
+    let stopped = drive(root, setup, items, &mut budget, &mut defects);
+    Run {
+        defects,
+        report: SemanticReport {
+            outcome: stopped.map_or_else(Stop::into, |()| SemanticOutcome::Complete),
+            cost: budget.accounting(),
+        },
+    }
+}
+
+/// Body of [`execute`]: pushes one verdict per finished item until one cannot finish.
+fn drive(
+    root: &Path,
+    setup: &SemanticSetup,
+    items: &[context::Item<'_>],
+    budget: &mut budget::Budget<'_>,
+    defects: &mut Vec<bool>,
+) -> Result<(), Stop> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut cache =
+        DecisionCache::open(root).map_err(|error| Stop::precondition(error.to_string()))?;
+    for item in items {
+        let state = item.input.state().map_err(|_| {
+            Stop::precondition("cannot encode the request state as JSON".to_owned())
+        })?;
+        let request = DecisionRequest::new(
+            &setup.endpoint,
+            &setup.model,
+            item.input.instructions(),
+            &item.rule.criteria,
+            &state,
+        );
+        let resolution = resolve_with(&mut cache, &request, || budget.decide(&request))?;
+        defects.push(resolution.score().get() >= DEFECT_THRESHOLD);
+        match resolution {
+            Resolution::Replayed(_) => budget.replayed(),
+            Resolution::Fresh { cache_write, .. } => cache_write.map_err(|error| {
+                Stop::precondition(format!(
+                    "{error}; the decision was kept, and nothing more was sent because it \
+                     could not be replayed"
+                ))
+            })?,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

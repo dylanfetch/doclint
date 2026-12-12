@@ -14,8 +14,6 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | **Tier 2** | Whole-corpus relative links, `#heading`/`#anchor` candidates, Obsidian `[[wikilinks]]`/`![[embeds]]`/`#^block-ids`, mapped `file://` roots, backticked repo paths, registries, generated blocks, typed cross-doc facts, frozen scopes | Milliseconds, `$0`, offline | On |
 | **Tier 3** | Opt-in calibrated binary (`noul`) decision models (`--semantic`, `lint-rubric`) with split `inference_sha256` caching, hard `--max-cost` caps, non-subscription guardrails, and 5 context modes | Cached `$0` on replay; local loopback or OpenRouter | Opt-in |
 
-Tier 3 cannot run checks yet: `doclint models` works today, while `--semantic`, `lint-rubric`, and `--max-cost` are not available.
-
 ## Commands
 
 | Command | What it does |
@@ -24,13 +22,14 @@ Tier 3 cannot run checks yet: `doclint models` works today, while `--semantic`, 
 | `doclint rules [--config PATH] [--format json]` | Lists built-in and custom rules with their effective state (`on`, `conditional`, `off`) under `./doclint.toml` |
 | `doclint init [--path PATH]` | Writes a starter `doclint.toml`; never overwrites an existing file |
 | `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `doclint.toml` |
+| `doclint lint-rubric [ROOT] --rule ID --pass PATH --fail PATH --model ID [flags]` | Calibrates one `[[rules.semantic]]` rule: checks that its criteria decide labeled documents as labeled |
 | `doclint models [--format json]` | Lists the pay-as-you-go decision models Tier 3 can use, with context length and prices |
 
 Without a `doclint.toml`, every command uses zero-config defaults. Command failures exit `1`.
 
 ## `doclint check`
 
-`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules are listed and matched to files but not executed yet.
+`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules run only with `--semantic`; see [Tier 3 semantic checks](#tier-3-semantic-checks).
 
 | Flag | Effect |
 | --- | --- |
@@ -43,10 +42,41 @@ Without a `doclint.toml`, every command uses zero-config defaults. Command failu
 | `--baseline PATH` | Hide the findings recorded in `PATH`; only new findings are reported and counted |
 | `--list-files` | Print the files that would be linted, without parsing them |
 | `--explain` | Show the selected files per kind and what every rule runs on; add `--list-files` to expand the counts into paths |
+| `--semantic` | Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`. With `--explain` it only describes what they would run on |
+| `--model ID` | Decision model, as listed by `doclint models` |
+| `--max-cost USD` | Hard spending cap of the run (default `0`) |
+| `--endpoint ORIGIN` | Loopback decision server to use instead of OpenRouter, such as `http://127.0.0.1:8080` |
 
-**Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`) and command failures, `2` warnings only. The report is printed on stdout even when the lint fails.
+**Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`) and command failures, `2` warnings only, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
 
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A malformed baseline is rejected before any document is read.
+
+## Tier 3 semantic checks
+
+`doclint check --semantic --model ID` also evaluates every `[[rules.semantic]]` rule. Each rule asks a decision model one yes/no question, given by its contrastive `criteria = { true = "...", false = "..." }`, about one input at a time. A score of at least `0.5` is the defect and becomes a finding under the rule's `id` and `severity`, in the same report and baseline flow as every other finding. Without `--semantic` nothing is sent and no key is read.
+
+| Mode | One request holds | Finding |
+| --- | --- | --- |
+| `doc` | The whole document, frontmatter included | On the document |
+| `diff` | One changed hunk since `--diff-base` (committed, staged, unstaged, or untracked); skipped without `--diff-base` | On the document, identified by the hunk's content |
+| `linked_pair` | The document and one document it links to, once per linked document, narrowed by `targets` | At the first link, identified by the linked path |
+| `shared_entity_pair` | Two matched documents whose `entity_field` holds the same scalar of the same YAML type | On the first of the two that is being linted, identified by the other path |
+| `claim_citation` | One paragraph or list item and one document it links to, narrowed by `targets` | At the paragraph or list item, identified by a digest of its text and the cited path |
+
+- **Data sent:** the state of a request is JSON holding the mode, root-relative paths, and the text above, beside the rule's two criteria and a fixed instruction. Ignored files, non-document assets, and documents not reached as a matched link or shared-entity peer are never sent to a decision model (for `shared_entity_pair`, eligible candidate documents are read locally to discover matching `entity_field` values, and deterministic link checks may still read ignored fragment targets). Remote requests always carry `provider.data_collection = "deny"`.
+- **Endpoint:** OpenRouter by default, which needs `OPENROUTER_API_KEY`. `--endpoint` accepts a loopback origin only (`127.0.0.1`, `localhost`, `[::1]`), which gets no key and serves both the catalog and the decisions.
+- **Budget:** before a request is sent, its worst case at catalog prices is reserved against `--max-cost`: the model's whole context length as input and again as output, plus the request fee. A request that does not fit is not sent. The default cap of `0` therefore fits only cache replays and models without any charge; a per-token model without a stated context length cannot be used. Nothing is estimated from text length. After the answer, the greater of its catalog cost and the cost the provider reported is charged and the rest of the reservation is released.
+- **Cache replay:** a decision already in `.doclint/cache/decisions.jsonl` is replayed without a key, a catalog read, a reservation, or a request, so a repeated run costs nothing.
+- **Incomplete runs:** a run that cannot finish (budget exhausted, missing key or price, unusable cache, failed request) stops at the first such item, prints what it finished, and exits `75`; it never writes a baseline, and no baseline or `--deny-warnings` turns it into another exit code. The report's `semantic` lines (a `semantic` object in JSON) state the reason, whether a sent request may have been billed, and the cost evidence: requests answered and replayed, catalog cost, reported cost, and any amount still reserved.
+
+### `doclint lint-rubric`
+
+`lint-rubric` runs one semantic rule on documents you labeled, with the same inputs, criteria, and `0.5` boundary as `check --semantic`, to show whether the criteria separate them.
+
+- `--pass PATH` (repeatable) labels a document every input of which must be judged clean; `--fail PATH` (repeatable) labels one with at least one input judged defective. At least one of each is required, and labels are never sent.
+- `--model`, `--max-cost`, and `--endpoint` work as for `check`. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. `--format json` prints the cases and the `semantic` object.
+- Every case is validated before anything is sent: it must be a lint target the rule applies to, be given once, and yield at least one input.
+- **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity) and command failures, `75` the run could not finish; unfinished cases are reported as such, never as passes.
 
 ## `doclint models`
 
@@ -56,7 +86,7 @@ Without a `doclint.toml`, every command uses zero-config defaults. Command failu
 - **Units:** `prompt` and `completion` are exact decimal USD per token and `request` is USD per request; `--format json` prints them as the strings `prompt_usd_per_token`, `completion_usd_per_token`, and `request_usd`. A context length the catalog does not state is `unknown` (`null` in JSON). A model whose prices cannot bound the cost of a request is listed as `pricing=unavailable` with the reason.
 - **Local catalogs:** `DOCLINT_MODELS_ORIGIN=http://127.0.0.1:8080` reads the catalog from a loopback server instead (`127.0.0.1`, `localhost`, or `[::1]` only) and bypasses any configured proxy.
 
-**Tier 3 privacy and billing guardrails**, enforced by the decision client that `--semantic` will use:
+**Tier 3 privacy and billing guardrails**, enforced by the decision client behind `--semantic` and `lint-rubric`:
 
 - Remote endpoints must be HTTPS and every remote request sends `provider.data_collection = "deny"`; plain HTTP is accepted for loopback servers only.
 - `OPENROUTER_API_KEY` is sent only with inference requests to `https://openrouter.ai`: never to the catalog, a loopback server, or any other origin.
