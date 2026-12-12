@@ -1,0 +1,169 @@
+//! Markdown and YAML 1.2 frontmatter parser.
+//!
+//! [`ParsedDoc::parse`] turns one document into typed, positioned facts in a
+//! single pass: frontmatter, headings, anchors, links, wikilinks, code ranges,
+//! raw HTML, and claim units. It is collect-all — broken frontmatter never stops
+//! the body from being parsed — and purely syntactic: link decoding, resolution
+//! against the repository, and rule evaluation belong to later layers.
+//!
+//! Every byte range is half-open and relative to the original document, with
+//! lines and columns resolved through the document's single [`LineIndex`].
+
+mod anchors;
+mod claims;
+mod code;
+mod frontmatter;
+mod line_index;
+mod slug;
+mod walk;
+mod wikilinks;
+
+#[cfg(test)]
+mod tests;
+
+use std::ops::Range;
+
+pub use anchors::{Anchor, AnchorKind};
+pub use claims::{ClaimUnit, ClaimUnitKind};
+pub use code::{CodeBlock, CodeBlockKind};
+pub use frontmatter::{
+    FrontmatterEntry, FrontmatterItem, FrontmatterState, FrontmatterValue, FrontmatterWikilink,
+    SpanProvenance, is_calendar_date,
+};
+pub use line_index::{LineIndex, SourceSpan};
+pub use slug::{Slugger, slugify};
+pub use wikilinks::{BlockId, Wikilink, WikilinkFragment};
+
+use crate::config::SluggerDialect;
+
+/// ATX (`# Title`) or setext heading in the document body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heading {
+    /// Heading level, `1` through `6`.
+    pub level: u8,
+    /// Visible text: inline markup, image alt text, and any `{#id}` marker removed.
+    pub text: String,
+    /// Unique slug of `text` under the document's slugger dialect; `None` when
+    /// the text has nothing to slug.
+    pub slug: Option<String>,
+    /// Explicit `{#id}` written at the end of the heading.
+    pub custom_id: Option<String>,
+    /// `true` when the heading renders no text and no image (`STR002`).
+    pub is_ghost: bool,
+    /// Source extent of the whole heading.
+    pub span: SourceSpan,
+}
+
+/// Whether a [`Link`] points at a resource or embeds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinkKind {
+    /// `[text](destination)` and other link syntaxes.
+    Link,
+    /// `![alt](destination)`.
+    Image,
+}
+
+/// Source syntax of a [`Link`], which decides how its destination is interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinkSyntax {
+    /// Inline or reference-style link or image.
+    Standard,
+    /// `<https://example.com>` URI autolink.
+    Autolink,
+    /// `<user@example.com>` email autolink; the destination has no `mailto:` scheme.
+    Email,
+}
+
+/// Markdown link or image with its destination as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// Destination after Markdown backslash/entity unescaping, not percent-decoded.
+    /// Reference-style links carry the destination of their definition.
+    pub destination: String,
+    /// Link or image.
+    pub kind: LinkKind,
+    /// Syntax family.
+    pub syntax: LinkSyntax,
+    /// Source extent of the link at its use site.
+    pub span: SourceSpan,
+}
+
+/// Everything the parser extracts from one Markdown document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedDoc {
+    /// Line index over the whole source, for positioning further byte offsets.
+    pub line_index: LineIndex,
+    /// Frontmatter outcome, including its entries and wikilinks when parsed.
+    pub frontmatter: FrontmatterState,
+    /// Byte range of the Markdown body, after any frontmatter block.
+    pub body: Range<usize>,
+    /// Body headings in document order.
+    pub headings: Vec<Heading>,
+    /// Every fragment target the body declares, in document order.
+    pub anchors: Vec<Anchor>,
+    /// Raw HTML: one span per HTML block and per inline tag or comment.
+    pub raw_html: Vec<SourceSpan>,
+    /// Markdown links and images.
+    pub links: Vec<Link>,
+    /// Body wikilinks and embeds outside code.
+    pub wikilinks: Vec<Wikilink>,
+    /// Trailing `^block-id` definitions outside code.
+    pub block_ids: Vec<BlockId>,
+    /// Fenced and indented code blocks.
+    pub code_blocks: Vec<CodeBlock>,
+    /// Inline code spans, including their backticks.
+    pub inline_code: Vec<SourceSpan>,
+    /// Paragraph and list-item claim units.
+    pub claim_units: Vec<ClaimUnit>,
+}
+
+impl ParsedDoc {
+    /// Parses `source`, slugging headings with `slugger`.
+    pub fn parse(source: &str, slugger: SluggerDialect) -> Self {
+        let line_index = LineIndex::new(source);
+        let frontmatter = frontmatter::parse(source, &line_index);
+        let body_start = frontmatter
+            .body_start_offset()
+            .max(frontmatter::bom_len(source));
+        let body = body_start..source.len();
+        let parts = walk::walk(source, &line_index, body.clone(), slugger);
+
+        let mut code_ranges: Vec<Range<usize>> = parts
+            .code_blocks
+            .iter()
+            .map(|block| block.span.bytes.clone())
+            .chain(parts.inline_code.iter().map(|span| span.bytes.clone()))
+            .collect();
+        code_ranges.sort_by_key(|range| range.start);
+
+        Self {
+            wikilinks: wikilinks::scan_body(source, &line_index, body.clone(), &code_ranges),
+            block_ids: wikilinks::scan_block_ids(source, &line_index, body.clone(), &code_ranges),
+            line_index,
+            frontmatter,
+            body,
+            headings: parts.headings,
+            anchors: parts.anchors,
+            raw_html: parts.raw_html,
+            links: parts.links,
+            code_blocks: parts.code_blocks,
+            inline_code: parts.inline_code,
+            claim_units: parts.claim_units,
+        }
+    }
+
+    /// Level-1 headings in the body (`STR004`).
+    pub fn body_h1s(&self) -> impl Iterator<Item = &Heading> {
+        self.headings.iter().filter(|heading| heading.level == 1)
+    }
+
+    /// First fenced code block that has no closing fence (`STR005`).
+    ///
+    /// Such a block swallows the rest of its container — normally the rest of
+    /// the document — so headings and links after it are not parsed.
+    pub fn unclosed_fence(&self) -> Option<&CodeBlock> {
+        self.code_blocks
+            .iter()
+            .find(|block| block.is_unclosed_fence())
+    }
+}

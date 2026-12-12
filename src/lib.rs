@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod diagnostic;
+pub mod markdown;
 pub mod rules;
 
 /// Crate version reported by the CLI.
