@@ -141,10 +141,13 @@ fn link_rules_flag_missing_targets_broken_anchors_and_absolute_paths() {
          [empty](<../ref/spec notes.md#x>)\n\
          [abs](C:\\notes\\a.md)\n\
          [up](../../outside.md)\n\
-         [nul](bad%00.md)\n",
+         [nul](bad%00.md)\n\
+         [app](App://Open/Guide.md?tab=1#Top)\n\
+         ![ui](ui://panel/logo.png)\n",
     );
+    let seeded = lint(&tree, DOCS_ONLY);
     assert_eq!(
-        lint(&tree, DOCS_ONLY),
+        seeded,
         [
             "LNK001 docs/a.md:1:1 link:../ref/gudie.md => did you mean `ref/guide.md`?",
             "LNK001 docs/a.md:2:1 link:logo.png => `logo.png` exists at `img/logo.png`; update the link to point there",
@@ -158,16 +161,24 @@ fn link_rules_flag_missing_targets_broken_anchors_and_absolute_paths() {
             "LNK003 docs/a.md:10:1 link:C%3A\\notes\\a.md => use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it",
             "LNK001 docs/a.md:11:1 link:../../outside.md => link to a file inside the lint root",
             "LNK001 docs/a.md:12:1 link:bad%2500.md => fix or remove the percent-escapes",
+            // The identity and the remedy keep the URL and its scheme as written: no
+            // collapsed `App:/Open` path and no file-name guess.
+            "LNK001 docs/a.md:13:1 link:App%3A//Open/Guide.md?tab=1#Top => correct the scheme, or add `app` to `settings.extend_external_schemes`",
+            "LNK001 docs/a.md:14:1 link:ui%3A//panel/logo.png => correct the scheme, or add `ui` to `settings.extend_external_schemes`",
         ]
     );
+    // Declaring the schemes clears exactly those two findings.
+    let declared = format!("{DOCS_ONLY}extend_external_schemes = ['app', 'ui']\n");
+    assert_eq!(lint(&tree, &declared), seeded[..12]);
 
     // Resolved targets, directories, assets with fragments, external URLs, and code.
     tree.write(
         "docs/a.md",
         "## Here\n\n[self](#here) [doc](../ref/guide.md#install) [html](../ref/guide.md#legacy)\n\
          [dir](../ref/) [root](/ref/guide.md) ![asset](../img/logo.png#frag)\n\
-         [web](https://example.com/zzz.md#x) <mailto:a@example.com> `[code](zzz.md)`\n\n\
-         ```\n[fenced](zzz.md#nope)\n```\n",
+         [web](https://example.com/zzz.md#x) <mailto:a@example.com> `[code](zzz.md)`\n\
+         <app://autolink> `[code](app://zzz)`\n\n\
+         ```\n[fenced](zzz.md#nope) [fenced](app://zzz)\n```\n",
     );
     assert_eq!(lint(&tree, DOCS_ONLY), NONE);
 }
@@ -178,7 +189,9 @@ fn file_urls_are_checked_below_mounts_and_rejected_elsewhere() {
     let external = TempTree::new("rules-file-urls-external");
     external.write("present.txt", "x");
     let mounted = format!(
-        "{DOCS_ONLY}[settings.file_url_roots]\n'/repo' = '.'\n'/ext' = '{}'\n",
+        "{DOCS_ONLY}ignore_unmounted_file_urls = ['file://wsl.localhost', '/elsewhere']\n\
+         [settings.file_url_roots]\n'/repo' = '.'\n'/ext' = '{}'\n\
+         'file://wsl.localhost/Distro/repo' = '.'\n",
         external.path().display()
     );
     tree.write(
@@ -188,9 +201,20 @@ fn file_urls_are_checked_below_mounts_and_rejected_elsewhere() {
          [anchor](file:///repo/ref/guide.md#nope)\n\
          [absent](file:///ext/absent.txt)\n\
          [unmounted](<file:///other/my file.md>)\n\
-         [remote](file://server/share/a.md)\n",
+         [remote](file://server/share/a.md)\n\
+         [host-gone](file://wsl.localhost/Distro/repo/ref/nope.md)\n\
+         [host-space](<file://WSL.localhost/Distro/repo/ref/spec notes.md>)\n\
+         [host-anchor](file://wsl.localhost/Distro/repo/ref/guide.md#nope)\n\
+         [lookalike](file://wsl.localhost.example/Distro/repo/ref/guide.md)\n\
+         [bare-host](file://server)\n\
+         [skipped-host](<file://wsl.localhost/Other/my notes.md#nope>)\n\
+         [skipped-path](file:///elsewhere/absent.md)\n",
     );
-    let lnk003 = "use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it";
+    let lnk003 = |address: &str| {
+        format!(
+            "map a directory prefix of `{address}` in `settings.file_url_roots` so the link is checked, or list a prefix that is not mounted on this machine in `settings.ignore_unmounted_file_urls` so it is skipped"
+        )
+    };
     assert_eq!(
         lint(&tree, &mounted),
         [
@@ -199,8 +223,35 @@ fn file_urls_are_checked_below_mounts_and_rejected_elsewhere() {
             "LNK002 docs/a.md:3:1 link:file%3A///repo/ref/guide.md#nope => use one of the 5 anchor(s) `ref/guide.md` declares, such as `#guide`, `#install`, `#linux`".to_owned(),
             "LNK001 docs/a.md:4:1 link:file%3A///ext/absent.txt => fix the URL path, or the `/ext` mount in `settings.file_url_roots`".to_owned(),
             // No mount covers it, so its literal space earns no contradictory `%20` remedy.
-            format!("LNK003 docs/a.md:5:1 link:file%3A///other/my file.md => {lnk003}"),
-            format!("LNK003 docs/a.md:6:1 link:file%3A//server/share/a.md => {lnk003}"),
+            format!("LNK003 docs/a.md:5:1 link:file%3A///other/my file.md => {}", lnk003("/other/my file.md")),
+            format!("LNK003 docs/a.md:6:1 link:file%3A//server/share/a.md => {}", lnk003("file://server/share/a.md")),
+            // A host mount is checked like a local one, and the exemption that covers the
+            // rest of its host hides none of its broken links.
+            "LNK001 docs/a.md:7:1 link:file%3A//wsl.localhost/Distro/repo/ref/nope.md => fix the link path, or create `ref/nope.md`".to_owned(),
+            "LNK001 docs/a.md:8:1 link:file%3A//WSL.localhost/Distro/repo/ref/spec notes.md => encode each space as `%20`: `file://WSL.localhost/Distro/repo/ref/spec%20notes.md`".to_owned(),
+            "LNK002 docs/a.md:9:1 link:file%3A//wsl.localhost/Distro/repo/ref/guide.md#nope => use one of the 5 anchor(s) `ref/guide.md` declares, such as `#guide`, `#install`, `#linux`".to_owned(),
+            format!(
+                "LNK003 docs/a.md:10:1 link:file%3A//wsl.localhost.example/Distro/repo/ref/guide.md => {}",
+                lnk003("file://wsl.localhost.example/Distro/repo/ref/guide.md")
+            ),
+            format!("LNK003 docs/a.md:11:1 link:file%3A//server => {}", lnk003("file://server")),
+            // Lines 12 and 13 are exempt: no finding for the space, the anchor, or the file.
+        ]
+    );
+    // Without the exemptions the same two links are `LNK003`; `LNK003` off silences both.
+    let unexempt = mounted.replacen("ignore_unmounted_file_urls", "reserved_heading_ids", 1);
+    let reported = lint(&tree, &unexempt);
+    assert_eq!(
+        reported[11..],
+        [
+            format!(
+                "LNK003 docs/a.md:12:1 link:file%3A//wsl.localhost/Other/my notes.md#nope => {}",
+                lnk003("file://wsl.localhost/Other/my notes.md")
+            ),
+            format!(
+                "LNK003 docs/a.md:13:1 link:file%3A///elsewhere/absent.md => {}",
+                lnk003("/elsewhere/absent.md")
+            ),
         ]
     );
 
@@ -219,7 +270,8 @@ fn file_urls_are_checked_below_mounts_and_rejected_elsewhere() {
     tree.write(
         "docs/a.md",
         "<file:///repo/ref/guide.md#install> [enc](file:///repo/ref/spec%20notes.md)\n\
-         [ext](file:///ext/present.txt#frag) [local](file://localhost/repo/img/logo.png)\n",
+         [ext](file:///ext/present.txt#frag) [local](file://localhost/repo/img/logo.png)\n\
+         [host](file://wsl.localhost/Distro/repo/ref/guide.md#install) [off](file://wsl.localhost/Other/a.md)\n",
     );
     assert_eq!(lint(&tree, &mounted), NONE);
 }
@@ -807,7 +859,8 @@ fn path_ref_rules_flag_missing_paths_unless_git_ignores_them() {
 fn registry_rules_compare_index_links_with_source_files() {
     let config = |extra: &str| {
         format!(
-            "{NO_LINK_RULES}\n[[rules.registry]]\nid = 'adr-index'\nindex = 'adr/README.md'\n\
+            "{NO_LINK_RULES}ignore_unmounted_file_urls = ['file://offline']\n\
+             [[rules.registry]]\nid = 'adr-index'\nindex = 'adr/README.md'\n\
              source_glob = 'adr/0*.md'\n{extra}"
         )
     };
@@ -822,7 +875,9 @@ fn registry_rules_compare_index_links_with_source_files() {
         tree.write(file, "");
     }
     // `0001` is listed twice, `0009` is gone (twice), a valid link leaves the glob, `0003`
-    // is listed by a file of the same stem elsewhere, and the `0002` entry is stale.
+    // is listed by a file of the same stem elsewhere, and the `0002` entry is stale. A URL
+    // of an undeclared scheme lists nothing either, while an exempt `file:` URL is no
+    // entry at all.
     tree.write(
         "adr/README.md",
         "# ADRs\n\n\
@@ -830,11 +885,13 @@ fn registry_rules_compare_index_links_with_source_files() {
          - [Gone](0009-gone.md) and [Gone again](0009-gone.md)\n\
          - [Notes](../other/notes.md) [web](https://example.com) [self](#adrs)\n\
          - [Third elsewhere](../guides/0003-third.md)\n\
-         - [Old second](../old/0002-second.md)\n",
+         - [Old second](../old/0002-second.md)\n\
+         - [App second](app://adr/0002-second.md) [Offline](file://offline/adr/0002-second.md)\n",
     );
     let stale = "point the entry at an existing file, or remove it";
     let gone = format!("adr-index adr/README.md:4:3 registry:0009-gone.md => {stale}");
     let old = format!("adr-index adr/README.md:7:3 registry:../old/0002-second.md => {stale}");
+    let app = format!("adr-index adr/README.md:8:3 registry:app%3A//adr/0002-second.md => {stale}");
     let unlisted = |key: &str, link: &str| {
         format!(
             "adr-index adr/README.md registry:{key} => add a link to `{link}`, or remove the file"
@@ -847,12 +904,13 @@ fn registry_rules_compare_index_links_with_source_files() {
             unlisted("adr/0003-third.md", "0003-third.md"),
             gone.clone(),
             old.clone(),
+            app.clone(),
         ]
     );
     // By stem, a file elsewhere lists `0003`, but the missing `0002` link lists nothing.
     assert_eq!(
         lint(&tree, &config("match_by_stem = true")),
-        [unlisted("0002-second", "0002-second.md"), gone, old]
+        [unlisted("0002-second", "0002-second.md"), gone, old, app]
     );
 
     tree.write(

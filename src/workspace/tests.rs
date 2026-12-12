@@ -87,6 +87,7 @@ fn show(outcome: &LinkOutcome) -> String {
         LinkOutcome::AbsoluteLocal { decoded } => format!("absolute {decoded}"),
         LinkOutcome::Invalid(invalid) => format!("invalid {invalid:?}"),
         LinkOutcome::External { scheme } => format!("external {scheme}"),
+        LinkOutcome::UnknownScheme { scheme } => format!("unknown scheme {scheme}"),
         LinkOutcome::FileUrl { url, fragment } => {
             let location = match &url.location {
                 FileLocation::Repo { mount, target } => {
@@ -97,6 +98,7 @@ fn show(outcome: &LinkOutcome) -> String {
                 }
                 FileLocation::Unmounted => "unmounted".to_owned(),
                 FileLocation::RemoteHost(host) => format!("host {host}"),
+                FileLocation::Ignored { prefix } => format!("ignored by {prefix}"),
             };
             let space = if url.literal_space {
                 " (literal space)"
@@ -575,8 +577,8 @@ fn standard_links_resolve_once_into_typed_outcomes() {
             "https://example.com/a.md#x => external https",
             "https://example.com => external https",
             "user@example.com => external mailto",
-            // An unconfigured scheme is a relative path like any other.
-            "obsidian://open?vault=x => missing docs/obsidian:/open",
+            // A URL of an undeclared scheme is never read as the path `docs/obsidian:/open`.
+            "obsidian://open?vault=x => unknown scheme obsidian",
             "//cdn.example.com/x.js => external ",
         ]
     );
@@ -611,7 +613,8 @@ fn root_link_base_and_external_schemes_are_honored() {
     tree.write(
         "docs/guide.md",
         "[a](/page.md#intro) [b](/) [c](/../README.md) [d](/missing.md)\n\
-         [e](OBSIDIAN://open) [f](mailto:team@example.com) [g](/%2E%2E/README.md)\n",
+         [e](OBSIDIAN://open) [f](mailto:team@example.com) [g](/%2E%2E/README.md)\n\
+         [h](https://example.com/a.md?b#c) ![i](App://Panel/Logo.png) <app://autolink>\n",
     );
     let config = "[settings]\nroot_link_base = 'site'\nexternal_schemes = ['obsidian']";
     assert_eq!(
@@ -623,8 +626,104 @@ fn root_link_base_and_external_schemes_are_honored() {
             "/../README.md => escapes /../README.md",
             "/missing.md => missing site/missing.md",
             "OBSIDIAN://open => external obsidian",
+            // An opaque `scheme:value` outside the list stays a relative path.
             "mailto:team@example.com => missing docs/mailto:team@example.com",
             "/%2E%2E/README.md => escapes /../README.md",
+            // Replacing the list drops the defaults, and an image is held to it too.
+            "https://example.com/a.md?b#c => unknown scheme https",
+            "App://Panel/Logo.png => unknown scheme app",
+            "app://autolink => external app",
+        ]
+    );
+
+    // Extending keeps the defaults and adds to them.
+    let extended = "[settings]\nextend_external_schemes = ['app', 'obsidian']";
+    let actual = outcomes(&tree, extended, "docs/guide.md");
+    assert_eq!(
+        actual[4..],
+        [
+            "OBSIDIAN://open => external obsidian",
+            "mailto:team@example.com => external mailto",
+            "/%2E%2E/README.md => escapes /../README.md",
+            "https://example.com/a.md?b#c => external https",
+            "App://Panel/Logo.png => external app",
+            "app://autolink => external app",
+        ]
+    );
+}
+
+#[test]
+fn obsidian_folders_are_ignored_by_default_for_targets_inventory_and_wikilinks() {
+    let tree = TempTree::new("ws-obsidian");
+    tree.write(
+        "notes/index.md",
+        "[[plan]] [[old]] [[workspace]] ![[pasted.png]] [direct](../.trash/old.md)\n",
+    );
+    for file in [
+        "notes/plan.md",
+        ".trash/plan.md",
+        ".trash/old.md",
+        ".trash/pasted.png",
+        ".obsidian/workspace.md",
+        ".obsidian/plugins/sync/data.json",
+        ".github/notes.md",
+    ] {
+        tree.write(file, "");
+    }
+    let hidden = |selection: &Selection| {
+        let inventory = selection.inventory.iter().map(RepoPath::as_str);
+        inventory
+            .filter(|file| file.starts_with(".trash/") || file.starts_with(".obsidian/"))
+            .count()
+    };
+
+    // Deleted notes and plugin data are neither linted nor wikilink candidates, so a live
+    // note is the only match for its name. Other dot directories are untouched.
+    let default = select(&tree, "", &[]).expect("default selection");
+    assert_eq!(
+        names(&default.targets),
+        [".github/notes.md", "notes/index.md", "notes/plan.md"]
+    );
+    assert_eq!(hidden(&default), 0);
+    assert_eq!(
+        outcomes(&tree, "", "notes/index.md"),
+        [
+            "plan => wiki notes/plan.md",
+            "old => unresolved",
+            "workspace => unresolved",
+            "pasted.png => unresolved",
+            // A direct Markdown link still finds the file on disk.
+            "../.trash/old.md => file .trash/old.md",
+        ]
+    );
+
+    // `extend_ignore` adds to the defaults instead of replacing them.
+    let extended = "[settings]\nextend_ignore = ['notes/plan.md']";
+    let narrowed = select(&tree, extended, &[]).expect("extended ignores");
+    assert_eq!(
+        names(&narrowed.targets),
+        [".github/notes.md", "notes/index.md"]
+    );
+    assert_eq!(hidden(&narrowed), 0);
+    assert_eq!(
+        outcomes(&tree, extended, "notes/index.md")[0],
+        "plan => unresolved"
+    );
+
+    // An explicit `ignore` replaces the defaults and brings both folders back.
+    let everything = "[settings]\nignore = []";
+    let all = select(&tree, everything, &[]).expect("no ignores");
+    for kept in [".trash/plan.md", ".trash/old.md", ".obsidian/workspace.md"] {
+        assert!(all.targets.contains(&path(kept)), "{kept}");
+    }
+    assert_eq!(hidden(&all), 5);
+    assert_eq!(
+        outcomes(&tree, everything, "notes/index.md")[..4],
+        [
+            "plan => wiki notes/plan.md | .trash/plan.md",
+            "old => wiki .trash/old.md",
+            "workspace => wiki .obsidian/workspace.md",
+            "pasted.png => wiki .trash/pasted.png",
         ]
     );
 }
@@ -686,6 +785,93 @@ fn file_urls_resolve_through_mounts_at_path_boundaries() {
             "url /C:/mnt/x.md: unmounted",
         ]
     );
+}
+
+const HOST_MOUNTS: &str = "\
+[settings]
+ignore_unmounted_file_urls = ['file://wsl.localhost', 'file://offline/share', '/mnt/elsewhere']
+
+[settings.file_url_roots]
+'file://wsl.localhost/Ubuntu/home/me' = '.'
+'file://wsl.localhost/Ubuntu/home/me/notes' = 'docs'
+'file://wsl$/Ubuntu/home/me' = '.'
+'/Z:/vault' = 'docs'
+'file://nas/team' = '/srv/team/'
+";
+
+#[test]
+fn host_and_drive_file_urls_are_mapped_first_and_exempt_only_when_unmounted() {
+    let tree = link_tree("ws-file-url-hosts");
+    tree.write(
+        "README.md",
+        "<file://wsl.localhost/Ubuntu/home/me/README.md>\n\
+         [a](file://WSL.LOCALHOST/Ubuntu/home/me/notes/other.md#top)\n\
+         [b](file://wsl$/Ubuntu/home/me/docs/a%20b.md) [c](file://wsl.localhost/Ubuntu/home/me)\n\
+         [d](file://wsl.localhost/Ubuntu/home/me/gone.md)\n\
+         [e](<file://wsl.localhost/Other/home/my notes.md#x>)\n\
+         [f](file://wsl.localhost/Ubuntu/home/me/notes/../../../Other/x.md)\n\
+         [g](file://wsl$/Ubuntu/home/me2/x.md) [h](file://wsl$/Ubuntu/home/me/%2E%2E/x.md)\n\
+         [i](file://wsl.localhost.example/Ubuntu/home/me/README.md)\n\
+         [j](file:///Ubuntu/home/me/README.md) [k](file:///wsl$/Ubuntu/home/me/README.md)\n\
+         [l](file:///z:/vault/other.md) [m](file://Z:/vault/sub/deep.md)\n\
+         [n](file:///Z:/Vault/other.md) [o](file://server/Z:/vault/other.md)\n\
+         [p](file://offline/share/x.md) [q](file://offline/share2/x.md) [r](file://OFFLINE)\n\
+         [s](file:///mnt/elsewhere/x.md) [t](file:///mnt/elsewhere2/x.md)\n\
+         [u](file://nas/team/plans/q3.md) [v](file://nas/team) [w](file://nas/team/C:/x.md)\n\
+         [x](file://wsl.localhost/Other/bad%00.md)\n",
+    );
+    let (_, _, docs) = load(&tree, HOST_MOUNTS);
+    let links = &docs.get(&path("README.md")).expect("readme").links;
+    let shown: Vec<_> = links.iter().map(|link| show(&link.outcome)).collect();
+    let me = "file://wsl.localhost/Ubuntu/home/me";
+    assert_eq!(
+        shown,
+        [
+            // Both WSL spellings map; the host matches in any case and the longest mount wins.
+            format!("url /Ubuntu/home/me/README.md: {me} -> file README.md"),
+            format!("url /Ubuntu/home/me/notes/other.md: {me}/notes -> file docs/other.md #top"),
+            "url /Ubuntu/home/me/docs/a b.md: file://wsl$/Ubuntu/home/me -> file docs/a b.md"
+                .to_owned(),
+            format!("url /Ubuntu/home/me: {me} -> root"),
+            // The exempt host never hides a broken link below its mount.
+            format!("url /Ubuntu/home/me/gone.md: {me} -> missing gone.md"),
+            // Off the mount, the rest of the exempt host is skipped as written.
+            "url /Other/home/my notes.md (literal space): ignored by file://wsl.localhost #x"
+                .to_owned(),
+            // `..` is resolved before any prefix is matched.
+            "url /Ubuntu/Other/x.md: ignored by file://wsl.localhost".to_owned(),
+            // A sibling of a mount on a host that is not exempt stays unmounted.
+            "url /Ubuntu/home/me2/x.md: host wsl$".to_owned(),
+            "url /Ubuntu/home/x.md: host wsl$".to_owned(),
+            // A lookalike host is another host.
+            "url /Ubuntu/home/me/README.md: host wsl.localhost.example".to_owned(),
+            // A local path never stands in for a host, however it is spelled.
+            "url /Ubuntu/home/me/README.md: unmounted".to_owned(),
+            "url /wsl$/Ubuntu/home/me/README.md: unmounted".to_owned(),
+            // A drive letter matches in either case, in the path or the host position.
+            "url /Z:/vault/other.md: /Z:/vault -> file docs/other.md".to_owned(),
+            "url /Z:/vault/sub/deep.md: /Z:/vault -> file docs/sub/deep.md".to_owned(),
+            // The rest of the path is case-sensitive, and a drive on a host is that host's.
+            "url /Z:/Vault/other.md: unmounted".to_owned(),
+            "url /Z:/vault/other.md: host server".to_owned(),
+            // Exemptions match at the same `/` boundaries as mounts.
+            "url /share/x.md: ignored by file://offline/share".to_owned(),
+            "url /share2/x.md: host offline".to_owned(),
+            "url /: host offline".to_owned(),
+            "url /mnt/elsewhere/x.md: ignored by /mnt/elsewhere".to_owned(),
+            "url /mnt/elsewhere2/x.md: unmounted".to_owned(),
+            // A host maps outside the lint root as text below the target directory.
+            "url /team/plans/q3.md: file://nas/team -> outside /srv/team/plans/q3.md".to_owned(),
+            "url /team: file://nas/team -> outside /srv/team/".to_owned(),
+            "url /team/C:/x.md: file://nas/team -> outside /srv/team/C:/x.md".to_owned(),
+            // An undecodable URL is invalid even on an exempt host.
+            "invalid NullByte".to_owned(),
+        ]
+    );
+    // An exempt URL names no file: it adds no target, extra document, or fragment check.
+    let ignored = &links[5].outcome;
+    assert_eq!(ignored.target_file(), None);
+    assert_eq!(links[0].outcome.target_file(), Some(&path("README.md")));
 }
 
 #[test]

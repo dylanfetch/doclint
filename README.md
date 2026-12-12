@@ -70,6 +70,27 @@ source_glob = "docs/adr/[0-9]*.md"
 # A finding still reads: `docs/adr/0007.md` matches `docs/adr/[0-9]*.md` but this index does not link to it
 ```
 
+**Links, schemes, and default ignores** are `[settings]` keys; `doclint schema settings` lists them all.
+
+```toml
+[settings]
+# Accept app links beside the default http, https, mailto, tel, and ftp.
+extend_external_schemes = ["app", "ui"]
+# Not mounted on this machine: skipped instead of reported.
+ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
+
+# `file:` URLs below a key are checked against the directory it maps to.
+[settings.file_url_roots]
+"/Z:/docs" = "docs"
+"file://wsl.localhost/Distro/home/me/vault" = "."
+"file://wsl$/Distro/home/me/vault" = "."
+```
+
+- **Schemes:** `external_schemes` replaces the default list and `extend_external_schemes` adds to it. A `scheme://` link of any other scheme is `LNK001`, reported as written.
+- **Default ignores:** `.git`, `.doclint`, `node_modules`, `target`, `.venv`, `.venv-ci`, `dist`, `build`, `__pycache__`, and Obsidian's `.obsidian` and `.trash` are neither linted nor offered as wikilink targets. `ignore` replaces the list and `extend_ignore` adds to it.
+- **`file:` URLs:** a link below a `file_url_roots` prefix is always checked (`LNK001`, `LNK002`); one below an `ignore_unmounted_file_urls` prefix is skipped; any other is `LNK003`. A prefix is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL that may name a host, and `file://host` alone exempts a whole host. Hosts and drive letters match in any case, the rest of the path exactly.
+- **Rejected at config load:** a prefix that is relative, root-only, or holds `.`/`..`, a `?query`, a `#fragment`, a port, or user info, and one that starts with two separators (`//host/share`, `\\host\share`): write `file://host/share` for another host, or one leading `/` for a local directory.
+
 ## Tier 3 semantic checks
 
 `doclint check --semantic --model ID` also evaluates every `[[rules.semantic]]` rule. Each rule asks a decision model one yes/no question, given by its contrastive `criteria = { true = "...", false = "..." }`, about one input at a time. A score of at least `0.5` is the defect and becomes a finding under the rule's `id` and `severity`, in the same report and baseline flow as every other finding. Without `--semantic` nothing is sent and no key is read.

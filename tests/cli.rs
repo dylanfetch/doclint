@@ -162,6 +162,10 @@ fn schema_prints_text_sections_and_json_schema() {
     assert!(overview.contains("rules.semantic"));
     assert!(overview.contains("doclint schema <section>"));
 
+    let settings = stdout(&doclint(&dir, &["schema", "settings"]));
+    assert!(settings.contains("  extend_external_schemes  (list of strings; default [])"));
+    assert!(settings.contains("  \"file://wsl$/Distro/home/me/vault\" = \".\""));
+
     let pattern = stdout(&doclint(&dir, &["schema", "rules.pattern"]));
     assert!(pattern.starts_with("[[rules.pattern]] — "));
     assert!(pattern.contains("exclude_urls  (bool; default true)"));
@@ -192,6 +196,10 @@ fn rules_reports_effective_state_and_rejects_bad_configs() {
         doclint::rules::BUILTIN_RULES.len()
     );
     assert!(zero_config.contains("LNK001  tier2  error    on "));
+    assert!(zero_config.contains("scheme:// link outside settings.external_schemes"));
+    assert!(zero_config.contains(
+        "file:// link below no settings.file_url_roots mount and no settings.ignore_unmounted_file_urls prefix"
+    ));
 
     fs::write(
         dir.join("doclint.toml"),
@@ -223,6 +231,20 @@ fn rules_reports_effective_state_and_rejects_bad_configs() {
     fs::write(dir.join("doclint.toml"), "[settings]\nselect = ['NOPE']\n").expect("write config");
     let invalid = failure(&doclint(&dir, &["rules"]));
     assert!(invalid.contains("invalid config at settings.select: selector `NOPE` matches no"));
+
+    // A `file:` URL prefix that no link could match unambiguously fails the config load.
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings.file_url_roots]\n'//server/share' = '.'\n",
+    )
+    .expect("write config");
+    let malformed = failure(&doclint(&dir, &["rules"]));
+    assert!(
+        malformed.contains(
+            "invalid config at settings.file_url_roots.\"//server/share\": `//server/share` starts with two path separators, which is ambiguous; write `file://host/share`"
+        ),
+        "{malformed}"
+    );
 
     fs::write(dir.join("doclint.toml"), "[settings\n").expect("write config");
     assert!(failure(&doclint(&dir, &["rules"])).contains("TOML parse error at line 1"));
@@ -307,6 +329,74 @@ fn check_reports_text_and_json_with_verdict_exit_codes() {
     );
     assert!(
         failure(&doclint(&dir, &["check", "--file", "nope.md"])).contains("does not name a file")
+    );
+}
+
+#[test]
+fn undeclared_schemes_and_unmounted_file_urls_are_reported_as_written_until_declared() {
+    let dir = workdir("check-url-settings");
+    fs::write(
+        dir.join("a.md"),
+        "[web](https://example.com/guide)\n[app](App://Open/Guide.md?tab=1#Top)\n\n[share](file://Offline/Share/a.md)\n",
+    )
+    .expect("write document");
+
+    // The URL keeps its case, query, and fragment: nothing is collapsed into a path.
+    let scheme = "link `App://Open/Guide.md?tab=1#Top` uses the URL scheme `app`, which is not an external scheme";
+    let extend = "correct the scheme, or add `app` to `settings.extend_external_schemes`";
+    let host = "link `file://Offline/Share/a.md` names the unmounted host `offline`: no `settings.file_url_roots` prefix covers `file://offline/Share/a.md`";
+    let mount = "map a directory prefix of `file://offline/Share/a.md` in `settings.file_url_roots` so the link is checked, or list a prefix that is not mounted on this machine in `settings.ignore_unmounted_file_urls` so it is skipped";
+    assert_eq!(
+        report(&doclint(&dir, &["check"]), 1),
+        format!(
+            "error[LNK001] a.md:2:1: {scheme}\n  remedy: {extend}\n\n\
+             error[LNK003] a.md:4:1: {host}\n  remedy: {mount}\n\n\
+             verdict: fail (2 errors, 0 warnings)\n"
+        )
+    );
+    let json: Value =
+        serde_json::from_str(&report(&doclint(&dir, &["check", "--format", "json"]), 1))
+            .expect("report JSON");
+    let first = &json["findings"][0];
+    assert_eq!(
+        (&first["code"], &first["message"], &first["remedy"]),
+        (&"LNK001".into(), &scheme.into(), &extend.into())
+    );
+    assert_eq!(first["identity"], "link:App%3A//Open/Guide.md?tab=1#Top");
+    assert_eq!(json["findings"][1]["message"], host);
+
+    stdout(&doclint(
+        &dir,
+        &["check", "--write-baseline", "accepted.txt"],
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.join("accepted.txt")).expect("read baseline"),
+        "LNK001|a.md|link:App%3A//Open/Guide.md?tab=1#Top\nLNK003|a.md|link:file%3A//Offline/Share/a.md\n"
+    );
+    fs::remove_file(dir.join("accepted.txt")).expect("remove baseline");
+
+    // Declaring both clears the report, and `https` is still one of the default schemes.
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nextend_external_schemes = ['app']\nignore_unmounted_file_urls = ['file://offline']\n",
+    )
+    .expect("write config");
+    assert_eq!(
+        report(&doclint(&dir, &["check"]), 0),
+        "verdict: pass (0 errors, 0 warnings)\n"
+    );
+    // Replacing the schemes instead drops the defaults.
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nexternal_schemes = ['app']\nignore_unmounted_file_urls = ['file://offline']\n",
+    )
+    .expect("write config");
+    let replaced = report(&doclint(&dir, &["check"]), 1);
+    assert!(
+        replaced.starts_with(
+            "error[LNK001] a.md:1:1: link `https://example.com/guide` uses the URL scheme `https`"
+        ),
+        "{replaced}"
     );
 }
 

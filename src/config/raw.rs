@@ -28,9 +28,11 @@ pub(super) struct RawSettings {
     pub ignore_rules: Vec<String>,
     pub slugger: SluggerDialect,
     pub external_schemes: Option<Vec<String>>,
+    pub extend_external_schemes: Vec<String>,
     pub reserved_heading_ids: Vec<String>,
     pub root_link_base: Option<String>,
     pub file_url_roots: BTreeMap<String, String>,
+    pub ignore_unmounted_file_urls: Vec<String>,
     pub baseline: Option<String>,
 }
 

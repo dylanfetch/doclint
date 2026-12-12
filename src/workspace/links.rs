@@ -7,14 +7,16 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
 
 use html_escape::decode_html_entities;
 
 use super::WorkspaceError;
 use super::index::{PathIndex, PathKind, WikiMatch};
-use crate::config::{CompiledPolicy, MountTarget, Settings};
+use crate::config::{CompiledPolicy, FileUrlMount, MountTarget, Settings};
 use crate::diagnostic::{Position, RepoPath, RepoPathError};
+pub use crate::link_url::InvalidTarget;
+use crate::link_url::{Authority, FileAddress, below, percent_decode, scheme_of};
 use crate::markdown::{
     Link, LinkKind, LinkSyntax, ParsedDoc, SourceSpan, SpanProvenance, Wikilink, WikilinkFragment,
 };
@@ -61,15 +63,6 @@ pub enum RepoTarget {
     Missing(RepoPath),
 }
 
-/// Why a destination cannot name a file at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvalidTarget {
-    /// The decoded path contains a NUL byte (`%00`).
-    NullByte,
-    /// The percent-decoded bytes are not UTF-8.
-    InvalidUtf8,
-}
-
 /// Where a `file:` URL leads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileLocation {
@@ -88,16 +81,23 @@ pub enum FileLocation {
         /// Mapped filesystem path.
         path: PathBuf,
     },
-    /// No mount prefix covers the URL path.
+    /// A local path that no mount prefix covers.
     Unmounted,
-    /// The URL names a host other than this machine.
+    /// A path on the named other host that no mount prefix covers.
     RemoteHost(String),
+    /// Below no mount, and exempt from checking by a
+    /// `settings.ignore_unmounted_file_urls` prefix.
+    Ignored {
+        /// Matching exemption prefix.
+        prefix: String,
+    },
 }
 
 /// A `file:` URL split into its decoded path and where that path leads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileUrl {
-    /// Decoded URL path with `.`/`..` resolved: forward slashes and one leading `/`.
+    /// Decoded URL path without its host, `.`/`..` resolved: forward slashes, one leading
+    /// `/`, and an uppercase drive letter when a local path starts with one.
     pub path: String,
     /// `true` when the URL path was written with a literal space instead of `%20`.
     /// Independent of `location`: a URL can resolve and still be spelled invalidly.
@@ -151,6 +151,12 @@ pub enum LinkOutcome {
     /// or a scheme-relative `//host/path` reference.
     External {
         /// Lowercase scheme; empty for a scheme-relative reference.
+        scheme: String,
+    },
+    /// `scheme://…` link or image whose scheme is neither `file` nor one of
+    /// `settings.external_schemes`. It is never read as a relative path.
+    UnknownScheme {
+        /// Lowercase scheme.
         scheme: String,
     },
 }
@@ -311,14 +317,22 @@ impl Resolver<'_> {
         {
             return self.file_url(rest);
         }
+        let has_authority = scheme
+            .as_ref()
+            .is_some_and(|(_, rest)| rest.starts_with("//"));
         let scheme = scheme.map(|(scheme, _)| scheme);
+        let is_external = |scheme: &String| self.settings.external_schemes.contains(scheme);
         let external = match link.syntax {
             LinkSyntax::Email => Some("mailto".to_owned()),
             LinkSyntax::Autolink => Some(scheme.unwrap_or_default()),
             LinkSyntax::Standard if destination.starts_with("//") => Some(String::new()),
-            LinkSyntax::Standard => {
-                scheme.filter(|scheme| self.settings.external_schemes.contains(scheme))
-            }
+            LinkSyntax::Standard => match scheme {
+                Some(scheme) if is_external(&scheme) => Some(scheme),
+                // `app://open` is a URL of a scheme nobody declared, not the relative
+                // path `app:/open`. An opaque `scheme:value` stays a path.
+                Some(scheme) if has_authority => return Ok(LinkOutcome::UnknownScheme { scheme }),
+                _ => None,
+            },
         };
         if let Some(scheme) = external {
             return Ok(LinkOutcome::External { scheme });
@@ -372,71 +386,95 @@ impl Resolver<'_> {
     }
 
     /// Classifies the part of a `file:` URL after its scheme.
+    ///
+    /// A mount is tried first, so a mapped URL is always checked. Only a URL below no
+    /// mount can be exempt, and an exemption never becomes a filesystem path.
     fn file_url(&self, rest: &str) -> Result<LinkOutcome, WorkspaceError> {
         let (location, fragment) = split_destination(rest);
         let literal_space = location.contains(' ');
-        // `file:///path` and `file://localhost/path` are local, as is `file:/path`.
-        let (host, path) = match location.strip_prefix("//") {
-            Some(rest) => rest.split_at(rest.find('/').unwrap_or(rest.len())),
-            None => ("", location),
-        };
-        let decoded = match percent_decode(path) {
-            Ok(decoded) => decoded,
+        let address = match FileAddress::from_link(location) {
+            Ok(address) => address,
             Err(invalid) => return Ok(LinkOutcome::Invalid(invalid)),
         };
-        let is_drive = matches!(host.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
-        let local = host.is_empty() || host.eq_ignore_ascii_case("localhost");
-        let path = if is_drive {
-            normalize_url_path(&format!("{host}/{decoded}"))
+        let key = address.key();
+        // Mounts are ordered longest prefix first.
+        let mut mounts = self.settings.file_url_roots.iter();
+        let mounted = mounts.find_map(|mount| Some((mount, below(&key, &mount.prefix)?)));
+        let location = if let Some((mount, suffix)) = mounted {
+            match self.mounted(mount, suffix, &address.path)? {
+                Ok(location) => location,
+                Err(outcome) => return Ok(outcome),
+            }
         } else {
-            normalize_url_path(&decoded)
+            self.unmounted(&key, address.authority)
         };
-        let file_url = |location| {
-            Ok(LinkOutcome::FileUrl {
-                url: FileUrl {
-                    path: path.clone(),
-                    literal_space,
-                    location,
-                },
-                fragment: fragment.clone(),
-            })
-        };
-        if !local && !is_drive {
-            return file_url(FileLocation::RemoteHost(host.to_ascii_lowercase()));
-        }
+        Ok(LinkOutcome::FileUrl {
+            url: FileUrl {
+                path: address.path,
+                literal_space,
+                location,
+            },
+            fragment,
+        })
+    }
 
-        // Mounts are ordered longest prefix first, and match only at a `/` boundary.
-        let mounted = self.settings.file_url_roots.iter().find_map(|mount| {
-            let below = path.strip_prefix(mount.prefix.as_str())?;
-            let suffix = below.strip_prefix('/').or(below.is_empty().then_some(""))?;
-            Some((mount, suffix))
-        });
-        let Some((mount, suffix)) = mounted else {
-            return file_url(FileLocation::Unmounted);
-        };
+    /// Classifies a `file:` URL that no mount covers: exempt, or left for `LNK003`.
+    fn unmounted(&self, key: &str, authority: Authority) -> FileLocation {
+        let mut exemptions = self.settings.ignore_unmounted_file_urls.iter();
+        match exemptions.find(|prefix| below(key, prefix).is_some()) {
+            Some(prefix) => FileLocation::Ignored {
+                prefix: prefix.clone(),
+            },
+            None => match authority {
+                Authority::Local => FileLocation::Unmounted,
+                Authority::Host(host) => FileLocation::RemoteHost(host),
+            },
+        }
+    }
+
+    /// Where `suffix` below `mount` leads. `suffix` is relative and holds no `.` or `..`,
+    /// so it cannot leave the mount; `url_path` is the whole decoded URL path.
+    fn mounted(
+        &self,
+        mount: &FileUrlMount,
+        suffix: &str,
+        url_path: &str,
+    ) -> Result<Result<FileLocation, LinkOutcome>, WorkspaceError> {
         let prefix = mount.prefix.clone();
-        // `path` holds no `..`, so the suffix cannot leave the mount.
         let resolved = match &mount.target {
             MountTarget::External(dir) => {
-                let parts = suffix.split('/').filter(|part| !part.is_empty());
-                let path = parts.fold(dir.clone(), |dir, part| dir.join(part));
-                return file_url(FileLocation::External {
+                return Ok(Ok(FileLocation::External {
                     mount: prefix,
-                    path,
-                });
+                    path: join_below(dir, suffix),
+                }));
             }
             MountTarget::LintRoot => RepoPath::parse(suffix),
             MountTarget::Repo(dir) if suffix.is_empty() => Ok(dir.clone()),
             MountTarget::Repo(dir) => dir.join(suffix),
         };
-        match self.repo_target(resolved, &path)? {
-            Ok(target) => file_url(FileLocation::Repo {
+        Ok(self
+            .repo_target(resolved, url_path)?
+            .map(|target| FileLocation::Repo {
                 mount: prefix,
                 target,
-            }),
-            Err(outcome) => Ok(outcome),
-        }
+            }))
     }
+}
+
+/// Appends the segments of `suffix` to `dir` as text. `Path::join` would let a segment
+/// such as `C:` replace the directory on Windows; appended text always stays below it.
+fn join_below(dir: &Path, suffix: &str) -> PathBuf {
+    let mut joined = dir.as_os_str().to_owned();
+    let mut needs_separator =
+        !joined.is_empty() && !joined.to_string_lossy().ends_with(is_separator);
+    for segment in suffix.split('/').filter(|segment| !segment.is_empty()) {
+        if needs_separator {
+            joined.push(MAIN_SEPARATOR_STR);
+        }
+        joined.push(segment);
+        needs_separator = true;
+    }
+    PathBuf::from(joined)
 }
 
 /// Decodes one wikilink piece once: HTML entities first for body links, then percent escapes.
@@ -462,20 +500,6 @@ fn decode_wikilink_fragment(fragment: &WikilinkFragment, is_body: bool) -> Wikil
     }
 }
 
-/// Lowercase URL scheme of `destination` and the text after its `:`.
-///
-/// A single letter is a Windows drive (`C:\notes`), not a scheme.
-fn scheme_of(destination: &str) -> Option<(String, &str)> {
-    let (scheme, rest) = destination.split_once(':')?;
-    let mut chars = scheme.chars();
-    let valid = scheme.len() > 1
-        && chars
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
-    valid.then(|| (scheme.to_ascii_lowercase(), rest))
-}
-
 /// Splits a destination into its path and its decoded, non-empty `#fragment`.
 ///
 /// The fragment is cut first and a `?query` is dropped from the path, both before any
@@ -490,41 +514,4 @@ fn split_destination(destination: &str) -> (&str, Option<String>) {
         .filter(|fragment| !fragment.is_empty())
         .map(|fragment| percent_decode(fragment).unwrap_or_else(|_| fragment.to_owned()));
     (path, fragment)
-}
-
-/// Percent-decodes `raw` once; a `%` that starts no escape is kept as written.
-fn percent_decode(raw: &str) -> Result<String, InvalidTarget> {
-    let hex = |byte: Option<&u8>| byte.and_then(|&byte| char::from(byte).to_digit(16));
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut cursor = 0;
-    while let Some(&byte) = bytes.get(cursor) {
-        let escape = (byte == b'%')
-            .then(|| Some(hex(bytes.get(cursor + 1))? * 16 + hex(bytes.get(cursor + 2))?))
-            .flatten()
-            .and_then(|value| u8::try_from(value).ok());
-        decoded.push(escape.unwrap_or(byte));
-        cursor += if escape.is_some() { 3 } else { 1 };
-    }
-    let decoded = String::from_utf8(decoded).map_err(|_| InvalidTarget::InvalidUtf8)?;
-    if decoded.contains('\0') {
-        return Err(InvalidTarget::NullByte);
-    }
-    Ok(decoded)
-}
-
-/// Resolves `.`, `..`, repeated and backward slashes of a decoded URL path lexically.
-fn normalize_url_path(decoded: &str) -> String {
-    let unified = decoded.replace('\\', "/");
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in unified.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            normal => segments.push(normal),
-        }
-    }
-    format!("/{}", segments.join("/"))
 }

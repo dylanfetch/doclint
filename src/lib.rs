@@ -23,6 +23,7 @@ pub mod config;
 pub mod diagnostic;
 pub mod git;
 pub mod init;
+mod link_url;
 pub mod markdown;
 pub mod rules;
 pub mod schema;
