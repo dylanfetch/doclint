@@ -41,7 +41,7 @@ pub(super) fn check(ctx: &DocContext<'_>, findings: &mut Vec<Finding>) {
                 }
             }
         }
-        if ctx.applies(BuiltinRule::Fmt003) && !schema.allow_unknown {
+        if ctx.applies(BuiltinRule::Fmt003) {
             unknown_keys(ctx, &fields, findings);
         }
         if ctx.applies(BuiltinRule::Fmt004) {
