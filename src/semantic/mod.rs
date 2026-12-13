@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use ureq::http::Uri;
 
 use crate::config::Criteria;
-use crate::diagnostic::{IncompleteReason, SemanticOutcome, SemanticReport};
+use crate::diagnostic::{IncompleteReason, SemanticFailureSite, SemanticOutcome, SemanticReport};
 
 pub(crate) mod auth;
 mod budget;
@@ -577,6 +577,10 @@ pub struct Stop {
     pub detail: String,
     /// `true` when a dispatched request may have been billed.
     pub billing_uncertain: bool,
+    /// Redacted rule/document/item location where execution stopped, when tied to an item.
+    pub failed_item: Option<Box<SemanticFailureSite>>,
+    /// Number of scheduled items that remained unfinished when execution stopped.
+    pub remaining_items: Option<usize>,
 }
 
 impl Stop {
@@ -586,7 +590,22 @@ impl Stop {
             reason: IncompleteReason::PreconditionFailed,
             detail,
             billing_uncertain: false,
+            failed_item: None,
+            remaining_items: None,
         }
+    }
+
+    /// Attaches the remaining unfinished item count for a run-level stop before any item.
+    const fn with_remaining(mut self, remaining_items: usize) -> Self {
+        self.remaining_items = Some(remaining_items);
+        self
+    }
+
+    /// Attaches the failing item site and remaining unfinished item count.
+    fn at_item(mut self, site: SemanticFailureSite, remaining_items: usize) -> Self {
+        self.failed_item = Some(Box::new(site));
+        self.remaining_items = Some(remaining_items);
+        self
     }
 }
 
@@ -596,6 +615,8 @@ impl From<Stop> for SemanticOutcome {
             reason: stop.reason,
             detail: stop.detail,
             billing_uncertain: stop.billing_uncertain,
+            failed_item: stop.failed_item.map(|site| *site),
+            remaining_items: stop.remaining_items,
         }
     }
 }
@@ -650,11 +671,12 @@ fn drive(
     if items.is_empty() {
         return Ok(());
     }
-    let mut cache =
-        DecisionCache::open(root).map_err(|error| Stop::precondition(error.to_string()))?;
+    let mut cache = DecisionCache::open(root)
+        .map_err(|error| Stop::precondition(error.to_string()).with_remaining(items.len()))?;
     for item in items {
         let state = item.input.state().map_err(|_| {
             Stop::precondition("cannot encode the request state as JSON".to_owned())
+                .at_item(item.failure_site(), items.len() - defects.len())
         })?;
         let request = DecisionRequest::new(
             &setup.endpoint,
@@ -663,7 +685,8 @@ fn drive(
             &item.rule.criteria,
             &state,
         );
-        let resolution = resolve_with(&mut cache, &request, || budget.decide(&request))?;
+        let resolution = resolve_with(&mut cache, &request, || budget.decide(&request))
+            .map_err(|stop| stop.at_item(item.failure_site(), items.len() - defects.len()))?;
         defects.push(resolution.score().get() >= DEFECT_THRESHOLD);
         match resolution {
             Resolution::Replayed(_) => budget.replayed(),
@@ -672,6 +695,7 @@ fn drive(
                     "{error}; the decision was kept, and nothing more was sent because it \
                      could not be replayed"
                 ))
+                .at_item(item.failure_site(), items.len() - defects.len())
             })?,
         }
     }
