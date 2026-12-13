@@ -207,68 +207,25 @@ impl GitContext {
             .collect())
     }
 
+    /// Starts a reusable batched `git check-ignore` classifier for this work tree.
+    pub(crate) fn ignore_checker(&self) -> IgnoreChecker<'_> {
+        IgnoreChecker {
+            git: self,
+            gitlinks: None,
+            symlinks: BTreeMap::new(),
+            statuses: BTreeMap::new(),
+        }
+    }
+
     /// Classifies `queries` (plain paths and/or trailing-slash directory spellings) in one
     /// `git check-ignore --stdin -z` call.
     pub(crate) fn check_ignore_queries(
         &self,
         queries: &[IgnoreQuery],
     ) -> Result<BTreeMap<IgnoreQuery, IgnoreStatus>, GitError> {
-        let mut statuses = BTreeMap::new();
-        if queries.is_empty() {
-            return Ok(statuses);
-        }
-        let gitlinks = self.gitlinks()?;
-        let mut symlinks = BTreeMap::new();
-        let mut batch = Vec::new();
-        for query in queries {
-            if statuses.contains_key(query) {
-                continue;
-            }
-            let status = if ancestors(&query.path).any(|dir| gitlinks.contains(&dir)) {
-                IgnoreStatus::InSubmodule
-            } else if self.is_beyond_symlink(&query.path, query.as_dir, &mut symlinks)? {
-                IgnoreStatus::BeyondSymlink
-            } else {
-                // `./` keeps a leading `:` from being read as pathspec magic.
-                batch.extend_from_slice(b"./");
-                batch.extend_from_slice(query.path.as_str().as_bytes());
-                if query.as_dir {
-                    batch.push(b'/');
-                }
-                batch.push(0);
-                IgnoreStatus::NotIgnored
-            };
-            statuses.insert(query.clone(), status);
-        }
-        if batch.is_empty() {
-            return Ok(statuses);
-        }
-
-        // Exit 1 means "nothing ignored". `--literal-pathspecs` is unsupported here.
-        let args = ["check-ignore", "--stdin", "-z"];
-        let stdout = run(&self.root, &args, Some(&batch), &[0, 1])?;
-        for record in nul_records(&stdout) {
-            let status = std::str::from_utf8(record)
-                .ok()
-                .and_then(|echoed| echoed.strip_prefix("./"))
-                .and_then(|echoed| {
-                    let (trimmed, as_dir) = match echoed.strip_suffix('/') {
-                        Some(path) => (path, true),
-                        None => (echoed, false),
-                    };
-                    Some(IgnoreQuery {
-                        path: RepoPath::parse(trimmed).ok()?,
-                        as_dir,
-                    })
-                })
-                .and_then(|query| statuses.get_mut(&query))
-                .ok_or_else(|| {
-                    let echoed = String::from_utf8_lossy(record);
-                    malformed(&args, &format!("`{echoed}` was not in the batch"))
-                })?;
-            *status = IgnoreStatus::Ignored;
-        }
-        Ok(statuses)
+        let mut checker = self.ignore_checker();
+        checker.classify(queries)?;
+        Ok(checker.statuses)
     }
 
     /// Submodule directories recorded in the index, below the lint root.
@@ -398,6 +355,97 @@ impl GitContext {
         let args = ["ls-files", "--others", "--exclude-standard", "-z"];
         let stdout = run(&self.root, &args, None, &[0])?;
         parse_paths(&args, &stdout)
+    }
+}
+
+/// Reusable batched `git check-ignore` classifier for one [`GitContext`].
+///
+/// Fetches the index's submodule (`gitlink`) list lazily on the first non-empty batch
+/// and reuses symlink-ancestor checks across follow-up batches.
+pub(crate) struct IgnoreChecker<'a> {
+    git: &'a GitContext,
+    gitlinks: Option<BTreeSet<RepoPath>>,
+    symlinks: BTreeMap<RepoPath, bool>,
+    statuses: BTreeMap<IgnoreQuery, IgnoreStatus>,
+}
+
+impl IgnoreChecker<'_> {
+    /// Classifies any queries in `queries` that have not been classified yet in at most
+    /// one `git check-ignore --stdin -z` call.
+    pub(crate) fn classify(&mut self, queries: &[IgnoreQuery]) -> Result<(), GitError> {
+        let mut batch = Vec::new();
+        let mut sent = BTreeSet::new();
+        for query in queries {
+            if self.statuses.contains_key(query) {
+                continue;
+            }
+            let gitlinks = match &self.gitlinks {
+                Some(gitlinks) => gitlinks,
+                None => self.gitlinks.insert(self.git.gitlinks()?),
+            };
+            let status = if ancestors(&query.path).any(|dir| gitlinks.contains(&dir)) {
+                IgnoreStatus::InSubmodule
+            } else if self
+                .git
+                .is_beyond_symlink(&query.path, query.as_dir, &mut self.symlinks)?
+            {
+                IgnoreStatus::BeyondSymlink
+            } else {
+                // `./` keeps a leading `:` from being read as pathspec magic.
+                batch.extend_from_slice(b"./");
+                batch.extend_from_slice(query.path.as_str().as_bytes());
+                if query.as_dir {
+                    batch.push(b'/');
+                }
+                batch.push(0);
+                sent.insert(query.clone());
+                IgnoreStatus::NotIgnored
+            };
+            self.statuses.insert(query.clone(), status);
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        // Exit 1 means "nothing ignored". `--literal-pathspecs` is unsupported here.
+        let args = ["check-ignore", "--stdin", "-z"];
+        let stdout = run(&self.git.root, &args, Some(&batch), &[0, 1])?;
+        for record in nul_records(&stdout) {
+            let status = std::str::from_utf8(record)
+                .ok()
+                .and_then(|echoed| echoed.strip_prefix("./"))
+                .and_then(|echoed| {
+                    let (trimmed, as_dir) = match echoed.strip_suffix('/') {
+                        Some(path) => (path, true),
+                        None => (echoed, false),
+                    };
+                    Some(IgnoreQuery {
+                        path: RepoPath::parse(trimmed).ok()?,
+                        as_dir,
+                    })
+                })
+                .filter(|query| sent.contains(query))
+                .and_then(|query| self.statuses.get_mut(&query))
+                .ok_or_else(|| {
+                    let echoed = String::from_utf8_lossy(record);
+                    malformed(&args, &format!("`{echoed}` was not in the batch"))
+                })?;
+            *status = IgnoreStatus::Ignored;
+        }
+        Ok(())
+    }
+
+    /// Classified status of `query`, or `None` if it has not been queried yet.
+    pub(crate) fn status(&self, query: &IgnoreQuery) -> Option<IgnoreStatus> {
+        self.statuses.get(query).copied()
+    }
+
+    /// `true` when `(path, as_dir)` was classified as [`IgnoreStatus::Ignored`].
+    pub(crate) fn is_ignored(&self, path: &RepoPath, as_dir: bool) -> bool {
+        self.status(&IgnoreQuery {
+            path: path.clone(),
+            as_dir,
+        }) == Some(IgnoreStatus::Ignored)
     }
 }
 

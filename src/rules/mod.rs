@@ -3,6 +3,7 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -704,7 +705,7 @@ pub fn check_builtins(
 }
 
 /// Most candidates one remedy lists.
-const MAX_SUGGESTIONS: usize = 3;
+pub(super) const MAX_SUGGESTIONS: usize = 3;
 
 /// Jaro–Winkler similarity below which a candidate is not worth suggesting.
 const MIN_SIMILARITY: f64 = 0.8;
@@ -713,10 +714,23 @@ const MIN_SIMILARITY: f64 = 0.8;
 /// ignored and ties keep candidate order, so sorted input ranks stably.
 fn similar<'a, T>(wanted: &str, candidates: impl IntoIterator<Item = (&'a str, T)>) -> Vec<T> {
     let wanted = wanted.to_lowercase();
+    let mut cache: HashMap<&'a str, f64> = HashMap::new();
+    let mut scratch = String::new();
     let mut scored: Vec<(f64, T)> = candidates
         .into_iter()
-        .map(|(text, item)| (strsim::jaro_winkler(&wanted, &text.to_lowercase()), item))
-        .filter(|(score, _)| *score >= MIN_SIMILARITY)
+        .filter_map(|(text, item)| {
+            let score = *cache.entry(text).or_insert_with(|| {
+                if text.is_ascii() {
+                    scratch.clear();
+                    scratch.push_str(text);
+                    scratch.make_ascii_lowercase();
+                    strsim::jaro_winkler(&wanted, &scratch)
+                } else {
+                    strsim::jaro_winkler(&wanted, &text.to_lowercase())
+                }
+            });
+            (score >= MIN_SIMILARITY).then_some((score, item))
+        })
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     scored.into_iter().map(|(_, item)| item).collect()

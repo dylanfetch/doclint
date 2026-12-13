@@ -1,8 +1,8 @@
 //! `[[rules.path_refs]]`: backticked repository paths must exist.
 //!
 //! [`collect`] gathers the references of one document; [`settle`] then answers all of
-//! them with one existence check per distinct path and one batched Git ignore query,
-//! which also covers the few files a remedy may suggest.
+//! them with one existence check per distinct path and batched Git ignore queries only
+//! when a referenced path is missing, mismatched, or unreadable.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -10,11 +10,17 @@ use std::path::Path;
 use super::{Report, finding};
 use crate::config::{PathRefsRule, RuleHeader};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathError};
-use crate::git::{GitContext, IgnoreQuery, IgnoreStatus};
+use crate::git::{GitContext, IgnoreChecker, IgnoreQuery, IgnoreStatus};
 use crate::markdown::CodeBlockKind;
-use crate::rules::DocContext;
 use crate::rules::links::{CandidateKind, MovedCandidates};
+use crate::rules::{DocContext, MAX_SUGGESTIONS};
 use crate::workspace::{PathIndex, PathKind, WorkspaceError};
+
+/// Initial per-target candidate cap for the first `git check-ignore` batch.
+///
+/// Must exceed [`MAX_SUGGESTIONS`] so normal runs settle in one batch while preventing
+/// thousands of fuzzy matches from being piped to Git up front.
+const INITIAL_CANDIDATE_BATCH: usize = 16;
 
 /// One written path reference waiting for its existence check.
 pub(super) struct Site<'a> {
@@ -229,30 +235,49 @@ fn starts_at_lint_root(path: &str) -> bool {
 /// Reports the gathered references that name nothing, or a file where a directory is
 /// spelled.
 ///
-/// Distinct paths — plus trailing-slash directory spellings for references that may name
-/// a directory, and the files a remedy may suggest for a missing one — are classified in
-/// at most one `git check-ignore` batch. Only a path Git ignores is exempt, since it may
-/// legitimately be absent from a checkout, and only such a file is withheld from a
-/// remedy. Outside a Git work tree every path is checked and every candidate stands.
-/// Only a confirmed absence is a finding; a failed Git or disk query is an error.
+/// Distinct failing, mismatched, or unreadable targets — plus trailing-slash directory
+/// spellings where a reference may name a directory, and a bounded initial slice of moved
+/// candidates for missing files — are classified with `git check-ignore --stdin -z`.
+/// Clean runs where every referenced path exists with a compatible kind invoke no Git
+/// subprocess at all. If Git ignores enough candidates to leave fewer than
+/// [`MAX_SUGGESTIONS`] suggestions for any non-ignored missing target, follow-up batches
+/// reuse the same `gitlinks` snapshot until every remedy is complete. Outside a Git work
+/// tree every path is checked and every candidate stands. Only a confirmed absence is a
+/// finding; a failed Git or disk query is an error.
 pub(super) fn settle(
     index: &PathIndex,
     sites: &[Site<'_>],
     findings: &mut Vec<Finding>,
 ) -> Result<(), WorkspaceError> {
     let mut survey = Survey::new(index, sites)?;
-    if survey.sites.is_empty() {
+    let initial = survey.initial_queries();
+    if initial.is_empty() {
         return Ok(());
     }
-    let statuses = match GitContext::discover(index.root())? {
-        Some(git) => git.check_ignore_queries(&survey.queries())?,
-        None => BTreeMap::new(),
-    };
+    let git = GitContext::discover(index.root())?;
+    let mut checker = git.as_ref().map(GitContext::ignore_checker);
+    if let Some(checker) = &mut checker {
+        checker.classify(&initial)?;
+        loop {
+            let overflow = survey.overflow_queries(index, checker);
+            if overflow.is_empty() {
+                break;
+            }
+            checker.classify(&overflow)?;
+        }
+    }
     let is_ignored = |path: &RepoPath, as_dir: bool| {
-        statuses.get(&IgnoreQuery {
-            path: path.clone(),
-            as_dir,
-        }) == Some(&IgnoreStatus::Ignored)
+        checker
+            .as_ref()
+            .is_some_and(|checker| checker.is_ignored(path, as_dir))
+    };
+    let offered = |candidate: &RepoPath| {
+        checker.as_ref().is_none_or(|checker| {
+            matches!(
+                checker.status(&IgnoreQuery::path(candidate.clone())),
+                Some(status) if status != IgnoreStatus::Ignored
+            )
+        })
     };
 
     let nowhere = MovedCandidates::default();
@@ -272,7 +297,6 @@ pub(super) fn settle(
             ),
             (Some(PathKind::Missing), _) => {
                 let moved = survey.moved.get(target).unwrap_or(&nowhere);
-                let offered = |candidate: &RepoPath| !is_ignored(candidate, false);
                 ("does not exist", moved.remedy(target, "reference", offered))
             }
             (Some(PathKind::File), Spelling::Directory) => (
@@ -363,10 +387,11 @@ impl<'a> Survey<'a> {
             }
             let missing = kinds.get(target) == Some(&PathKind::Missing);
             if missing && site.spelling != Spelling::Directory && !moved.contains_key(target) {
-                moved.insert(
-                    target,
-                    MovedCandidates::of(index, target, CandidateKind::ExactType),
-                );
+                let mut candidates = MovedCandidates::same_name_only(index, target);
+                if candidates.same_name().is_empty() {
+                    candidates.ensure_similar_stems(index, target, CandidateKind::ExactType);
+                }
+                moved.insert(target, candidates);
             }
         }
         Ok(Self {
@@ -377,19 +402,116 @@ impl<'a> Survey<'a> {
         })
     }
 
-    /// The one deduplicated ignore batch: each target, its trailing-slash spelling where
-    /// it may be a directory, and the candidates of each missing file. An existing path
-    /// has no candidates, so the batch never grows with the size of the repository.
-    fn queries(&self) -> Vec<IgnoreQuery> {
+    /// `true` when Git ignore status can change whether `site` emits a finding or error.
+    fn site_needs_git(&self, site: &Site<'_>) -> bool {
+        self.unknown.contains_key(&site.target)
+            || matches!(
+                (self.kinds.get(&site.target).copied(), site.spelling),
+                (Some(PathKind::Missing), _) | (Some(PathKind::File), Spelling::Directory)
+            )
+    }
+
+    /// The initial deduplicated ignore batch: every failing, mismatched, or unreadable
+    /// target (with its trailing-slash spelling where it may be a directory) plus up to
+    /// [`INITIAL_CANDIDATE_BATCH`] candidates for each missing file.
+    fn initial_queries(&self) -> Vec<IgnoreQuery> {
         let mut asked: BTreeSet<IgnoreQuery> = BTreeSet::new();
         for site in &self.sites {
+            if !self.site_needs_git(site) {
+                continue;
+            }
             asked.insert(IgnoreQuery::path(site.target.clone()));
             if site.may_be_directory() {
                 asked.insert(IgnoreQuery::dir(site.target.clone()));
             }
         }
-        let candidates = self.moved.values().flat_map(MovedCandidates::paths);
-        asked.extend(candidates.cloned().map(IgnoreQuery::path));
+        for candidates in self.moved.values() {
+            let initial = if candidates.same_name().is_empty() {
+                candidates.similar_stem().unwrap_or(&[])
+            } else {
+                candidates.same_name()
+            };
+            asked.extend(
+                initial
+                    .iter()
+                    .take(INITIAL_CANDIDATE_BATCH)
+                    .map(|path| IgnoreQuery::path((*path).clone())),
+            );
+        }
+        asked.into_iter().collect()
+    }
+
+    /// Next ignore batch for any non-ignored missing file that still has fewer than
+    /// [`MAX_SUGGESTIONS`] verified non-ignored candidates and unchecked candidates left.
+    fn overflow_queries(
+        &mut self,
+        index: &'a PathIndex,
+        checker: &IgnoreChecker<'_>,
+    ) -> Vec<IgnoreQuery> {
+        let mut active_missing: BTreeSet<&'a RepoPath> = BTreeSet::new();
+        for site in &self.sites {
+            if site.spelling == Spelling::Directory
+                || self.kinds.get(&site.target) != Some(&PathKind::Missing)
+            {
+                continue;
+            }
+            let ignored = checker.is_ignored(&site.target, false)
+                || (site.may_be_directory() && checker.is_ignored(&site.target, true));
+            if !ignored {
+                active_missing.insert(&site.target);
+            }
+        }
+
+        let is_eligible = |path: &RepoPath| {
+            matches!(
+                checker.status(&IgnoreQuery::path(path.clone())),
+                Some(status) if status != IgnoreStatus::Ignored
+            )
+        };
+        let is_unchecked =
+            |path: &RepoPath| checker.status(&IgnoreQuery::path(path.clone())).is_none();
+
+        let mut asked: BTreeSet<IgnoreQuery> = BTreeSet::new();
+        for target in active_missing {
+            let Some(candidates) = self.moved.get_mut(target) else {
+                continue;
+            };
+            let same_eligible = candidates
+                .same_name()
+                .iter()
+                .filter(|path| is_eligible(path))
+                .count();
+            if same_eligible >= MAX_SUGGESTIONS {
+                continue;
+            }
+            let mut has_unchecked_same = false;
+            for path in candidates.same_name() {
+                if is_unchecked(path) {
+                    asked.insert(IgnoreQuery::path((*path).clone()));
+                    has_unchecked_same = true;
+                }
+            }
+            if has_unchecked_same || same_eligible > 0 {
+                continue;
+            }
+
+            let newly_loaded = candidates.similar_stem().is_none();
+            let similar = candidates.ensure_similar_stems(index, target, CandidateKind::ExactType);
+            let similar_eligible = similar.iter().filter(|path| is_eligible(path)).count();
+            if similar_eligible >= MAX_SUGGESTIONS {
+                continue;
+            }
+            let unchecked = similar.iter().copied().filter(|path| is_unchecked(path));
+            if newly_loaded {
+                asked.extend(
+                    unchecked
+                        .take(INITIAL_CANDIDATE_BATCH)
+                        .map(|path| IgnoreQuery::path(path.clone())),
+                );
+            } else {
+                asked.extend(unchecked.map(|path| IgnoreQuery::path(path.clone())));
+            }
+        }
         asked.into_iter().collect()
     }
 }
@@ -509,7 +631,7 @@ mod tests {
             .collect();
         let survey = Survey::new(&index, &sites).expect("survey");
         let kept = survey.sites.iter().map(|site| site.written.to_owned());
-        let asked = survey.queries().into_iter().map(|query| {
+        let asked = survey.initial_queries().into_iter().map(|query| {
             let slash = if query.as_dir { "/" } else { "" };
             format!("{}{slash}", query.path)
         });
@@ -517,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_noise_is_dropped_and_only_missing_files_bring_candidates_to_the_batch() {
+    fn slash_noise_is_dropped_and_only_missing_or_mismatched_sites_query_git() {
         let tree = TempTree::new("path-refs-survey");
         for file in [
             "src/lib.rs",
@@ -546,8 +668,8 @@ mod tests {
         // A bare `a/b` is a reference only below an existing first directory, which an
         // empty one is too; an explicit spelling is one even when nothing exists.
         assert_eq!(kept, written[..5]);
-        // `src/rules` exists, so the like-named `docs/rules.md` is never sent to Git.
-        // Only the missing `src/notes.md` has anywhere it could have moved to.
+        // `src/rules` exists as a directory, so neither it nor `docs/rules.md` is sent
+        // to Git. Only missing or mismatched targets and their initial candidates are.
         assert_eq!(
             asked,
             [
@@ -560,10 +682,12 @@ mod tests {
                 "gone/dir/",
                 "lib/notes.md",
                 "src/notes.md",
-                "src/rules",
-                "src/rules/",
             ]
         );
+        // Existing valid references alone produce an empty Git batch (0 subprocesses).
+        let (kept, asked) = surveyed(&tree, &rule, &["src/lib.rs", "src/rules", "./src/rules/"]);
+        assert_eq!(kept, ["src/lib.rs", "src/rules", "./src/rules/"]);
+        assert!(asked.is_empty(), "clean refs must not query Git: {asked:?}");
         // With nothing left to ask about, nothing is surveyed at all.
         let (kept, asked) = surveyed(&tree, &rule, &["N/A", "text/html"]);
         assert_eq!((kept.len(), asked.len()), (0, 0));

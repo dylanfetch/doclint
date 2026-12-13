@@ -974,14 +974,19 @@ fn path_ref_rules_flag_missing_paths_unless_git_ignores_them() {
     );
     assert_eq!(lint(&plain, PATH_REFS), unignored);
 
-    // A work tree Git cannot read leaves "ignored or missing?" unanswered: the run fails,
-    // but only when there is a reference to ask about.
+    // A work tree Git cannot read leaves "ignored or missing?" unanswered: the run fails
+    // when a reference is missing, while clean runs with only existing paths never invoke Git.
     plain.write(".git", "gitdir: ./no-such-git-dir\n");
     let err = try_lint(&plain, PATH_REFS, None).expect_err("unreadable repository");
     assert!(
         matches!(err, CheckError::Workspace(WorkspaceError::Git(_))),
         "{err}"
     );
+    plain.write(
+        "docs/guide.md",
+        "Existing `src/lib.rs` and `./src/` need no Git check.\n",
+    );
+    assert_eq!(lint(&plain, PATH_REFS), NONE);
     plain.write("docs/guide.md", "No references, only `cargo test`.\n");
     assert_eq!(lint(&plain, PATH_REFS), NONE);
 
@@ -1087,6 +1092,42 @@ fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
          [moved](../packages/x/control/tsconfig.json)\n",
     );
     assert_eq!(lint(&tree, &config), NONE);
+}
+
+#[test]
+fn path_refs_overflow_batches_handle_many_ignored_candidates_and_mixed_spellings() {
+    let tree = TempTree::repo("rules-path-refs-overflow");
+    // Ignore 18 same-name copies (`ignored_same_*`), 18 similar-stem copies (`ignored_sim_*`),
+    // and `sub/foo.d/` as a directory only (not as a file).
+    tree.write(
+        ".gitignore",
+        "ignored_same_*/\nignored_sim_*/\nsub/foo.d/\n",
+    );
+    for i in 0..18 {
+        // > INITIAL_CANDIDATE_BATCH ignored same-name copies of `alpha.rs`, plus 18 ignored
+        // similar-stem copies of `mod_999.rs`.
+        tree.write(&format!("ignored_same_{i:02}/alpha.rs"), "");
+        tree.write(&format!("ignored_sim_{i:02}/mod_99{}.rs", i % 9), "");
+    }
+    // Non-ignored fallback candidates beyond the initial batch cap.
+    tree.write("live/alphb.rs", "");
+    tree.write("live/mod_990.rs", "");
+    tree.write("live/foo.d", "");
+    tree.write(
+        "docs/guide.md",
+        "All same-name ignored: `src/alpha.rs`.\n\
+         Many similar ignored: `src/mod_999.rs`.\n\
+         Dir-ignored only: `sub/foo.d/` and `sub/foo.d`.\n",
+    );
+
+    assert_eq!(
+        lint(&tree, PATH_REFS),
+        [
+            "paths docs/guide.md:1:24 path_ref:src/alpha.rs => did you mean `live/alphb.rs`?",
+            "paths docs/guide.md:2:23 path_ref:src/mod_999.rs => did you mean `live/mod_990.rs`?",
+            "paths docs/guide.md:3:36 path_ref:sub/foo.d => `foo.d` exists at `live/foo.d`; update the reference to point there",
+        ]
+    );
 }
 
 #[test]
