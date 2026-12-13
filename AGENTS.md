@@ -24,5 +24,6 @@ Shared routing layer for every agent working in `dylanfetch/doclint`. Keep this 
 | Writing or modifying Rust code | [Rust standards](docs/reference/rust-standards.md), [Architecture](docs/architecture.md) |
 | Reviewing a plan or pull request | [Review brief](docs/reference/review-brief.md) *(read from `origin/main`)* |
 | Writing or running tests, seeded-failure proofs, or the local quality gate | [Testing and local gates](docs/reference/testing-and-gates.md) |
+| Running real-repo evaluations, mutation audits, or ecosystem sweeps | [Evaluation harness](docs/reference/evaluation.md) |
 | Delegating to subagents or choosing models/effort | [Subagent delegation](docs/reference/subagent-delegation.md) |
 | Designing modules, rule engines, config schema, or Tier 3 decision models | [Architecture](docs/architecture.md) |

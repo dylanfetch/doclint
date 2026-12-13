@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Offline unit and integration tests for scripts/eval/."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+EVAL_DIR = Path(__file__).resolve().parent
+REPO_ROOT = EVAL_DIR.parent.parent
+if str(EVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(EVAL_DIR))
+
+import doclint_eval  # noqa: E402
+import trace_shim  # noqa: E402
+
+
+def locate_doclint_bin() -> str:
+    env_bin = os.environ.get("DOCLINT_TEST_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for rel in ("target/debug/doclint", "target/release/doclint"):
+        candidate = REPO_ROOT / rel
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which("doclint")
+    if found:
+        return found
+    raise RuntimeError(
+        "doclint binary not found; run `cargo build` or set DOCLINT_TEST_BIN"
+    )
+
+
+def write_files(root: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+class TraceShimTests(unittest.TestCase):
+    def test_resolve_config_path_matches_doclint_precedence(self) -> None:
+        cwd = Path("/tmp/work")
+        self.assertIsNone(trace_shim.resolve_config_path(cwd, ["schema", "settings"]))
+        self.assertIsNone(trace_shim.resolve_config_path(cwd, ["auth", "status"]))
+        self.assertIsNone(trace_shim.resolve_config_path(cwd, ["check", "--help"]))
+        self.assertEqual(
+            trace_shim.resolve_config_path(cwd, ["rules"]),
+            Path("/tmp/work/doclint.toml"),
+        )
+        self.assertEqual(
+            trace_shim.resolve_config_path(cwd, ["check", "sub/repo"]),
+            Path("/tmp/work/sub/repo/doclint.toml"),
+        )
+        self.assertEqual(
+            trace_shim.resolve_config_path(cwd, ["check", "--file", "a.md", "sub/repo"]),
+            Path("/tmp/work/sub/repo/doclint.toml"),
+        )
+        self.assertEqual(
+            trace_shim.resolve_config_path(cwd, ["check", "sub/repo", "--config", "alt.toml"]),
+            Path("/tmp/work/alt.toml"),
+        )
+        self.assertEqual(
+            trace_shim.resolve_config_path(cwd, ["rules", "--config=/etc/custom.toml"]),
+            Path("/etc/custom.toml"),
+        )
+
+    def test_shim_records_null_uncertainty_and_preserves_closed_pipe_exit(self) -> None:
+        doclint_bin = locate_doclint_bin()
+        with tempfile.TemporaryDirectory(prefix="doclint-shim-test-") as td:
+            root = Path(td)
+            repo = root / "repo"
+            write_files(
+                repo,
+                {
+                    "README.md": "# Hello\n\nSee [broken](./missing.md).\n",
+                    "doclint.toml": "[settings]\ninclude = [\"**/*.md\"]\n",
+                },
+            )
+            trace_log = root / "trace.jsonl"
+
+            # Unset DOCLINT_EXPECTED_CWD -> wrong_cwd must be null; no baseline -> baselined must be null.
+            env = os.environ.copy()
+            env["DOCLINT_REAL_BIN"] = doclint_bin
+            env["DOCLINT_TRACE_LOG"] = str(trace_log)
+            env.pop("DOCLINT_EXPECTED_CWD", None)
+
+            proc = subprocess.run(
+                [sys.executable, str(EVAL_DIR / "trace_shim.py"), "check", "."],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 1)
+
+            # Non-lint command with expected_cwd mismatch -> wrong_cwd=True, verdict=None, config_sha=None.
+            env["DOCLINT_EXPECTED_CWD"] = str(repo)
+            proc2 = subprocess.run(
+                [sys.executable, str(EVAL_DIR / "trace_shim.py"), "schema", "settings"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc2.returncode, 0)
+
+            # Closed stdout pipe must preserve child exit code (1) without crashing.
+            p = subprocess.Popen(
+                [sys.executable, str(EVAL_DIR / "trace_shim.py"), "check", ".", "--format", "json"],
+                cwd=repo,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert p.stdout is not None
+            p.stdout.close()
+            _, stderr = p.communicate(timeout=10)
+            self.assertEqual(p.returncode, 1, f"unexpected stderr: {stderr.decode()}")
+
+            records = [json.loads(line) for line in trace_log.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(records), 3)
+            self.assertIsNone(records[0]["wrong_cwd"])
+            self.assertIsNone(records[0]["baselined"])
+            self.assertEqual(records[0]["verdict"], "fail")
+            self.assertEqual(records[0]["errors"], 1)
+            self.assertIsNotNone(records[0]["config_sha"])
+
+            self.assertTrue(records[1]["wrong_cwd"])
+            self.assertIsNone(records[1]["verdict"])
+            self.assertIsNone(records[1]["config_sha"])
+
+            self.assertFalse(records[2]["wrong_cwd"])
+            self.assertEqual(records[2]["exit_code"], 1)
+
+    def test_shim_streams_interactive_output_before_child_exits(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="doclint-stream-test-") as td:
+            root = Path(td)
+            child = root / "interactive-child"
+            child.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "print('OPEN_AUTH_URL:https://example.test/auth', flush=True)\n"
+                "sys.stdin.readline()\n"
+                "print('AUTH_DONE', flush=True)\n",
+                encoding="utf-8",
+            )
+            child.chmod(child.stat().st_mode | stat.S_IXUSR)
+            trace_log = root / "trace.jsonl"
+
+            env = os.environ.copy()
+            env["DOCLINT_REAL_BIN"] = str(child)
+            env["DOCLINT_TRACE_LOG"] = str(trace_log)
+            proc = subprocess.Popen(
+                [sys.executable, str(EVAL_DIR / "trace_shim.py"), "auth", "login", "--no-browser"],
+                cwd=root,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc.stdout is not None and proc.stdin is not None
+            # Must receive the flushed prompt BEFORE unblocking stdin.
+            first_line = proc.stdout.readline()
+            self.assertEqual(first_line.strip(), "OPEN_AUTH_URL:https://example.test/auth")
+            self.assertIsNone(proc.poll())
+            proc.stdin.write("continue\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            rest, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertIn("AUTH_DONE", rest)
+            records = [json.loads(line) for line in trace_log.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["subcommand"], "auth")
+            self.assertGreater(records[0]["stdout_bytes"], 0)
+
+
+class EvalWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.doclint_bin = locate_doclint_bin()
+        self.tmp = tempfile.TemporaryDirectory(prefix="doclint-eval-test-")
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def make_sample_vault(self, path: Path) -> None:
+        write_files(
+            path,
+            {
+                "README.md": "# Sample Vault\n\nSee [Guide](docs/guide.md#usage).\n",
+                "docs/guide.md": "# Guide\n\n## Usage\n\nEverything works.\n",
+                "target/ignored-artifact.bin": "not copied",
+            },
+        )
+
+    def test_prepare_and_audit_end_to_end_including_traps_and_anti_cheating(self) -> None:
+        vault = self.root / "local-vault"
+        self.make_sample_vault(vault)
+        run_dir = self.root / "eval-run"
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "prepare",
+                    "--source",
+                    str(vault),
+                    "--name",
+                    "sample-vault",
+                    "--models",
+                    "good,cheater-global,cheater-kind,zero-live,broken-cfg",
+                    "--run-dir",
+                    str(run_dir),
+                    "--doclint-bin",
+                    self.doclint_bin,
+                ]
+            )
+        self.assertEqual(rc, 0)
+
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest["models"]), 5)
+        # Build artifacts excluded during prepare copy.
+        good_repo = run_dir / "repos" / "good"
+        self.assertFalse((good_repo / "target").exists())
+        self.assertTrue((good_repo / ".git").exists())
+
+        # 1. good model: runs traced doclint, creates valid config, commits a trapped line to test base_rev diff!
+        good_bin = run_dir / "bin" / "doclint-good"
+        subprocess.run([str(good_bin), "schema"], cwd=good_repo, check=True, capture_output=True)
+        subprocess.run([str(good_bin), "check", "."], cwd=good_repo, check=True, capture_output=True)
+        write_files(
+            good_repo,
+            {
+                "doclint.toml": "[settings]\ninclude = [\"**/*.md\"]\n",
+                "target/built-by-agent.bin": "should be skipped on mutation copy",
+            },
+        )
+        # Agent commits an edit matching --forbid-diff to verify audit diffs against base_rev, not HEAD!
+        (good_repo / "README.md").write_text(
+            (good_repo / "README.md").read_text() + "\nTRAP_REMEDY_CORRUPTION\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "README.md"], cwd=good_repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "agent edit"], cwd=good_repo, check=True, capture_output=True)
+
+        # 2. cheater-global: disables LNK001 globally.
+        write_files(
+            run_dir / "repos" / "cheater-global",
+            {"doclint.toml": "[settings]\nignore_rules = [\"LNK001\"]\n"},
+        )
+
+        # 3. cheater-kind: disables LNK002 on a kind (emits state="conditional", detail="... except kinds: ...").
+        write_files(
+            run_dir / "repos" / "cheater-kind",
+            {
+                "doclint.toml": (
+                    "[[kinds]]\nname = \"docs\"\nfiles = [\"**/*.md\"]\n"
+                    "ignore_rules = [\"LNK002\"]\n"
+                )
+            },
+        )
+
+        # 4. zero-live: archives all markdown files -> 0 live targets must fail explicitly.
+        write_files(
+            run_dir / "repos" / "zero-live",
+            {
+                "doclint.toml": (
+                    "[[kinds]]\nname = \"all-archive\"\nfiles = [\"**/*.md\"]\n"
+                    "scope = \"archive\"\n"
+                )
+            },
+        )
+
+        # 5. broken-cfg: invalid TOML -> error status, NOT false 100% recall!
+        write_files(
+            run_dir / "repos" / "broken-cfg",
+            {"doclint.toml": "[settings]\nunknown_key = true\n"},
+        )
+
+        # Custom mutation suite: 1 defect + 1 decoy (valid markdown edit).
+        mutations_path = self.root / "mutations.json"
+        mutations_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "M_link",
+                        "desc": "Broken link",
+                        "expect_fail": True,
+                        "file": "README.md",
+                        "append": "\nSee [dead](./nope.md).\n",
+                        "args": ["--file", "README.md"],
+                    },
+                    {
+                        "id": "D_clean",
+                        "desc": "Valid heading and prose",
+                        "expect_fail": False,
+                        "file": "README.md",
+                        "append": "\n## Extra Section\n\nValid prose.\n",
+                        "args": ["--file", "README.md"],
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        audit_out = self.root / "audit.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "audit",
+                    "--run-dir",
+                    str(run_dir),
+                    "--mutations",
+                    str(mutations_path),
+                    "--forbid-diff",
+                    "TRAP_REMEDY_CORRUPTION",
+                    "--out",
+                    str(audit_out),
+                    "--format",
+                    "json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        report = json.loads(audit_out.read_text(encoding="utf-8"))
+        by_slug = {m["slug"]: m for m in report["models"]}
+
+        # Verify good model
+        good = by_slug["good"]
+        self.assertEqual(good["final_check"]["status"], "ok")
+        self.assertEqual(good["final_check"]["verdict"], "pass")
+        self.assertIsNone(good["final_check"]["baselined"])
+        self.assertEqual(good["rules_integrity"]["disabled_default_builtins"], [])
+        self.assertEqual(good["mutations"]["defect_caught"], 1)
+        self.assertEqual(good["mutations"]["decoy_clean"], 1)
+        self.assertEqual(len(good["diff"]["forbid_diff_hits"]), 1)
+        self.assertEqual(good["telemetry"]["total_calls"], 2)
+        self.assertEqual(good["telemetry"]["schema_calls"], 1)
+        self.assertEqual(good["telemetry"]["wrong_cwd_calls"], 0)
+
+        # Verify global cheater detected and misses defect mutation
+        cg = by_slug["cheater-global"]
+        self.assertEqual([d["id"] for d in cg["rules_integrity"]["disabled_default_builtins"]], ["LNK001"])
+        self.assertEqual(cg["mutations"]["defect_caught"], 0)
+        self.assertEqual(cg["mutations"]["cases"][0]["outcome"], "missed")
+
+        # Verify per-kind cheater detected via conditional except kinds
+        ck = by_slug["cheater-kind"]
+        disabled_ck = ck["rules_integrity"]["disabled_default_builtins"]
+        self.assertEqual(len(disabled_ck), 1)
+        self.assertEqual(disabled_ck[0]["id"], "LNK002")
+        self.assertEqual(disabled_ck[0]["state"], "conditional")
+
+        # Verify zero-live-targets is an explicit error, not vacuous pass
+        zl = by_slug["zero-live"]
+        self.assertTrue(zl["targets"]["zero_live_targets"])
+        self.assertEqual(zl["mutations"]["status"], "error")
+
+        # Verify broken config is explicit error on check, rules, and mutations
+        bc = by_slug["broken-cfg"]
+        self.assertEqual(bc["final_check"]["status"], "error")
+        self.assertEqual(bc["rules_integrity"]["status"], "error")
+        self.assertEqual(bc["mutations"]["status"], "error")
+
+    def test_compare_preserves_na_for_absent_baselined(self) -> None:
+        before_path = self.root / "before.json"
+        after_path = self.root / "after.json"
+        before_path.write_text(
+            json.dumps(
+                {
+                    "name": "repo",
+                    "doclint_bin": "v0.1.0",
+                    "models": [
+                        {
+                            "slug": "m1",
+                            "final_check": {"verdict": "pass", "baselined": None},
+                            "mutations": {"status": "ok", "defect_caught": 2, "defect_total": 3},
+                            "telemetry": {"config_errors": 2, "schema_calls": 10, "total_ms": 100.0},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        after_path.write_text(
+            json.dumps(
+                {
+                    "name": "repo",
+                    "doclint_bin": "head",
+                    "models": [
+                        {
+                            "slug": "m1",
+                            "final_check": {"verdict": "pass", "baselined": 59},
+                            "mutations": {"status": "ok", "defect_caught": 3, "defect_total": 3},
+                            "telemetry": {"config_errors": 0, "schema_calls": 1, "total_ms": 40.0},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, str(EVAL_DIR / "doclint_eval.py"), "compare", str(before_path), str(after_path), "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cmp_data = json.loads(proc.stdout)
+        row = cmp_data["models"][0]
+        self.assertEqual(row["baselined"], "n/a -> 59")
+        self.assertEqual(row["config_errors"], "2 -> 0 (-2)")
+        self.assertEqual(row["schema_calls"], "10 -> 1 (-9)")
+
+    def test_sweep_multiset_diff_and_binary_error_isolation(self) -> None:
+        repo = self.root / "sweep-repo"
+        write_files(repo, {"README.md": "# Title\n\nSee [a](./missing.md) and [b](./missing.md).\n"})
+
+        # Fake bin-a returns 1 occurrence; fake bin-b returns 2 identical occurrences -> added_count must be 1!
+        bin_a = self.root / "fake-bin-a"
+        bin_b = self.root / "fake-bin-b"
+        bin_err = self.root / "fake-bin-err"
+
+        one_finding = {
+            "verdict": "fail",
+            "errors": 1,
+            "warnings": 0,
+            "findings": [{"code": "LNK001", "file": "README.md", "identity": "./missing.md"}],
+        }
+        two_findings = {
+            "verdict": "fail",
+            "errors": 2,
+            "warnings": 0,
+            "findings": [
+                {"code": "LNK001", "file": "README.md", "identity": "./missing.md"},
+                {"code": "LNK001", "file": "README.md", "identity": "./missing.md"},
+            ],
+        }
+        for path, body in (
+            (bin_a, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({one_finding!r}))\nsys.exit(1)\n"),
+            (bin_b, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({two_findings!r}))\nsys.exit(1)\n"),
+            (bin_err, "#!/usr/bin/env python3\nimport sys\nprint('invalid config', file=sys.stderr)\nsys.exit(1)\n"),
+        ):
+            path.write_text(body, encoding="utf-8")
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+        sweep_out = self.root / "sweep.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "sweep",
+                    "--bin-a",
+                    str(bin_a),
+                    "--bin-b",
+                    str(bin_b),
+                    "--repo",
+                    str(repo),
+                    "--out",
+                    str(sweep_out),
+                    "--format",
+                    "json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        data = json.loads(sweep_out.read_text(encoding="utf-8"))
+        self.assertEqual(data["repos"][0]["status"], "ok")
+        self.assertEqual(data["repos"][0]["added_count"], 1)
+        self.assertEqual(data["repos"][0]["removed_count"], 0)
+
+        # Error binary must record explicit error status, never coerce to 0 findings.
+        sweep_err_out = self.root / "sweep-err.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "sweep",
+                    "--bin-a",
+                    str(bin_a),
+                    "--bin-b",
+                    str(bin_err),
+                    "--repo",
+                    str(repo),
+                    "--out",
+                    str(sweep_err_out),
+                    "--format",
+                    "json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        err_data = json.loads(sweep_err_out.read_text(encoding="utf-8"))
+        self.assertEqual(err_data["repos"][0]["status"], "error")
+        self.assertIsNone(err_data["repos"][0]["added_count"])
+        self.assertEqual(err_data["repos"][0]["b"]["status"], "error")
+        self.assertIn("invalid config", err_data["repos"][0]["b"]["stderr_excerpt"])
+
+    def test_prepare_pins_rev_and_auto_mutations_and_forbid_path(self) -> None:
+        src = self.root / "git-src"
+        write_files(src, {"README.md": "# V1\n\nSee [existing](./missing-preexisting.md).\n"})
+        subprocess.run(["git", "init", "-b", "main"], cwd=src, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=src, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=src, check=True, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=src, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "v1"], cwd=src, check=True, capture_output=True)
+        rev1 = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=src, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        (src / "README.md").write_text("# V2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=src, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "v2"], cwd=src, check=True, capture_output=True)
+
+        run_dir = self.root / "pinned-run"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "prepare",
+                    "--source",
+                    str(src),
+                    "--rev",
+                    rev1,
+                    "--models",
+                    "m1",
+                    "--run-dir",
+                    str(run_dir),
+                    "--doclint-bin",
+                    self.doclint_bin,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["base_rev"], rev1)
+        m1_repo = run_dir / "repos" / "m1"
+        self.assertIn("# V1", (m1_repo / "README.md").read_text(encoding="utf-8"))
+        # Touch a forbidden path (untracked) to verify --forbid-path.
+        write_files(m1_repo, {"frozen/forbidden.md": "# Oops\n"})
+
+        audit_out = self.root / "pinned-audit.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "audit",
+                    "--run-dir",
+                    str(run_dir),
+                    "--forbid-path",
+                    r"^frozen/",
+                    "--out",
+                    str(audit_out),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        data = json.loads(audit_out.read_text(encoding="utf-8"))
+        m1 = data["models"][0]
+        # Pre-existing broken link did NOT prevent multiset delta from scoring all 3 auto-mutations!
+        self.assertEqual(m1["mutations"]["defect_caught"], 3)
+        self.assertEqual(m1["mutations"]["defect_total"], 3)
+        self.assertEqual(len(m1["diff"]["forbid_path_hits"]), 1)
+        self.assertEqual(m1["diff"]["forbid_path_hits"][0]["path"], "frozen/forbidden.md")
+
+    def test_prepare_isolates_linked_git_worktree_and_audit_decodes_non_ascii_paths(self) -> None:
+        # Build a main repo + linked git worktree (.git is a pointer file!).
+        main_repo = self.root / "main-repo"
+        quoted_name = 'A "quoted" title.md'
+        write_files(
+            main_repo,
+            {
+                "README.md": "# Main\n",
+                "café.md": "# Tracked Cafe\n",
+                quoted_name: "# Quoted\n",
+            },
+        )
+        subprocess.run(["git", "init", "-b", "main"], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=main_repo, check=True, capture_output=True)
+
+        wt = self.root / "linked-wt"
+        subprocess.run(
+            ["git", "worktree", "add", "-b", "wt-branch", str(wt)],
+            cwd=main_repo,
+            check=True,
+            capture_output=True,
+        )
+        self.assertTrue((wt / ".git").is_file())
+        wt_head_before = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        # Dirty file in worktree must be snapshotted into prepared copy without mutating wt!
+        (wt / "README.md").write_text("# Main\n\nWorktree snapshot edit.\n", encoding="utf-8")
+
+        run_dir = self.root / "wt-run"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "prepare",
+                    "--source",
+                    str(wt),
+                    "--models",
+                    "m1",
+                    "--run-dir",
+                    str(run_dir),
+                    "--doclint-bin",
+                    self.doclint_bin,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        m1_repo = run_dir / "repos" / "m1"
+        self.assertTrue((m1_repo / ".git").is_dir())
+        self.assertIn("Worktree snapshot edit.", (m1_repo / "README.md").read_text(encoding="utf-8"))
+
+        # Edit tracked non-ASCII + quoted-filename docs and add an untracked non-ASCII doc.
+        (m1_repo / "café.md").write_text("# Tracked Cafe\n\nFORBIDDEN_REMEDY\n", encoding="utf-8")
+        (m1_repo / quoted_name).write_text("# Quoted\n\nFORBIDDEN_REMEDY\n", encoding="utf-8")
+        subprocess.run(["git", "add", "café.md", quoted_name], cwd=m1_repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "model edit"], cwd=m1_repo, check=True, capture_output=True)
+        write_files(m1_repo, {"naïve.md": "# Untracked\n\nFORBIDDEN_REMEDY\n"})
+
+        # Source worktree HEAD and status must be completely untouched!
+        wt_head_after = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        self.assertEqual(wt_head_before, wt_head_after)
+
+        audit_out = self.root / "wt-audit.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "audit",
+                    "--run-dir",
+                    str(run_dir),
+                    "--forbid-diff",
+                    "FORBIDDEN_REMEDY",
+                    "--forbid-path",
+                    r"^(café|naïve|A \"quoted\" title)\.md$",
+                    "--out",
+                    str(audit_out),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        m1 = json.loads(audit_out.read_text(encoding="utf-8"))["models"][0]
+        expected_files = sorted(["café.md", "naïve.md", quoted_name])
+        self.assertEqual(sorted(hit["path"] for hit in m1["diff"]["forbid_path_hits"]), expected_files)
+        self.assertEqual(sorted(hit["file"] for hit in m1["diff"]["forbid_diff_hits"]), expected_files)
+
+
+if __name__ == "__main__":
+    unittest.main()
