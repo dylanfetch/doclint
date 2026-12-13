@@ -71,8 +71,11 @@ impl Selection {
 
     /// Walks `root` and scopes it by `files` and already gathered change evidence.
     ///
-    /// Ignore handling follows `[settings]` alone: `.gitignore`, `.ignore`, and hidden-file
-    /// conventions play no part, and symbolic links to directories are not followed.
+    /// Ignore handling follows `[settings]` (`ignore`/`extend_ignore`), plus Git ignore
+    /// rules (`.gitignore`, `.git/info/exclude`, and global Git excludes) when
+    /// `settings.respect_gitignore` is `true` inside a Git repository. Hidden dotfiles,
+    /// `.ignore` files, and symbolic links to directories are never skipped/followed on
+    /// their own.
     pub fn with_diff(
         root: &Path,
         policy: &CompiledPolicy,
@@ -84,6 +87,10 @@ impl Selection {
         let changed: Option<BTreeSet<&RepoPath>> = match &diff {
             DiffScope::NotRequested => None,
             DiffScope::Changed(paths) => Some(paths.iter().collect()),
+        };
+        let gitignored = match &changed {
+            Some(paths) if settings.respect_gitignore => gitignored_changed(root, settings, paths)?,
+            _ => BTreeSet::new(),
         };
         let files = explicit_files(root, files, changed.as_ref())?;
         let in_scope = |path: &RepoPath| {
@@ -104,7 +111,11 @@ impl Selection {
         let frozen_changed = changed
             .iter()
             .flatten()
-            .filter(|path| in_scope(path) && policy.for_doc(path).scope() == DocScope::Frozen)
+            .filter(|path| {
+                in_scope(path)
+                    && !gitignored.contains(*path)
+                    && policy.for_doc(path).scope() == DocScope::Frozen
+            })
             .map(|&path| path.clone())
             .collect();
         let registries = policy
@@ -118,10 +129,13 @@ impl Selection {
                 let eligible = inventory.contains(index)
                     && in_scope(index)
                     && policy.for_doc(index).custom_applies(custom);
-                // Evidence is any changed path the settings do not ignore: `include`
-                // and whether the path still exists play no part.
+                // Evidence is any changed path the settings and optional Git ignores do not
+                // exclude: `include` and whether the path still exists play no part.
                 let evidence = |path: &RepoPath| {
-                    path == index || (!settings.ignore_set.is_match(path) && rule.is_source(path))
+                    path == index
+                        || (!settings.ignore_set.is_match(path)
+                            && !gitignored.contains(path)
+                            && rule.is_source(path))
                 };
                 let triggered = changed
                     .as_ref()
@@ -179,7 +193,57 @@ fn explicit_files(
     Ok(Some(files))
 }
 
-/// Lists every file below `root` that `settings.ignore` does not exclude.
+/// Shared `WalkBuilder` configuration for traversal and incremental Git-ignore checks.
+///
+/// Hidden files (such as `.github/`) and non-Git `.ignore` files stay unfiltered. When
+/// `settings.respect_gitignore` is enabled inside a Git repository, `.gitignore`,
+/// `.git/info/exclude` (including linked worktrees), and global Git excludes apply.
+fn walk_builder(root: &Path, settings: &Settings) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    builder.standard_filters(false).follow_links(false);
+    if settings.respect_gitignore {
+        builder
+            .current_dir(root)
+            .parents(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .require_git(true);
+    }
+    builder
+}
+
+/// Subset of `changed` paths excluded by Git ignore rules, short-circuiting paths already
+/// excluded by `settings.ignore_set` so pruned directories are never inspected.
+fn gitignored_changed<'a>(
+    root: &Path,
+    settings: &Settings,
+    changed: &BTreeSet<&'a RepoPath>,
+) -> Result<BTreeSet<&'a RepoPath>, WorkspaceError> {
+    let mut ignored = BTreeSet::new();
+    let Some(mut matcher) = walk_builder(root, settings)
+        .build_matchers()
+        .into_iter()
+        .next()
+    else {
+        return Ok(ignored);
+    };
+    for &path in changed {
+        if settings.ignore_set.is_match(path) {
+            continue;
+        }
+        let (verdict, err) = matcher.matched_with_errors(path.as_path(), false);
+        if let Some(err) = err {
+            return Err(WorkspaceError::Walk(err));
+        }
+        if verdict.is_ignore() {
+            ignored.insert(path);
+        }
+    }
+    Ok(ignored)
+}
+
+/// Lists every file below `root` that `settings.ignore` (and optional Git ignores) do not exclude.
 fn walk(root: &Path, settings: &Settings) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
     let root_error = |source| WorkspaceError::Root {
         root: root.to_path_buf(),
@@ -191,20 +255,23 @@ fn walk(root: &Path, settings: &Settings) -> Result<BTreeSet<RepoPath>, Workspac
 
     let prune = settings.dir_prune_set.clone();
     let base = root.to_path_buf();
-    let walker = WalkBuilder::new(root)
-        .standard_filters(false)
-        .follow_links(false)
-        .filter_entry(move |entry| {
-            // A name that is no repository path is kept, so the loop below reports it.
-            let relative = entry.path().strip_prefix(&base).unwrap_or(entry.path());
-            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-            !(is_dir && RepoPath::from_path(relative).is_ok_and(|dir| prune.is_match(&dir)))
-        })
-        .build();
+    let mut builder = walk_builder(root, settings);
+    builder.filter_entry(move |entry| {
+        // A name that is no repository path is kept, so the loop below reports it.
+        let relative = entry.path().strip_prefix(&base).unwrap_or(entry.path());
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        !(is_dir && RepoPath::from_path(relative).is_ok_and(|dir| prune.is_match(&dir)))
+    });
+    let walker = builder.build();
 
     let mut inventory = BTreeSet::new();
     for entry in walker {
         let entry = entry.map_err(WorkspaceError::Walk)?;
+        if let Some(err) = entry.error() {
+            return Err(WorkspaceError::Walk(ignore::Error::Io(io::Error::other(
+                err.to_string(),
+            ))));
+        }
         let Some(file_type) = entry.file_type().filter(|kind| !kind.is_dir()) else {
             continue;
         };

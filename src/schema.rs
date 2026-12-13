@@ -302,6 +302,7 @@ fn settings_section() -> Section {
             optional("include", Type::Globs, &toml_list(DEFAULT_INCLUDE), "Files to lint."),
             optional("ignore", Type::Globs, &toml_list(DEFAULT_IGNORE), "Files never linted. Setting it replaces the defaults; `[]` ignores nothing."),
             optional("extend_ignore", Type::Globs, "[]", "Appended to `ignore` or to its defaults."),
+            optional("respect_gitignore", Type::Bool, "false", "Also exclude files matched by Git ignore rules (`.gitignore`, `.git/info/exclude`, and global Git excludes) when inside a Git repository. Composes with `ignore`/`extend_ignore`; hidden dotfiles (such as `.github/`) and `.ignore` files stay unfiltered, and existing relative link targets on disk still resolve."),
             optional("select", Type::Selectors, "", "Exact set of enabled rules: `ALL`, rule IDs, or ID prefixes. Unset enables every default-on rule."),
             optional("ignore_rules", Type::Selectors, "[]", "Rules switched off everywhere. Wins over every `select`."),
             optional("slugger", vocabulary(SluggerDialect::VARIANTS, SluggerDialect::json_schema()), "\"gfm\"", "Heading anchor slugger."),
@@ -315,6 +316,8 @@ fn settings_section() -> Section {
         ],
         example: r#"[settings]
 extend_ignore = ["vendor/**"]
+# Skip files matched by .gitignore, .git/info/exclude, and global Git excludes.
+# respect_gitignore = true
 select = ["ALL"]
 ignore_rules = ["STR003"]
 # Read by every `doclint check`, so create it first with `--write-baseline`.

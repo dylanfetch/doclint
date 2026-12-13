@@ -1327,3 +1327,143 @@ fn fact_extras_follow_each_check_instead_of_every_link() {
         "{err}"
     );
 }
+
+#[test]
+fn respect_gitignore_filters_git_ignores_info_exclude_and_composes_with_settings() {
+    let repo = TempTree::repo("ws-gitignore");
+    repo.write(".gitignore", "docs/gen/*\n!docs/gen/keep.md\n");
+    repo.write("docs/sub/.gitignore", "nested-skip.md\n");
+    repo.write(".git/info/exclude", "/personal-notes/\n");
+    repo.write(".ignore", "ignored-by-dotignore.md\n");
+    for file in [
+        ".github/README.md",
+        "docs/guide.md",
+        "docs/gen/skipped.md",
+        "docs/gen/keep.md",
+        "docs/sub/nested-skip.md",
+        "personal-notes/note.md",
+        "ignored-by-dotignore.md",
+        "vendor/lib.md",
+    ] {
+        repo.write(file, "# Doc\n");
+    }
+
+    // Default (`respect_gitignore = false`) ignores `.gitignore` and `.git/info/exclude`.
+    let default = select(&repo, "", &[]).expect("default selection");
+    assert!(default.targets.contains(&path("docs/gen/skipped.md")));
+    assert!(default.targets.contains(&path("personal-notes/note.md")));
+
+    // Opting in applies root/nested `.gitignore` (with negations) and `.git/info/exclude`,
+    // preserves hidden dotfiles and `.ignore`-listed files, and composes with `extend_ignore`.
+    let opt_in = select(&repo, "[settings]\nrespect_gitignore = true", &[]).expect("opt-in");
+    assert_eq!(
+        names(&opt_in.targets),
+        [
+            ".github/README.md",
+            "docs/gen/keep.md",
+            "docs/guide.md",
+            "ignored-by-dotignore.md",
+            "vendor/lib.md",
+        ]
+    );
+    let composed = select(
+        &repo,
+        "[settings]\nrespect_gitignore = true\nextend_ignore = ['vendor/**', 'docs/gen/keep.md']",
+        &[],
+    )
+    .expect("composed");
+    assert_eq!(
+        names(&composed.targets),
+        [
+            ".github/README.md",
+            "docs/guide.md",
+            "ignored-by-dotignore.md",
+        ]
+    );
+
+    // Linting a subdirectory respects parent `.gitignore` rules up to the Git root.
+    let sub_root = repo.path().join("docs");
+    let sub_policy = CompiledPolicy::compile("[settings]\nrespect_gitignore = true", &sub_root)
+        .expect("sub policy");
+    let sub = Selection::select(&sub_root, &sub_policy, SelectionRequest::default())
+        .expect("sub selection");
+    assert_eq!(names(&sub.targets), ["gen/keep.md", "guide.md"]);
+
+    // Outside a Git repository (`require_git`), a stray `.gitignore` has no effect.
+    let plain = TempTree::new("ws-gitignore-non-git");
+    plain.write(".gitignore", "skipped.md\n");
+    plain.write("skipped.md", "# Doc\n");
+    plain.write("kept.md", "# Doc\n");
+    let non_git = select(&plain, "[settings]\nrespect_gitignore = true", &[]).expect("non-git");
+    assert_eq!(names(&non_git.targets), ["kept.md", "skipped.md"]);
+}
+
+#[test]
+fn respect_gitignore_handles_linked_worktrees_links_diff_and_invalid_rules() {
+    let repo = TempTree::repo("ws-gitignore-worktree");
+    repo.write(".gitignore", "generated/\nadr/ignored/\nlegal/ignored/\n");
+    repo.write(".git/info/exclude", "/personal-notes/\n");
+    repo.write(
+        "docs/guide.md",
+        "[gen](../generated/report.md) [[report]]\n",
+    );
+    repo.write("adr/README.md", "# ADRs\n");
+    repo.commit_all("base");
+    repo.write("generated/report.md", "# Generated\n");
+    repo.write("personal-notes/note.md", "# Personal\n");
+
+    // Relative links to existing gitignored files still resolve; wikilinks do not match them.
+    let cfg = "[settings]\nrespect_gitignore = true\n";
+    assert_eq!(
+        outcomes(&repo, cfg, "docs/guide.md"),
+        [
+            "../generated/report.md => file generated/report.md",
+            "report => unresolved",
+        ]
+    );
+
+    // Linked worktrees inherit `.git/info/exclude` via the common Git directory.
+    let wt_holder = TempTree::new("ws-gitignore-wt-holder");
+    let wt_dir = wt_holder.path().join("linked");
+    let wt_arg = wt_dir.to_str().expect("utf-8 worktree path");
+    repo.git(&["worktree", "add", "--detach", wt_arg]);
+    fs::create_dir_all(wt_dir.join("personal-notes")).expect("mkdir");
+    fs::write(wt_dir.join("personal-notes/note.md"), "# Personal\n").expect("write");
+    let wt_policy = CompiledPolicy::compile(cfg, &wt_dir).expect("wt policy");
+    let wt_sel =
+        Selection::select(&wt_dir, &wt_policy, SelectionRequest::default()).expect("wt selection");
+    assert_eq!(names(&wt_sel.targets), ["adr/README.md", "docs/guide.md"]);
+
+    // `--diff-base` filters gitignored deleted/changed frozen paths and registry sources,
+    // while short-circuiting `settings.ignore`-pruned dirs (even with a broken `.gitignore`).
+    repo.write("pruned/.gitignore", "bad[z-a]\n");
+    let diff_cfg = "\
+[settings]
+respect_gitignore = true
+extend_ignore = ['pruned/**']
+[[kinds]]
+name = 'legal'
+files = ['legal/**']
+scope = 'frozen'
+[[rules.registry]]
+id = 'adrs'
+index = 'adr/README.md'
+source_glob = 'adr/**'
+";
+    let changed = DiffScope::Changed(vec![
+        path("legal/ignored/old.md"),
+        path("adr/ignored/wip.md"),
+        path("pruned/bad.md"),
+    ]);
+    let sel = Selection::with_diff(repo.path(), &policy(&repo, diff_cfg), &[], changed)
+        .expect("diff selection");
+    assert_eq!(sel.frozen_changed, []);
+    assert!(sel.registries.is_empty());
+
+    // A malformed root `.gitignore` fails closed via `DirEntry::error()`.
+    let bad = TempTree::repo("ws-gitignore-bad");
+    bad.write(".gitignore", "bad[z-a]\n");
+    bad.write("README.md", "# Hi\n");
+    let err = select(&bad, cfg, &[]).expect_err("malformed gitignore");
+    assert!(matches!(err, WorkspaceError::Walk(_)), "{err}");
+}

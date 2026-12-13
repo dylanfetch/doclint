@@ -2047,3 +2047,46 @@ fn semantic_check_missing_credentials_guides_to_auth_login_and_env_var() {
     );
     assert!(!text.contains("billing uncertain"), "{text}");
 }
+
+#[test]
+fn respect_gitignore_cli_honors_info_exclude_global_excludes_and_relative_links() {
+    let dir = workdir("respect-gitignore-cli");
+    let home = workdir("respect-gitignore-home");
+    let xdg = home.join("xdg");
+    let global_ignore = xdg.join("git/ignore");
+    fs::create_dir_all(global_ignore.parent().expect("git dir")).expect("mkdir xdg");
+    fs::write(&global_ignore, "*.local.md\n").expect("write global ignore");
+    let empty_gitconfig = home.join("empty.gitconfig");
+    fs::write(&empty_gitconfig, "").expect("write empty gitconfig");
+
+    git(&dir, &["init", "--quiet"]);
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nrespect_gitignore = true\n",
+    )
+    .expect("write config");
+    fs::write(dir.join(".git/info/exclude"), "/local-scratch/\n").expect("write info exclude");
+    fs::create_dir_all(dir.join("local-scratch")).expect("mkdir local-scratch");
+    fs::write(dir.join("local-scratch/note.md"), BROKEN_LINK).expect("write excluded note");
+    fs::write(dir.join("notes.local.md"), BROKEN_LINK).expect("write globally ignored note");
+    fs::write(
+        dir.join("README.md"),
+        "# Project\n\nSee [scratch](local-scratch/note.md).\n",
+    )
+    .expect("write readme");
+
+    let env = [
+        ("HOME", home.to_str().expect("home")),
+        ("XDG_CONFIG_HOME", xdg.to_str().expect("xdg")),
+        ("GIT_CONFIG_GLOBAL", empty_gitconfig.to_str().expect("cfg")),
+        ("GIT_CONFIG_SYSTEM", empty_gitconfig.to_str().expect("sys")),
+    ];
+    let listed = stdout(&doclint_env(&dir, &["check", "--list-files"], &env));
+    assert_eq!(listed, "README.md\n");
+
+    let checked = report(&doclint_env(&dir, &["check"], &env), 0);
+    assert!(
+        checked.contains("verdict: pass (0 errors, 0 warnings)"),
+        "{checked}"
+    );
+}

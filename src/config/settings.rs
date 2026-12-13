@@ -70,6 +70,8 @@ pub struct Settings {
     pub ignore_set: GlobList,
     /// Directories whose whole subtree is ignored, so a walker may skip them unread.
     pub dir_prune_set: GlobList,
+    /// When `true`, also exclude files matched by Git ignore rules inside a Git repository.
+    pub respect_gitignore: bool,
     /// Heading anchor slugger.
     pub slugger: SluggerDialect,
     /// Lowercase URL schemes treated as external links.
@@ -104,6 +106,7 @@ impl Settings {
             include_set: GlobList::compile(&include, "settings.include")?,
             dir_prune_set: GlobList::compile(&prunable, "settings.ignore")?,
             ignore_set,
+            respect_gitignore: raw.respect_gitignore,
             slugger: raw.slugger,
             external_schemes: compile_schemes(raw)?,
             reserved_heading_ids: compile_reserved_ids(&raw.reserved_heading_ids)?,
@@ -372,6 +375,7 @@ mod tests {
         assert_eq!(settings.file_url_roots, []);
         assert_eq!(settings.ignore_unmounted_file_urls, [""; 0]);
         assert_eq!(settings.baseline, None);
+        assert!(!settings.respect_gitignore);
 
         assert!(settings.is_included(&path("docs/guide.md")));
         assert!(!settings.is_included(&path("docs/guide.txt")));
@@ -423,6 +427,13 @@ mod tests {
         assert!(emptied.ignore_set.is_empty());
         assert!(emptied.include_set.is_empty());
         assert!(!emptied.is_included(&path("docs/guide.md")));
+
+        let gitignored = compile_for_test("[settings]\nrespect_gitignore = true")
+            .expect("compile")
+            .settings;
+        assert!(gitignored.respect_gitignore);
+        let err = compile_error("[settings]\nrespect_gitignore = 'yes'");
+        assert!(err.contains("invalid type"), "{err}");
     }
 
     #[test]
