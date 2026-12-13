@@ -134,12 +134,17 @@ def materialize_source(source: str, rev: str | None, base_dir: Path) -> None:
     src_path = Path(source)
     if src_path.exists():
         if src_path.is_dir() and (src_path / ".git").exists() and rev:
-            run_cmd(["git", "clone", "--no-hardlinks", str(src_path), str(base_dir)], cwd=base_dir.parent, check=True)
+            run_cmd(
+                ["git", "clone", "--no-hardlinks", str(src_path), str(base_dir)],
+                cwd=base_dir.parent,
+                check=True,
+            )
             run_cmd(["git", "checkout", "--detach", rev], cwd=base_dir, check=True)
             return
-        copy_repo(src_path, base_dir)
-        if rev and (base_dir / ".git").exists():
-            run_cmd(["git", "checkout", "--detach", rev], cwd=base_dir, check=True)
+        # Always omit `.git` when snapshotting a local directory without `--rev` so linked
+        # Git worktree pointer files (and source remotes/hooks) never couple the copy back
+        # to the original repository; `ensure_baseline_git_commit` creates fresh metadata.
+        copy_repo(src_path, base_dir, skip_git=True)
         return
 
     if rev:
@@ -443,20 +448,36 @@ def inspect_live_targets(doclint_bin: str, repo_dir: Path) -> dict[str, Any]:
     }
 
 
+def split_nul_paths(raw: str) -> list[str]:
+    return [entry for entry in raw.split("\0") if entry]
+
+
 def inspect_git_diff(
     repo_dir: Path,
     base_rev: str,
     forbid_diff_patterns: list[re.Pattern[str]],
     forbid_path_patterns: list[re.Pattern[str]],
 ) -> dict[str, Any]:
-    changed_proc, _ = run_cmd(["git", "diff", "--name-only", base_rev], cwd=repo_dir, check=True)
-    changed_tracked = [line.strip() for line in changed_proc.stdout.splitlines() if line.strip()]
-    untracked_proc, _ = run_cmd(
-        ["git", "ls-files", "--others", "--exclude-standard"],
+    changed_proc, _ = run_cmd(
+        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", base_rev],
         cwd=repo_dir,
         check=True,
     )
-    untracked = [line.strip() for line in untracked_proc.stdout.splitlines() if line.strip()]
+    changed_tracked = split_nul_paths(changed_proc.stdout)
+    untracked_proc, _ = run_cmd(
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+        cwd=repo_dir,
+        check=True,
+    )
+    untracked = split_nul_paths(untracked_proc.stdout)
 
     forbid_path_hits: list[dict[str, str]] = []
     for rel in changed_tracked + untracked:
@@ -466,7 +487,11 @@ def inspect_git_diff(
 
     forbid_diff_hits: list[dict[str, str]] = []
     if forbid_diff_patterns:
-        diff_proc, _ = run_cmd(["git", "diff", "--unified=0", base_rev], cwd=repo_dir, check=True)
+        diff_proc, _ = run_cmd(
+            ["git", "-c", "core.quotePath=false", "diff", "--unified=0", base_rev],
+            cwd=repo_dir,
+            check=True,
+        )
         current_file = ""
         for line in diff_proc.stdout.splitlines():
             if line.startswith("+++ b/"):

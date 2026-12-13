@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -184,20 +185,31 @@ def compute_wrong_cwd(cwd: Path, expected_raw: str | None) -> bool | None:
     return actual != expected and expected not in actual.parents
 
 
-def write_bytes_pipe_safe(stream: Any, payload: bytes) -> None:
-    if not payload:
-        return
+def pump_stream(pipe: Any, target: Any, buf: bytearray) -> None:
+    """Forward child pipe bytes immediately to target while buffering for telemetry."""
+    broken = False
+    fd = pipe.fileno()
     try:
-        stream.write(payload)
-        stream.flush()
-    except BrokenPipeError:
-        # Preserve doclint's closed-pipe contract: keep child exit code silently.
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, stream.fileno())
-            os.close(devnull)
-        except OSError:
-            pass
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if not broken:
+                try:
+                    target.write(chunk)
+                    target.flush()
+                except BrokenPipeError:
+                    broken = True
+                    # Preserve doclint's closed-pipe contract without Python stderr noise.
+                    try:
+                        devnull = os.open(os.devnull, os.O_WRONLY)
+                        os.dup2(devnull, target.fileno())
+                        os.close(devnull)
+                    except OSError:
+                        pass
+    finally:
+        pipe.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -210,32 +222,44 @@ def main(argv: list[str] | None = None) -> int:
     cfg_path = resolve_config_path(cwd, args)
 
     t0 = time.monotonic()
-    proc = subprocess.run([real_bin, *args], capture_output=True)
+    proc = subprocess.Popen(
+        [real_bin, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    t_out = threading.Thread(target=pump_stream, args=(proc.stdout, sys.stdout.buffer, stdout_buf))
+    t_err = threading.Thread(target=pump_stream, args=(proc.stderr, sys.stderr.buffer, stderr_buf))
+    t_out.start()
+    t_err.start()
+    returncode = proc.wait()
+    t_out.join()
+    t_err.join()
     duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
     if trace_log:
-        stdout_text = proc.stdout.decode("utf-8", errors="replace")
-        stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        stdout_text = stdout_buf.decode("utf-8", errors="replace")
+        stderr_text = stderr_buf.decode("utf-8", errors="replace")
         record = {
             "ts": round(time.time(), 3),
             "argv": args,
             "cwd": str(cwd),
             "wrong_cwd": compute_wrong_cwd(cwd, expected_cwd),
-            "exit_code": proc.returncode,
+            "exit_code": returncode,
             "duration_ms": duration_ms,
             "config_sha": hash_file_or_none(cfg_path),
-            "stdout_bytes": len(proc.stdout),
+            "stdout_bytes": len(stdout_buf),
             "stderr_excerpt": stderr_text[:600] if stderr_text else "",
-            **classify_outcome(args, proc.returncode, stdout_text, stderr_text),
+            **classify_outcome(args, returncode, stdout_text, stderr_text),
         }
         log_path = Path(trace_log)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record) + "\n")
 
-    write_bytes_pipe_safe(sys.stdout.buffer, proc.stdout)
-    write_bytes_pipe_safe(sys.stderr.buffer, proc.stderr)
-    return proc.returncode
+    return returncode
 
 
 if __name__ == "__main__":

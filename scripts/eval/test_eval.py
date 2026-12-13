@@ -142,6 +142,49 @@ class TraceShimTests(unittest.TestCase):
             self.assertFalse(records[2]["wrong_cwd"])
             self.assertEqual(records[2]["exit_code"], 1)
 
+    def test_shim_streams_interactive_output_before_child_exits(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="doclint-stream-test-") as td:
+            root = Path(td)
+            child = root / "interactive-child"
+            child.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "print('OPEN_AUTH_URL:https://example.test/auth', flush=True)\n"
+                "sys.stdin.readline()\n"
+                "print('AUTH_DONE', flush=True)\n",
+                encoding="utf-8",
+            )
+            child.chmod(child.stat().st_mode | stat.S_IXUSR)
+            trace_log = root / "trace.jsonl"
+
+            env = os.environ.copy()
+            env["DOCLINT_REAL_BIN"] = str(child)
+            env["DOCLINT_TRACE_LOG"] = str(trace_log)
+            proc = subprocess.Popen(
+                [sys.executable, str(EVAL_DIR / "trace_shim.py"), "auth", "login", "--no-browser"],
+                cwd=root,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc.stdout is not None and proc.stdin is not None
+            # Must receive the flushed prompt BEFORE unblocking stdin.
+            first_line = proc.stdout.readline()
+            self.assertEqual(first_line.strip(), "OPEN_AUTH_URL:https://example.test/auth")
+            self.assertIsNone(proc.poll())
+            proc.stdin.write("continue\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            rest, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertIn("AUTH_DONE", rest)
+            records = [json.loads(line) for line in trace_log.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["subcommand"], "auth")
+            self.assertGreater(records[0]["stdout_bytes"], 0)
+
 
 class EvalWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -520,6 +563,82 @@ class EvalWorkflowTests(unittest.TestCase):
         self.assertEqual(m1["mutations"]["defect_total"], 3)
         self.assertEqual(len(m1["diff"]["forbid_path_hits"]), 1)
         self.assertEqual(m1["diff"]["forbid_path_hits"][0]["path"], "frozen/forbidden.md")
+
+    def test_prepare_isolates_linked_git_worktree_and_audit_decodes_non_ascii_paths(self) -> None:
+        # Build a main repo + linked git worktree (.git is a pointer file!).
+        main_repo = self.root / "main-repo"
+        write_files(main_repo, {"README.md": "# Main\n", "café.md": "# Tracked Cafe\n"})
+        subprocess.run(["git", "init", "-b", "main"], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=main_repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=main_repo, check=True, capture_output=True)
+
+        wt = self.root / "linked-wt"
+        subprocess.run(
+            ["git", "worktree", "add", "-b", "wt-branch", str(wt)],
+            cwd=main_repo,
+            check=True,
+            capture_output=True,
+        )
+        self.assertTrue((wt / ".git").is_file())
+        wt_head_before = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        # Dirty file in worktree must be snapshotted into prepared copy without mutating wt!
+        (wt / "README.md").write_text("# Main\n\nWorktree snapshot edit.\n", encoding="utf-8")
+
+        run_dir = self.root / "wt-run"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "prepare",
+                    "--source",
+                    str(wt),
+                    "--models",
+                    "m1",
+                    "--run-dir",
+                    str(run_dir),
+                    "--doclint-bin",
+                    self.doclint_bin,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        m1_repo = run_dir / "repos" / "m1"
+        self.assertTrue((m1_repo / ".git").is_dir())
+        self.assertIn("Worktree snapshot edit.", (m1_repo / "README.md").read_text(encoding="utf-8"))
+
+        # Edit both tracked non-ASCII `café.md` and untracked non-ASCII `naïve.md` + commit one!
+        (m1_repo / "café.md").write_text("# Tracked Cafe\n\nFORBIDDEN_REMEDY\n", encoding="utf-8")
+        subprocess.run(["git", "add", "café.md"], cwd=m1_repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "model edit"], cwd=m1_repo, check=True, capture_output=True)
+        write_files(m1_repo, {"naïve.md": "# Untracked\n\nFORBIDDEN_REMEDY\n"})
+
+        # Source worktree HEAD and status must be completely untouched!
+        wt_head_after = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        self.assertEqual(wt_head_before, wt_head_after)
+
+        audit_out = self.root / "wt-audit.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = doclint_eval.main(
+                [
+                    "audit",
+                    "--run-dir",
+                    str(run_dir),
+                    "--forbid-diff",
+                    "FORBIDDEN_REMEDY",
+                    "--forbid-path",
+                    r"^(café|naïve)\.md$",
+                    "--out",
+                    str(audit_out),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        m1 = json.loads(audit_out.read_text(encoding="utf-8"))["models"][0]
+        self.assertEqual(sorted(hit["path"] for hit in m1["diff"]["forbid_path_hits"]), ["café.md", "naïve.md"])
+        self.assertEqual(sorted(hit["file"] for hit in m1["diff"]["forbid_diff_hits"]), ["café.md", "naïve.md"])
 
 
 if __name__ == "__main__":
