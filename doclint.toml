@@ -4,12 +4,99 @@
 # `doclint schema` lists every section and `doclint rules` shows every rule's state.
 
 [settings]
-# Markdown files to lint, relative to this file's directory.
-include = ["**/*.md"]
+# Lint root docs and docs/** without sweeping up locally excluded scratch directories.
+include = ["*.md", "docs/**/*.md"]
+# Enable opt-in STR003 (raw HTML) alongside all default rules; keep standard H1 doc titles.
+select = ["ALL"]
+ignore_rules = ["STR004"]
+
+[[kinds]]
+name = "agent-guide"
+files = ["AGENTS.md"]
+required_headings = ["Essential Rules", "Read by Task"]
+
+[[kinds]]
+name = "readme"
+files = ["README.md"]
+required_headings = ["Three-Tier Engine", "Commands"]
+
+[[kinds]]
+name = "architecture"
+files = ["docs/architecture.md"]
+required_headings = ["Design Principles", "Three-Tier Engine", "Module Map"]
+
+[[kinds]]
+name = "reference-doc"
+files = ["docs/reference/*.md"]
 
 # AGENTS.md is the routing table for agents: every doc under docs/ must be reachable
 # from it, and every file link in it must lead to an existing file.
 [[rules.registry]]
 id = "agent-guide-index"
+description = "Every doc under docs/ is linked from AGENTS.md and every link there resolves"
 index = "AGENTS.md"
 source_glob = "docs/**/*.md"
+
+[[rules.path_refs]]
+id = "repo-paths"
+description = "Backticked repository file and directory paths must exist"
+check_dirs = true
+
+[[rules.pattern]]
+id = "no-placeholders"
+description = "Ban leftover TODO/FIXME/TBD/XXX placeholders in docs"
+pattern = '\b(TODO|FIXME|TBD|XXX)\b'
+remedy = "Resolve the placeholder or track it in a GitHub issue."
+
+[[rules.vocabulary]]
+id = "terminology"
+description = "Keep core doclint terminology consistent across docs"
+terms = [
+  { prefer = "doclint", avoid = ["DocLint", "doc-lint"] },
+  { prefer = "frontmatter", avoid = ["front matter", "front-matter"] },
+  { prefer = "wikilink", avoid = ["wiki-link", "wiki link"] },
+  { prefer = "OpenRouter", avoid = ["openrouter"] },
+  { prefer = "GitHub", avoid = ["github"] },
+  { prefer = "CommonMark", avoid = ["commonmark"] },
+]
+
+[[rules.facts]]
+id = "agent-guide-links"
+description = "AGENTS.md links only to docs under docs/"
+files = ["AGENTS.md"]
+allow_links_to = ["docs/**/*.md"]
+
+[[rules.facts]]
+id = "docs-links"
+description = "Docs under docs/ link only within docs/ and top-level guides"
+files = ["docs/**/*.md"]
+allow_links_to = ["docs/**/*.md", "AGENTS.md", "README.md"]
+
+[[rules.facts]]
+id = "readme-links"
+description = "README.md links only to LICENSE, AGENTS.md, and docs/"
+files = ["README.md"]
+allow_links_to = ["LICENSE", "AGENTS.md", "docs/**/*.md"]
+
+# Opt-in Tier 3 semantic rules (run only when `--semantic --model <ID>` is passed).
+[[rules.semantic]]
+id = "readme-arch-sync"
+description = "README and linked architecture/guide docs agree on commands, flags, defaults, and exit codes"
+files = ["README.md"]
+mode = "linked_pair"
+targets = ["docs/architecture.md", "AGENTS.md"]
+criteria = { true = "The two documents directly contradict each other on a command, flag, default, exit code, or architecture contract.", false = "The two documents are consistent with each other on commands, flags, defaults, exit codes, and architecture contracts." }
+
+[[rules.semantic]]
+id = "reference-no-history"
+description = "Reference docs hold current contracts, not changelogs or PR narratives"
+files = ["docs/reference/*.md"]
+mode = "doc"
+criteria = { true = "The document contains a changelog, release history, or past PR narrative instead of current reference rules.", false = "The document states current reference contracts, procedures, or rules without historical changelogs or PR narratives." }
+
+[[rules.semantic]]
+id = "doc-diff-sanity"
+description = "Documentation diffs do not introduce placeholders or self-contradictions"
+files = ["*.md", "docs/**/*.md"]
+mode = "diff"
+criteria = { true = "The diff hunk introduces a broken placeholder, unfinished TODO, or self-contradictory documentation claim.", false = "The diff hunk is coherent, complete documentation." }
