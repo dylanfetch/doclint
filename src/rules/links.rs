@@ -492,11 +492,11 @@ impl<'a> MovedCandidates<'a> {
 /// alphanumeric suffix after a non-leading `.` as a file extension (matching `path_refs`).
 fn split_name(path: &RepoPath) -> (&str, Option<&str>) {
     let name = path.file_name();
-    if let Some(ext) = path
-        .extension()
-        .filter(|ext| !ext.is_empty() && ext.chars().all(char::is_alphanumeric))
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.chars().all(char::is_alphanumeric)
     {
-        let stem = path.file_stem().unwrap_or(name);
         (stem, Some(ext))
     } else {
         (name, None)

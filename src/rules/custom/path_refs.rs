@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use super::{Report, finding};
 use crate::config::{PathRefsRule, RuleHeader};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathError};
@@ -372,7 +374,7 @@ impl<'a> Survey<'a> {
         }
 
         let (mut kinds, mut unknown) = (BTreeMap::new(), BTreeMap::new());
-        let mut moved = BTreeMap::new();
+        let mut missing_files: BTreeSet<&'a RepoPath> = BTreeSet::new();
         for site in &sites {
             let target = &site.target;
             if !kinds.contains_key(target) && !unknown.contains_key(target) {
@@ -385,15 +387,22 @@ impl<'a> Survey<'a> {
                     }
                 }
             }
-            let missing = kinds.get(target) == Some(&PathKind::Missing);
-            if missing && site.spelling != Spelling::Directory && !moved.contains_key(target) {
+            if kinds.get(target) == Some(&PathKind::Missing) && site.spelling != Spelling::Directory
+            {
+                missing_files.insert(target);
+            }
+        }
+        let missing_list: Vec<&'a RepoPath> = missing_files.into_iter().collect();
+        let moved: BTreeMap<&'a RepoPath, MovedCandidates<'a>> = missing_list
+            .par_iter()
+            .map(|&target| {
                 let mut candidates = MovedCandidates::same_name_only(index, target);
                 if candidates.same_name().is_empty() {
                     candidates.ensure_similar_stems(index, target, CandidateKind::ExactType);
                 }
-                moved.insert(target, candidates);
-            }
-        }
+                (target, candidates)
+            })
+            .collect();
         Ok(Self {
             sites,
             kinds,
