@@ -130,7 +130,7 @@ impl<'a> Shared<'a> {
                     }) if !glossaries.contains_key(glossary) => {
                         glossaries.insert(glossary, vocabulary::glossary_entries(glossary, docs)?);
                     }
-                    CustomRule::Facts(facts) => needs_inbound |= facts.needs().inbound_links,
+                    CustomRule::Facts(facts) => needs_inbound |= facts.needs_inbound_links(),
                     _ => {}
                 }
             }

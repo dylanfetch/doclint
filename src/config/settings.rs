@@ -121,11 +121,6 @@ impl Settings {
     pub fn is_included(&self, path: &RepoPath) -> bool {
         self.include_set.is_match(path) && !self.ignore_set.is_match(path)
     }
-
-    /// Returns `true` when everything below directory `dir` is ignored.
-    pub fn prunes_dir(&self, dir: &RepoPath) -> bool {
-        self.dir_prune_set.is_match(dir)
-    }
 }
 
 fn owned_or_default(explicit: Option<&[String]>, default: &[&str]) -> Vec<String> {
@@ -381,17 +376,17 @@ mod tests {
         assert!(!settings.is_included(&path("docs/guide.txt")));
         assert!(!settings.is_included(&path("node_modules/pkg/README.md")));
         assert!(!settings.is_included(&path(".doclint/notes.md")));
-        assert!(settings.prunes_dir(&path("node_modules")));
-        assert!(settings.prunes_dir(&path(".doclint")));
-        assert!(!settings.prunes_dir(&path("docs")));
+        assert!(settings.dir_prune_set.is_match(&path("node_modules")));
+        assert!(settings.dir_prune_set.is_match(&path(".doclint")));
+        assert!(!settings.dir_prune_set.is_match(&path("docs")));
 
         // Obsidian's own folders are ignored whole; other dot directories are not.
         for dir in [".obsidian", ".trash"] {
-            assert!(settings.prunes_dir(&path(dir)), "{dir}");
+            assert!(settings.dir_prune_set.is_match(&path(dir)), "{dir}");
             assert!(!settings.is_included(&path(&format!("{dir}/note.md"))));
             assert!(settings.is_included(&path(&format!("notes/{dir}/note.md"))));
         }
-        assert!(!settings.prunes_dir(&path(".github")));
+        assert!(!settings.dir_prune_set.is_match(&path(".github")));
         assert!(settings.is_included(&path(".github/README.md")));
     }
 
@@ -408,8 +403,8 @@ mod tests {
         assert!(!extended.is_included(&path("target/doc/a.md")));
         assert!(!extended.is_included(&path("vendor/lib/a.md")));
         // A file-level ignore never prunes its directory.
-        assert!(extended.prunes_dir(&path("vendor")));
-        assert!(!extended.prunes_dir(&path("docs")));
+        assert!(extended.dir_prune_set.is_match(&path("vendor")));
+        assert!(!extended.dir_prune_set.is_match(&path("docs")));
 
         let overridden =
             compile_for_test("[settings]\nignore = ['drafts/**']\nextend_ignore = ['**/tmp/**']")
@@ -418,8 +413,8 @@ mod tests {
         assert_eq!(overridden.ignore_set.patterns(), ["drafts/**", "**/tmp/**"]);
         assert!(overridden.is_included(&path("target/doc/a.md")));
         assert!(overridden.is_included(&path(".trash/old.md")));
-        assert!(!overridden.prunes_dir(&path(".obsidian")));
-        assert!(overridden.prunes_dir(&path("docs/tmp")));
+        assert!(!overridden.dir_prune_set.is_match(&path(".obsidian")));
+        assert!(overridden.dir_prune_set.is_match(&path("docs/tmp")));
 
         let emptied = compile_for_test("[settings]\nignore = []\ninclude = []")
             .expect("compile")

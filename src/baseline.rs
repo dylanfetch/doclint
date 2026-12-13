@@ -194,6 +194,8 @@ fn parse_record(line: &str) -> Result<Key, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::*;
     use crate::config::Severity;
     use crate::diagnostic::Position;
@@ -202,8 +204,9 @@ mod tests {
 
     fn finding(file: &str, line: usize, identity: FindingIdentity) -> Finding {
         let file = RepoPath::parse(file).expect("valid repo path");
+        let line = NonZeroUsize::new(line).expect("1-based line");
         Finding::builder(BuiltinRule::Lnk001, Severity::Error, file)
-            .position(Position::try_at(line, 1).expect("1-based line"))
+            .position(Position::at(line, NonZeroUsize::MIN))
             .identity(identity)
             .message("broken")
             .remedy("fix")

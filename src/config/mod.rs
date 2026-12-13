@@ -24,10 +24,8 @@ pub use custom::{
     CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, PrefixRoot,
     RegistryRule, RuleHeader, VocabEntry, VocabularyRule, VocabularySource,
 };
-pub use enums::{
-    DocScope, EnumVariant, FrontmatterType, ParseEnumError, SemanticMode, Severity, SluggerDialect,
-};
-pub use facts::{FactCheck, FactNeeds, FactsRule};
+pub use enums::{DocScope, EnumVariant, FrontmatterType, SemanticMode, Severity, SluggerDialect};
+pub use facts::{FactCheck, FactsRule};
 pub use kinds::{Conditional, FieldSpec, FrontmatterSchema, Kind};
 pub use matchers::{DocMatcher, FullMatchRegex, GlobList};
 pub use policy::{CONFIG_FILE_NAME, CompiledPolicy, DocPolicy, RuleInfo};

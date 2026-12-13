@@ -144,7 +144,6 @@ impl IgnoreQuery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitContext {
     root: PathBuf,
-    prefix: String,
 }
 
 impl GitContext {
@@ -154,18 +153,14 @@ impl GitContext {
     /// failure — `git` missing, an unreadable or corrupt repository, a bare repository —
     /// is an error, because it leaves the question unanswered.
     pub fn discover(root: &Path) -> Result<Option<Self>, GitError> {
-        let args = ["rev-parse", "--is-inside-work-tree", "--show-prefix"];
+        let args = ["rev-parse", "--is-inside-work-tree"];
         let (output, _) = collect(root, &args, None)?;
         if output.status.success() {
             let stdout = String::from_utf8(output.stdout)
-                .map_err(|_| malformed(&args, "the work-tree prefix is not UTF-8"))?;
-            let (inside, prefix) = stdout
-                .split_once('\n')
-                .ok_or_else(|| malformed(&args, "expected work-tree flag and prefix"))?;
-            return match inside.trim_end_matches('\r') {
+                .map_err(|_| malformed(&args, "the work-tree flag is not UTF-8"))?;
+            return match stdout.trim_end_matches(['\r', '\n']) {
                 "true" => Ok(Some(Self {
                     root: root.to_path_buf(),
-                    prefix: prefix.trim_end_matches(['\r', '\n']).to_owned(),
                 })),
                 "false" => Err(GitError::NotARepository {
                     root: root.to_path_buf(),
@@ -194,11 +189,6 @@ impl GitContext {
     /// Lint root every query runs in.
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// Lint root relative to the top of the work tree: `""`, or a path ending in `/`.
-    pub fn prefix(&self) -> &str {
-        &self.prefix
     }
 
     /// Classifies `paths` with one `git check-ignore --stdin -z` call.

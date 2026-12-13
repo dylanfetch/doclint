@@ -426,19 +426,6 @@ fn classify_env_key(env: &impl Fn(&str) -> Option<OsString>) -> EnvVarState {
     }
 }
 
-/// Reads `OPENROUTER_API_KEY` only (for [`super::DecisionClient::from_env`]).
-pub(super) fn resolve_env_credential() -> Credential {
-    resolve_env_credential_with(&process_env)
-}
-
-fn resolve_env_credential_with(env: &impl Fn(&str) -> Option<OsString>) -> Credential {
-    match classify_env_key(env) {
-        EnvVarState::Valid(key) => Credential::Key(key),
-        EnvVarState::Invalid => Credential::Problem(CredentialProblem::InvalidEnvKey),
-        EnvVarState::Absent => Credential::Missing,
-    }
-}
-
 /// Resolves OpenRouter credentials in precedence order:
 /// 1. `OPENROUTER_API_KEY` environment variable
 /// 2. Stored `auth.json` in the user's config directory
@@ -839,6 +826,7 @@ impl PendingCallback {
             &mut self.stream,
             200,
             "OK",
+            "",
             "text/html; charset=utf-8",
             body,
         );
@@ -854,6 +842,7 @@ impl PendingCallback {
             &mut self.stream,
             500,
             "Internal Server Error",
+            "",
             "text/html; charset=utf-8",
             body,
         );
@@ -1037,7 +1026,14 @@ fn handle_connection(
         return ConnectionAction::Ignore;
     }
     if method != "GET" {
-        let _ = write_method_not_allowed(stream);
+        let _ = write_http_response(
+            stream,
+            405,
+            "Method Not Allowed",
+            "allow: GET\r\n",
+            "text/plain; charset=utf-8",
+            "Method not allowed.\n",
+        );
         return ConnectionAction::Ignore;
     }
     match validate_callback_query(query.unwrap_or(""), expected_state) {
@@ -1048,15 +1044,28 @@ fn handle_connection(
                         <h1>Authentication was not completed</h1>\
                         <p>You can close this tab and return to your terminal.</p>\
                         </body></html>\n";
-            let _ =
-                write_http_response(stream, 400, "Bad Request", "text/html; charset=utf-8", html);
+            let _ = write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "",
+                "text/html; charset=utf-8",
+                html,
+            );
             ConnectionAction::TerminalError(error)
         }
     }
 }
 
 fn write_plain(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
-    let _ = write_http_response(stream, status, reason, "text/plain; charset=utf-8", body);
+    let _ = write_http_response(
+        stream,
+        status,
+        reason,
+        "",
+        "text/plain; charset=utf-8",
+        body,
+    );
 }
 
 fn parse_request_line(bytes: &[u8]) -> Option<(&str, &str)> {
@@ -1125,32 +1134,18 @@ fn write_http_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
+    extra_headers: &str,
     content_type: &str,
     body: &str,
 ) -> io::Result<()> {
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\n\
+         {extra_headers}\
          content-type: {content_type}\r\n\
          content-length: {}\r\n\
          cache-control: no-store\r\n\
          referrer-policy: no-referrer\r\n\
          x-content-type-options: nosniff\r\n\
-         connection: close\r\n\r\n\
-         {body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes())?;
-    stream.flush()
-}
-
-fn write_method_not_allowed(stream: &mut TcpStream) -> io::Result<()> {
-    let body = "Method not allowed.\n";
-    let response = format!(
-        "HTTP/1.1 405 Method Not Allowed\r\n\
-         allow: GET\r\n\
-         content-type: text/plain; charset=utf-8\r\n\
-         content-length: {}\r\n\
-         cache-control: no-store\r\n\
          connection: close\r\n\r\n\
          {body}",
         body.len()

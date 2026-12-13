@@ -41,9 +41,8 @@ fn discover_separates_repository_non_repository_and_failure() {
 
     let repo = TempTree::repo("git-discover");
     repo.write("docs/guide.md", "# Guide\n");
-    assert_eq!(context(&repo).prefix(), "");
+    assert_eq!(context(&repo).root(), repo.path());
     let nested = GitContext::require(&repo.path().join("docs")).expect("nested root");
-    assert_eq!(nested.prefix(), "docs/");
     assert_eq!(nested.root(), repo.path().join("docs"));
 
     // A broken repository is not a confirmed non-repository.

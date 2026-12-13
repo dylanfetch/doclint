@@ -7,10 +7,9 @@ use std::fmt::{self, Write as _};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
-use std::str::FromStr;
 
 use serde::ser::SerializeMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Serialize, Serializer};
 
 use crate::config::{SemanticMode, Severity};
 use crate::rules::{BuiltinRule, CustomRuleId, RuleId};
@@ -99,9 +98,14 @@ impl RepoPath {
             .and_then(OsStr::to_str)
     }
 
+    /// Parent directory inside the repository as a borrowed slice, or `None` at the root.
+    pub fn parent_str(&self) -> Option<&str> {
+        self.0.rsplit_once('/').map(|(dir, _)| dir)
+    }
+
     /// Parent directory inside the repository, or `None` for top-level entries.
     pub fn parent(&self) -> Option<Self> {
-        self.0.rsplit_once('/').map(|(dir, _)| Self(dir.to_owned()))
+        self.parent_str().map(|dir| Self(dir.to_owned()))
     }
 
     /// Resolves a relative link or path against this file's parent directory.
@@ -177,46 +181,12 @@ impl fmt::Display for RepoPath {
     }
 }
 
-impl FromStr for RepoPath {
-    type Err = RepoPathError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<&str> for RepoPath {
-    type Error = RepoPathError;
-
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
-        Self::parse(raw)
-    }
-}
-
-impl TryFrom<String> for RepoPath {
-    type Error = RepoPathError;
-
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
-    }
-}
-
 impl Serialize for RepoPath {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for RepoPath {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(de::Error::custom)
     }
 }
 
@@ -243,27 +213,6 @@ impl Position {
     pub const fn at(line: NonZeroUsize, col: NonZeroUsize) -> Self {
         Self::At { line, col }
     }
-
-    /// Attempts to construct a 1-based position, returning `None` if `line` or `col` is `0`.
-    pub const fn try_at(line: usize, col: usize) -> Option<Self> {
-        match (NonZeroUsize::new(line), NonZeroUsize::new(col)) {
-            (Some(line), Some(col)) => Some(Self::At { line, col }),
-            _ => None,
-        }
-    }
-
-    /// Constructs a 1-based position from 0-based line and column indices.
-    pub const fn from_zero_based(line_idx: usize, col_idx: usize) -> Self {
-        Self::At {
-            line: NonZeroUsize::MIN.saturating_add(line_idx),
-            col: NonZeroUsize::MIN.saturating_add(col_idx),
-        }
-    }
-
-    /// Returns `true` when this position is document-scoped.
-    pub const fn is_document(self) -> bool {
-        matches!(self, Self::Document)
-    }
 }
 
 impl fmt::Display for Position {
@@ -289,62 +238,6 @@ impl Serialize for Position {
                 map.end()
             }
         }
-    }
-}
-
-impl<'de> Deserialize<'de> for Position {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct PositionVisitor;
-
-        impl<'de> de::Visitor<'de> for PositionVisitor {
-            type Value = Position;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(
-                    "an empty object or an object with positive 1-based `line` and `col`",
-                )
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: de::MapAccess<'de>,
-            {
-                let mut line: Option<NonZeroUsize> = None;
-                let mut col: Option<NonZeroUsize> = None;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "line" => {
-                            if line.is_some() {
-                                return Err(de::Error::duplicate_field("line"));
-                            }
-                            line = Some(map.next_value()?);
-                        }
-                        "col" => {
-                            if col.is_some() {
-                                return Err(de::Error::duplicate_field("col"));
-                            }
-                            col = Some(map.next_value()?);
-                        }
-                        unknown => {
-                            return Err(de::Error::unknown_field(unknown, &["line", "col"]));
-                        }
-                    }
-                }
-
-                match (line, col) {
-                    (None, None) => Ok(Position::Document),
-                    (Some(line), Some(col)) => Ok(Position::At { line, col }),
-                    (Some(_), None) => Err(de::Error::missing_field("col")),
-                    (None, Some(_)) => Err(de::Error::missing_field("line")),
-                }
-            }
-        }
-
-        deserializer.deserialize_map(PositionVisitor)
     }
 }
 
@@ -571,14 +464,6 @@ impl fmt::Display for FindingIdentity {
     }
 }
 
-impl FromStr for FindingIdentity {
-    type Err = IdentityParseError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse_canonical(raw)
-    }
-}
-
 impl Serialize for FindingIdentity {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -588,18 +473,8 @@ impl Serialize for FindingIdentity {
     }
 }
 
-impl<'de> Deserialize<'de> for FindingIdentity {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse_canonical(&raw).map_err(de::Error::custom)
-    }
-}
-
 /// Compiler-grade lint diagnostic emitted by built-in, custom, or Tier 3 rules.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
     /// Rule identifier (`Builtin` or validated `Custom`).
     pub code: RuleId,
@@ -720,12 +595,6 @@ impl<M, R> FindingBuilder<M, R> {
         self
     }
 
-    /// Sets a 1-based line and column [`Position::At`].
-    #[must_use]
-    pub fn at(self, line: NonZeroUsize, col: NonZeroUsize) -> Self {
-        self.position(Position::At { line, col })
-    }
-
     /// Sets the stable [`FindingIdentity`].
     #[must_use]
     pub fn identity(mut self, identity: FindingIdentity) -> Self {
@@ -787,7 +656,7 @@ fn format_location(file: &RepoPath, position: Position) -> String {
 }
 
 /// Typed cause of an incomplete Tier 3 semantic execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IncompleteReason {
     /// Remaining `--max-cost` budget was insufficient before dispatching a request.
@@ -823,7 +692,7 @@ impl fmt::Display for IncompleteReason {
 /// Carries only rule ID, normalized repository path, source position, context mode, and
 /// deterministic item subject — never document text, prompts, headers, response bodies,
 /// or credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SemanticFailureSite {
     /// Semantic rule ID being evaluated when execution stopped.
     pub rule: CustomRuleId,
@@ -863,51 +732,12 @@ pub enum SemanticOutcome {
         /// `true` when a paid remote request may have been accepted despite no usable response.
         billing_uncertain: bool,
         /// Redacted rule/document/item location where execution stopped, when tied to an item.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         failed_item: Option<SemanticFailureSite>,
         /// Number of scheduled items that remained unfinished when execution stopped.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         remaining_items: Option<usize>,
     },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum SemanticOutcomeWire {
-    Complete {},
-    Incomplete {
-        reason: IncompleteReason,
-        detail: String,
-        billing_uncertain: bool,
-        #[serde(default)]
-        failed_item: Option<SemanticFailureSite>,
-        #[serde(default)]
-        remaining_items: Option<usize>,
-    },
-}
-
-impl<'de> Deserialize<'de> for SemanticOutcome {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        match SemanticOutcomeWire::deserialize(deserializer)? {
-            SemanticOutcomeWire::Complete {} => Ok(Self::Complete),
-            SemanticOutcomeWire::Incomplete {
-                reason,
-                detail,
-                billing_uncertain,
-                failed_item,
-                remaining_items,
-            } => Ok(Self::Incomplete {
-                reason,
-                detail,
-                billing_uncertain,
-                failed_item,
-                remaining_items,
-            }),
-        }
-    }
 }
 
 impl SemanticOutcome {
@@ -915,29 +745,13 @@ impl SemanticOutcome {
     pub const fn is_complete(&self) -> bool {
         matches!(self, Self::Complete)
     }
-
-    /// Returns `true` when semantic checks stopped incomplete.
-    pub const fn is_incomplete(&self) -> bool {
-        matches!(self, Self::Incomplete { .. })
-    }
-
-    /// Returns `true` when external billing state is uncertain.
-    pub const fn billing_uncertain(&self) -> bool {
-        matches!(
-            self,
-            Self::Incomplete {
-                billing_uncertain: true,
-                ..
-            }
-        )
-    }
 }
 
 /// Exit code emitted when Tier 3 semantic execution finishes incomplete (BSD `EX_TEMPFAIL`).
 pub const EXIT_CODE_INCOMPLETE: u8 = 75;
 
 /// High-level run verdict driving text reports, JSON output, and process exit codes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// Zero errors and zero warnings, and any requested semantic checks completed.
@@ -981,19 +795,6 @@ impl Verdict {
         } else {
             Self::Pass
         }
-    }
-
-    /// Computes a [`Verdict`] directly from emitted findings and an optional Tier 3 outcome.
-    pub fn from_findings(findings: &[Finding], semantic: Option<&SemanticOutcome>) -> Self {
-        let mut errors = 0usize;
-        let mut warnings = 0usize;
-        for finding in findings {
-            match finding.severity {
-                Severity::Error => errors += 1,
-                Severity::Warning => warnings += 1,
-            }
-        }
-        Self::from_counts(errors, warnings, semantic)
     }
 
     /// Maps this verdict to its numeric CLI exit status (`0`, `1`, `2`, or `75`).
@@ -1121,17 +922,6 @@ struct CheckReportWire<'a> {
 }
 
 impl CheckReport {
-    /// Builds the report of a deterministic run for `findings`, reported in the order given.
-    pub fn new(findings: Vec<Finding>) -> Self {
-        Self::build(findings, None, None)
-    }
-
-    /// Builds the report of a run that requested Tier 3. An incomplete `semantic`
-    /// outcome makes the verdict incomplete whatever was found.
-    pub fn with_semantic(findings: Vec<Finding>, semantic: SemanticReport) -> Self {
-        Self::build(findings, Some(semantic), None)
-    }
-
     /// Builds the report for the `findings` left to report. `baselined` is how many more
     /// a baseline hid, or `None` when the run read no baseline.
     pub(crate) fn build(
@@ -1153,31 +943,6 @@ impl CheckReport {
             baselined,
             semantic,
         }
-    }
-
-    /// Reported findings.
-    pub fn findings(&self) -> &[Finding] {
-        &self.findings
-    }
-
-    /// Number of error findings.
-    pub const fn errors(&self) -> usize {
-        self.errors
-    }
-
-    /// Number of warning findings.
-    pub const fn warnings(&self) -> usize {
-        self.warnings
-    }
-
-    /// Number of findings a baseline hid; `None` when the run read no baseline.
-    pub const fn baselined(&self) -> Option<usize> {
-        self.baselined
-    }
-
-    /// Tier 3 outcome and cost; `None` when Tier 3 was not requested.
-    pub const fn semantic(&self) -> Option<&SemanticReport> {
-        self.semantic.as_ref()
     }
 
     /// Verdict of the run.
@@ -1456,34 +1221,6 @@ pub enum RuleSummary {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-enum RuleSummaryWire {
-    On {},
-    Conditional { detail: String },
-    Off { reason: String },
-}
-
-impl<'de> Deserialize<'de> for RuleSummary {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        match RuleSummaryWire::deserialize(deserializer)? {
-            RuleSummaryWire::On {} => Ok(Self::On),
-            RuleSummaryWire::Conditional { detail } => Ok(Self::Conditional { detail }),
-            RuleSummaryWire::Off { reason } => Ok(Self::Off { reason }),
-        }
-    }
-}
-
-impl RuleSummary {
-    /// Returns `true` when the rule is active (`On` or `Conditional`).
-    pub const fn is_active(&self) -> bool {
-        matches!(self, Self::On | Self::Conditional { .. })
-    }
-}
-
 impl fmt::Display for RuleSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1656,39 +1393,25 @@ mod tests {
                 "expected EscapesRoot for `{escape}`"
             );
         }
+    }
 
-        // Deserialization enforces the same validation boundary.
-        let deserialized: RepoPath =
-            serde_json::from_str(r#""docs\\guide.md""#).expect("valid serde path");
-        assert_eq!(deserialized.as_str(), "docs/guide.md");
-        assert!(serde_json::from_str::<RepoPath>(r#""..\\secret.md""#).is_err());
-        assert!(serde_json::from_str::<RepoPath>(r#""/abs/path.md""#).is_err());
+    fn pos(line: usize, col: usize) -> Position {
+        Position::at(
+            NonZeroUsize::new(line).expect("1-based line"),
+            NonZeroUsize::new(col).expect("1-based col"),
+        )
     }
 
     #[test]
     fn position_document_omits_location_in_text_and_json() {
         let doc_json = serde_json::to_value(Position::Document).expect("serialize doc pos");
         assert_eq!(doc_json, serde_json::json!({}));
-        assert_eq!(
-            serde_json::from_value::<Position>(doc_json).expect("deserialize doc pos"),
-            Position::Document
-        );
         assert_eq!(Position::Document.to_string(), "");
-        assert!(Position::Document.is_document());
 
-        let at = Position::try_at(12, 5).expect("1-based position");
+        let at = pos(12, 5);
         let at_json = serde_json::to_value(at).expect("serialize at pos");
         assert_eq!(at_json, serde_json::json!({ "line": 12, "col": 5 }));
-        assert_eq!(
-            serde_json::from_value::<Position>(at_json).expect("deserialize at pos"),
-            at
-        );
         assert_eq!(at.to_string(), "12:5");
-        assert!(!at.is_document());
-        assert_eq!(
-            Position::from_zero_based(0, 0),
-            Position::at(NonZeroUsize::MIN, NonZeroUsize::MIN)
-        );
 
         let file = RepoPath::parse("docs/guide.md").expect("path");
         let doc_finding = Finding::for_builtin(BuiltinRule::Fmt001, file.clone())
@@ -1705,15 +1428,9 @@ mod tests {
                 .format_text()
                 .starts_with("error[FMT001] docs/guide.md: ")
         );
-        let roundtrip: Finding =
-            serde_json::from_value(doc_finding_json).expect("finding roundtrip");
-        assert_eq!(roundtrip, doc_finding);
 
         let at_finding = Finding::for_builtin(BuiltinRule::Lnk001, file)
-            .at(
-                NonZeroUsize::new(4).expect("non-zero"),
-                NonZeroUsize::new(9).expect("non-zero"),
-            )
+            .position(pos(4, 9))
             .identity(FindingIdentity::LinkTarget("../missing.md".to_owned()))
             .message("broken link")
             .remedy("update target")
@@ -1727,9 +1444,6 @@ mod tests {
                 .format_text()
                 .starts_with("error[LNK001] docs/guide.md:4:9: ")
         );
-        let at_roundtrip: Finding =
-            serde_json::from_value(at_finding_json).expect("at finding roundtrip");
-        assert_eq!(at_roundtrip, at_finding);
 
         // Custom rule builder with severity override.
         let custom_id = RuleId::parse("no-todo").expect("custom rule id");
@@ -1745,62 +1459,6 @@ mod tests {
         .build();
         assert_eq!(custom_finding.severity, Severity::Warning);
         assert_eq!(custom_finding.code.as_str(), "no-todo");
-    }
-
-    #[test]
-    fn position_rejects_zero_partial_and_unknown_coordinates() {
-        assert_eq!(Position::try_at(0, 1), None);
-        assert_eq!(Position::try_at(1, 0), None);
-        assert_eq!(Position::try_at(0, 0), None);
-
-        for bad_pos in [
-            r#"{"line": 0, "col": 1}"#,
-            r#"{"line": 1, "col": 0}"#,
-            r#"{"line": 0, "col": 0}"#,
-            r#"{"line": 1}"#,
-            r#"{"col": 1}"#,
-            r#"{"lines": 1, "col": 1}"#,
-        ] {
-            assert!(
-                serde_json::from_str::<Position>(bad_pos).is_err(),
-                "expected error for `{bad_pos}`"
-            );
-        }
-
-        // Partial or zero flattened location in Finding JSON fails closed.
-        for bad_finding in [
-            serde_json::json!({
-                "code": "LNK001",
-                "severity": "error",
-                "file": "docs/guide.md",
-                "line": 4,
-                "message": "broken link",
-                "remedy": "update target",
-                "identity": "doc"
-            }),
-            serde_json::json!({
-                "code": "LNK001",
-                "severity": "error",
-                "file": "docs/guide.md",
-                "line": 0,
-                "col": 1,
-                "message": "broken link",
-                "remedy": "update target",
-                "identity": "doc"
-            }),
-            serde_json::json!({
-                "code": "LNK001",
-                "severity": "error",
-                "file": "docs/guide.md",
-                "line": 1,
-                "col": 0,
-                "message": "broken link",
-                "remedy": "update target",
-                "identity": "doc"
-            }),
-        ] {
-            assert!(serde_json::from_value::<Finding>(bad_finding).is_err());
-        }
     }
 
     #[test]
@@ -1870,10 +1528,10 @@ mod tests {
             let decoded = FindingIdentity::parse_canonical(&encoded).expect("decode canonical");
             assert_eq!(&decoded, identity);
 
-            let json = serde_json::to_string(identity).expect("serialize identity");
-            let from_json: FindingIdentity =
-                serde_json::from_str(&json).expect("deserialize identity");
-            assert_eq!(&from_json, identity);
+            assert_eq!(
+                serde_json::to_value(identity).expect("serialize identity"),
+                serde_json::Value::String(encoded)
+            );
         }
     }
 
@@ -1947,19 +1605,19 @@ mod tests {
             .remedy("r")
             .build();
         let f2 = Finding::for_builtin(BuiltinRule::Lnk001, a.clone())
-            .position(Position::try_at(2, 1).expect("pos"))
+            .position(pos(2, 1))
             .identity(FindingIdentity::LinkTarget("x.md".to_owned()))
             .message("m")
             .remedy("r")
             .build();
         let f3 = Finding::for_builtin(BuiltinRule::Lnk002, a)
-            .position(Position::try_at(2, 1).expect("pos"))
+            .position(pos(2, 1))
             .identity(FindingIdentity::LinkTarget("x.md#h".to_owned()))
             .message("m")
             .remedy("r")
             .build();
         let f4 = Finding::for_builtin(BuiltinRule::Str001, b)
-            .position(Position::try_at(1, 1).expect("pos"))
+            .position(pos(1, 1))
             .identity(FindingIdentity::Heading("dup".to_owned()))
             .message("m")
             .remedy("r")
@@ -1986,8 +1644,6 @@ mod tests {
 
         let complete = SemanticOutcome::Complete;
         assert!(complete.is_complete());
-        assert!(!complete.is_incomplete());
-        assert!(!complete.billing_uncertain());
 
         let incomplete = SemanticOutcome::Incomplete {
             reason: IncompleteReason::TransportError,
@@ -1997,8 +1653,6 @@ mod tests {
             remaining_items: None,
         };
         assert!(!incomplete.is_complete());
-        assert!(incomplete.is_incomplete());
-        assert!(incomplete.billing_uncertain());
 
         // SemanticOutcome::Incomplete fails closed even when deterministic errors exist.
         assert_eq!(Verdict::from_counts(0, 0, None), Verdict::Pass);
@@ -2026,64 +1680,10 @@ mod tests {
         );
         let comp_json = serde_json::to_value(&complete).expect("serialize complete");
         assert_eq!(comp_json, serde_json::json!({ "status": "complete" }));
-        assert_eq!(
-            serde_json::from_value::<SemanticOutcome>(comp_json).expect("roundtrip complete"),
-            complete
-        );
-
-        let inc_roundtrip: SemanticOutcome =
-            serde_json::from_value(inc_json).expect("deserialize semantic outcome");
-        assert_eq!(inc_roundtrip, incomplete);
-
-        // Contradictory wire payloads fail closed instead of decoding as `Complete`.
-        for bad_outcome in [
-            serde_json::json!({
-                "status": "complete",
-                "reason": "transport_error",
-                "detail": "connection reset",
-                "billing_uncertain": true
-            }),
-            serde_json::json!({
-                "status": "complete",
-                "billing_uncertain": true
-            }),
-            serde_json::json!({
-                "status": "complete",
-                "reason": null
-            }),
-            serde_json::json!({
-                "status": "incomplete",
-                "reason": "transport_error",
-                "detail": "x",
-                "billing_uncertain": true,
-                "unexpected": 1
-            }),
-        ] {
-            assert!(serde_json::from_value::<SemanticOutcome>(bad_outcome).is_err());
-        }
-
-        let file = RepoPath::parse("docs/a.md").expect("file");
-        let warn_finding = Finding::for_builtin(BuiltinRule::Fmt003, file.clone())
-            .message("unknown key")
-            .remedy("remove key")
-            .build();
-        let err_finding = Finding::for_builtin(BuiltinRule::Lnk001, file)
-            .message("broken link")
-            .remedy("fix link")
-            .build();
-        assert_eq!(Verdict::from_findings(&[], None), Verdict::Pass);
-        assert_eq!(
-            Verdict::from_findings(std::slice::from_ref(&warn_finding), None),
-            Verdict::Warn
-        );
-        assert_eq!(
-            Verdict::from_findings(&[warn_finding, err_finding], None),
-            Verdict::Fail
-        );
     }
 
     #[test]
-    fn semantic_failure_site_roundtrips_formats_and_fails_closed() {
+    fn semantic_failure_site_serializes_and_formats() {
         let site = SemanticFailureSite {
             rule: CustomRuleId::parse("prose-clarity").expect("custom rule"),
             file: RepoPath::parse("docs/guide.md").expect("path"),
@@ -2115,15 +1715,11 @@ mod tests {
                 "remaining_items": 3
             })
         );
-        assert_eq!(
-            serde_json::from_value::<SemanticOutcome>(with_site_json).expect("roundtrip with site"),
-            with_site
-        );
 
         let positioned_site = SemanticFailureSite {
             rule: CustomRuleId::parse("spec-drift").expect("custom rule"),
             file: RepoPath::parse("guides/g.md").expect("path"),
-            position: Position::try_at(3, 5).expect("pos"),
+            position: pos(3, 5),
             mode: SemanticMode::LinkedPair,
             subject: "specs/api.md".to_owned(),
         };
@@ -2138,10 +1734,6 @@ mod tests {
                 "mode": "linked_pair",
                 "subject": "specs/api.md"
             })
-        );
-        assert_eq!(
-            serde_json::from_value::<SemanticFailureSite>(positioned_json).expect("roundtrip site"),
-            positioned_site
         );
         assert_eq!(
             format_semantic_stop(Some(&site), Some(3)).as_deref(),
@@ -2162,68 +1754,6 @@ mod tests {
             Some("4 item(s) remaining")
         );
         assert_eq!(format_semantic_stop(None, None), None);
-    }
-
-    #[test]
-    fn semantic_failure_site_rejects_contradictory_wire_payloads() {
-        for bad_outcome in [
-            serde_json::json!({
-                "status": "complete",
-                "remaining_items": 1
-            }),
-            serde_json::json!({
-                "status": "complete",
-                "failed_item": {
-                    "rule": "tone",
-                    "file": "docs/a.md",
-                    "mode": "doc",
-                    "subject": "document"
-                }
-            }),
-            serde_json::json!({
-                "status": "incomplete",
-                "reason": "upstream_error",
-                "detail": "x",
-                "billing_uncertain": true,
-                "failed_item": {
-                    "rule": "LNK001",
-                    "file": "docs/a.md",
-                    "mode": "doc",
-                    "subject": "document"
-                }
-            }),
-            serde_json::json!({
-                "status": "incomplete",
-                "reason": "upstream_error",
-                "detail": "x",
-                "billing_uncertain": true,
-                "failed_item": {
-                    "rule": "tone",
-                    "file": "docs/a.md",
-                    "line": 1,
-                    "mode": "doc",
-                    "subject": "document"
-                }
-            }),
-            serde_json::json!({
-                "status": "incomplete",
-                "reason": "upstream_error",
-                "detail": "x",
-                "billing_uncertain": true,
-                "failed_item": {
-                    "rule": "tone",
-                    "file": "docs/a.md",
-                    "mode": "doc",
-                    "subject": "document",
-                    "extra": true
-                }
-            }),
-        ] {
-            assert!(
-                serde_json::from_value::<SemanticOutcome>(bad_outcome.clone()).is_err(),
-                "expected rejection for {bad_outcome}"
-            );
-        }
     }
 
     #[test]
@@ -2331,20 +1861,14 @@ mod tests {
     #[test]
     fn rule_summary_prevents_disabled_reason_on_active_rules() {
         let on = RuleSummary::On;
-        assert!(on.is_active());
         assert_eq!(on.to_string(), "on");
         let on_json = serde_json::to_value(&on).expect("on json");
         assert_eq!(on_json, serde_json::json!({ "state": "on" }));
         assert!(on_json.get("reason").is_none());
-        assert_eq!(
-            serde_json::from_value::<RuleSummary>(on_json).expect("roundtrip on"),
-            on
-        );
 
         let cond = RuleSummary::Conditional {
             detail: "matches kind `adr`".to_owned(),
         };
-        assert!(cond.is_active());
         assert_eq!(cond.to_string(), "conditional (matches kind `adr`)");
         let cond_json = serde_json::to_value(&cond).expect("cond json");
         assert_eq!(
@@ -2356,33 +1880,11 @@ mod tests {
         let off = RuleSummary::Off {
             reason: "disabled by default".to_owned(),
         };
-        assert!(!off.is_active());
         assert_eq!(off.to_string(), "off (disabled by default)");
         let off_json = serde_json::to_value(&off).expect("off json");
         assert_eq!(
             off_json,
             serde_json::json!({ "state": "off", "reason": "disabled by default" })
-        );
-        assert_eq!(
-            serde_json::from_value::<RuleSummary>(off_json).expect("roundtrip"),
-            off
-        );
-
-        // Contradictory wire payloads cannot attach a disabled reason to active states.
-        assert!(
-            serde_json::from_value::<RuleSummary>(serde_json::json!({
-                "state": "on",
-                "reason": "disabled by default"
-            }))
-            .is_err()
-        );
-        assert!(
-            serde_json::from_value::<RuleSummary>(serde_json::json!({
-                "state": "conditional",
-                "detail": "adr",
-                "reason": "disabled"
-            }))
-            .is_err()
         );
     }
 }

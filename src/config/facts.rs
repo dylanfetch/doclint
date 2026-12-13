@@ -6,6 +6,7 @@ use super::ConfigError;
 use super::custom::RuleHeader;
 use super::matchers::{DocMatcher, GlobList, require_non_blank};
 use super::raw::RawFacts;
+use crate::rules::code_list;
 
 /// One typed fact check of a facts rule.
 #[derive(Debug, Clone)]
@@ -62,36 +63,6 @@ pub enum FactCheck {
     },
 }
 
-/// Extra workspace data a fact check reads beyond the checked document's own frontmatter.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FactNeeds {
-    /// Resolved outbound links of the checked document.
-    pub outbound_links: bool,
-    /// Frontmatter of linked target documents.
-    pub target_frontmatter: bool,
-    /// Documents that link to the checked document.
-    pub inbound_links: bool,
-}
-
-impl FactNeeds {
-    const fn union(self, other: Self) -> Self {
-        Self {
-            outbound_links: self.outbound_links || other.outbound_links,
-            target_frontmatter: self.target_frontmatter || other.target_frontmatter,
-            inbound_links: self.inbound_links || other.inbound_links,
-        }
-    }
-}
-
-/// Renders names or globs as a comma-separated list of code spans.
-fn code_list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> String {
-    let spans: Vec<String> = items
-        .into_iter()
-        .map(|item| format!("`{}`", item.as_ref()))
-        .collect();
-    spans.join(", ")
-}
-
 impl FactCheck {
     /// Short phrase naming what this check enforces, for rule summaries.
     fn summary(&self) -> String {
@@ -136,26 +107,6 @@ impl FactCheck {
                 "Keep date `{field}` within `{start}`..`{end}` of linked {}",
                 code_list(targets.patterns())
             ),
-        }
-    }
-
-    /// Workspace data this check needs, so loaders fetch only what active checks read.
-    pub const fn needs(&self) -> FactNeeds {
-        let (outbound_links, target_frontmatter, inbound_links) = match self {
-            Self::ForeignKey { .. }
-            | Self::RequireLinks { .. }
-            | Self::ForbidLinksTo { .. }
-            | Self::AllowLinksTo { .. } => (true, false, false),
-            Self::ForbidTargetFrontmatter { .. } | Self::DateWithinLinked { .. } => {
-                (true, true, false)
-            }
-            Self::RequireInboundFrom { .. } => (false, false, true),
-            Self::DateOrder { .. } => (false, false, false),
-        };
-        FactNeeds {
-            outbound_links,
-            target_frontmatter,
-            inbound_links,
         }
     }
 }
@@ -203,13 +154,11 @@ impl FactsRule {
         checks.join(" · ")
     }
 
-    /// Union of the data needs of every check in this rule.
-    pub fn needs(&self) -> FactNeeds {
+    /// `true` when at least one check in this rule inspects inbound links.
+    pub fn needs_inbound_links(&self) -> bool {
         self.checks
             .iter()
-            .fold(FactNeeds::default(), |needs, check| {
-                needs.union(check.needs())
-            })
+            .any(|check| matches!(check, FactCheck::RequireInboundFrom { .. }))
     }
 }
 
@@ -300,16 +249,8 @@ mod tests {
         format!("[[rules.facts]]\nid = 'facts'\n{body}")
     }
 
-    fn needs(outbound_links: bool, target_frontmatter: bool, inbound_links: bool) -> FactNeeds {
-        FactNeeds {
-            outbound_links,
-            target_frontmatter,
-            inbound_links,
-        }
-    }
-
     #[test]
-    fn every_check_compiles_in_schema_order_with_its_data_needs() {
+    fn every_check_compiles_in_schema_order_with_inbound_need() {
         let policy = compile_for_test(&facts(
             "files = ['notes/**']\n\
              foreign_key = { field = 'project', targets = ['projects/*.md'] }\n\
@@ -326,21 +267,8 @@ mod tests {
         let CustomRule::Facts(rule) = &policy.custom_rules[0] else {
             panic!("expected a facts rule");
         };
-        let per_check: Vec<FactNeeds> = rule.checks.iter().map(FactCheck::needs).collect();
-        assert_eq!(
-            per_check,
-            [
-                needs(true, false, false),  // foreign_key
-                needs(true, false, false),  // require_links_to
-                needs(true, true, false),   // forbid_target_frontmatter
-                needs(true, false, false),  // forbid_links_to
-                needs(true, false, false),  // allow_links_to
-                needs(false, false, true),  // require_inbound_from
-                needs(false, false, false), // date_order
-                needs(true, true, false),   // date_within_linked
-            ]
-        );
-        assert_eq!(rule.needs(), needs(true, true, true));
+        assert_eq!(rule.checks.len(), 8);
+        assert!(rule.needs_inbound_links());
         assert!(matches!(
             &rule.checks[2],
             FactCheck::ForbidTargetFrontmatter { fields, replacement_field }
@@ -362,13 +290,13 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_only_needs_what_its_checks_read() {
+    fn a_rule_without_inbound_checks_does_not_need_inbound_links() {
         let policy =
             compile_for_test(&facts("date_order = ['created', 'updated']")).expect("compile");
         let CustomRule::Facts(rule) = &policy.custom_rules[0] else {
             panic!("expected a facts rule");
         };
-        assert_eq!(rule.needs(), FactNeeds::default());
+        assert!(!rule.needs_inbound_links());
         assert_eq!(rule.summary(), "Order dates `created` ≤ `updated`");
 
         // Several globs or fields are listed, and a configured text still wins.

@@ -585,7 +585,7 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
             let summary = state(&policy, "catalog");
             assert_eq!(summary, expected);
             assert_eq!(
-                summary.is_active(),
+                !matches!(summary, RuleSummary::Off { .. }),
                 policy
                     .for_doc(&index)
                     .custom_applies(&policy.custom_rules[0])
@@ -615,7 +615,10 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
         .expect("compile");
         assert_eq!(state(&block_only, "FMT001"), RuleSummary::On);
         for code in ["FMT002", "FMT003", "FMT004", "FMT005", "KND001", "KND002"] {
-            assert!(!state(&block_only, code).is_active(), "{code}");
+            assert!(
+                matches!(state(&block_only, code), RuleSummary::Off { .. }),
+                "{code}"
+            );
         }
 
         // Exact per-rule triggers across separate kinds; bare/deprecated-only/alias-only

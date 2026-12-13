@@ -6,10 +6,9 @@ use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::str::FromStr;
 
 use rayon::prelude::*;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Serialize, Serializer};
 
 use crate::config::{
     CompiledPolicy, DocPolicy, DocScope, FrontmatterSchema, Kind, Settings, Severity,
@@ -29,7 +28,7 @@ mod tests;
 pub const RESERVED_ALL_SELECTOR: &str = "ALL";
 
 /// Execution tier for a lint rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleTier {
     /// Single-document deterministic AST, structure, frontmatter, pattern, and vocabulary checks.
@@ -47,15 +46,6 @@ impl RuleTier {
             Self::Tier1 => "tier1",
             Self::Tier2 => "tier2",
             Self::Tier3 => "tier3",
-        }
-    }
-
-    /// Numeric tier (`1`, `2`, or `3`).
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::Tier1 => 1,
-            Self::Tier2 => 2,
-            Self::Tier3 => 3,
         }
     }
 }
@@ -223,20 +213,7 @@ macro_rules! define_builtin_rules {
 
             /// Returns the static metadata specification for this built-in rule.
             pub const fn spec(self) -> &'static BuiltinRuleSpec {
-                match self {
-                    $(
-                        Self::$variant => &BuiltinRuleSpec {
-                            rule: Self::$variant,
-                            code: $code,
-                            tier: $tier,
-                            required_scope: $scope,
-                            kind_requirement: $kind_requirement,
-                            default_enabled: $enabled,
-                            default_severity: $severity,
-                            summary: $summary,
-                        },
-                    )+
-                }
+                &BUILTIN_RULES[self as usize]
             }
         }
     };
@@ -423,29 +400,9 @@ impl BuiltinRule {
         self.spec().code
     }
 
-    /// Execution tier of this rule.
-    pub const fn tier(self) -> RuleTier {
-        self.spec().tier
-    }
-
-    /// Document scope required for this rule.
-    pub const fn required_scope(self) -> DocScope {
-        self.spec().required_scope
-    }
-
-    /// Whether this rule is enabled by default.
-    pub const fn default_enabled(self) -> bool {
-        self.spec().default_enabled
-    }
-
     /// Default diagnostic severity from [`BUILTIN_RULES`].
     pub const fn default_severity(self) -> Severity {
         self.spec().default_severity
-    }
-
-    /// Concise rule summary from [`BUILTIN_RULES`].
-    pub const fn summary(self) -> &'static str {
-        self.spec().summary
     }
 
     /// Resolves a canonical built-in code string (case-sensitive).
@@ -469,17 +426,6 @@ impl Serialize for BuiltinRule {
         S: Serializer,
     {
         serializer.serialize_str(self.code())
-    }
-}
-
-impl<'de> Deserialize<'de> for BuiltinRule {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::from_code(&raw)
-            .ok_or_else(|| de::Error::custom(format!("unknown built-in rule `{raw}`")))
     }
 }
 
@@ -567,30 +513,12 @@ impl fmt::Display for CustomRuleId {
     }
 }
 
-impl FromStr for CustomRuleId {
-    type Err = RuleIdError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
 impl Serialize for CustomRuleId {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for CustomRuleId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(de::Error::custom)
     }
 }
 
@@ -628,11 +556,6 @@ impl RuleId {
             Self::Custom(_) => None,
         }
     }
-
-    /// Returns `true` if this identifier names a built-in rule.
-    pub const fn is_builtin(&self) -> bool {
-        matches!(self, Self::Builtin(_))
-    }
 }
 
 impl From<BuiltinRule> for RuleId {
@@ -664,14 +587,6 @@ impl Borrow<str> for RuleId {
 impl fmt::Display for RuleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for RuleId {
-    type Err = RuleIdError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
     }
 }
 
@@ -707,16 +622,6 @@ impl Serialize for RuleId {
         S: Serializer,
     {
         serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for RuleId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(de::Error::custom)
     }
 }
 
@@ -825,7 +730,7 @@ fn nearest<'a, T>(wanted: &str, candidates: impl IntoIterator<Item = (&'a str, T
 }
 
 /// Formats items as a comma-separated list of inline code spans.
-fn code_list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> String {
+pub(crate) fn code_list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> String {
     let quoted: Vec<String> = items
         .into_iter()
         .map(|item| format!("`{}`", item.as_ref()))
@@ -1040,8 +945,6 @@ mod registry_tests {
 
             let json = serde_json::to_string(&variant).expect("serialize builtin");
             assert_eq!(json, format!("\"{exp_code}\""));
-            let decoded: BuiltinRule = serde_json::from_str(&json).expect("deserialize builtin");
-            assert_eq!(decoded, variant);
         }
     }
 
@@ -1081,53 +984,39 @@ mod registry_tests {
         for valid in ["no-todo", "PAT001", "team.adr_links", "all", "ALL-links"] {
             let parsed = CustomRuleId::parse(valid).expect("valid custom rule ID");
             assert_eq!(parsed.as_str(), valid);
-            let json = serde_json::to_string(&parsed).expect("serialize custom ID");
-            let roundtrip: CustomRuleId = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(roundtrip, parsed);
+            assert_eq!(
+                serde_json::to_string(&parsed).expect("serialize custom ID"),
+                format!("\"{valid}\"")
+            );
         }
     }
 
     #[test]
-    fn rule_id_parse_and_serde_canonicalize_and_validate() {
+    fn rule_id_parse_and_serialize_canonicalize_and_validate() {
         let builtin = RuleId::parse("LNK001").expect("parse builtin");
         assert_eq!(builtin, RuleId::Builtin(BuiltinRule::Lnk001));
-        assert!(builtin.is_builtin());
         assert_eq!(builtin.as_builtin(), Some(BuiltinRule::Lnk001));
         assert_eq!(serde_json::to_string(&builtin).expect("json"), "\"LNK001\"");
-        assert_eq!(
-            serde_json::from_str::<RuleId>("\"LNK001\"").expect("roundtrip"),
-            builtin
-        );
 
         let custom = RuleId::parse("custom.rule-1").expect("parse custom");
-        assert!(!custom.is_builtin());
         assert_eq!(custom.as_builtin(), None);
         assert_eq!(custom.as_str(), "custom.rule-1");
         assert_eq!(
-            serde_json::from_str::<RuleId>("\"custom.rule-1\"").expect("roundtrip"),
-            custom
+            serde_json::to_string(&custom).expect("json"),
+            "\"custom.rule-1\""
         );
 
-        // Reserved selector and delimiter-bearing IDs are rejected identically across parse & serde.
         assert_eq!(RuleId::parse("ALL"), Err(RuleIdError::ReservedSelector));
-        assert!(serde_json::from_str::<RuleId>("\"ALL\"").is_err());
-        assert!(serde_json::from_str::<RuleId>("\"bad|id\"").is_err());
-        assert!(serde_json::from_str::<RuleId>("\"\"").is_err());
+        assert!(RuleId::parse("bad|id").is_err());
+        assert!(RuleId::parse("").is_err());
     }
 
     #[test]
     fn rule_tier_representations() {
-        assert_eq!(RuleTier::Tier1.as_u8(), 1);
-        assert_eq!(RuleTier::Tier2.as_u8(), 2);
-        assert_eq!(RuleTier::Tier3.as_u8(), 3);
         assert_eq!(RuleTier::Tier1.to_string(), "tier1");
         assert_eq!(
             serde_json::to_string(&RuleTier::Tier2).expect("serialize"),
             "\"tier2\""
-        );
-        assert_eq!(
-            serde_json::from_str::<RuleTier>("\"tier3\"").expect("deserialize"),
-            RuleTier::Tier3
         );
     }
 }

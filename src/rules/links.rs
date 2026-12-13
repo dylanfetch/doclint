@@ -482,11 +482,6 @@ fn split_name(path: &RepoPath) -> (&str, Option<&str>) {
     }
 }
 
-/// Parent directory slice of `path`, or `None` at the repository root.
-fn parent_dir(path: &RepoPath) -> Option<&str> {
-    path.as_str().rsplit_once('/').map(|(dir, _)| dir)
-}
-
 /// How many trailing `/` components `path` and `missing` have in common.
 fn shared_tail(path: &RepoPath, missing: &RepoPath) -> usize {
     let (path, missing) = (path.as_str().rsplit('/'), missing.as_str().rsplit('/'));
@@ -529,10 +524,10 @@ fn similar_stems<'a>(
         .iter()
         .take_while(|file| split_name(file).0.to_lowercase() == wanted_lower)
         .count();
-    let missing_parent = parent_dir(missing);
+    let missing_parent = missing.parent_str();
     matches[..exact].sort_by_key(|path| {
         std::cmp::Reverse((
-            parent_dir(path) == missing_parent,
+            path.parent_str() == missing_parent,
             shared_parent_tail(path, missing),
         ))
     });
