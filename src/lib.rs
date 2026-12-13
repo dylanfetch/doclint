@@ -486,7 +486,7 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
 
     let client = DecisionClient::for_endpoint(&setup.endpoint);
     let run = semantic::execute(root, &setup, &client, &items);
-    let compared = rubric::compare(&cases, &items, &run.defects);
+    let compared = rubric::compare(&cases, &items, &run.scores);
     let id = RuleId::Custom(rule.header.id.clone());
     let report = RubricReport::new(id, compared, run.report);
     Ok(CheckOutput {
@@ -639,8 +639,8 @@ fn collect_findings(
             let run = semantic::execute(root, tier3.setup, &tier3.client, &items);
             let defective = items
                 .iter()
-                .zip(&run.defects)
-                .filter(|(_, defect)| **defect);
+                .zip(&run.scores)
+                .filter(|(_, score)| score.is_defect());
             findings.extend(defective.map(|(item, _)| item.finding()));
             Some(run.report)
         }

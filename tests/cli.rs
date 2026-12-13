@@ -1669,8 +1669,10 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
     assert_eq!(
         stdout(&rubric("tone", "good.md", "bad.md", &[])),
         format!(
-            "match       bad.md: expected fail, observed fail (1 of 1 item(s) defective)\n\
-             match       good.md: expected pass, observed pass (0 of 1 item(s) defective)\n\
+            "match       bad.md: expected fail, observed fail (1 of 1 item(s) defective; score \
+             0.9)\n\
+             match       good.md: expected pass, observed pass (0 of 1 item(s) defective; score \
+             0.1)\n\
              semantic: complete\nsemantic cost: 2 fresh, 0 replayed; {FREE_COST}reported 0 USD, \
              2 response(s) reported no cost)\n\
              verdict: pass (rule `tone`: 2 matched, 0 mismatched, 0 unfinished)\n"
@@ -1691,6 +1693,9 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
         "observed": "fail",
         "items": 1,
         "defects": 1,
+        "max_score": 0.9,
+        "min_score": 0.9,
+        "scores": [0.9],
     });
     assert_eq!(json["cases"][0], case);
     assert_eq!(json["semantic"]["cost"]["replayed"], 2);

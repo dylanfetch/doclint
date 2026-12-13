@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
+use super::Score;
 use super::context::Item;
 use crate::config::{CompiledPolicy, CustomRule, SemanticMode, SemanticRule};
 use crate::diagnostic::{RepoPath, RepoPathError, RubricCase, RubricLabel, RubricObserved};
@@ -200,18 +201,22 @@ pub(crate) fn check_items(
 
 /// Compares each label with what the finished items decided, in path order.
 ///
-/// `defects` holds one verdict per finished item, a prefix of `items`. A defect settles
-/// a case as `fail` even in a stopped run; `pass` needs every item of the case finished.
-pub(crate) fn compare(cases: &Cases, items: &[Item<'_>], defects: &[bool]) -> Vec<RubricCase> {
+/// `scores` holds one validated score per finished item, a prefix of `items`. A defect
+/// settles a case as `fail` even in a stopped run; `pass` needs every item of the case
+/// finished.
+pub(crate) fn compare(cases: &Cases, items: &[Item<'_>], scores: &[Score]) -> Vec<RubricCase> {
     let compared = cases.iter().map(|(path, expected)| {
-        let (mut total, mut finished, mut defective) = (0, 0, 0);
+        let mut total = 0;
+        let mut defective = 0;
+        let mut case_scores = Vec::new();
         for index in items_of(items, path) {
             total += 1;
-            if let Some(defect) = defects.get(index) {
-                finished += 1;
-                defective += usize::from(*defect);
+            if let Some(&score) = scores.get(index) {
+                defective += usize::from(score.is_defect());
+                case_scores.push(score);
             }
         }
+        let finished = case_scores.len();
         RubricCase {
             path: path.clone(),
             expected: *expected,
@@ -222,6 +227,7 @@ pub(crate) fn compare(cases: &Cases, items: &[Item<'_>], defects: &[bool]) -> Ve
             },
             items: total,
             defects: defective,
+            scores: case_scores,
         }
     });
     compared.collect()

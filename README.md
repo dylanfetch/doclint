@@ -124,7 +124,7 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 `lint-rubric` runs one semantic rule on documents you labeled, with the same inputs, criteria, and `0.5` boundary as `check --semantic`, to show whether the criteria separate them.
 
 - `--pass PATH` (repeatable) labels a document every input of which must be judged clean; `--fail PATH` (repeatable) labels one with at least one input judged defective. At least one of each is required, and labels are never sent.
-- `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. `--format json` prints the cases and the `semantic` object.
+- `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
 - Every case is validated before anything is sent: it must be a lint target the rule applies to, be given once, and yield at least one input.
 - **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity) and command failures, `75` the run could not finish; unfinished cases are reported as such, never as passes.
 

@@ -950,18 +950,21 @@ fn rubric_labels_are_one_per_file_and_a_defect_settles_a_case() {
         },
     };
     let items: Vec<_> = paths.iter().map(item).collect();
-    let observed: Vec<_> = rubric::compare(&cases, &items, &[false, true])
+    let score = |value| Score::new(value).expect("score");
+    let compared = rubric::compare(&cases, &items, &[score(0.1), score(0.9)]);
+    let observed: Vec<_> = compared
         .iter()
-        .map(|case| (case.observed, case.items, case.defects))
+        .map(|case| (case.observed, case.items, case.defects, case.max_score()))
         .collect();
     assert_eq!(
         observed,
         [
-            (RubricObserved::Pass, 1, 0),
-            (RubricObserved::Fail, 1, 1),
-            (RubricObserved::Unfinished, 1, 0),
+            (RubricObserved::Pass, 1, 0, Some(score(0.1))),
+            (RubricObserved::Fail, 1, 1, Some(score(0.9))),
+            (RubricObserved::Unfinished, 1, 0, None),
         ]
     );
+    assert_eq!(compared[2].scores, []);
 }
 
 fn run_rubric_json(
@@ -1053,10 +1056,22 @@ fn rubric_counts_shared_entity_pairs_for_both_members() {
     assert_eq!(
         report["cases"],
         json!([
-            { "path": "a.md", "expected": "fail", "observed": "fail", "items": 1, "defects": 1 },
-            { "path": "b.md", "expected": "fail", "observed": "fail", "items": 1, "defects": 1 },
-            { "path": "c.md", "expected": "pass", "observed": "pass", "items": 1, "defects": 0 },
-            { "path": "d.md", "expected": "pass", "observed": "pass", "items": 1, "defects": 0 },
+            {
+                "path": "a.md", "expected": "fail", "observed": "fail",
+                "items": 1, "defects": 1, "max_score": 0.9, "min_score": 0.9, "scores": [0.9]
+            },
+            {
+                "path": "b.md", "expected": "fail", "observed": "fail",
+                "items": 1, "defects": 1, "max_score": 0.9, "min_score": 0.9, "scores": [0.9]
+            },
+            {
+                "path": "c.md", "expected": "pass", "observed": "pass",
+                "items": 1, "defects": 0, "max_score": 0.1, "min_score": 0.1, "scores": [0.1]
+            },
+            {
+                "path": "d.md", "expected": "pass", "observed": "pass",
+                "items": 1, "defects": 0, "max_score": 0.1, "min_score": 0.1, "scores": [0.1]
+            },
         ])
     );
 
@@ -1092,6 +1107,13 @@ fn rubric_counts_shared_entity_pairs_for_both_members() {
             ("d.md", "unfinished", 1, 0),
         ]
     );
+    // Unfinished pair members with zero completed items omit all score keys.
+    for index in [2, 3] {
+        let obj = report["cases"][index].as_object().expect("case object");
+        assert!(!obj.contains_key("max_score"));
+        assert!(!obj.contains_key("min_score"));
+        assert!(!obj.contains_key("scores"));
+    }
 }
 
 #[test]
@@ -1160,5 +1182,35 @@ fn rubric_settles_multi_item_cases_on_defect_or_full_completion() {
             ("bad.md", "unfinished", 2, 0),
             ("good.md", "unfinished", 2, 0),
         ]
+    );
+    assert_eq!(report["cases"][0]["max_score"], json!(0.1));
+    assert_eq!(report["cases"][0]["scores"], json!([0.1]));
+    assert!(report["cases"][1].get("max_score").is_none());
+
+    // Complete multi-item calibration reports distinct min/max and per-item scores in order.
+    let full = multi_tree("rubric-multi-full");
+    let answers = vec![
+        answer(0.12, None),
+        answer(0.87, None),
+        answer(0.01, None),
+        answer(0.48, None),
+    ];
+    let (exit, report) =
+        run_rubric_json(&full, "links", &["good.md"], &["bad.md"], &server(answers));
+    assert_eq!(exit, ExitCode::SUCCESS);
+    assert_eq!(
+        report["cases"],
+        json!([
+            {
+                "path": "bad.md", "expected": "fail", "observed": "fail",
+                "items": 2, "defects": 1, "max_score": 0.87, "min_score": 0.12,
+                "scores": [0.12, 0.87]
+            },
+            {
+                "path": "good.md", "expected": "pass", "observed": "pass",
+                "items": 2, "defects": 0, "max_score": 0.48, "min_score": 0.01,
+                "scores": [0.01, 0.48]
+            },
+        ])
     );
 }
