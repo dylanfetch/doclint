@@ -13,8 +13,8 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::config::{SemanticMode, Severity};
-use crate::rules::{BuiltinRule, RuleId};
-use crate::semantic::Accounting;
+use crate::rules::{BuiltinRule, CustomRuleId, RuleId};
+use crate::semantic::{Accounting, Score};
 
 /// Validation failure when normalizing a [`RepoPath`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -650,10 +650,7 @@ impl Finding {
 
     /// Formats `file` or `file:line:col`, omitting `:line:col` for [`Position::Document`].
     pub fn location_display(&self) -> String {
-        match self.position {
-            Position::Document => self.file.as_str().to_owned(),
-            Position::At { line, col } => format!("{}:{line}:{col}", self.file),
-        }
+        format_location(&self.file, self.position)
     }
 
     /// Formats this finding for human- and agent-readable text reports.
@@ -781,6 +778,14 @@ impl FindingBuilder<Present, Present> {
     }
 }
 
+/// Formats `file` or `file:line:col`, omitting `:line:col` for [`Position::Document`].
+fn format_location(file: &RepoPath, position: Position) -> String {
+    match position {
+        Position::Document => file.as_str().to_owned(),
+        Position::At { line, col } => format!("{file}:{line}:{col}"),
+    }
+}
+
 /// Typed cause of an incomplete Tier 3 semantic execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -813,6 +818,33 @@ impl fmt::Display for IncompleteReason {
     }
 }
 
+/// Redacted failure-site context identifying the semantic item where execution stopped.
+///
+/// Carries only rule ID, normalized repository path, source position, context mode, and
+/// deterministic item subject — never document text, prompts, headers, response bodies,
+/// or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticFailureSite {
+    /// Semantic rule ID being evaluated when execution stopped.
+    pub rule: CustomRuleId,
+    /// Normalized repository-relative path of the document where the item lands.
+    pub file: RepoPath,
+    /// Source location inside `file` (`Document` omits `line`/`col` in JSON and text).
+    #[serde(flatten)]
+    pub position: Position,
+    /// Context assembly mode of the rule.
+    pub mode: SemanticMode,
+    /// Deterministic, content-redacted item subject (`"document"`, peer path, or digest).
+    pub subject: String,
+}
+
+impl SemanticFailureSite {
+    /// Formats `file` or `file:line:col`, omitting `:line:col` for [`Position::Document`].
+    pub fn location_display(&self) -> String {
+        format_location(&self.file, self.position)
+    }
+}
+
 /// Completion outcome for Tier 3 semantic checks shared by `CheckReport` and `RubricReport`.
 ///
 /// Explicitly models non-atomic remote uncertainty (`billing_uncertain`) instead of
@@ -830,6 +862,12 @@ pub enum SemanticOutcome {
         detail: String,
         /// `true` when a paid remote request may have been accepted despite no usable response.
         billing_uncertain: bool,
+        /// Redacted rule/document/item location where execution stopped, when tied to an item.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_item: Option<SemanticFailureSite>,
+        /// Number of scheduled items that remained unfinished when execution stopped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_items: Option<usize>,
     },
 }
 
@@ -841,6 +879,10 @@ enum SemanticOutcomeWire {
         reason: IncompleteReason,
         detail: String,
         billing_uncertain: bool,
+        #[serde(default)]
+        failed_item: Option<SemanticFailureSite>,
+        #[serde(default)]
+        remaining_items: Option<usize>,
     },
 }
 
@@ -855,10 +897,14 @@ impl<'de> Deserialize<'de> for SemanticOutcome {
                 reason,
                 detail,
                 billing_uncertain,
+                failed_item,
+                remaining_items,
             } => Ok(Self::Incomplete {
                 reason,
                 detail,
                 billing_uncertain,
+                failed_item,
+                remaining_items,
             }),
         }
     }
@@ -989,24 +1035,58 @@ pub struct SemanticReport {
 }
 
 impl SemanticReport {
-    /// Two lines: the completion state with its safe detail, then the cost evidence.
+    /// Completion state with safe detail, optional failure-site line, and cost evidence.
     pub fn to_text(&self) -> String {
-        let state = match &self.outcome {
-            SemanticOutcome::Complete => "complete".to_owned(),
+        let mut out = String::new();
+        match &self.outcome {
+            SemanticOutcome::Complete => out.push_str("semantic: complete\n"),
             SemanticOutcome::Incomplete {
                 reason,
                 detail,
                 billing_uncertain,
+                failed_item,
+                remaining_items,
             } => {
                 let billing = if *billing_uncertain {
                     ", billing uncertain"
                 } else {
                     ""
                 };
-                format!("incomplete ({reason}{billing}): {detail}")
+                // Writing to a `String` cannot fail.
+                let _ = writeln!(out, "semantic: incomplete ({reason}{billing}): {detail}");
+                if let Some(stopped) = format_semantic_stop(failed_item.as_ref(), *remaining_items)
+                {
+                    let _ = writeln!(out, "semantic stopped: {stopped}");
+                }
             }
-        };
-        format!("semantic: {state}\nsemantic cost: {}\n", self.cost)
+        }
+        let _ = writeln!(out, "semantic cost: {}", self.cost);
+        out
+    }
+}
+
+/// Formats the redacted failure-site and remaining-item summary for an incomplete run.
+fn format_semantic_stop(
+    failed_item: Option<&SemanticFailureSite>,
+    remaining_items: Option<usize>,
+) -> Option<String> {
+    match (failed_item, remaining_items) {
+        (None, None) => None,
+        (None, Some(remaining)) => Some(format!("{remaining} item(s) remaining")),
+        (Some(site), remaining) => {
+            let mut line = format!("rule `{}` on {}", site.rule, site.location_display());
+            let mut details = Vec::new();
+            if site.mode != SemanticMode::Doc || site.subject != "document" {
+                details.push(format!("{} `{}`", site.mode, site.subject));
+            }
+            if let Some(remaining) = remaining {
+                details.push(format!("{remaining} item(s) remaining"));
+            }
+            if !details.is_empty() {
+                let _ = write!(line, " ({})", details.join("; "));
+            }
+            Some(line)
+        }
     }
 }
 
@@ -1193,7 +1273,7 @@ impl RubricObserved {
 }
 
 /// One labeled case of a `lint-rubric` run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RubricCase {
     /// The labeled document.
     pub path: RepoPath,
@@ -1205,9 +1285,21 @@ pub struct RubricCase {
     pub items: usize,
     /// Finished items judged defective.
     pub defects: usize,
+    /// Validated `noul` scores of the finished items belonging to this case, in item order.
+    pub scores: Vec<Score>,
 }
 
 impl RubricCase {
+    /// Highest `noul` score among finished items for this case, or `None` when none finished.
+    pub fn max_score(&self) -> Option<Score> {
+        self.scores.iter().copied().max()
+    }
+
+    /// Lowest `noul` score among finished items for this case, or `None` when none finished.
+    pub fn min_score(&self) -> Option<Score> {
+        self.scores.iter().copied().min()
+    }
+
     /// `Some(true)` for a match, `Some(false)` for a mismatch, `None` while unfinished.
     const fn matched(&self) -> Option<bool> {
         match (self.expected, self.observed) {
@@ -1216,6 +1308,40 @@ impl RubricCase {
             | (RubricLabel::Fail, RubricObserved::Fail) => Some(true),
             _ => Some(false),
         }
+    }
+}
+
+#[derive(Serialize)]
+struct RubricCaseWire<'a> {
+    path: &'a RepoPath,
+    expected: RubricLabel,
+    observed: RubricObserved,
+    items: usize,
+    defects: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_score: Option<Score>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_score: Option<Score>,
+    #[serde(skip_serializing_if = "<[Score]>::is_empty")]
+    scores: &'a [Score],
+}
+
+impl Serialize for RubricCase {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        RubricCaseWire {
+            path: &self.path,
+            expected: self.expected,
+            observed: self.observed,
+            items: self.items,
+            defects: self.defects,
+            max_score: self.max_score(),
+            min_score: self.min_score(),
+            scores: &self.scores,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -1265,10 +1391,11 @@ impl RubricReport {
                 Some(false) => "MISMATCH",
                 None => "unfinished",
             };
+            let scores = format_rubric_scores(case);
             // Writing to a `String` cannot fail.
             let _ = writeln!(
                 out,
-                "{status:<10}  {}: expected {}, observed {} ({} of {} item(s) defective)",
+                "{status:<10}  {}: expected {}, observed {} ({} of {} item(s) defective{scores})",
                 case.path,
                 case.expected.as_str(),
                 case.observed.as_str(),
@@ -1288,6 +1415,24 @@ impl RubricReport {
     /// Renders the report as pretty-printed JSON.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
+    }
+}
+
+/// Formats score telemetry for a [`RubricCase`] line, returning empty when no items finished.
+fn format_rubric_scores(case: &RubricCase) -> String {
+    let (Some(min), Some(max)) = (case.min_score(), case.max_score()) else {
+        return String::new();
+    };
+    let scored = case.scores.len();
+    let partial = if scored < case.items {
+        format!("{scored} of {} scored, ", case.items)
+    } else {
+        String::new()
+    };
+    if scored == 1 {
+        format!("; {partial}score {max}")
+    } else {
+        format!("; {partial}max score {max}, min {min}")
     }
 }
 
@@ -1848,6 +1993,8 @@ mod tests {
             reason: IncompleteReason::TransportError,
             detail: "connection reset after POST".to_owned(),
             billing_uncertain: true,
+            failed_item: None,
+            remaining_items: None,
         };
         assert!(!incomplete.is_complete());
         assert!(incomplete.is_incomplete());
@@ -1933,6 +2080,252 @@ mod tests {
             Verdict::from_findings(&[warn_finding, err_finding], None),
             Verdict::Fail
         );
+    }
+
+    #[test]
+    fn semantic_failure_site_roundtrips_formats_and_fails_closed() {
+        let site = SemanticFailureSite {
+            rule: CustomRuleId::parse("prose-clarity").expect("custom rule"),
+            file: RepoPath::parse("docs/guide.md").expect("path"),
+            position: Position::Document,
+            mode: SemanticMode::Doc,
+            subject: "document".to_owned(),
+        };
+        let with_site = SemanticOutcome::Incomplete {
+            reason: IncompleteReason::UpstreamError,
+            detail: "decision request failed after dispatch".to_owned(),
+            billing_uncertain: true,
+            failed_item: Some(site.clone()),
+            remaining_items: Some(3),
+        };
+        let with_site_json = serde_json::to_value(&with_site).expect("serialize with site");
+        assert_eq!(
+            with_site_json,
+            serde_json::json!({
+                "status": "incomplete",
+                "reason": "upstream_error",
+                "detail": "decision request failed after dispatch",
+                "billing_uncertain": true,
+                "failed_item": {
+                    "rule": "prose-clarity",
+                    "file": "docs/guide.md",
+                    "mode": "doc",
+                    "subject": "document"
+                },
+                "remaining_items": 3
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SemanticOutcome>(with_site_json).expect("roundtrip with site"),
+            with_site
+        );
+
+        let positioned_site = SemanticFailureSite {
+            rule: CustomRuleId::parse("spec-drift").expect("custom rule"),
+            file: RepoPath::parse("guides/g.md").expect("path"),
+            position: Position::try_at(3, 5).expect("pos"),
+            mode: SemanticMode::LinkedPair,
+            subject: "specs/api.md".to_owned(),
+        };
+        let positioned_json = serde_json::to_value(&positioned_site).expect("serialize site");
+        assert_eq!(
+            positioned_json,
+            serde_json::json!({
+                "rule": "spec-drift",
+                "file": "guides/g.md",
+                "line": 3,
+                "col": 5,
+                "mode": "linked_pair",
+                "subject": "specs/api.md"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SemanticFailureSite>(positioned_json).expect("roundtrip site"),
+            positioned_site
+        );
+        assert_eq!(
+            format_semantic_stop(Some(&site), Some(3)).as_deref(),
+            Some("rule `prose-clarity` on docs/guide.md (3 item(s) remaining)")
+        );
+        assert_eq!(
+            format_semantic_stop(Some(&positioned_site), Some(2)).as_deref(),
+            Some(
+                "rule `spec-drift` on guides/g.md:3:5 (linked_pair `specs/api.md`; 2 item(s) remaining)"
+            )
+        );
+        assert_eq!(
+            format_semantic_stop(Some(&positioned_site), None).as_deref(),
+            Some("rule `spec-drift` on guides/g.md:3:5 (linked_pair `specs/api.md`)")
+        );
+        assert_eq!(
+            format_semantic_stop(None, Some(4)).as_deref(),
+            Some("4 item(s) remaining")
+        );
+        assert_eq!(format_semantic_stop(None, None), None);
+    }
+
+    #[test]
+    fn semantic_failure_site_rejects_contradictory_wire_payloads() {
+        for bad_outcome in [
+            serde_json::json!({
+                "status": "complete",
+                "remaining_items": 1
+            }),
+            serde_json::json!({
+                "status": "complete",
+                "failed_item": {
+                    "rule": "tone",
+                    "file": "docs/a.md",
+                    "mode": "doc",
+                    "subject": "document"
+                }
+            }),
+            serde_json::json!({
+                "status": "incomplete",
+                "reason": "upstream_error",
+                "detail": "x",
+                "billing_uncertain": true,
+                "failed_item": {
+                    "rule": "LNK001",
+                    "file": "docs/a.md",
+                    "mode": "doc",
+                    "subject": "document"
+                }
+            }),
+            serde_json::json!({
+                "status": "incomplete",
+                "reason": "upstream_error",
+                "detail": "x",
+                "billing_uncertain": true,
+                "failed_item": {
+                    "rule": "tone",
+                    "file": "docs/a.md",
+                    "line": 1,
+                    "mode": "doc",
+                    "subject": "document"
+                }
+            }),
+            serde_json::json!({
+                "status": "incomplete",
+                "reason": "upstream_error",
+                "detail": "x",
+                "billing_uncertain": true,
+                "failed_item": {
+                    "rule": "tone",
+                    "file": "docs/a.md",
+                    "mode": "doc",
+                    "subject": "document",
+                    "extra": true
+                }
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<SemanticOutcome>(bad_outcome.clone()).is_err(),
+                "expected rejection for {bad_outcome}"
+            );
+        }
+    }
+
+    #[test]
+    fn rubric_case_serializes_and_formats_scores_cleanly() {
+        let score = |value| Score::new(value).expect("score");
+        let path = |raw| RepoPath::parse(raw).expect("path");
+
+        let single = RubricCase {
+            path: path("a.md"),
+            expected: RubricLabel::Fail,
+            observed: RubricObserved::Fail,
+            items: 1,
+            defects: 1,
+            scores: vec![score(0.997)],
+        };
+        assert_eq!(
+            serde_json::to_value(&single).expect("single json"),
+            serde_json::json!({
+                "path": "a.md",
+                "expected": "fail",
+                "observed": "fail",
+                "items": 1,
+                "defects": 1,
+                "max_score": 0.997,
+                "min_score": 0.997,
+                "scores": [0.997]
+            })
+        );
+        assert_eq!(format_rubric_scores(&single), "; score 0.997");
+
+        let multi = RubricCase {
+            path: path("b.md"),
+            expected: RubricLabel::Pass,
+            observed: RubricObserved::Pass,
+            items: 2,
+            defects: 0,
+            scores: vec![score(0.001), score(0.4999)],
+        };
+        assert_eq!(
+            serde_json::to_value(&multi).expect("multi json"),
+            serde_json::json!({
+                "path": "b.md",
+                "expected": "pass",
+                "observed": "pass",
+                "items": 2,
+                "defects": 0,
+                "max_score": 0.4999,
+                "min_score": 0.001,
+                "scores": [0.001, 0.4999]
+            })
+        );
+        assert_eq!(
+            format_rubric_scores(&multi),
+            "; max score 0.4999, min 0.001"
+        );
+
+        let partial_one = RubricCase {
+            path: path("c.md"),
+            expected: RubricLabel::Fail,
+            observed: RubricObserved::Unfinished,
+            items: 2,
+            defects: 0,
+            scores: vec![score(0.1)],
+        };
+        assert_eq!(
+            format_rubric_scores(&partial_one),
+            "; 1 of 2 scored, score 0.1"
+        );
+
+        let partial_many = RubricCase {
+            path: path("d.md"),
+            expected: RubricLabel::Pass,
+            observed: RubricObserved::Unfinished,
+            items: 3,
+            defects: 0,
+            scores: vec![score(0.4), score(0.1)],
+        };
+        assert_eq!(
+            format_rubric_scores(&partial_many),
+            "; 2 of 3 scored, max score 0.4, min 0.1"
+        );
+
+        let empty = RubricCase {
+            path: path("e.md"),
+            expected: RubricLabel::Fail,
+            observed: RubricObserved::Unfinished,
+            items: 1,
+            defects: 0,
+            scores: Vec::new(),
+        };
+        let empty_json = serde_json::to_value(&empty).expect("empty json");
+        assert_eq!(
+            empty_json,
+            serde_json::json!({
+                "path": "e.md",
+                "expected": "fail",
+                "observed": "unfinished",
+                "items": 1,
+                "defects": 0
+            })
+        );
+        assert_eq!(format_rubric_scores(&empty), "");
     }
 
     #[test]

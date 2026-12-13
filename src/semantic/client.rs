@@ -122,6 +122,8 @@ impl ClientError {
             reason: self.reason(),
             detail: self.to_string(),
             billing_uncertain: self.billing_uncertain(),
+            failed_item: None,
+            remaining_items: None,
         }
     }
 
@@ -173,10 +175,7 @@ impl fmt::Display for ClientError {
             Failure::Transport => f.write_str(
                 "the connection failed; check the network, proxy settings, and the endpoint",
             )?,
-            Failure::Status(status) => write!(
-                f,
-                "the server answered HTTP {status}; check the endpoint, model, and credentials"
-            )?,
+            Failure::Status(status) => write_status_failure(f, self.stage, status)?,
             Failure::ResponseTooLarge => {
                 f.write_str("the response is larger than doclint accepts; check the endpoint")?;
             }
@@ -192,6 +191,42 @@ impl fmt::Display for ClientError {
 }
 
 impl Error for ClientError {}
+
+/// Stage- and status-class guidance for non-2xx HTTP responses, using only fixed
+/// vocabulary and the numeric status code.
+fn write_status_failure(f: &mut fmt::Formatter<'_>, stage: Stage, status: u16) -> fmt::Result {
+    write!(f, "the server answered HTTP {status}; ")?;
+    match (stage, status) {
+        (_, 300..=399) => f.write_str("redirects are not followed; check the endpoint"),
+        (Stage::Catalog, 401 | 403) => f.write_str(
+            "the public catalog endpoint rejected the unauthenticated request; check the endpoint",
+        ),
+        (_, 401 | 403) => write!(
+            f,
+            "authentication or authorization failed; check your credentials (`doclint auth \
+             status` or `{API_KEY_ENV}`) and account access"
+        ),
+        (_, 408) => f.write_str("the server timed out waiting for the request; try again later"),
+        (_, 429) => f.write_str("rate limited by the server; wait and try again later"),
+        (Stage::Catalog, 400..=499) => {
+            f.write_str("the catalog request was rejected; check the endpoint")
+        }
+        (_, 402) => {
+            f.write_str("insufficient credits or payment required; check your provider balance")
+        }
+        (_, 400 | 404 | 422) => f.write_str(
+            "the request was rejected; check the endpoint, model ID (`doclint models`), and \
+             request",
+        ),
+        (_, 400..=499) => f.write_str("the request was rejected; check the endpoint and model"),
+        (Stage::Catalog, 500..=599) => f.write_str("upstream server error; try again later"),
+        (_, 500..=599) => f.write_str(
+            "upstream provider or server error; try again later or pick another model from \
+             `doclint models`",
+        ),
+        _ => f.write_str("unexpected HTTP status; check the endpoint"),
+    }
+}
 
 /// One HTTP exchange, fully decided before anything is sent.
 struct Outbound<'a> {
@@ -749,10 +784,100 @@ mod tests {
             reason: IncompleteReason::PreconditionFailed,
             detail: format!("decision request not sent: {}", ModelRejection::Blank),
             billing_uncertain: false,
+            failed_item: None,
+            remaining_items: None,
         };
         assert_eq!(rejected.outcome(), outcome);
         let rejected: ClientError = EndpointError::InsecureRemote.into();
         assert_eq!(rejected.stage, Stage::Preflight);
         assert_eq!(rejected.reason(), IncompleteReason::PreconditionFailed);
+    }
+
+    #[test]
+    fn http_status_wording_distinguishes_status_classes_and_stages() {
+        let show = |stage: Stage, status: u16| {
+            ClientError {
+                stage,
+                failure: Failure::Status(status),
+            }
+            .to_string()
+        };
+
+        // Inference 5xx blames upstream provider/server, never credentials.
+        for status in [500, 502, 503, 504] {
+            let msg = show(Stage::Inference, status);
+            assert!(
+                msg.contains(&format!("HTTP {status}"))
+                    && msg.contains("upstream provider or server error")
+                    && msg.contains("`doclint models`")
+                    && !msg.contains("credential")
+                    && !msg.contains(API_KEY_ENV),
+                "{msg}"
+            );
+        }
+
+        // Catalog 5xx blames upstream server and never tells `doclint models` to pick a model.
+        let catalog_503 = show(Stage::Catalog, 503);
+        assert!(
+            catalog_503.contains("HTTP 503")
+                && catalog_503.contains("upstream server error")
+                && !catalog_503.contains("credential")
+                && !catalog_503.contains("doclint models"),
+            "{catalog_503}"
+        );
+
+        // Inference 401/403 blame credentials; Catalog 401/403 point at the unauthenticated endpoint.
+        for status in [401, 403] {
+            let inf = show(Stage::Inference, status);
+            assert!(
+                inf.contains("authentication or authorization failed")
+                    && inf.contains("doclint auth status")
+                    && inf.contains(API_KEY_ENV),
+                "{inf}"
+            );
+            let cat = show(Stage::Catalog, status);
+            assert!(
+                cat.contains("public catalog endpoint rejected the unauthenticated request")
+                    && !cat.contains(API_KEY_ENV),
+                "{cat}"
+            );
+        }
+
+        // Inference 402 reports payment/credits; Catalog 402 reports catalog endpoint rejection.
+        let inf_402 = show(Stage::Inference, 402);
+        assert!(inf_402.contains("insufficient credits"), "{inf_402}");
+        let cat_402 = show(Stage::Catalog, 402);
+        assert!(
+            cat_402.contains("catalog request was rejected") && !cat_402.contains("credits"),
+            "{cat_402}"
+        );
+
+        // 400/404/422 report endpoint/model/request without blaming credentials.
+        for status in [400, 404, 422] {
+            let inf = show(Stage::Inference, status);
+            assert!(
+                inf.contains("check the endpoint, model ID (`doclint models`), and request")
+                    && !inf.contains("credential"),
+                "{inf}"
+            );
+            let cat = show(Stage::Catalog, status);
+            assert!(
+                cat.contains("catalog request was rejected; check the endpoint")
+                    && !cat.contains("model ID"),
+                "{cat}"
+            );
+        }
+
+        // 429 reports rate limiting; 3xx notes redirects are not followed.
+        let rate_limited = show(Stage::Inference, 429);
+        assert!(
+            rate_limited.contains("rate limited") && !rate_limited.contains("credential"),
+            "{rate_limited}"
+        );
+        let redirect = show(Stage::Inference, 302);
+        assert!(
+            redirect.contains("redirects are not followed") && !redirect.contains("credential"),
+            "{redirect}"
+        );
     }
 }

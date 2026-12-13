@@ -2,8 +2,9 @@
 //!
 //! Applicability precedence: the first `[[kinds]]` entry whose `files` match a document
 //! classifies it (unclassified documents are `live`); a rule then applies when its required
-//! scope equals the document's scope and `selector::enablement` allows it for that kind. The
-//! per-document query and the rule summaries both go through `CompiledPolicy::activity`.
+//! scope equals the document's scope, any kind-level requirement is configured on that kind,
+//! and `selector::enablement` allows it for that kind. The per-document query and the rule
+//! summaries both go through `CompiledPolicy::activity`.
 
 use std::fs;
 use std::io;
@@ -126,6 +127,9 @@ impl CompiledPolicy {
         if !subject.applies_to_scope(scope) {
             return Activity::OutOfScope;
         }
+        if !subject.configured_for(kind) {
+            return Activity::Unconfigured;
+        }
         let local = kind.map(|kind| &kind.selection);
         match enablement(
             subject.code(),
@@ -144,7 +148,7 @@ impl CompiledPolicy {
         if let Subject::Custom(CustomRule::Registry(registry)) = subject {
             let doc = self.for_doc(&registry.index);
             return match self.activity(subject, doc.kind()) {
-                Activity::OutOfScope => RuleSummary::Off {
+                Activity::OutOfScope | Activity::Unconfigured => RuleSummary::Off {
                     reason: format!("registry index has scope `{}`", doc.scope()),
                 },
                 Activity::Off(reason) => RuleSummary::Off {
@@ -160,6 +164,7 @@ impl CompiledPolicy {
         let mut active_kinds = Vec::new();
         let mut off_kinds = Vec::new();
         let mut first_reason = None;
+        let mut out_of_scope_configured = false;
         for kind in iter::once(None).chain(self.kinds.iter().map(Some)) {
             match (self.activity(subject, kind), kind) {
                 (Activity::Active, None) => unclassified_active = true,
@@ -168,13 +173,22 @@ impl CompiledPolicy {
                     first_reason.get_or_insert(reason);
                     off_kinds.extend(kind.map(|kind| kind.name.as_str()));
                 }
-                (Activity::OutOfScope, _) => {}
+                (Activity::OutOfScope, kind) => {
+                    out_of_scope_configured |= subject.configured_for(kind);
+                }
+                (Activity::Unconfigured, _) => {}
             }
         }
 
         if !unclassified_active && active_kinds.is_empty() {
             let reason = first_reason.map_or_else(
-                || format!("no kind has scope `{}`", subject.required_scope()),
+                || {
+                    subject
+                        .unconfigured_reason(out_of_scope_configured)
+                        .unwrap_or_else(|| {
+                            format!("no kind has scope `{}`", subject.required_scope())
+                        })
+                },
                 |reason| reason.to_string(),
             );
             return RuleSummary::Off { reason };
@@ -238,12 +252,27 @@ impl Subject<'_> {
             Self::Custom(_) => scope == self.required_scope(),
         }
     }
+
+    fn configured_for(&self, kind: Option<&Kind>) -> bool {
+        match self {
+            Self::Builtin(spec) => spec.applies_to_kind(kind),
+            Self::Custom(_) => true,
+        }
+    }
+
+    fn unconfigured_reason(&self, only_non_live: bool) -> Option<String> {
+        match self {
+            Self::Builtin(spec) => spec.unconfigured_reason(only_non_live),
+            Self::Custom(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Activity {
     Active,
     OutOfScope,
+    Unconfigured,
     Off(OffReason),
 }
 
@@ -470,7 +499,32 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
         let policy = compile_for_test("").expect("compile");
         assert_eq!(policy.rule_summaries().len(), BUILTIN_RULES.len());
         assert_eq!(state(&policy, "LNK001"), RuleSummary::On);
+        assert_eq!(state(&policy, "FMT001"), RuleSummary::On);
         assert_eq!(state(&policy, "STR003"), off("opt-in; add it to select"));
+        assert_eq!(
+            state(&policy, "FMT002"),
+            off("no kind declares frontmatter field constraints")
+        );
+        assert_eq!(
+            state(&policy, "FMT003"),
+            off("no kind sets `allow_unknown = false`")
+        );
+        assert_eq!(
+            state(&policy, "FMT004"),
+            off("no kind declares aliases or deprecated fields")
+        );
+        assert_eq!(
+            state(&policy, "FMT005"),
+            off("no kind configures filename or date checks")
+        );
+        assert_eq!(
+            state(&policy, "KND001"),
+            off("no kind declares `required_headings`")
+        );
+        assert_eq!(
+            state(&policy, "KND002"),
+            off("no kind declares `required_phrases`")
+        );
         assert_eq!(state(&policy, "FRZ001"), off("no kind has scope `frozen`"));
     }
 
@@ -549,6 +603,89 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
             conditional("index: docs/index.md; exclude: docs/_*.md, docs/wip.md")
         );
         assert_eq!(excluding.custom_rules[0].summary(), "Every doc is indexed");
+    }
+
+    #[test]
+    fn kind_configured_rules_reflect_exact_triggers_and_precedence() {
+        // `required_block` alone keeps `FMT002`–`FMT005` off while `FMT001` stays on.
+        let block_only = compile_for_test(
+            "[[kinds]]\nname = 'notes'\nfiles = ['notes/**']\n\
+             [kinds.frontmatter]\nrequired_block = true\n",
+        )
+        .expect("compile");
+        assert_eq!(state(&block_only, "FMT001"), RuleSummary::On);
+        for code in ["FMT002", "FMT003", "FMT004", "FMT005", "KND001", "KND002"] {
+            assert!(!state(&block_only, code).is_active(), "{code}");
+        }
+
+        // Exact per-rule triggers across separate kinds; bare/deprecated-only/alias-only
+        // fields never falsely activate `FMT002`, while conditionals and typed deprecated
+        // fields do.
+        let mixed = compile_for_test(
+            "[[kinds]]\nname = 'closed'\nfiles = ['closed/**']\n\
+             [kinds.frontmatter]\nallow_unknown = false\n[kinds.frontmatter.fields.title]\n\
+             [[kinds]]\nname = 'legacy'\nfiles = ['legacy/**']\n\
+             [kinds.frontmatter.fields.old]\ndeprecated = true\n\
+             [kinds.frontmatter.fields.status]\naliases = ['state']\n\
+             [[kinds]]\nname = 'cond'\nfiles = ['cond/**']\n\
+             [kinds.frontmatter]\nconditionals = [{ field = 'a', equals = ['1'], require = ['b'] }]\n\
+             [[kinds]]\nname = 'dated'\nfiles = ['dated/**']\n\
+             [kinds.frontmatter]\ndir_date_matches = 'date'\n\
+             [kinds.frontmatter.fields.old_num]\ndeprecated = true\ntype = 'int'\n\
+             [[kinds]]\nname = 'guide'\nfiles = ['guides/**']\n\
+             required_headings = ['Overview']\nrequired_phrases = ['Owner:']\n",
+        )
+        .expect("compile");
+        assert_eq!(state(&mixed, "FMT001"), RuleSummary::On);
+        assert_eq!(state(&mixed, "FMT002"), conditional("kinds: cond, dated"));
+        assert_eq!(state(&mixed, "FMT003"), conditional("kinds: closed"));
+        assert_eq!(state(&mixed, "FMT004"), conditional("kinds: legacy, dated"));
+        assert_eq!(state(&mixed, "FMT005"), conditional("kinds: dated"));
+        assert_eq!(state(&mixed, "KND001"), conditional("kinds: guide"));
+        assert_eq!(state(&mixed, "KND002"), conditional("kinds: guide"));
+
+        let (plain_path, guide_path, closed_path) = (
+            path("README.md"),
+            path("guides/start.md"),
+            path("closed/a.md"),
+        );
+        let (plain, guide, closed) = (
+            mixed.for_doc(&plain_path),
+            mixed.for_doc(&guide_path),
+            mixed.for_doc(&closed_path),
+        );
+        assert!(plain.builtin_applies(BuiltinRule::Fmt001));
+        assert!(!plain.builtin_applies(BuiltinRule::Knd001));
+        assert!(!plain.builtin_applies(BuiltinRule::Fmt002));
+        assert!(guide.builtin_applies(BuiltinRule::Knd001));
+        assert!(guide.builtin_applies(BuiltinRule::Knd002));
+        assert!(!guide.builtin_applies(BuiltinRule::Fmt003));
+        assert!(closed.builtin_applies(BuiltinRule::Fmt003));
+        assert!(!closed.builtin_applies(BuiltinRule::Fmt002));
+
+        // Selector overrides report the selector reason once a live kind configures the rule;
+        // an archive-only configuration explains that no live kind declares it.
+        let overridden = compile_for_test(
+            "[settings]\nignore_rules = ['KND001']\n\
+             [[kinds]]\nname = 'runbook'\nfiles = ['runbooks/**']\n\
+             required_headings = ['Rollback']\nrequired_phrases = ['Owner:']\n\
+             ignore_rules = ['KND002']\n\
+             [[kinds]]\nname = 'old'\nfiles = ['archive/**']\nscope = 'archive'\n\
+             [kinds.frontmatter]\nfilename_date_matches = 'date'\n",
+        )
+        .expect("compile");
+        assert_eq!(
+            state(&overridden, "KND001"),
+            off("listed in settings.ignore_rules")
+        );
+        assert_eq!(
+            state(&overridden, "KND002"),
+            off("listed in the kind's ignore_rules")
+        );
+        assert_eq!(
+            state(&overridden, "FMT005"),
+            off("no live kind configures filename or date checks")
+        );
     }
 
     #[test]

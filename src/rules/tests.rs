@@ -1090,6 +1090,125 @@ fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
 }
 
 #[test]
+fn missing_remedies_filter_cross_extension_and_wrong_type_fuzzy_matches() {
+    let config = format!("{DOCS_ONLY}\n{PATH_REFS}");
+    let tree = TempTree::new("rules-remedy-extensions");
+    for file in [
+        "src/diagnostic.rs",
+        "src/workspace/index.rs",
+        "docs/dist.md",
+        "docs/index.md",
+        "site/landing.HTML",
+        "scripts/Makefile",
+        "a/ref/guide.md",
+        "b/ref/guide.md",
+        "c/ref/guide.md",
+        "ref/guide.md",
+    ] {
+        tree.write(file, "");
+    }
+    tree.write(
+        "docs/a.md",
+        "Refs `./dist` `about/index.html` `about/landng.html` `docs/Makefile` `./Makefil`.\n\
+         [dist](../dist)\n\
+         [diag](../dgnstic)\n\
+         [page](../about/index.html)\n\
+         [exact](../ref/guide)\n\
+         [typo](../ref/gudie)\n\
+         ![img](../ref/guide)\n",
+    );
+    let path_ref = |at: &str, written: &str, remedy: &str| {
+        format!("paths docs/a.md:{at} path_ref:{written} => {remedy}")
+    };
+    assert_eq!(
+        lint(&tree, &config),
+        [
+            // Extensionless `./dist` and `about/index.html` never suggest `.rs` or `.md` files.
+            path_ref("1:6", "./dist", "fix the reference path, or create `dist`"),
+            path_ref(
+                "1:15",
+                "about/index.html",
+                "fix the reference path, or create `about/index.html`",
+            ),
+            // Same-extension typos (case-insensitive) and extensionless moves/typos stay intact.
+            path_ref("1:34", "about/landng.html", "did you mean `site/landing.HTML`?"),
+            path_ref(
+                "1:54",
+                "docs/Makefile",
+                "`Makefile` exists at `scripts/Makefile`; update the reference to point there",
+            ),
+            path_ref("1:70", "./Makefil", "did you mean `scripts/Makefile`?"),
+            // Extensionless Markdown link matches `.md` (never `.rs`); exact parent outranks deeper suffixes.
+            "LNK001 docs/a.md:2:1 link:../dist => did you mean `docs/dist.md`?".to_owned(),
+            "LNK001 docs/a.md:3:1 link:../dgnstic => fix the link path, or create `dgnstic`".to_owned(),
+            "LNK001 docs/a.md:4:1 link:../about/index.html => fix the link path, or create `about/index.html`".to_owned(),
+            "LNK001 docs/a.md:5:1 link:../ref/guide => did you mean `ref/guide.md`, `a/ref/guide.md`, `b/ref/guide.md`?".to_owned(),
+            "LNK001 docs/a.md:6:1 link:../ref/gudie => did you mean `a/ref/guide.md`, `b/ref/guide.md`, `c/ref/guide.md`?".to_owned(),
+            // Image links do not default to `.md`.
+            "LNK001 docs/a.md:7:1 link:../ref/guide => fix the link path, or create `ref/guide`".to_owned(),
+        ]
+    );
+
+    tree.write(
+        "docs/a.md",
+        "Refs `site/landing.HTML` `scripts/Makefile`.\n[guide](../ref/guide.md)\n",
+    );
+    assert_eq!(lint(&tree, &config), NONE);
+}
+
+#[test]
+fn wikilink_remedies_share_moved_candidates_extension_filter_and_dir_exclusions() {
+    // Explicit `ignore = []` indexes `.git/` and `node_modules/` so this proves `LNK004`
+    // filters suggestions through `PathIndex::remedy_files`, not `index.files()`.
+    let config = "[settings]\nignore = []\ninclude = ['docs/**']\n";
+    let tree = TempTree::new("rules-wikilink-remedy-filter");
+    for file in [
+        "node_modules/pkg/secret.md",
+        ".git/internal.md",
+        "docs/missing.md",
+        "src/diagnostic.rs",
+        "ref/guide.md",
+        "ref/spec notes.md",
+        "notes/v1.2 notes.md",
+        "img/logo.png",
+    ] {
+        tree.write(file, "");
+    }
+    tree.write(
+        "docs/a.md",
+        "[[secrt]]\n\
+         [[internl]]\n\
+         ![[missing.png]]\n\
+         [[dist]]\n\
+         ![[lgo.png]]\n\
+         [[old/guide.md]]\n\
+         ![[old/logo.png]]\n\
+         [[v1.2 note]]\n\
+         [[spec%20note]]\n",
+    );
+    assert_eq!(
+        lint(&tree, config),
+        [
+            "LNK004 docs/a.md:1:1 link:secrt => fix the target name, or create the note",
+            "LNK004 docs/a.md:2:1 link:internl => fix the target name, or create the note",
+            "LNK004 docs/a.md:3:1 link:missing.png => fix the target name, or create the note",
+            "LNK004 docs/a.md:4:1 link:dist => fix the target name, or create the note",
+            "LNK004 docs/a.md:5:1 link:lgo.png => did you mean `img/logo.png`?",
+            "LNK004 docs/a.md:6:1 link:old/guide.md => `guide.md` exists at `ref/guide.md`; update the wikilink to point there",
+            "LNK004 docs/a.md:7:1 link:old/logo.png => `logo.png` exists at `img/logo.png`; update the embed to point there",
+            "LNK004 docs/a.md:8:1 link:v1.2 note => did you mean `notes/v1.2 notes.md`?",
+            "LNK004 docs/a.md:9:1 link:spec%2520note => did you mean `ref/spec notes.md`?",
+        ]
+    );
+
+    tree.write(
+        "docs/a.md",
+        "[[guide]] ![[logo.png]] [[v1.2 notes]] [[spec notes]]\n",
+    );
+    assert_eq!(lint(&tree, config), NONE);
+}
+
+#[test]
 fn registry_rules_compare_index_links_with_source_files() {
     let config = |extra: &str| {
         format!(

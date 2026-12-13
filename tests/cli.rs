@@ -765,10 +765,13 @@ fn check_lists_and_explains_without_linting() {
         "targets: 3 file(s)",
         "  legal           frozen   1 file(s)",
         "  (unclassified)  live     2 file(s)",
-        "  STR003   off (opt-in; add it to select)  runs on 0 file(s)",
-        "  LNK001   on                              runs on 2 file(s)",
-        "  FRZ001   conditional (kinds: legal)      not run without --diff-base",
-        "  no-todo  on                              runs on 2 file(s)",
+        "  STR003   off (opt-in; add it to select)                        runs on 0 file(s)",
+        "  LNK001   on                                                    runs on 2 file(s)",
+        "  FMT001   on                                                    runs on 2 file(s)",
+        "  FMT002   off (no kind declares frontmatter field constraints)  runs on 0 file(s)",
+        "  KND001   off (no kind declares `required_headings`)            runs on 0 file(s)",
+        "  FRZ001   conditional (kinds: legal)                            not run without --diff-base",
+        "  no-todo  on                                                    runs on 2 file(s)",
     ] {
         assert!(
             compact.lines().any(|row| row == line),
@@ -793,6 +796,106 @@ fn check_lists_and_explains_without_linting() {
     assert_eq!(
         (&frozen["id"], &frozen["execution"]),
         (&"FRZ001".into(), &"needs_diff_base".into())
+    );
+}
+
+#[test]
+fn explain_and_rules_report_kind_configured_applicability() {
+    let dir = workdir("explain-kind-applicability");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[[kinds]]\nname = 'guide'\nfiles = ['guides/**']\nrequired_headings = ['Overview']\n\n\
+         [[kinds]]\nname = 'reference'\nfiles = ['ref/**']\n",
+    )
+    .expect("write config");
+    for file in [
+        "guides/a.md",
+        "guides/b.md",
+        "guides/c.md",
+        "ref/1.md",
+        "ref/2.md",
+        "ref/3.md",
+        "ref/4.md",
+        "README.md",
+        "notes.md",
+    ] {
+        if let Some(parent) = dir.join(file).parent() {
+            fs::create_dir_all(parent).expect("create directory");
+        }
+        fs::write(dir.join(file), "## Overview\n").expect("write document");
+    }
+
+    let rules_json: Value =
+        serde_json::from_str(&stdout(&doclint(&dir, &["rules", "--format", "json"])))
+            .expect("rules JSON");
+    let rules_row = |id: &str| {
+        rules_json
+            .as_array()
+            .expect("rules array")
+            .iter()
+            .find(|row| row["id"] == id)
+            .expect("rule row")
+    };
+    assert_eq!(rules_row("FMT001")["state"], "on");
+    assert_eq!(rules_row("KND001")["state"], "conditional");
+    assert_eq!(rules_row("KND001")["detail"], "kinds: guide");
+    assert_eq!(rules_row("KND002")["state"], "off");
+    assert_eq!(
+        rules_row("KND002")["reason"],
+        "no kind declares `required_phrases`"
+    );
+    for code in ["FMT002", "FMT003", "FMT004", "FMT005"] {
+        assert_eq!(rules_row(code)["state"], "off", "{code}");
+    }
+
+    let explained_text = stdout(&doclint(&dir, &["check", "--explain"]));
+    for line in [
+        "  FMT001  on                                                    runs on 9 file(s)",
+        "  FMT002  off (no kind declares frontmatter field constraints)  runs on 0 file(s)",
+        "  FMT003  off (no kind sets `allow_unknown = false`)            runs on 0 file(s)",
+        "  FMT004  off (no kind declares aliases or deprecated fields)   runs on 0 file(s)",
+        "  FMT005  off (no kind configures filename or date checks)      runs on 0 file(s)",
+        "  KND001  conditional (kinds: guide)                            runs on 3 file(s)",
+        "  KND002  off (no kind declares `required_phrases`)             runs on 0 file(s)",
+    ] {
+        assert!(
+            explained_text.lines().any(|row| row == line),
+            "missing `{line}` in:\n{explained_text}"
+        );
+    }
+
+    let explained_json: Value = serde_json::from_str(&stdout(&doclint(
+        &dir,
+        &["check", "--explain", "--list-files", "--format", "json"],
+    )))
+    .expect("explain JSON");
+    let explain_row = |id: &str| {
+        explained_json["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .find(|row| row["id"] == id)
+            .expect("rule row")
+    };
+    assert_eq!(explain_row("FMT001")["files"], 9);
+    assert_eq!(explain_row("KND001")["files"], 3);
+    assert_eq!(
+        explain_row("KND001")["paths"],
+        serde_json::json!(["guides/a.md", "guides/b.md", "guides/c.md"])
+    );
+    for code in ["FMT002", "FMT003", "FMT004", "FMT005", "KND002"] {
+        assert_eq!(explain_row(code)["files"], 0, "{code}");
+    }
+
+    // Diagnostic behavior is unchanged: `FMT001` still flags malformed YAML on unclassified
+    // documents and `KND001` flags missing required headings on matching kinds only.
+    fs::write(dir.join("notes.md"), "---\nstatus: [unclosed\n---\n").expect("write bad yaml");
+    fs::write(dir.join("guides/a.md"), "## Other\n").expect("write missing heading");
+    let check_out = report(&doclint(&dir, &["check"]), 1);
+    assert!(check_out.contains("error[FMT001] notes.md:"), "{check_out}");
+    assert!(
+        check_out.contains("error[KND001] guides/a.md:"),
+        "{check_out}"
     );
 }
 
@@ -864,9 +967,9 @@ fn check_runs_custom_rules_beside_built_ins() {
         &[&["check", "--explain"][..], &scoped].concat(),
     ));
     for line in [
-        "  no-todo  conditional (live docs except kinds: drafts)  runs on 1 file(s)",
-        "  index    conditional (index: README.md)                runs on 0 file(s)",
-        "  tone     conditional (requires --semantic)             matches 2 file(s); not run without --semantic",
+        "  no-todo  conditional (live docs except kinds: drafts)          runs on 1 file(s)",
+        "  index    conditional (index: README.md)                        runs on 0 file(s)",
+        "  tone     conditional (requires --semantic)                     matches 2 file(s); not run without --semantic",
     ] {
         assert!(
             explained.lines().any(|row| row == line),
@@ -1221,8 +1324,8 @@ fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
     let env = [(MODELS_ORIGIN, origin.as_str())];
     assert_eq!(
         failure(&doclint_env(&dir, &["models"], &env)),
-        "doclint: error: cannot read the model catalog: the server answered HTTP 503; check \
-         the endpoint, model, and credentials\n"
+        "doclint: error: cannot read the model catalog: the server answered HTTP 503; upstream \
+         server error; try again later\n"
     );
     assert_eq!(
         failure(&doclint_env(&dir, &["models", "--format", "json"], &env)),
@@ -1423,8 +1526,8 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
     };
     let explained = explain(&[]);
     for line in [
-        "  tone    conditional (requires --semantic)                  runs on 3 file(s)",
-        "  churn   conditional (requires --semantic and --diff-base)  matches 3 file(s); not run \
+        "  tone    conditional (requires --semantic)                     runs on 3 file(s)",
+        "  churn   conditional (requires --semantic and --diff-base)     matches 3 file(s); not run \
          without --diff-base",
     ] {
         assert!(
@@ -1544,6 +1647,7 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
          semantic: incomplete (transport_error, billing uncertain): decision request failed \
          after dispatch: the connection failed; check the network, proxy settings, and the \
          endpoint (it was not retried and may have been billed)\n\
+         semantic stopped: rule `tone` on good.md (1 item(s) remaining)\n\
          semantic cost: 1 fresh, 0 replayed; settled 0.000112 USD of --max-cost 1 USD (catalog \
          0.000112 USD; reported 0 USD, 1 response(s) reported no cost); 0.0031 USD stays \
          reserved for a request that may have been billed\n\
@@ -1574,6 +1678,16 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     );
     assert_eq!(semantic["billing_uncertain"], false);
     assert_eq!(
+        semantic["failed_item"],
+        serde_json::json!({
+            "rule": "tone",
+            "file": "good.md",
+            "mode": "doc",
+            "subject": "document",
+        })
+    );
+    assert_eq!(semantic["remaining_items"], 1);
+    assert_eq!(
         semantic["detail"],
         "the next request may cost up to 0.0031 USD, but 0 USD of `--max-cost 0` is left; raise \
          `--max-cost` to finish"
@@ -1587,10 +1701,40 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     let text = report(&run(&[&flags[..], &["--summary"]].concat()), 75);
     assert!(
         text.starts_with("semantic: incomplete (budget_exhausted): ")
+            && text.contains("\nsemantic stopped: rule `tone` on good.md (1 item(s) remaining)\n")
             && text.ends_with("\nverdict: incomplete (0 errors, 0 warnings, 1 baselined)\n"),
         "{text}"
     );
     assert_eq!(server.requests().len(), 5);
+}
+
+#[test]
+fn semantic_http_502_names_failing_item_without_blaming_credentials() {
+    let dir = semantic_dir("semantic-http-502", TONE_RULE);
+    let server = MockServer::start(vec![
+        Reply::json(DECIDERS),
+        Reply::status(502, "upstream BODYSENTINEL"),
+    ]);
+    let origin = server.origin();
+    let output = doclint(
+        &dir,
+        &[
+            "check",
+            "--semantic",
+            "--model",
+            "local/free",
+            "--endpoint",
+            &origin,
+        ],
+    );
+    let text = report(&output, 75);
+    assert!(
+        text.contains("HTTP 502; upstream provider or server error")
+            && text.contains("\nsemantic stopped: rule `tone` on bad.md (2 item(s) remaining)\n")
+            && !text.contains("credential")
+            && !text.contains("BODYSENTINEL"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1628,8 +1772,10 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
     assert_eq!(
         stdout(&rubric("tone", "good.md", "bad.md", &[])),
         format!(
-            "match       bad.md: expected fail, observed fail (1 of 1 item(s) defective)\n\
-             match       good.md: expected pass, observed pass (0 of 1 item(s) defective)\n\
+            "match       bad.md: expected fail, observed fail (1 of 1 item(s) defective; score \
+             0.9)\n\
+             match       good.md: expected pass, observed pass (0 of 1 item(s) defective; score \
+             0.1)\n\
              semantic: complete\nsemantic cost: 2 fresh, 0 replayed; {FREE_COST}reported 0 USD, \
              2 response(s) reported no cost)\n\
              verdict: pass (rule `tone`: 2 matched, 0 mismatched, 0 unfinished)\n"
@@ -1650,6 +1796,9 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
         "observed": "fail",
         "items": 1,
         "defects": 1,
+        "max_score": 0.9,
+        "min_score": 0.9,
+        "scores": [0.9],
     });
     assert_eq!(json["cases"][0], case);
     assert_eq!(json["semantic"]["cost"]["replayed"], 2);
@@ -1747,7 +1896,8 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
     assert!(
         unfinished.starts_with(
             "unfinished  bad.md: expected fail, observed unfinished (0 of 1 item(s) defective)\n"
-        ),
+        ) && unfinished
+            .contains("\nsemantic stopped: rule `tone` on bad.md (2 item(s) remaining)\n"),
         "{unfinished}"
     );
     assert!(
@@ -1999,4 +2149,67 @@ fn semantic_check_missing_credentials_guides_to_auth_login_and_env_var() {
         "{text}"
     );
     assert!(!text.contains("billing uncertain"), "{text}");
+}
+
+#[test]
+fn respect_gitignore_cli_honors_info_exclude_global_excludes_and_relative_links() {
+    let dir = workdir("respect-gitignore-cli");
+    let home = workdir("respect-gitignore-home");
+    let xdg = home.join("xdg");
+    let global_ignore = xdg.join("git/ignore");
+    fs::create_dir_all(global_ignore.parent().expect("git dir")).expect("mkdir xdg");
+    fs::write(&global_ignore, "*.local.md\n/root-only.md\n/docs/skip.md\n")
+        .expect("write global ignore");
+    let empty_gitconfig = home.join("empty.gitconfig");
+    fs::write(&empty_gitconfig, "").expect("write empty gitconfig");
+
+    git(&dir, &["init", "--quiet"]);
+    let cfg = "[settings]\nrespect_gitignore = true\n";
+    fs::write(dir.join("doclint.toml"), cfg).expect("write config");
+    fs::write(dir.join(".git/info/exclude"), "/local-scratch/\n").expect("write info exclude");
+    fs::create_dir_all(dir.join("local-scratch")).expect("mkdir local-scratch");
+    fs::create_dir_all(dir.join("docs")).expect("mkdir docs");
+    fs::write(dir.join("docs/doclint.toml"), cfg).expect("write sub config");
+    fs::write(dir.join("local-scratch/note.md"), BROKEN_LINK).expect("write excluded note");
+    fs::write(dir.join("notes.local.md"), BROKEN_LINK).expect("write globally ignored note");
+    fs::write(dir.join("root-only.md"), BROKEN_LINK).expect("write root-only note");
+    fs::write(dir.join("docs/root-only.md"), "# Keep\n").expect("write sub root-only");
+    fs::write(dir.join("docs/skip.md"), BROKEN_LINK).expect("write sub skip");
+    fs::write(dir.join("docs/keep.md"), "# Keep\n").expect("write sub keep");
+    fs::write(
+        dir.join("README.md"),
+        "# Project\n\nSee [scratch](local-scratch/note.md).\n",
+    )
+    .expect("write readme");
+
+    let env = [
+        ("HOME", home.to_str().expect("home")),
+        ("XDG_CONFIG_HOME", xdg.to_str().expect("xdg")),
+        ("GIT_CONFIG_GLOBAL", empty_gitconfig.to_str().expect("cfg")),
+        ("GIT_CONFIG_SYSTEM", empty_gitconfig.to_str().expect("sys")),
+    ];
+    let listed = stdout(&doclint_env(&dir, &["check", "--list-files"], &env));
+    assert_eq!(listed, "README.md\ndocs/keep.md\ndocs/root-only.md\n");
+
+    // Anchored global Git excludes stay anchored to the Git worktree root when linting a
+    // subdirectory, whether invoked as `doclint check docs` or `doclint check .` inside it.
+    let sub_listed = stdout(&doclint_env(&dir, &["check", "docs", "--list-files"], &env));
+    assert_eq!(sub_listed, "keep.md\nroot-only.md\n");
+    let cwd_sub = stdout(&doclint_env(
+        &dir.join("docs"),
+        &["check", ".", "--list-files"],
+        &env,
+    ));
+    assert_eq!(cwd_sub, "keep.md\nroot-only.md\n");
+
+    let checked = report(&doclint_env(&dir, &["check"], &env), 0);
+    assert!(
+        checked.contains("verdict: pass (0 errors, 0 warnings)"),
+        "{checked}"
+    );
+    let sub_checked = report(&doclint_env(&dir, &["check", "docs"], &env), 0);
+    assert!(
+        sub_checked.contains("verdict: pass (0 errors, 0 warnings)"),
+        "{sub_checked}"
+    );
 }

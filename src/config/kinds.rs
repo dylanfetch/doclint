@@ -135,6 +135,26 @@ impl FrontmatterSchema {
     pub fn is_alias(&self, key: &str) -> bool {
         self.aliases.contains_key(key)
     }
+
+    /// Returns `true` when this schema declares any `FMT002` constraint: conditionals or
+    /// at least one field with a required/type/enum/csv/pattern constraint.
+    pub fn has_field_constraints(&self) -> bool {
+        !self.conditionals.is_empty() || self.fields.values().any(FieldSpec::has_value_constraints)
+    }
+
+    /// Returns `true` when this schema declares any `FMT004` check: aliases or deprecated
+    /// fields.
+    pub fn has_renamed_keys(&self) -> bool {
+        !self.aliases.is_empty() || self.fields.values().any(|spec| spec.deprecated)
+    }
+
+    /// Returns `true` when this schema declares any `FMT005` check: a filename pattern or
+    /// a directory/filename date match.
+    pub const fn has_naming_checks(&self) -> bool {
+        self.filename_pattern.is_some()
+            || self.dir_date_matches.is_some()
+            || self.filename_date_matches.is_some()
+    }
 }
 
 /// Builds the alias → canonical index, rejecting aliases that would be ambiguous.
@@ -221,6 +241,16 @@ impl FieldSpec {
             deprecated: raw.deprecated,
             severity: raw.severity,
         })
+    }
+
+    /// Returns `true` when this field spec declares any `FMT002` presence or value
+    /// constraint.
+    pub const fn has_value_constraints(&self) -> bool {
+        self.required
+            || self.value_type.is_some()
+            || self.allowed.is_some()
+            || self.csv
+            || self.pattern.is_some()
     }
 }
 

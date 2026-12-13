@@ -486,7 +486,7 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
 
     let client = DecisionClient::for_endpoint(&setup.endpoint);
     let run = semantic::execute(root, &setup, &client, &items);
-    let compared = rubric::compare(&cases, &items, &run.defects);
+    let compared = rubric::compare(&cases, &items, &run.scores);
     let id = RuleId::Custom(rule.header.id.clone());
     let report = RubricReport::new(id, compared, run.report);
     Ok(CheckOutput {
@@ -639,8 +639,8 @@ fn collect_findings(
             let run = semantic::execute(root, tier3.setup, &tier3.client, &items);
             let defective = items
                 .iter()
-                .zip(&run.defects)
-                .filter(|(_, defect)| **defect);
+                .zip(&run.scores)
+                .filter(|(_, score)| score.is_defect());
             findings.extend(defective.map(|(item, _)| item.finding()));
             Some(run.report)
         }
@@ -884,9 +884,10 @@ mod tests {
         let text = rules_text(&policy);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), rules::BUILTIN_RULES.len() + 1);
-        // Columns are padded to the widest ID and state (`off (no kind has scope `frozen`)`).
+        // Columns are padded to the widest ID and state
+        // (`off (no kind declares frontmatter field constraints)`).
         let row = |id: &str, severity: &str, state: &str, summary: &str| {
-            format!("{id:<15}  tier1  {severity:<7}  {state:<32}  {summary}")
+            format!("{id:<15}  tier1  {severity:<7}  {state:<52}  {summary}")
         };
         assert_eq!(
             lines[0],

@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::digest;
 use crate::config::{CompiledPolicy, CustomRule, SemanticContext, SemanticMode, SemanticRule};
-use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
+use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, SemanticFailureSite};
 use crate::git::{GitContext, Hunk};
 use crate::markdown::FrontmatterValue;
 use crate::rules::custom::{Report, excerpt, finding};
@@ -114,6 +114,17 @@ pub(crate) struct Item<'a> {
 }
 
 impl Item<'_> {
+    /// Redacted failure-site metadata identifying this item if execution stops on it.
+    pub(crate) fn failure_site(&self) -> SemanticFailureSite {
+        SemanticFailureSite {
+            rule: self.rule.header.id.clone(),
+            file: self.file.clone(),
+            position: self.position,
+            mode: self.rule.context.mode(),
+            subject: self.subject.clone(),
+        }
+    }
+
     /// Finding for an item the model judged defective.
     pub(crate) fn finding(&self) -> Finding {
         let (rule, criteria) = (&self.rule.header.id, &self.rule.criteria);

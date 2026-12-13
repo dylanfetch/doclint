@@ -6,6 +6,7 @@
 //! [`DecisionCache`] or, on a miss, dispatched once through the [`budget`] reservation.
 //! The first item that cannot finish stops the run fail-closed.
 
+use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
 use std::path::Path;
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 use ureq::http::Uri;
 
 use crate::config::Criteria;
-use crate::diagnostic::{IncompleteReason, SemanticOutcome, SemanticReport};
+use crate::diagnostic::{IncompleteReason, SemanticFailureSite, SemanticOutcome, SemanticReport};
 
 pub(crate) mod auth;
 mod budget;
@@ -289,18 +290,47 @@ impl Endpoint {
 }
 
 /// Calibrated probability in `[0, 1]` that the defect is present.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// `NaN` is rejected and `-0.0` is folded to `+0.0` at construction, so equality and
+/// total ordering are canonical.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(transparent)]
 pub struct Score(f64);
 
 impl Score {
-    /// Accepts a finite value from 0 to 1 inclusive.
+    /// Accepts a finite value from 0 to 1 inclusive, folding `-0.0` to `+0.0`.
     pub fn new(value: f64) -> Option<Self> {
-        (0.0..=1.0).contains(&value).then_some(Self(value))
+        (0.0..=1.0).contains(&value).then_some(Self(value + 0.0))
     }
 
     /// The probability.
     pub const fn get(self) -> f64 {
         self.0
+    }
+
+    /// `true` when this score reaches or exceeds the shared `0.5` defect threshold.
+    pub const fn is_defect(self) -> bool {
+        self.0 >= DEFECT_THRESHOLD
+    }
+}
+
+impl Eq for Score {}
+
+impl PartialOrd for Score {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Score {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl fmt::Display for Score {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
     }
 }
 
@@ -577,6 +607,10 @@ pub struct Stop {
     pub detail: String,
     /// `true` when a dispatched request may have been billed.
     pub billing_uncertain: bool,
+    /// Redacted rule/document/item location where execution stopped, when tied to an item.
+    pub failed_item: Option<Box<SemanticFailureSite>>,
+    /// Number of scheduled items that remained unfinished when execution stopped.
+    pub remaining_items: Option<usize>,
 }
 
 impl Stop {
@@ -586,7 +620,22 @@ impl Stop {
             reason: IncompleteReason::PreconditionFailed,
             detail,
             billing_uncertain: false,
+            failed_item: None,
+            remaining_items: None,
         }
+    }
+
+    /// Attaches the remaining unfinished item count for a run-level stop before any item.
+    const fn with_remaining(mut self, remaining_items: usize) -> Self {
+        self.remaining_items = Some(remaining_items);
+        self
+    }
+
+    /// Attaches the failing item site and remaining unfinished item count.
+    fn at_item(mut self, site: SemanticFailureSite, remaining_items: usize) -> Self {
+        self.failed_item = Some(Box::new(site));
+        self.remaining_items = Some(remaining_items);
+        self
     }
 }
 
@@ -596,6 +645,8 @@ impl From<Stop> for SemanticOutcome {
             reason: stop.reason,
             detail: stop.detail,
             billing_uncertain: stop.billing_uncertain,
+            failed_item: stop.failed_item.map(|site| *site),
+            remaining_items: stop.remaining_items,
         }
     }
 }
@@ -607,9 +658,9 @@ const DEFECT_THRESHOLD: f64 = 0.5;
 /// What a run finished before it completed or stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Run {
-    /// Whether each finished item has the defect. Items finish in order, so this is a
-    /// prefix of the items given to [`execute`], and all of them when the run completed.
-    pub defects: Vec<bool>,
+    /// Validated decision score for each finished item. Items finish in order, so this is
+    /// a prefix of the items given to [`execute`], and all of them when the run completed.
+    pub scores: Vec<Score>,
     /// Completion and cost evidence.
     pub report: SemanticReport,
 }
@@ -628,10 +679,10 @@ pub(crate) fn execute(
     items: &[context::Item<'_>],
 ) -> Run {
     let mut budget = budget::Budget::new(client, setup);
-    let mut defects = Vec::with_capacity(items.len());
-    let stopped = drive(root, setup, items, &mut budget, &mut defects);
+    let mut scores = Vec::with_capacity(items.len());
+    let stopped = drive(root, setup, items, &mut budget, &mut scores);
     Run {
-        defects,
+        scores,
         report: SemanticReport {
             outcome: stopped.map_or_else(Stop::into, |()| SemanticOutcome::Complete),
             cost: budget.accounting(),
@@ -639,22 +690,23 @@ pub(crate) fn execute(
     }
 }
 
-/// Body of [`execute`]: pushes one verdict per finished item until one cannot finish.
+/// Body of [`execute`]: pushes one validated score per finished item until one cannot finish.
 fn drive(
     root: &Path,
     setup: &SemanticSetup,
     items: &[context::Item<'_>],
     budget: &mut budget::Budget<'_>,
-    defects: &mut Vec<bool>,
+    scores: &mut Vec<Score>,
 ) -> Result<(), Stop> {
     if items.is_empty() {
         return Ok(());
     }
-    let mut cache =
-        DecisionCache::open(root).map_err(|error| Stop::precondition(error.to_string()))?;
+    let mut cache = DecisionCache::open(root)
+        .map_err(|error| Stop::precondition(error.to_string()).with_remaining(items.len()))?;
     for item in items {
         let state = item.input.state().map_err(|_| {
             Stop::precondition("cannot encode the request state as JSON".to_owned())
+                .at_item(item.failure_site(), items.len() - scores.len())
         })?;
         let request = DecisionRequest::new(
             &setup.endpoint,
@@ -663,8 +715,9 @@ fn drive(
             &item.rule.criteria,
             &state,
         );
-        let resolution = resolve_with(&mut cache, &request, || budget.decide(&request))?;
-        defects.push(resolution.score().get() >= DEFECT_THRESHOLD);
+        let resolution = resolve_with(&mut cache, &request, || budget.decide(&request))
+            .map_err(|stop| stop.at_item(item.failure_site(), items.len() - scores.len()))?;
+        scores.push(resolution.score());
         match resolution {
             Resolution::Replayed(_) => budget.replayed(),
             Resolution::Fresh { cache_write, .. } => cache_write.map_err(|error| {
@@ -672,6 +725,7 @@ fn drive(
                     "{error}; the decision was kept, and nothing more was sent because it \
                      could not be replayed"
                 ))
+                .at_item(item.failure_site(), items.len() - scores.len())
             })?,
         }
     }
@@ -841,6 +895,26 @@ mod tests {
             let score = Score::new(valid).expect("probability");
             assert_eq!(score.get().to_bits(), valid.to_bits());
         }
+        // Negative zero folds to positive zero so equality, ordering, and display are canonical.
+        let neg_zero = Score::new(-0.0).expect("-0.0");
+        assert_eq!(neg_zero.get().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(neg_zero, Score::new(0.0).expect("0.0"));
+        assert_eq!(neg_zero.to_string(), "0");
+
+        let borderline_pass = Score::new(0.4999).expect("0.4999");
+        let boundary = Score::new(0.5).expect("0.5");
+        let borderline_fail = Score::new(0.5001).expect("0.5001");
+        assert!(!borderline_pass.is_defect());
+        assert!(boundary.is_defect());
+        assert!(borderline_fail.is_defect());
+        assert!(borderline_pass < boundary && boundary < borderline_fail);
+        assert_eq!(borderline_pass.to_string(), "0.4999");
+        assert_eq!(borderline_fail.to_string(), "0.5001");
+        assert_eq!(
+            serde_json::to_value(borderline_fail).expect("json"),
+            json!(0.5001)
+        );
+
         for invalid in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
             assert_eq!(Score::new(invalid), None);
         }

@@ -11,7 +11,9 @@ use std::str::FromStr;
 use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::config::{CompiledPolicy, DocPolicy, DocScope, Settings, Severity};
+use crate::config::{
+    CompiledPolicy, DocPolicy, DocScope, FrontmatterSchema, Kind, Settings, Severity,
+};
 use crate::diagnostic::{Finding, FindingBuilder, RepoPath};
 use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
 
@@ -64,6 +66,68 @@ impl fmt::Display for RuleTier {
     }
 }
 
+/// Kind-level configuration a built-in rule requires before it can produce a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindRequirement {
+    /// Applies to every document of the rule's required scope, classified or not.
+    None,
+    /// Requires a kind whose `[kinds.frontmatter]` declares conditionals or constrained
+    /// fields (`FMT002`).
+    FrontmatterConstraints,
+    /// Requires a kind whose `[kinds.frontmatter]` sets `allow_unknown = false` (`FMT003`).
+    ClosedFrontmatter,
+    /// Requires a kind whose `[kinds.frontmatter]` declares aliases or deprecated fields
+    /// (`FMT004`).
+    RenamedFrontmatterKeys,
+    /// Requires a kind whose `[kinds.frontmatter]` configures filename or date checks
+    /// (`FMT005`).
+    FilenameOrDateChecks,
+    /// Requires a kind that declares `required_headings` (`KND001`).
+    RequiredHeadings,
+    /// Requires a kind that declares `required_phrases` (`KND002`).
+    RequiredPhrases,
+}
+
+impl KindRequirement {
+    /// Returns `true` when documents of `kind` (`None` for unclassified) satisfy this
+    /// requirement.
+    pub fn satisfied_by(self, kind: Option<&Kind>) -> bool {
+        match self {
+            Self::None => true,
+            Self::FrontmatterConstraints => kind
+                .and_then(|kind| kind.frontmatter.as_ref())
+                .is_some_and(FrontmatterSchema::has_field_constraints),
+            Self::ClosedFrontmatter => kind
+                .and_then(|kind| kind.frontmatter.as_ref())
+                .is_some_and(|schema| !schema.allow_unknown),
+            Self::RenamedFrontmatterKeys => kind
+                .and_then(|kind| kind.frontmatter.as_ref())
+                .is_some_and(FrontmatterSchema::has_renamed_keys),
+            Self::FilenameOrDateChecks => kind
+                .and_then(|kind| kind.frontmatter.as_ref())
+                .is_some_and(FrontmatterSchema::has_naming_checks),
+            Self::RequiredHeadings => kind.is_some_and(|kind| !kind.required_headings.is_empty()),
+            Self::RequiredPhrases => kind.is_some_and(|kind| !kind.required_phrases.is_empty()),
+        }
+    }
+
+    /// Explanation for `doclint rules` and `--explain` when no active kind satisfies this
+    /// requirement; `None` when the rule requires no kind configuration.
+    pub fn off_reason(self, only_non_live: bool) -> Option<String> {
+        let kind = if only_non_live { "live kind" } else { "kind" };
+        let clause = match self {
+            Self::None => return None,
+            Self::FrontmatterConstraints => "declares frontmatter field constraints",
+            Self::ClosedFrontmatter => "sets `allow_unknown = false`",
+            Self::RenamedFrontmatterKeys => "declares aliases or deprecated fields",
+            Self::FilenameOrDateChecks => "configures filename or date checks",
+            Self::RequiredHeadings => "declares `required_headings`",
+            Self::RequiredPhrases => "declares `required_phrases`",
+        };
+        Some(format!("no {kind} {clause}"))
+    }
+}
+
 /// Static specification owned by [`BUILTIN_RULES`] for one built-in rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinRuleSpec {
@@ -75,6 +139,8 @@ pub struct BuiltinRuleSpec {
     pub tier: RuleTier,
     /// Document scope required for this rule to apply.
     pub required_scope: DocScope,
+    /// Kind-level configuration required before this rule can produce a finding.
+    pub kind_requirement: KindRequirement,
     /// Whether this rule is active when global `select` is unset.
     pub default_enabled: bool,
     /// Default diagnostic severity emitted by checkers.
@@ -93,6 +159,18 @@ impl BuiltinRuleSpec {
                 | (DocScope::Frozen, DocScope::Frozen)
         )
     }
+
+    /// Returns `true` when documents of `kind` (`None` for unclassified) satisfy this
+    /// rule's kind-configuration requirement.
+    pub fn applies_to_kind(&self, kind: Option<&Kind>) -> bool {
+        self.kind_requirement.satisfied_by(kind)
+    }
+
+    /// Explanation when no active kind satisfies this rule's kind-configuration
+    /// requirement; `None` when the rule requires no kind configuration.
+    pub fn unconfigured_reason(&self, only_non_live: bool) -> Option<String> {
+        self.kind_requirement.off_reason(only_non_live)
+    }
 }
 
 macro_rules! define_builtin_rules {
@@ -103,6 +181,7 @@ macro_rules! define_builtin_rules {
                 code: $code:literal,
                 tier: $tier:expr,
                 scope: $scope:expr,
+                kind_requirement: $kind_requirement:expr,
                 default_enabled: $enabled:literal,
                 severity: $severity:expr,
                 summary: $summary:literal,
@@ -130,6 +209,7 @@ macro_rules! define_builtin_rules {
                     code: $code,
                     tier: $tier,
                     required_scope: $scope,
+                    kind_requirement: $kind_requirement,
                     default_enabled: $enabled,
                     default_severity: $severity,
                     summary: $summary,
@@ -150,6 +230,7 @@ macro_rules! define_builtin_rules {
                             code: $code,
                             tier: $tier,
                             required_scope: $scope,
+                            kind_requirement: $kind_requirement,
                             default_enabled: $enabled,
                             default_severity: $severity,
                             summary: $summary,
@@ -167,6 +248,7 @@ define_builtin_rules! {
         code: "STR001",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Duplicate custom heading ID or reserved layout ID collision",
@@ -176,6 +258,7 @@ define_builtin_rules! {
         code: "STR002",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Warning,
         summary: "Empty ghost heading with no visible text",
@@ -185,6 +268,7 @@ define_builtin_rules! {
         code: "STR003",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: false,
         severity: Severity::Warning,
         summary: "Raw HTML in Markdown body",
@@ -194,6 +278,7 @@ define_builtin_rules! {
         code: "STR004",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: false,
         severity: Severity::Warning,
         summary: "Level-1 heading inside document body",
@@ -203,6 +288,7 @@ define_builtin_rules! {
         code: "STR005",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Unclosed fenced code block reaching end of file",
@@ -212,6 +298,7 @@ define_builtin_rules! {
         code: "LNK001",
         tier: RuleTier::Tier2,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Broken relative link, mapped file:// link target, or scheme:// link outside settings.external_schemes",
@@ -221,6 +308,7 @@ define_builtin_rules! {
         code: "LNK002",
         tier: RuleTier::Tier2,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Broken #anchor fragment target",
@@ -231,6 +319,7 @@ define_builtin_rules! {
         code: "LNK003",
         tier: RuleTier::Tier2,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Absolute local path, or file:// link below no settings.file_url_roots mount and no settings.ignore_unmounted_file_urls prefix",
@@ -240,6 +329,7 @@ define_builtin_rules! {
         code: "LNK004",
         tier: RuleTier::Tier2,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Broken Obsidian wikilink, embed, heading, or block-id reference",
@@ -249,6 +339,7 @@ define_builtin_rules! {
         code: "FMT001",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Missing required frontmatter block or invalid YAML frontmatter",
@@ -258,6 +349,7 @@ define_builtin_rules! {
         code: "FMT002",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::FrontmatterConstraints,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Missing required frontmatter field or schema validation mismatch; a field's own severity applies when set",
@@ -267,6 +359,7 @@ define_builtin_rules! {
         code: "FMT003",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::ClosedFrontmatter,
         default_enabled: true,
         severity: Severity::Warning,
         summary: "Unknown frontmatter key under closed-world allow_unknown = false",
@@ -276,6 +369,7 @@ define_builtin_rules! {
         code: "FMT004",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::RenamedFrontmatterKeys,
         default_enabled: true,
         severity: Severity::Warning,
         summary: "Deprecated or alias frontmatter field name used; a field's own severity applies when set",
@@ -286,6 +380,7 @@ define_builtin_rules! {
         code: "FMT005",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::FilenameOrDateChecks,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Directory or file name date prefix mismatch, or filename pattern mismatch; a date field's own severity applies when set",
@@ -295,6 +390,7 @@ define_builtin_rules! {
         code: "KND001",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::RequiredHeadings,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Missing required heading declared on document kind",
@@ -304,6 +400,7 @@ define_builtin_rules! {
         code: "KND002",
         tier: RuleTier::Tier1,
         scope: DocScope::Live,
+        kind_requirement: KindRequirement::RequiredPhrases,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Missing required phrase declared on document kind",
@@ -313,6 +410,7 @@ define_builtin_rules! {
         code: "FRZ001",
         tier: RuleTier::Tier2,
         scope: DocScope::Frozen,
+        kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
         summary: "Modified, deleted, or renamed document inside a frozen scope",
@@ -741,12 +839,21 @@ mod registry_tests {
 
     use super::*;
 
-    const EXPECTED_BUILTIN_RULES: &[(BuiltinRule, &str, RuleTier, DocScope, bool, Severity)] = &[
+    const EXPECTED_BUILTIN_RULES: &[(
+        BuiltinRule,
+        &str,
+        RuleTier,
+        DocScope,
+        KindRequirement,
+        bool,
+        Severity,
+    )] = &[
         (
             BuiltinRule::Str001,
             "STR001",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::None,
             true,
             Severity::Error,
         ),
@@ -755,6 +862,7 @@ mod registry_tests {
             "STR002",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::None,
             true,
             Severity::Warning,
         ),
@@ -763,6 +871,7 @@ mod registry_tests {
             "STR003",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::None,
             false,
             Severity::Warning,
         ),
@@ -771,6 +880,7 @@ mod registry_tests {
             "STR004",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::None,
             false,
             Severity::Warning,
         ),
@@ -779,6 +889,7 @@ mod registry_tests {
             "STR005",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::None,
             true,
             Severity::Error,
         ),
@@ -787,6 +898,7 @@ mod registry_tests {
             "LNK001",
             RuleTier::Tier2,
             DocScope::Live,
+            KindRequirement::None,
             true,
             Severity::Error,
         ),
@@ -795,6 +907,7 @@ mod registry_tests {
             "LNK002",
             RuleTier::Tier2,
             DocScope::Live,
+            KindRequirement::None,
             true,
             Severity::Error,
         ),
@@ -803,6 +916,7 @@ mod registry_tests {
             "LNK003",
             RuleTier::Tier2,
             DocScope::Live,
+            KindRequirement::None,
             true,
             Severity::Error,
         ),
@@ -811,6 +925,7 @@ mod registry_tests {
             "LNK004",
             RuleTier::Tier2,
             DocScope::Live,
+            KindRequirement::None,
             true,
             Severity::Error,
         ),
@@ -819,6 +934,7 @@ mod registry_tests {
             "FMT001",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::None,
             true,
             Severity::Error,
         ),
@@ -827,6 +943,7 @@ mod registry_tests {
             "FMT002",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::FrontmatterConstraints,
             true,
             Severity::Error,
         ),
@@ -835,6 +952,7 @@ mod registry_tests {
             "FMT003",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::ClosedFrontmatter,
             true,
             Severity::Warning,
         ),
@@ -843,6 +961,7 @@ mod registry_tests {
             "FMT004",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::RenamedFrontmatterKeys,
             true,
             Severity::Warning,
         ),
@@ -851,6 +970,7 @@ mod registry_tests {
             "FMT005",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::FilenameOrDateChecks,
             true,
             Severity::Error,
         ),
@@ -859,6 +979,7 @@ mod registry_tests {
             "KND001",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::RequiredHeadings,
             true,
             Severity::Error,
         ),
@@ -867,6 +988,7 @@ mod registry_tests {
             "KND002",
             RuleTier::Tier1,
             DocScope::Live,
+            KindRequirement::RequiredPhrases,
             true,
             Severity::Error,
         ),
@@ -875,6 +997,7 @@ mod registry_tests {
             "FRZ001",
             RuleTier::Tier2,
             DocScope::Frozen,
+            KindRequirement::None,
             true,
             Severity::Error,
         ),
@@ -888,11 +1011,13 @@ mod registry_tests {
         let mut seen_rules = HashSet::new();
         let mut seen_codes = HashSet::new();
 
-        for ((&variant, spec), &(exp_rule, exp_code, exp_tier, exp_scope, exp_enabled, exp_sev)) in
-            BuiltinRule::ALL
-                .iter()
-                .zip(BUILTIN_RULES.iter())
-                .zip(EXPECTED_BUILTIN_RULES.iter())
+        for (
+            (&variant, spec),
+            &(exp_rule, exp_code, exp_tier, exp_scope, exp_req, exp_enabled, exp_sev),
+        ) in BuiltinRule::ALL
+            .iter()
+            .zip(BUILTIN_RULES.iter())
+            .zip(EXPECTED_BUILTIN_RULES.iter())
         {
             assert_eq!(variant, exp_rule);
             assert_eq!(spec.rule, exp_rule);
@@ -900,6 +1025,7 @@ mod registry_tests {
             assert_eq!(spec.code, exp_code);
             assert_eq!(spec.tier, exp_tier);
             assert_eq!(spec.required_scope, exp_scope);
+            assert_eq!(spec.kind_requirement, exp_req);
             assert_eq!(spec.default_enabled, exp_enabled);
             assert_eq!(spec.default_severity, exp_sev);
             assert!(seen_rules.insert(spec.rule));

@@ -89,7 +89,19 @@ impl Lint {
                 reason,
                 detail,
                 billing_uncertain,
+                ..
             } => (*reason, detail.as_str(), *billing_uncertain),
+            SemanticOutcome::Complete => panic!("the run completed"),
+        }
+    }
+
+    fn stop_context(&self) -> (Option<&SemanticFailureSite>, Option<usize>) {
+        match &self.report.outcome {
+            SemanticOutcome::Incomplete {
+                failed_item,
+                remaining_items,
+                ..
+            } => (failed_item.as_ref(), *remaining_items),
             SemanticOutcome::Complete => panic!("the run completed"),
         }
     }
@@ -588,6 +600,18 @@ fn a_request_is_reserved_at_the_catalog_worst_case_before_it_is_sent() {
         "{:?}",
         run.stop()
     );
+    let (site, remaining) = run.stop_context();
+    assert_eq!(remaining, Some(1));
+    assert_eq!(
+        site,
+        Some(&SemanticFailureSite {
+            rule: crate::rules::CustomRuleId::parse("tone").expect("rule"),
+            file: RepoPath::parse("d2.md").expect("path"),
+            position: Position::Document,
+            mode: crate::config::SemanticMode::Doc,
+            subject: "document".to_owned(),
+        })
+    );
     let cost = run.report.cost;
     assert_eq!(
         (cost.catalog_cost_usd, cost.settled_usd),
@@ -724,11 +748,44 @@ fn an_answer_that_contradicts_its_bound_or_never_arrives_is_uncertain_and_final(
     let (reason, detail) = uncertain("sem-dropped", &paid("1"), Reply::Disconnect, "0.0031");
     assert_eq!(reason, IncompleteReason::TransportError);
     assert!(detail.ends_with("(it was not retried and may have been billed)"));
+
+    // Mid-run HTTP 502 names the failing document and remaining count and blames upstream,
+    // never credentials.
+    let (tree, config) = documents("sem-http-502", 3);
+    let server = server(vec![
+        answer(0.1, None),
+        Reply::status(502, "gateway BODYSENTINEL"),
+    ]);
+    let run = lint(&tree, &config, &server, &FREE_RUN);
+    let (reason, detail, billing_uncertain) = run.stop();
+    assert_eq!(
+        (reason, billing_uncertain),
+        (IncompleteReason::UpstreamError, true)
+    );
+    assert!(
+        detail.contains("HTTP 502")
+            && detail.contains("upstream provider or server error")
+            && !detail.contains("credential")
+            && !detail.contains("BODYSENTINEL"),
+        "{detail}"
+    );
+    let (site, remaining) = run.stop_context();
+    assert_eq!(remaining, Some(2));
+    assert_eq!(
+        site,
+        Some(&SemanticFailureSite {
+            rule: crate::rules::CustomRuleId::parse("tone").expect("rule"),
+            file: RepoPath::parse("d2.md").expect("path"),
+            position: Position::Document,
+            mode: crate::config::SemanticMode::Doc,
+            subject: "document".to_owned(),
+        })
+    );
 }
 
 #[test]
 fn a_corrupt_cache_stops_the_run_before_anything_is_sent() {
-    let (tree, config) = documents("sem-cache-corrupt", 1);
+    let (tree, config) = documents("sem-cache-corrupt", 2);
     tree.write(CACHE_FILE, "not a record\n");
     let run = lint(&tree, &config, &server(vec![]), &paid("1"));
     assert_eq!(run.requests, 0);
@@ -741,6 +798,7 @@ fn a_corrupt_cache_stops_the_run_before_anything_is_sent() {
         detail.contains("invalid record on line 1; delete the file"),
         "{detail}"
     );
+    assert_eq!(run.stop_context(), (None, Some(2)));
 }
 
 #[cfg(unix)]
@@ -768,6 +826,36 @@ fn a_decision_that_cannot_be_cached_is_kept_and_ends_the_run_without_resending()
     let cost = run.report.cost;
     assert_eq!((cost.fresh, cost.settled_usd), (1, usd(METERED)));
     assert_eq!(cost.unresolved_reservation_usd, None);
+    let (site, remaining) = run.stop_context();
+    assert_eq!(remaining, Some(1));
+    assert_eq!(
+        site,
+        Some(&SemanticFailureSite {
+            rule: crate::rules::CustomRuleId::parse("tone").expect("rule"),
+            file: RepoPath::parse("d1.md").expect("path"),
+            position: Position::Document,
+            mode: crate::config::SemanticMode::Doc,
+            subject: "document".to_owned(),
+        })
+    );
+
+    // When cache write fails on the final item, the decision is kept and 0 items remain.
+    let (single, config) = documents("sem-cache-unwritable-last", 1);
+    let locked = single.path().join(".doclint");
+    create_dir(&locked).expect("cache parent");
+    set_permissions(&locked, Permissions::from_mode(0o555)).expect("read-only");
+    let run = lint(
+        &single,
+        &config,
+        &server(vec![answer(0.9, None)]),
+        &paid("1"),
+    );
+    set_permissions(&locked, Permissions::from_mode(0o755)).expect("writable");
+    assert_eq!(run.stop_context().1, Some(0));
+    assert_eq!(
+        run.stop_context().0.map(|site| site.file.as_str()),
+        Some("d1.md")
+    );
 }
 
 #[test]
@@ -862,18 +950,21 @@ fn rubric_labels_are_one_per_file_and_a_defect_settles_a_case() {
         },
     };
     let items: Vec<_> = paths.iter().map(item).collect();
-    let observed: Vec<_> = rubric::compare(&cases, &items, &[false, true])
+    let score = |value| Score::new(value).expect("score");
+    let compared = rubric::compare(&cases, &items, &[score(0.1), score(0.9)]);
+    let observed: Vec<_> = compared
         .iter()
-        .map(|case| (case.observed, case.items, case.defects))
+        .map(|case| (case.observed, case.items, case.defects, case.max_score()))
         .collect();
     assert_eq!(
         observed,
         [
-            (RubricObserved::Pass, 1, 0),
-            (RubricObserved::Fail, 1, 1),
-            (RubricObserved::Unfinished, 1, 0),
+            (RubricObserved::Pass, 1, 0, Some(score(0.1))),
+            (RubricObserved::Fail, 1, 1, Some(score(0.9))),
+            (RubricObserved::Unfinished, 1, 0, None),
         ]
     );
+    assert_eq!(compared[2].scores, []);
 }
 
 fn run_rubric_json(
@@ -965,10 +1056,22 @@ fn rubric_counts_shared_entity_pairs_for_both_members() {
     assert_eq!(
         report["cases"],
         json!([
-            { "path": "a.md", "expected": "fail", "observed": "fail", "items": 1, "defects": 1 },
-            { "path": "b.md", "expected": "fail", "observed": "fail", "items": 1, "defects": 1 },
-            { "path": "c.md", "expected": "pass", "observed": "pass", "items": 1, "defects": 0 },
-            { "path": "d.md", "expected": "pass", "observed": "pass", "items": 1, "defects": 0 },
+            {
+                "path": "a.md", "expected": "fail", "observed": "fail",
+                "items": 1, "defects": 1, "max_score": 0.9, "min_score": 0.9, "scores": [0.9]
+            },
+            {
+                "path": "b.md", "expected": "fail", "observed": "fail",
+                "items": 1, "defects": 1, "max_score": 0.9, "min_score": 0.9, "scores": [0.9]
+            },
+            {
+                "path": "c.md", "expected": "pass", "observed": "pass",
+                "items": 1, "defects": 0, "max_score": 0.1, "min_score": 0.1, "scores": [0.1]
+            },
+            {
+                "path": "d.md", "expected": "pass", "observed": "pass",
+                "items": 1, "defects": 0, "max_score": 0.1, "min_score": 0.1, "scores": [0.1]
+            },
         ])
     );
 
@@ -1004,6 +1107,13 @@ fn rubric_counts_shared_entity_pairs_for_both_members() {
             ("d.md", "unfinished", 1, 0),
         ]
     );
+    // Unfinished pair members with zero completed items omit all score keys.
+    for index in [2, 3] {
+        let obj = report["cases"][index].as_object().expect("case object");
+        assert!(!obj.contains_key("max_score"));
+        assert!(!obj.contains_key("min_score"));
+        assert!(!obj.contains_key("scores"));
+    }
 }
 
 #[test]
@@ -1041,6 +1151,18 @@ fn rubric_settles_multi_item_cases_on_defect_or_full_completion() {
         observed_cases(&report),
         [("bad.md", "fail", 2, 1), ("good.md", "unfinished", 2, 0)]
     );
+    assert_eq!(
+        report["semantic"]["failed_item"],
+        json!({
+            "rule": "links",
+            "file": "bad.md",
+            "line": 1,
+            "col": 19,
+            "mode": "linked_pair",
+            "subject": "specs/two.md",
+        })
+    );
+    assert_eq!(report["semantic"]["remaining_items"], 3);
 
     let clean_first = multi_tree("rubric-multi-clean-first");
     let (exit, report) = run_rubric_json(
@@ -1060,5 +1182,35 @@ fn rubric_settles_multi_item_cases_on_defect_or_full_completion() {
             ("bad.md", "unfinished", 2, 0),
             ("good.md", "unfinished", 2, 0),
         ]
+    );
+    assert_eq!(report["cases"][0]["max_score"], json!(0.1));
+    assert_eq!(report["cases"][0]["scores"], json!([0.1]));
+    assert!(report["cases"][1].get("max_score").is_none());
+
+    // Complete multi-item calibration reports distinct min/max and per-item scores in order.
+    let full = multi_tree("rubric-multi-full");
+    let answers = vec![
+        answer(0.12, None),
+        answer(0.87, None),
+        answer(0.01, None),
+        answer(0.48, None),
+    ];
+    let (exit, report) =
+        run_rubric_json(&full, "links", &["good.md"], &["bad.md"], &server(answers));
+    assert_eq!(exit, ExitCode::SUCCESS);
+    assert_eq!(
+        report["cases"],
+        json!([
+            {
+                "path": "bad.md", "expected": "fail", "observed": "fail",
+                "items": 2, "defects": 1, "max_score": 0.87, "min_score": 0.12,
+                "scores": [0.12, 0.87]
+            },
+            {
+                "path": "good.md", "expected": "pass", "observed": "pass",
+                "items": 2, "defects": 0, "max_score": 0.48, "min_score": 0.01,
+                "scores": [0.01, 0.48]
+            },
+        ])
     );
 }
