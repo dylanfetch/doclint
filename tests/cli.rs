@@ -2055,20 +2055,24 @@ fn respect_gitignore_cli_honors_info_exclude_global_excludes_and_relative_links(
     let xdg = home.join("xdg");
     let global_ignore = xdg.join("git/ignore");
     fs::create_dir_all(global_ignore.parent().expect("git dir")).expect("mkdir xdg");
-    fs::write(&global_ignore, "*.local.md\n").expect("write global ignore");
+    fs::write(&global_ignore, "*.local.md\n/root-only.md\n/docs/skip.md\n")
+        .expect("write global ignore");
     let empty_gitconfig = home.join("empty.gitconfig");
     fs::write(&empty_gitconfig, "").expect("write empty gitconfig");
 
     git(&dir, &["init", "--quiet"]);
-    fs::write(
-        dir.join("doclint.toml"),
-        "[settings]\nrespect_gitignore = true\n",
-    )
-    .expect("write config");
+    let cfg = "[settings]\nrespect_gitignore = true\n";
+    fs::write(dir.join("doclint.toml"), cfg).expect("write config");
     fs::write(dir.join(".git/info/exclude"), "/local-scratch/\n").expect("write info exclude");
     fs::create_dir_all(dir.join("local-scratch")).expect("mkdir local-scratch");
+    fs::create_dir_all(dir.join("docs")).expect("mkdir docs");
+    fs::write(dir.join("docs/doclint.toml"), cfg).expect("write sub config");
     fs::write(dir.join("local-scratch/note.md"), BROKEN_LINK).expect("write excluded note");
     fs::write(dir.join("notes.local.md"), BROKEN_LINK).expect("write globally ignored note");
+    fs::write(dir.join("root-only.md"), BROKEN_LINK).expect("write root-only note");
+    fs::write(dir.join("docs/root-only.md"), "# Keep\n").expect("write sub root-only");
+    fs::write(dir.join("docs/skip.md"), BROKEN_LINK).expect("write sub skip");
+    fs::write(dir.join("docs/keep.md"), "# Keep\n").expect("write sub keep");
     fs::write(
         dir.join("README.md"),
         "# Project\n\nSee [scratch](local-scratch/note.md).\n",
@@ -2082,11 +2086,27 @@ fn respect_gitignore_cli_honors_info_exclude_global_excludes_and_relative_links(
         ("GIT_CONFIG_SYSTEM", empty_gitconfig.to_str().expect("sys")),
     ];
     let listed = stdout(&doclint_env(&dir, &["check", "--list-files"], &env));
-    assert_eq!(listed, "README.md\n");
+    assert_eq!(listed, "README.md\ndocs/keep.md\ndocs/root-only.md\n");
+
+    // Anchored global Git excludes stay anchored to the Git worktree root when linting a
+    // subdirectory, whether invoked as `doclint check docs` or `doclint check .` inside it.
+    let sub_listed = stdout(&doclint_env(&dir, &["check", "docs", "--list-files"], &env));
+    assert_eq!(sub_listed, "keep.md\nroot-only.md\n");
+    let cwd_sub = stdout(&doclint_env(
+        &dir.join("docs"),
+        &["check", ".", "--list-files"],
+        &env,
+    ));
+    assert_eq!(cwd_sub, "keep.md\nroot-only.md\n");
 
     let checked = report(&doclint_env(&dir, &["check"], &env), 0);
     assert!(
         checked.contains("verdict: pass (0 errors, 0 warnings)"),
         "{checked}"
+    );
+    let sub_checked = report(&doclint_env(&dir, &["check", "docs"], &env), 0);
+    assert!(
+        sub_checked.contains("verdict: pass (0 errors, 0 warnings)"),
+        "{sub_checked}"
     );
 }

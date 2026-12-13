@@ -1389,9 +1389,10 @@ fn respect_gitignore_filters_git_ignores_info_exclude_and_composes_with_settings
         .expect("sub selection");
     assert_eq!(names(&sub.targets), ["gen/keep.md", "guide.md"]);
 
-    // Outside a Git repository (`require_git`), a stray `.gitignore` has no effect.
+    // Outside a Git repository, `respect_gitignore` is a no-op: stray `.gitignore` files
+    // are not loaded, even if they contain malformed patterns.
     let plain = TempTree::new("ws-gitignore-non-git");
-    plain.write(".gitignore", "skipped.md\n");
+    plain.write(".gitignore", "skipped.md\nbad[z-a]\n");
     plain.write("skipped.md", "# Doc\n");
     plain.write("kept.md", "# Doc\n");
     let non_git = select(&plain, "[settings]\nrespect_gitignore = true", &[]).expect("non-git");

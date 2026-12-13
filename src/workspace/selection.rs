@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 
@@ -83,13 +83,16 @@ impl Selection {
         diff: DiffScope,
     ) -> Result<Self, WorkspaceError> {
         let settings = &policy.settings;
-        let inventory = walk(root, settings)?;
+        let walk_roots = WalkRoots::resolve(root, settings)?;
+        let inventory = walk(&walk_roots, settings)?;
         let changed: Option<BTreeSet<&RepoPath>> = match &diff {
             DiffScope::NotRequested => None,
             DiffScope::Changed(paths) => Some(paths.iter().collect()),
         };
         let gitignored = match &changed {
-            Some(paths) if settings.respect_gitignore => gitignored_changed(root, settings, paths)?,
+            Some(paths) if walk_roots.git_root.is_some() => {
+                gitignored_changed(&walk_roots, settings, paths)?
+            }
             _ => BTreeSet::new(),
         };
         let files = explicit_files(root, files, changed.as_ref())?;
@@ -193,39 +196,92 @@ fn explicit_files(
     Ok(Some(files))
 }
 
-/// Shared `WalkBuilder` configuration for traversal and incremental Git-ignore checks.
+/// Resolved traversal root and optional enclosing Git worktree root.
 ///
-/// Hidden files (such as `.github/`) and non-Git `.ignore` files stay unfiltered. When
-/// `settings.respect_gitignore` is enabled inside a Git repository, `.gitignore`,
-/// `.git/info/exclude` (including linked worktrees), and global Git excludes apply.
-fn walk_builder(root: &Path, settings: &Settings) -> WalkBuilder {
-    let mut builder = WalkBuilder::new(root);
-    builder.standard_filters(false).follow_links(false);
-    if settings.respect_gitignore {
-        builder
-            .current_dir(root)
-            .parents(true)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .require_git(true);
+/// When `settings.respect_gitignore` is enabled inside a Git repository, both paths come
+/// from one canonicalization of the lint root so `git_root` is always an exact prefix of
+/// `walk_root`. Global Git excludes anchor to `git_root`, while traversal and returned
+/// [`RepoPath`]s stay relative to the lint root. Outside any Git repository (or when
+/// `respect_gitignore` is `false`), Git-ignore loading is disabled completely.
+struct WalkRoots {
+    walk_root: PathBuf,
+    git_root: Option<PathBuf>,
+}
+
+impl WalkRoots {
+    fn resolve(root: &Path, settings: &Settings) -> Result<Self, WorkspaceError> {
+        let root_error = |source| WorkspaceError::Root {
+            root: root.to_path_buf(),
+            source,
+        };
+        if !fs::metadata(root).map_err(root_error)?.is_dir() {
+            return Err(root_error(io::ErrorKind::NotADirectory.into()));
+        }
+        if !settings.respect_gitignore {
+            return Ok(Self {
+                walk_root: root.to_path_buf(),
+                git_root: None,
+            });
+        }
+        let canonical = fs::canonicalize(root).map_err(root_error)?;
+        Ok(match enclosing_git_root(&canonical)? {
+            Some(git_root) => Self {
+                walk_root: canonical,
+                git_root: Some(git_root),
+            },
+            None => Self {
+                walk_root: root.to_path_buf(),
+                git_root: None,
+            },
+        })
     }
-    builder
+
+    /// Shared `WalkBuilder` configuration for traversal and incremental Git-ignore checks.
+    ///
+    /// Hidden files (such as `.github/`) and non-Git `.ignore` files stay unfiltered.
+    fn builder(&self) -> WalkBuilder {
+        let mut builder = WalkBuilder::new(&self.walk_root);
+        builder.standard_filters(false).follow_links(false);
+        if let Some(git_root) = &self.git_root {
+            builder
+                .current_dir(git_root)
+                .parents(true)
+                .git_ignore(true)
+                .git_global(true)
+                .git_exclude(true)
+                .require_git(true);
+        }
+        builder
+    }
+}
+
+/// Nearest ancestor of canonical `dir` holding a `.git` directory or file.
+fn enclosing_git_root(dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
+    for ancestor in dir.ancestors() {
+        let dot_git = ancestor.join(".git");
+        match fs::symlink_metadata(&dot_git) {
+            Ok(_) => return Ok(Some(ancestor.to_path_buf())),
+            Err(err) if is_absent(&err) => {}
+            Err(source) => {
+                return Err(WorkspaceError::Io {
+                    path: dot_git,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Subset of `changed` paths excluded by Git ignore rules, short-circuiting paths already
 /// excluded by `settings.ignore_set` so pruned directories are never inspected.
 fn gitignored_changed<'a>(
-    root: &Path,
+    roots: &WalkRoots,
     settings: &Settings,
     changed: &BTreeSet<&'a RepoPath>,
 ) -> Result<BTreeSet<&'a RepoPath>, WorkspaceError> {
     let mut ignored = BTreeSet::new();
-    let Some(mut matcher) = walk_builder(root, settings)
-        .build_matchers()
-        .into_iter()
-        .next()
-    else {
+    let Some(mut matcher) = roots.builder().build_matchers().into_iter().next() else {
         return Ok(ignored);
     };
     for &path in changed {
@@ -243,19 +299,12 @@ fn gitignored_changed<'a>(
     Ok(ignored)
 }
 
-/// Lists every file below `root` that `settings.ignore` (and optional Git ignores) do not exclude.
-fn walk(root: &Path, settings: &Settings) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
-    let root_error = |source| WorkspaceError::Root {
-        root: root.to_path_buf(),
-        source,
-    };
-    if !fs::metadata(root).map_err(root_error)?.is_dir() {
-        return Err(root_error(io::ErrorKind::NotADirectory.into()));
-    }
-
+/// Lists every file below `roots.walk_root` that `settings.ignore` (and optional Git
+/// ignores) do not exclude.
+fn walk(roots: &WalkRoots, settings: &Settings) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
     let prune = settings.dir_prune_set.clone();
-    let base = root.to_path_buf();
-    let mut builder = walk_builder(root, settings);
+    let base = roots.walk_root.clone();
+    let mut builder = roots.builder();
     builder.filter_entry(move |entry| {
         // A name that is no repository path is kept, so the loop below reports it.
         let relative = entry.path().strip_prefix(&base).unwrap_or(entry.path());
@@ -275,7 +324,10 @@ fn walk(root: &Path, settings: &Settings) -> Result<BTreeSet<RepoPath>, Workspac
         let Some(file_type) = entry.file_type().filter(|kind| !kind.is_dir()) else {
             continue;
         };
-        let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
+        let relative = entry
+            .path()
+            .strip_prefix(&roots.walk_root)
+            .unwrap_or(entry.path());
         let path =
             RepoPath::from_path(relative).map_err(|source| WorkspaceError::UnsupportedPath {
                 path: entry.path().to_path_buf(),
