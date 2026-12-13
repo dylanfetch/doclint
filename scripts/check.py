@@ -162,6 +162,16 @@ def main() -> int:
             ("cargo clippy", lambda: run_cmd(["cargo", "clippy", "--all-targets", "--", "-D", "warnings"], cwd=root)),
             ("cargo test", lambda: run_cmd(["cargo", "test"], cwd=root)),
         ])
+    if mode == "full" and (root / "scripts" / "eval").is_dir():
+        steps.append(
+            (
+                "eval harness tests",
+                lambda: run_cmd(
+                    [sys.executable, "-m", "unittest", "discover", "-s", "scripts/eval", "-p", "test_*.py"],
+                    cwd=root,
+                ),
+            )
+        )
     if has_cargo:
         steps.append(("doclint (dogfood)", lambda: check_dogfood_docs(root)))
 

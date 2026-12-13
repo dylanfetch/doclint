@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Transparent CLI telemetry shim for doclint evaluations.
+
+Environment variables:
+  DOCLINT_REAL_BIN       Absolute path or command name of the real doclint binary
+                         (default: "doclint").
+  DOCLINT_TRACE_LOG      JSONL file path to append one record per invocation.
+  DOCLINT_EXPECTED_CWD   Optional expected working directory for the evaluated repo;
+                         when unset, `wrong_cwd` is recorded as null.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+CONFIG_SUBCOMMANDS = frozenset({"check", "lint-rubric", "rules", "models"})
+ROOT_SUBCOMMANDS = frozenset({"check", "lint-rubric"})
+VALUE_FLAGS = frozenset(
+    {
+        "--config",
+        "--format",
+        "--diff-base",
+        "--file",
+        "--baseline",
+        "--write-baseline",
+        "--model",
+        "--max-cost",
+        "--endpoint",
+        "--rule",
+        "--pass",
+        "--fail",
+        "--path",
+    }
+)
+
+TEXT_VERDICT_RE = re.compile(
+    r"verdict:\s+(\w+)\s+\((\d+)\s+errors?,\s+(\d+)\s+warnings?"
+    r"(?:,\s+(\d+)\s+baselined)?\)"
+)
+
+
+def resolve_config_path(cwd: Path, argv: list[str]) -> Path | None:
+    """Resolve the config file doclint reads for this invocation, or None if unused."""
+    if not argv or argv[0] not in CONFIG_SUBCOMMANDS:
+        return None
+    subcmd = argv[0]
+    rest = argv[1:]
+    if any(a in ("-h", "--help", "-V", "--version") for a in rest):
+        return None
+
+    explicit_cfg: str | None = None
+    positional_root: str | None = None
+    after_double_dash = False
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if after_double_dash:
+            if positional_root is None:
+                positional_root = arg
+            i += 1
+            continue
+        if arg == "--":
+            after_double_dash = True
+            i += 1
+            continue
+        if arg == "--config" and i + 1 < len(rest):
+            explicit_cfg = rest[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--config="):
+            explicit_cfg = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg in VALUE_FLAGS and i + 1 < len(rest):
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        if positional_root is None:
+            positional_root = arg
+        i += 1
+
+    if explicit_cfg is not None:
+        cfg = Path(explicit_cfg)
+        return cfg if cfg.is_absolute() else (cwd / cfg)
+
+    if subcmd in ROOT_SUBCOMMANDS and positional_root is not None:
+        root = Path(positional_root)
+        base = root if root.is_absolute() else (cwd / root)
+        return base / "doclint.toml"
+
+    return cwd / "doclint.toml"
+
+
+def hash_file_or_none(path: Path | None) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return None
+
+
+def classify_outcome(
+    argv: list[str],
+    returncode: int,
+    stdout_text: str,
+    stderr_text: str,
+) -> dict[str, Any]:
+    subcmd = argv[0] if argv else ""
+    out: dict[str, Any] = {
+        "subcommand": subcmd,
+        "kind": "ok",
+        "verdict": None,
+        "errors": None,
+        "warnings": None,
+        "baselined": None,
+    }
+
+    if subcmd == "check" and "--explain" not in argv and "--list-files" not in argv:
+        stripped = stdout_text.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict) and "verdict" in parsed:
+                    out["kind"] = "lint_result"
+                    out["verdict"] = parsed.get("verdict")
+                    out["errors"] = parsed.get("errors")
+                    out["warnings"] = parsed.get("warnings")
+                    out["baselined"] = parsed.get("baselined")
+                    return out
+            except json.JSONDecodeError:
+                pass
+        match = TEXT_VERDICT_RE.search(stdout_text)
+        if match:
+            out["kind"] = "lint_result"
+            out["verdict"] = match.group(1)
+            out["errors"] = int(match.group(2))
+            out["warnings"] = int(match.group(3))
+            out["baselined"] = int(match.group(4)) if match.group(4) is not None else None
+            return out
+
+    if returncode != 0 and stderr_text.strip():
+        low = stderr_text.lower()
+        if any(
+            token in low
+            for token in (
+                "doclint.toml",
+                "invalid config",
+                "toml parse error",
+                "unknown field",
+                "cannot read config",
+            )
+        ):
+            out["kind"] = "config_error"
+        elif any(
+            token in low
+            for token in ("usage:", "unexpected argument", "unrecognized", "invalid value")
+        ):
+            out["kind"] = "cli_usage_error"
+        else:
+            out["kind"] = "runtime_error"
+
+    return out
+
+
+def compute_wrong_cwd(cwd: Path, expected_raw: str | None) -> bool | None:
+    if not expected_raw:
+        return None
+    try:
+        actual = cwd.resolve()
+        expected = Path(expected_raw).resolve()
+    except OSError:
+        return None
+    return actual != expected and expected not in actual.parents
+
+
+def pump_stream(pipe: Any, target: Any, buf: bytearray) -> None:
+    """Forward child pipe bytes immediately to target while buffering for telemetry."""
+    broken = False
+    fd = pipe.fileno()
+    try:
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if not broken:
+                try:
+                    target.write(chunk)
+                    target.flush()
+                except BrokenPipeError:
+                    broken = True
+                    # Preserve doclint's closed-pipe contract without Python stderr noise.
+                    try:
+                        devnull = os.open(os.devnull, os.O_WRONLY)
+                        os.dup2(devnull, target.fileno())
+                        os.close(devnull)
+                    except OSError:
+                        pass
+    finally:
+        pipe.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    real_bin = os.environ.get("DOCLINT_REAL_BIN", "doclint")
+    trace_log = os.environ.get("DOCLINT_TRACE_LOG", "")
+    expected_cwd = os.environ.get("DOCLINT_EXPECTED_CWD")
+
+    cwd = Path.cwd()
+    cfg_path = resolve_config_path(cwd, args)
+
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [real_bin, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    t_out = threading.Thread(target=pump_stream, args=(proc.stdout, sys.stdout.buffer, stdout_buf))
+    t_err = threading.Thread(target=pump_stream, args=(proc.stderr, sys.stderr.buffer, stderr_buf))
+    t_out.start()
+    t_err.start()
+    returncode = proc.wait()
+    t_out.join()
+    t_err.join()
+    duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+    if trace_log:
+        stdout_text = stdout_buf.decode("utf-8", errors="replace")
+        stderr_text = stderr_buf.decode("utf-8", errors="replace")
+        record = {
+            "ts": round(time.time(), 3),
+            "argv": args,
+            "cwd": str(cwd),
+            "wrong_cwd": compute_wrong_cwd(cwd, expected_cwd),
+            "exit_code": returncode,
+            "duration_ms": duration_ms,
+            "config_sha": hash_file_or_none(cfg_path),
+            "stdout_bytes": len(stdout_buf),
+            "stderr_excerpt": stderr_text[:600] if stderr_text else "",
+            **classify_outcome(args, returncode, stdout_text, stderr_text),
+        }
+        log_path = Path(trace_log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+
+    return returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
