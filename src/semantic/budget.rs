@@ -206,6 +206,8 @@ impl<'a> Budget<'a> {
                     price.reserve, self.remaining, self.accounting.max_cost_usd
                 ),
                 billing_uncertain: false,
+                failed_item: None,
+                remaining_items: None,
             });
         };
         self.remaining = Picodollars(left);
@@ -230,6 +232,8 @@ impl<'a> Budget<'a> {
                     price.reserve
                 ),
                 billing_uncertain: true,
+                failed_item: None,
+                remaining_items: None,
             });
         };
         self.settle(price.reserve, catalog, charge, decision.usage.cost);

@@ -1221,8 +1221,8 @@ fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
     let env = [(MODELS_ORIGIN, origin.as_str())];
     assert_eq!(
         failure(&doclint_env(&dir, &["models"], &env)),
-        "doclint: error: cannot read the model catalog: the server answered HTTP 503; check \
-         the endpoint, model, and credentials\n"
+        "doclint: error: cannot read the model catalog: the server answered HTTP 503; upstream \
+         server error; try again later\n"
     );
     assert_eq!(
         failure(&doclint_env(&dir, &["models", "--format", "json"], &env)),
@@ -1544,6 +1544,7 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
          semantic: incomplete (transport_error, billing uncertain): decision request failed \
          after dispatch: the connection failed; check the network, proxy settings, and the \
          endpoint (it was not retried and may have been billed)\n\
+         semantic stopped: rule `tone` on good.md (1 item(s) remaining)\n\
          semantic cost: 1 fresh, 0 replayed; settled 0.000112 USD of --max-cost 1 USD (catalog \
          0.000112 USD; reported 0 USD, 1 response(s) reported no cost); 0.0031 USD stays \
          reserved for a request that may have been billed\n\
@@ -1574,6 +1575,16 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     );
     assert_eq!(semantic["billing_uncertain"], false);
     assert_eq!(
+        semantic["failed_item"],
+        serde_json::json!({
+            "rule": "tone",
+            "file": "good.md",
+            "mode": "doc",
+            "subject": "document",
+        })
+    );
+    assert_eq!(semantic["remaining_items"], 1);
+    assert_eq!(
         semantic["detail"],
         "the next request may cost up to 0.0031 USD, but 0 USD of `--max-cost 0` is left; raise \
          `--max-cost` to finish"
@@ -1587,10 +1598,40 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     let text = report(&run(&[&flags[..], &["--summary"]].concat()), 75);
     assert!(
         text.starts_with("semantic: incomplete (budget_exhausted): ")
+            && text.contains("\nsemantic stopped: rule `tone` on good.md (1 item(s) remaining)\n")
             && text.ends_with("\nverdict: incomplete (0 errors, 0 warnings, 1 baselined)\n"),
         "{text}"
     );
     assert_eq!(server.requests().len(), 5);
+}
+
+#[test]
+fn semantic_http_502_names_failing_item_without_blaming_credentials() {
+    let dir = semantic_dir("semantic-http-502", TONE_RULE);
+    let server = MockServer::start(vec![
+        Reply::json(DECIDERS),
+        Reply::status(502, "upstream BODYSENTINEL"),
+    ]);
+    let origin = server.origin();
+    let output = doclint(
+        &dir,
+        &[
+            "check",
+            "--semantic",
+            "--model",
+            "local/free",
+            "--endpoint",
+            &origin,
+        ],
+    );
+    let text = report(&output, 75);
+    assert!(
+        text.contains("HTTP 502; upstream provider or server error")
+            && text.contains("\nsemantic stopped: rule `tone` on bad.md (2 item(s) remaining)\n")
+            && !text.contains("credential")
+            && !text.contains("BODYSENTINEL"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1747,7 +1788,8 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
     assert!(
         unfinished.starts_with(
             "unfinished  bad.md: expected fail, observed unfinished (0 of 1 item(s) defective)\n"
-        ),
+        ) && unfinished
+            .contains("\nsemantic stopped: rule `tone` on bad.md (2 item(s) remaining)\n"),
         "{unfinished}"
     );
     assert!(

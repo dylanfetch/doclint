@@ -89,7 +89,19 @@ impl Lint {
                 reason,
                 detail,
                 billing_uncertain,
+                ..
             } => (*reason, detail.as_str(), *billing_uncertain),
+            SemanticOutcome::Complete => panic!("the run completed"),
+        }
+    }
+
+    fn stop_context(&self) -> (Option<&SemanticFailureSite>, Option<usize>) {
+        match &self.report.outcome {
+            SemanticOutcome::Incomplete {
+                failed_item,
+                remaining_items,
+                ..
+            } => (failed_item.as_ref(), *remaining_items),
             SemanticOutcome::Complete => panic!("the run completed"),
         }
     }
@@ -588,6 +600,18 @@ fn a_request_is_reserved_at_the_catalog_worst_case_before_it_is_sent() {
         "{:?}",
         run.stop()
     );
+    let (site, remaining) = run.stop_context();
+    assert_eq!(remaining, Some(1));
+    assert_eq!(
+        site,
+        Some(&SemanticFailureSite {
+            rule: crate::rules::CustomRuleId::parse("tone").expect("rule"),
+            file: RepoPath::parse("d2.md").expect("path"),
+            position: Position::Document,
+            mode: crate::config::SemanticMode::Doc,
+            subject: "document".to_owned(),
+        })
+    );
     let cost = run.report.cost;
     assert_eq!(
         (cost.catalog_cost_usd, cost.settled_usd),
@@ -724,11 +748,44 @@ fn an_answer_that_contradicts_its_bound_or_never_arrives_is_uncertain_and_final(
     let (reason, detail) = uncertain("sem-dropped", &paid("1"), Reply::Disconnect, "0.0031");
     assert_eq!(reason, IncompleteReason::TransportError);
     assert!(detail.ends_with("(it was not retried and may have been billed)"));
+
+    // Mid-run HTTP 502 names the failing document and remaining count and blames upstream,
+    // never credentials.
+    let (tree, config) = documents("sem-http-502", 3);
+    let server = server(vec![
+        answer(0.1, None),
+        Reply::status(502, "gateway BODYSENTINEL"),
+    ]);
+    let run = lint(&tree, &config, &server, &FREE_RUN);
+    let (reason, detail, billing_uncertain) = run.stop();
+    assert_eq!(
+        (reason, billing_uncertain),
+        (IncompleteReason::UpstreamError, true)
+    );
+    assert!(
+        detail.contains("HTTP 502")
+            && detail.contains("upstream provider or server error")
+            && !detail.contains("credential")
+            && !detail.contains("BODYSENTINEL"),
+        "{detail}"
+    );
+    let (site, remaining) = run.stop_context();
+    assert_eq!(remaining, Some(2));
+    assert_eq!(
+        site,
+        Some(&SemanticFailureSite {
+            rule: crate::rules::CustomRuleId::parse("tone").expect("rule"),
+            file: RepoPath::parse("d2.md").expect("path"),
+            position: Position::Document,
+            mode: crate::config::SemanticMode::Doc,
+            subject: "document".to_owned(),
+        })
+    );
 }
 
 #[test]
 fn a_corrupt_cache_stops_the_run_before_anything_is_sent() {
-    let (tree, config) = documents("sem-cache-corrupt", 1);
+    let (tree, config) = documents("sem-cache-corrupt", 2);
     tree.write(CACHE_FILE, "not a record\n");
     let run = lint(&tree, &config, &server(vec![]), &paid("1"));
     assert_eq!(run.requests, 0);
@@ -741,6 +798,7 @@ fn a_corrupt_cache_stops_the_run_before_anything_is_sent() {
         detail.contains("invalid record on line 1; delete the file"),
         "{detail}"
     );
+    assert_eq!(run.stop_context(), (None, Some(2)));
 }
 
 #[cfg(unix)]
@@ -768,6 +826,36 @@ fn a_decision_that_cannot_be_cached_is_kept_and_ends_the_run_without_resending()
     let cost = run.report.cost;
     assert_eq!((cost.fresh, cost.settled_usd), (1, usd(METERED)));
     assert_eq!(cost.unresolved_reservation_usd, None);
+    let (site, remaining) = run.stop_context();
+    assert_eq!(remaining, Some(1));
+    assert_eq!(
+        site,
+        Some(&SemanticFailureSite {
+            rule: crate::rules::CustomRuleId::parse("tone").expect("rule"),
+            file: RepoPath::parse("d1.md").expect("path"),
+            position: Position::Document,
+            mode: crate::config::SemanticMode::Doc,
+            subject: "document".to_owned(),
+        })
+    );
+
+    // When cache write fails on the final item, the decision is kept and 0 items remain.
+    let (single, config) = documents("sem-cache-unwritable-last", 1);
+    let locked = single.path().join(".doclint");
+    create_dir(&locked).expect("cache parent");
+    set_permissions(&locked, Permissions::from_mode(0o555)).expect("read-only");
+    let run = lint(
+        &single,
+        &config,
+        &server(vec![answer(0.9, None)]),
+        &paid("1"),
+    );
+    set_permissions(&locked, Permissions::from_mode(0o755)).expect("writable");
+    assert_eq!(run.stop_context().1, Some(0));
+    assert_eq!(
+        run.stop_context().0.map(|site| site.file.as_str()),
+        Some("d1.md")
+    );
 }
 
 #[test]
@@ -1041,6 +1129,18 @@ fn rubric_settles_multi_item_cases_on_defect_or_full_completion() {
         observed_cases(&report),
         [("bad.md", "fail", 2, 1), ("good.md", "unfinished", 2, 0)]
     );
+    assert_eq!(
+        report["semantic"]["failed_item"],
+        json!({
+            "rule": "links",
+            "file": "bad.md",
+            "line": 1,
+            "col": 19,
+            "mode": "linked_pair",
+            "subject": "specs/two.md",
+        })
+    );
+    assert_eq!(report["semantic"]["remaining_items"], 3);
 
     let clean_first = multi_tree("rubric-multi-clean-first");
     let (exit, report) = run_rubric_json(
