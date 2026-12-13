@@ -471,12 +471,6 @@ impl<'a> Survey<'a> {
             }
         }
 
-        let is_eligible = |path: &RepoPath| {
-            matches!(
-                checker.status(&IgnoreQuery::path(path.clone())),
-                Some(status) if status != IgnoreStatus::Ignored
-            )
-        };
         let is_unchecked =
             |path: &RepoPath| checker.status(&IgnoreQuery::path(path.clone())).is_none();
 
@@ -485,11 +479,7 @@ impl<'a> Survey<'a> {
             let Some(candidates) = self.moved.get_mut(target) else {
                 continue;
             };
-            let same_eligible = candidates
-                .same_name()
-                .iter()
-                .filter(|path| is_eligible(path))
-                .count();
+            let same_eligible = settled_eligible(candidates.same_name(), checker);
             if same_eligible >= MAX_SUGGESTIONS {
                 continue;
             }
@@ -506,7 +496,7 @@ impl<'a> Survey<'a> {
 
             let newly_loaded = candidates.similar_stem().is_none();
             let similar = candidates.ensure_similar_stems(index, target, CandidateKind::ExactType);
-            let similar_eligible = similar.iter().filter(|path| is_eligible(path)).count();
+            let similar_eligible = settled_eligible(similar, checker);
             if similar_eligible >= MAX_SUGGESTIONS {
                 continue;
             }
@@ -523,6 +513,26 @@ impl<'a> Survey<'a> {
         }
         asked.into_iter().collect()
     }
+}
+
+/// Counts verified non-ignored candidates in the leading contiguous classified prefix of
+/// `candidates`, stopping at the first unchecked candidate so lower-ranked files already
+/// classified for another target cannot cut off higher-ranked unchecked ones.
+fn settled_eligible(candidates: &[&RepoPath], checker: &IgnoreChecker<'_>) -> usize {
+    let mut eligible = 0;
+    for path in candidates {
+        match checker.status(&IgnoreQuery::path((*path).clone())) {
+            Some(IgnoreStatus::Ignored) => {}
+            Some(_) => {
+                eligible += 1;
+                if eligible >= MAX_SUGGESTIONS {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    eligible
 }
 
 #[cfg(test)]

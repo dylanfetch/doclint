@@ -1131,6 +1131,41 @@ fn path_refs_overflow_batches_handle_many_ignored_candidates_and_mixed_spellings
 }
 
 #[test]
+fn path_refs_shared_ignore_batches_preserve_ranked_candidate_order() {
+    let tree = TempTree::repo("rules-path-refs-shared-ranking");
+    tree.write(".gitignore", "aa*/\n");
+    for i in 0..16 {
+        tree.write(&format!("aa{i:02}/a/widget.rs"), "");
+        tree.write(&format!("aa{i:02}/a/item_a.rs"), "");
+    }
+    for dir in ["bb/a", "cc/a", "dd/a", "zz0/b", "zz1/b", "zz2/b"] {
+        tree.write(&format!("{dir}/widget.rs"), "");
+        tree.write(&format!("{dir}/item_a.rs"), "");
+    }
+    tree.write(
+        "docs/guide.md",
+        "Same-name: `missing/a/widget.rs` and `missing/b/widget.rs`.\n\
+         Similar-stem: `missing/a/ITEM_A.rs` and `missing/b/ITEM_A.rs`.\n",
+    );
+
+    assert_eq!(
+        lint(&tree, PATH_REFS),
+        [
+            "paths docs/guide.md:1:12 path_ref:missing/a/widget.rs => \
+             `widget.rs` exists at `bb/a/widget.rs`, `cc/a/widget.rs`, `dd/a/widget.rs`; \
+             update the reference to point there",
+            "paths docs/guide.md:1:38 path_ref:missing/b/widget.rs => \
+             `widget.rs` exists at `zz0/b/widget.rs`, `zz1/b/widget.rs`, `zz2/b/widget.rs`; \
+             update the reference to point there",
+            "paths docs/guide.md:2:15 path_ref:missing/a/ITEM_A.rs => \
+             did you mean `bb/a/item_a.rs`, `cc/a/item_a.rs`, `dd/a/item_a.rs`?",
+            "paths docs/guide.md:2:41 path_ref:missing/b/ITEM_A.rs => \
+             did you mean `zz0/b/item_a.rs`, `zz1/b/item_a.rs`, `zz2/b/item_a.rs`?",
+        ]
+    );
+}
+
+#[test]
 fn missing_remedies_filter_cross_extension_and_wrong_type_fuzzy_matches() {
     let config = format!("{DOCS_ONLY}\n{PATH_REFS}");
     let tree = TempTree::new("rules-remedy-extensions");
