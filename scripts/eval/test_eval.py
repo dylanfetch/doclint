@@ -567,7 +567,15 @@ class EvalWorkflowTests(unittest.TestCase):
     def test_prepare_isolates_linked_git_worktree_and_audit_decodes_non_ascii_paths(self) -> None:
         # Build a main repo + linked git worktree (.git is a pointer file!).
         main_repo = self.root / "main-repo"
-        write_files(main_repo, {"README.md": "# Main\n", "café.md": "# Tracked Cafe\n"})
+        quoted_name = 'A "quoted" title.md'
+        write_files(
+            main_repo,
+            {
+                "README.md": "# Main\n",
+                "café.md": "# Tracked Cafe\n",
+                quoted_name: "# Quoted\n",
+            },
+        )
         subprocess.run(["git", "init", "-b", "main"], cwd=main_repo, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=main_repo, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.name", "Test"], cwd=main_repo, check=True, capture_output=True)
@@ -608,9 +616,10 @@ class EvalWorkflowTests(unittest.TestCase):
         self.assertTrue((m1_repo / ".git").is_dir())
         self.assertIn("Worktree snapshot edit.", (m1_repo / "README.md").read_text(encoding="utf-8"))
 
-        # Edit both tracked non-ASCII `café.md` and untracked non-ASCII `naïve.md` + commit one!
+        # Edit tracked non-ASCII + quoted-filename docs and add an untracked non-ASCII doc.
         (m1_repo / "café.md").write_text("# Tracked Cafe\n\nFORBIDDEN_REMEDY\n", encoding="utf-8")
-        subprocess.run(["git", "add", "café.md"], cwd=m1_repo, check=True, capture_output=True)
+        (m1_repo / quoted_name).write_text("# Quoted\n\nFORBIDDEN_REMEDY\n", encoding="utf-8")
+        subprocess.run(["git", "add", "café.md", quoted_name], cwd=m1_repo, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "model edit"], cwd=m1_repo, check=True, capture_output=True)
         write_files(m1_repo, {"naïve.md": "# Untracked\n\nFORBIDDEN_REMEDY\n"})
 
@@ -630,15 +639,16 @@ class EvalWorkflowTests(unittest.TestCase):
                     "--forbid-diff",
                     "FORBIDDEN_REMEDY",
                     "--forbid-path",
-                    r"^(café|naïve)\.md$",
+                    r"^(café|naïve|A \"quoted\" title)\.md$",
                     "--out",
                     str(audit_out),
                 ]
             )
         self.assertEqual(rc, 0)
         m1 = json.loads(audit_out.read_text(encoding="utf-8"))["models"][0]
-        self.assertEqual(sorted(hit["path"] for hit in m1["diff"]["forbid_path_hits"]), ["café.md", "naïve.md"])
-        self.assertEqual(sorted(hit["file"] for hit in m1["diff"]["forbid_diff_hits"]), ["café.md", "naïve.md"])
+        expected_files = sorted(["café.md", "naïve.md", quoted_name])
+        self.assertEqual(sorted(hit["path"] for hit in m1["diff"]["forbid_path_hits"]), expected_files)
+        self.assertEqual(sorted(hit["file"] for hit in m1["diff"]["forbid_diff_hits"]), expected_files)
 
 
 if __name__ == "__main__":

@@ -487,23 +487,20 @@ def inspect_git_diff(
 
     forbid_diff_hits: list[dict[str, str]] = []
     if forbid_diff_patterns:
-        diff_proc, _ = run_cmd(
-            ["git", "-c", "core.quotePath=false", "diff", "--unified=0", base_rev],
-            cwd=repo_dir,
-            check=True,
-        )
-        current_file = ""
-        for line in diff_proc.stdout.splitlines():
-            if line.startswith("+++ b/"):
-                current_file = line[6:]
-                continue
-            if line.startswith("+") and not line.startswith("+++"):
-                added = line[1:]
-                for pat in forbid_diff_patterns:
-                    if pat.search(added):
-                        forbid_diff_hits.append(
-                            {"pattern": pat.pattern, "file": current_file, "line": added[:200]}
-                        )
+        for rel in changed_tracked:
+            diff_proc, _ = run_cmd(
+                ["git", "diff", "--unified=0", base_rev, "--", rel],
+                cwd=repo_dir,
+                check=True,
+            )
+            for line in diff_proc.stdout.splitlines():
+                if line.startswith("+") and not line.startswith("+++"):
+                    added = line[1:]
+                    for pat in forbid_diff_patterns:
+                        if pat.search(added):
+                            forbid_diff_hits.append(
+                                {"pattern": pat.pattern, "file": rel, "line": added[:200]}
+                            )
         for rel in untracked:
             full = repo_dir / rel
             if not full.is_file():
