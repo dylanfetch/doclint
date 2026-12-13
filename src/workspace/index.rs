@@ -25,8 +25,8 @@ pub enum PathKind {
 pub enum WikiMatch {
     /// Matching files, best first; never empty and free of duplicates.
     Candidates(Vec<RepoPath>),
-    /// No file matches.
-    Unresolved,
+    /// No file matches; holds the normalized target path when it parsed as one.
+    Unresolved(Option<RepoPath>),
     /// The target climbs above the lint root.
     EscapesRoot,
 }
@@ -131,7 +131,7 @@ impl PathIndex {
         let named = match resolved {
             Ok(named) => named,
             Err(RepoPathError::EscapesRoot(_)) => return WikiMatch::EscapesRoot,
-            Err(_) => return WikiMatch::Unresolved,
+            Err(_) => return WikiMatch::Unresolved(None),
         };
         let with_extension = RepoPath::parse(&format!("{named}.md"));
         let spellings: Vec<RepoPath> = [Ok(named), with_extension].into_iter().flatten().collect();
@@ -161,7 +161,7 @@ impl PathIndex {
             candidates.extend(suffixed.into_iter().cloned());
         }
         if candidates.is_empty() {
-            WikiMatch::Unresolved
+            WikiMatch::Unresolved(spellings.into_iter().next())
         } else {
             WikiMatch::Candidates(candidates)
         }

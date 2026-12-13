@@ -125,6 +125,8 @@ pub enum LinkOutcome {
     },
     /// Wikilink or embed that matches no file.
     WikiUnresolved {
+        /// Normalized repository path of the target when it parsed as one.
+        target: Option<RepoPath>,
         /// `#Heading` or `#^block-id` part.
         fragment: Option<WikilinkFragment>,
     },
@@ -187,7 +189,9 @@ impl LinkOutcome {
     pub const fn has_fragment(&self) -> bool {
         match self {
             Self::Repo { fragment, .. } | Self::FileUrl { fragment, .. } => fragment.is_some(),
-            Self::Wiki { fragment, .. } | Self::WikiUnresolved { fragment } => fragment.is_some(),
+            Self::Wiki { fragment, .. } | Self::WikiUnresolved { fragment, .. } => {
+                fragment.is_some()
+            }
             _ => false,
         }
     }
@@ -288,7 +292,9 @@ impl Resolver<'_> {
                         candidates,
                         fragment,
                     },
-                    WikiMatch::Unresolved => LinkOutcome::WikiUnresolved { fragment },
+                    WikiMatch::Unresolved(target) => {
+                        LinkOutcome::WikiUnresolved { target, fragment }
+                    }
                     WikiMatch::EscapesRoot => LinkOutcome::EscapesRoot { decoded },
                 },
                 Err(invalid) => LinkOutcome::Invalid(invalid),
