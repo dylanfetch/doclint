@@ -80,7 +80,7 @@ fn show(outcome: &LinkOutcome) -> String {
             names(candidates).join(" | "),
             wiki_fragment(fragment)
         ),
-        LinkOutcome::WikiUnresolved { fragment } => {
+        LinkOutcome::WikiUnresolved { fragment, .. } => {
             format!("unresolved{}", wiki_fragment(fragment))
         }
         LinkOutcome::EscapesRoot { decoded } => format!("escapes {decoded}"),
@@ -588,7 +588,8 @@ fn wikilinks_resolve_deterministically_to_markdown_first() {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(" "),
-        WikiMatch::Unresolved => "unresolved".to_owned(),
+        WikiMatch::Unresolved(Some(target)) => format!("unresolved:{target}"),
+        WikiMatch::Unresolved(None) => "unresolved".to_owned(),
         WikiMatch::EscapesRoot => "escapes".to_owned(),
     };
 
@@ -616,7 +617,7 @@ fn wikilinks_resolve_deterministically_to_markdown_first() {
         resolve("notes/index.md", "archive/guide"),
         "archive/guide.md"
     );
-    assert_eq!(resolve("notes/index.md", "/guide"), "unresolved");
+    assert_eq!(resolve("notes/index.md", "/guide"), "unresolved:guide");
     assert_eq!(
         resolve("notes/index.md", "/archive/guide.md"),
         "archive/guide.md"
@@ -629,7 +630,7 @@ fn wikilinks_resolve_deterministically_to_markdown_first() {
     assert_eq!(resolve("notes/index.md", "guide.md"), all);
     assert_eq!(resolve("notes/index.md", "LICENSE"), "LICENSE");
     assert_eq!(resolve("notes/index.md", "v1.2 notes"), "v1.2 notes.md");
-    assert_eq!(resolve("notes/index.md", "arch"), "unresolved");
+    assert_eq!(resolve("notes/index.md", "arch"), "unresolved:arch");
 
     // Relative targets stay relative, and climbing out never falls back to a file name.
     assert_eq!(resolve("notes/index.md", "./guide"), "notes/guide.md");
@@ -637,7 +638,10 @@ fn wikilinks_resolve_deterministically_to_markdown_first() {
         resolve("notes/index.md", "../archive/guide"),
         "archive/guide.md"
     );
-    assert_eq!(resolve("archive/2024/x.md", "./index"), "unresolved");
+    assert_eq!(
+        resolve("archive/2024/x.md", "./index"),
+        "unresolved:archive/2024/index"
+    );
     assert_eq!(resolve("notes/index.md", "../../guide"), "escapes");
     assert_eq!(resolve("notes/index.md", "x/../../../guide"), "escapes");
     assert_eq!(resolve("notes/index.md", r"C:\vault\guide"), "unresolved");

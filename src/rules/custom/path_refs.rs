@@ -13,7 +13,7 @@ use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathEr
 use crate::git::{GitContext, IgnoreQuery, IgnoreStatus};
 use crate::markdown::CodeBlockKind;
 use crate::rules::DocContext;
-use crate::rules::links::MovedCandidates;
+use crate::rules::links::{CandidateKind, MovedCandidates};
 use crate::workspace::{PathIndex, PathKind, WorkspaceError};
 
 /// One written path reference waiting for its existence check.
@@ -363,7 +363,10 @@ impl<'a> Survey<'a> {
             }
             let missing = kinds.get(target) == Some(&PathKind::Missing);
             if missing && site.spelling != Spelling::Directory && !moved.contains_key(target) {
-                moved.insert(target, MovedCandidates::of(index, target));
+                moved.insert(
+                    target,
+                    MovedCandidates::of(index, target, CandidateKind::ExactType),
+                );
             }
         }
         Ok(Self {
@@ -564,6 +567,28 @@ mod tests {
         // With nothing left to ask about, nothing is surveyed at all.
         let (kept, asked) = surveyed(&tree, &rule, &["N/A", "text/html"]);
         assert_eq!((kept.len(), asked.len()), (0, 0));
+    }
+
+    #[test]
+    fn cross_extension_and_extensionless_targets_do_not_pull_unrelated_candidates() {
+        let tree = TempTree::new("path-refs-survey-extension-filter");
+        for file in [
+            "src/diagnostic.rs",
+            "src/workspace/index.rs",
+            "docs/dist.md",
+            "site/index.html",
+        ] {
+            tree.write(file, "");
+        }
+        let rule = rule("check_dirs = true");
+        let (kept, asked) = surveyed(&tree, &rule, &["./dist", "about/index.html"]);
+        assert_eq!(kept, ["./dist", "about/index.html"]);
+        // Only same-name `site/index.html` is added to the ignore batch; neither
+        // `src/diagnostic.rs`, `docs/dist.md`, nor `src/workspace/index.rs` is queried.
+        assert_eq!(
+            asked,
+            ["about/index.html", "dist", "dist/", "site/index.html"]
+        );
     }
 
     #[test]
