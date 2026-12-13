@@ -19,21 +19,6 @@ impl RuleSet {
     pub fn contains(&self, code: &str) -> bool {
         self.0.contains(code)
     }
-
-    /// Rule IDs in code order.
-    pub fn iter(&self) -> impl Iterator<Item = &RuleId> {
-        self.0.iter()
-    }
-
-    /// Number of selected rules.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Returns `true` when no rule is selected.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 /// Resolved `select` / `ignore_rules` pair of `[settings]` or one `[[kinds]]` entry.
@@ -164,7 +149,7 @@ mod tests {
                                 [[rules.pattern]]\nid = 'PAT10'\npattern = 'b'\n";
 
     fn codes(set: &RuleSet) -> Vec<&str> {
-        set.iter().map(RuleId::as_str).collect()
+        set.0.iter().map(RuleId::as_str).collect()
     }
 
     #[test]
@@ -179,7 +164,7 @@ mod tests {
             codes(select),
             ["LNK001", "LNK002", "LNK003", "LNK004", "PAT1", "STR003"]
         );
-        assert_eq!(policy.selection.ignore.len(), BUILTIN_RULES.len() + 2);
+        assert_eq!(policy.selection.ignore.0.len(), BUILTIN_RULES.len() + 2);
 
         let prefixed = compile_for_test(&format!("[settings]\nselect = ['PAT']\n{TWO_PATTERNS}"))
             .expect("compile");
@@ -193,7 +178,7 @@ mod tests {
     fn unset_select_differs_from_an_explicit_empty_set() {
         let unset = compile_for_test("").expect("compile");
         assert_eq!(unset.selection.select, None);
-        assert!(unset.selection.ignore.is_empty());
+        assert!(unset.selection.ignore.0.is_empty());
 
         let empty = compile_for_test("[settings]\nselect = []").expect("compile");
         assert_eq!(empty.selection.select, Some(RuleSet::default()));

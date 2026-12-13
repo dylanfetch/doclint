@@ -19,7 +19,7 @@ fn try_lint(
         diff_base,
     };
     let selection = Selection::select(tree.path(), &policy, request)?;
-    let (findings, _) = crate::collect_findings(tree.path(), &policy, &selection, None)?;
+    let (findings, _) = crate::collect_findings(tree.path(), &policy, selection, None)?;
     let line = |finding: &crate::diagnostic::Finding| {
         // A built-in reports its registry severity; a custom rule the severity its header
         // declares, which is `error` unless a test says otherwise.
@@ -974,14 +974,19 @@ fn path_ref_rules_flag_missing_paths_unless_git_ignores_them() {
     );
     assert_eq!(lint(&plain, PATH_REFS), unignored);
 
-    // A work tree Git cannot read leaves "ignored or missing?" unanswered: the run fails,
-    // but only when there is a reference to ask about.
+    // A work tree Git cannot read leaves "ignored or missing?" unanswered: the run fails
+    // when a reference is missing, while clean runs with only existing paths never invoke Git.
     plain.write(".git", "gitdir: ./no-such-git-dir\n");
     let err = try_lint(&plain, PATH_REFS, None).expect_err("unreadable repository");
     assert!(
         matches!(err, CheckError::Workspace(WorkspaceError::Git(_))),
         "{err}"
     );
+    plain.write(
+        "docs/guide.md",
+        "Existing `src/lib.rs` and `./src/` need no Git check.\n",
+    );
+    assert_eq!(lint(&plain, PATH_REFS), NONE);
     plain.write("docs/guide.md", "No references, only `cargo test`.\n");
     assert_eq!(lint(&plain, PATH_REFS), NONE);
 
@@ -1087,6 +1092,77 @@ fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
          [moved](../packages/x/control/tsconfig.json)\n",
     );
     assert_eq!(lint(&tree, &config), NONE);
+}
+
+#[test]
+fn path_refs_overflow_batches_handle_many_ignored_candidates_and_mixed_spellings() {
+    let tree = TempTree::repo("rules-path-refs-overflow");
+    // Ignore 18 same-name copies (`ignored_same_*`), 18 similar-stem copies (`ignored_sim_*`),
+    // and `sub/foo.d/` as a directory only (not as a file).
+    tree.write(
+        ".gitignore",
+        "ignored_same_*/\nignored_sim_*/\nsub/foo.d/\n",
+    );
+    for i in 0..18 {
+        // > INITIAL_CANDIDATE_BATCH ignored same-name copies of `alpha.rs`, plus 18 ignored
+        // similar-stem copies of `mod_999.rs`.
+        tree.write(&format!("ignored_same_{i:02}/alpha.rs"), "");
+        tree.write(&format!("ignored_sim_{i:02}/mod_99{}.rs", i % 9), "");
+    }
+    // Non-ignored fallback candidates beyond the initial batch cap.
+    tree.write("live/alphb.rs", "");
+    tree.write("live/mod_990.rs", "");
+    tree.write("live/foo.d", "");
+    tree.write(
+        "docs/guide.md",
+        "All same-name ignored: `src/alpha.rs`.\n\
+         Many similar ignored: `src/mod_999.rs`.\n\
+         Dir-ignored only: `sub/foo.d/` and `sub/foo.d`.\n",
+    );
+
+    assert_eq!(
+        lint(&tree, PATH_REFS),
+        [
+            "paths docs/guide.md:1:24 path_ref:src/alpha.rs => did you mean `live/alphb.rs`?",
+            "paths docs/guide.md:2:23 path_ref:src/mod_999.rs => did you mean `live/mod_990.rs`?",
+            "paths docs/guide.md:3:36 path_ref:sub/foo.d => `foo.d` exists at `live/foo.d`; update the reference to point there",
+        ]
+    );
+}
+
+#[test]
+fn path_refs_shared_ignore_batches_preserve_ranked_candidate_order() {
+    let tree = TempTree::repo("rules-path-refs-shared-ranking");
+    tree.write(".gitignore", "aa*/\n");
+    for i in 0..16 {
+        tree.write(&format!("aa{i:02}/a/widget.rs"), "");
+        tree.write(&format!("aa{i:02}/a/item_a.rs"), "");
+    }
+    for dir in ["bb/a", "cc/a", "dd/a", "zz0/b", "zz1/b", "zz2/b"] {
+        tree.write(&format!("{dir}/widget.rs"), "");
+        tree.write(&format!("{dir}/item_a.rs"), "");
+    }
+    tree.write(
+        "docs/guide.md",
+        "Same-name: `missing/a/widget.rs` and `missing/b/widget.rs`.\n\
+         Similar-stem: `missing/a/ITEM_A.rs` and `missing/b/ITEM_A.rs`.\n",
+    );
+
+    assert_eq!(
+        lint(&tree, PATH_REFS),
+        [
+            "paths docs/guide.md:1:12 path_ref:missing/a/widget.rs => \
+             `widget.rs` exists at `bb/a/widget.rs`, `cc/a/widget.rs`, `dd/a/widget.rs`; \
+             update the reference to point there",
+            "paths docs/guide.md:1:38 path_ref:missing/b/widget.rs => \
+             `widget.rs` exists at `zz0/b/widget.rs`, `zz1/b/widget.rs`, `zz2/b/widget.rs`; \
+             update the reference to point there",
+            "paths docs/guide.md:2:15 path_ref:missing/a/ITEM_A.rs => \
+             did you mean `bb/a/item_a.rs`, `cc/a/item_a.rs`, `dd/a/item_a.rs`?",
+            "paths docs/guide.md:2:41 path_ref:missing/b/ITEM_A.rs => \
+             did you mean `zz0/b/item_a.rs`, `zz1/b/item_a.rs`, `zz2/b/item_a.rs`?",
+        ]
+    );
 }
 
 #[test]

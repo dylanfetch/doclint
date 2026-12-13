@@ -1,6 +1,6 @@
 //! Stage 2: path lookups and wikilink resolution over the non-ignored inventory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -37,23 +37,30 @@ pub struct PathIndex {
     root: PathBuf,
     files: BTreeSet<RepoPath>,
     /// File name → files with that name, sorted.
-    by_name: BTreeMap<String, Vec<RepoPath>>,
+    by_name: HashMap<String, Vec<RepoPath>>,
     /// Stem → `.md` files with that stem, sorted. Other extensions are left out so an
     /// extensionless wikilink never lands on an asset or a source file.
-    markdown_by_stem: BTreeMap<String, Vec<RepoPath>>,
+    markdown_by_stem: HashMap<String, Vec<RepoPath>>,
 }
 
 impl PathIndex {
     /// Indexes `inventory`, the non-ignored files below `root`.
     pub fn new(root: &Path, inventory: BTreeSet<RepoPath>) -> Self {
-        let mut by_name: BTreeMap<String, Vec<RepoPath>> = BTreeMap::new();
-        let mut markdown_by_stem: BTreeMap<String, Vec<RepoPath>> = BTreeMap::new();
+        let mut by_name: HashMap<String, Vec<RepoPath>> = HashMap::with_capacity(inventory.len());
+        let mut markdown_by_stem: HashMap<String, Vec<RepoPath>> = HashMap::new();
         for path in &inventory {
-            let by_name = by_name.entry(path.file_name().to_owned()).or_default();
-            by_name.push(path.clone());
+            let name = path.file_name();
+            if let Some(entries) = by_name.get_mut(name) {
+                entries.push(path.clone());
+            } else {
+                by_name.insert(name.to_owned(), vec![path.clone()]);
+            }
             if let Some(stem) = path.file_stem().filter(|_| is_markdown(path)) {
-                let by_stem = markdown_by_stem.entry(stem.to_owned()).or_default();
-                by_stem.push(path.clone());
+                if let Some(entries) = markdown_by_stem.get_mut(stem) {
+                    entries.push(path.clone());
+                } else {
+                    markdown_by_stem.insert(stem.to_owned(), vec![path.clone()]);
+                }
             }
         }
         Self {
@@ -182,14 +189,31 @@ pub(super) fn is_markdown(path: &RepoPath) -> bool {
 
 /// Directory steps between the directories of two files: up from `from`, then down to `to`.
 fn distance(from: &RepoPath, to: &RepoPath) -> usize {
-    let dirs = |path: &RepoPath| -> Vec<String> {
-        let dir = path.parent();
-        dir.iter()
-            .flat_map(|dir| dir.as_str().split('/'))
-            .map(str::to_owned)
-            .collect()
-    };
-    let (from, to) = (dirs(from), dirs(to));
-    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    from.len() + to.len() - 2 * shared
+    let mut from_dirs = from.parent_str().into_iter().flat_map(|dir| dir.split('/'));
+    let mut to_dirs = to.parent_str().into_iter().flat_map(|dir| dir.split('/'));
+    loop {
+        match (from_dirs.next(), to_dirs.next()) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => return 2 + from_dirs.count() + to_dirs.count(),
+            (Some(_), None) => return 1 + from_dirs.count(),
+            (None, Some(_)) => return 1 + to_dirs.count(),
+            (None, None) => return 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod distance_tests {
+    use super::*;
+
+    #[test]
+    fn directory_distance_counts_steps_across_shared_prefix() {
+        let p = |raw: &str| RepoPath::parse(raw).expect("valid repo path");
+        assert_eq!(distance(&p("a.md"), &p("b.md")), 0);
+        assert_eq!(distance(&p("docs/a.md"), &p("docs/b.md")), 0);
+        assert_eq!(distance(&p("docs/a.md"), &p("docs/sub/b.md")), 1);
+        assert_eq!(distance(&p("docs/a/x.md"), &p("docs/b/c/y.md")), 3);
+        assert_eq!(distance(&p("a/b/c.md"), &p("top.md")), 2);
+        assert_eq!(distance(&p("top.md"), &p("a/b/c.md")), 2);
+    }
 }

@@ -402,30 +402,48 @@ impl CandidateKind {
 /// places are eligible: the one candidate pool of `LNK001`, `LNK004`, and `path_refs`
 /// remedies.
 ///
-/// Both lists are complete. Nothing is cut to [`MAX_SUGGESTIONS`] here, so a caller that
-/// drops candidates (the ones Git ignores, for a path reference) still fills its remedy
-/// from the ones that remain.
+/// Neither list is cut to [`MAX_SUGGESTIONS`] here, so a caller that drops candidates
+/// (the ones Git ignores, for a path reference) still fills its remedy from the ones
+/// that remain. `similar_stem` is populated lazily so callers avoid scanning the full
+/// inventory whenever `same_name` already yields an eligible suggestion.
 #[derive(Debug, Default)]
 pub(super) struct MovedCandidates<'a> {
     /// Suggestable files with the name of `missing`: first the ones sharing the most
     /// trailing path components with it, then path order.
     same_name: Vec<&'a RepoPath>,
-    /// Suggestable files of compatible extension with a similar stem, closest first.
-    similar_stem: Vec<&'a RepoPath>,
+    /// Suggestable files of compatible extension with a similar stem, closest first;
+    /// `None` until [`MovedCandidates::ensure_similar_stems`] is called.
+    similar_stem: Option<Vec<&'a RepoPath>>,
 }
 
 impl<'a> MovedCandidates<'a> {
-    /// Gathers the candidates for `missing` from the suggestable files of `index`.
-    pub(super) fn of(index: &'a PathIndex, missing: &RepoPath, kind: CandidateKind) -> Self {
+    /// Gathers only same-name candidates for `missing`, deferring stem similarity.
+    pub(super) fn same_name_only(index: &'a PathIndex, missing: &RepoPath) -> Self {
         Self {
             same_name: same_name(index, missing),
-            similar_stem: similar_stems(index, missing, kind),
+            similar_stem: None,
         }
     }
 
-    /// Every candidate, for a caller that has to ask something about each of them.
-    pub(super) fn paths(&self) -> impl Iterator<Item = &'a RepoPath> + '_ {
-        self.same_name.iter().chain(&self.similar_stem).copied()
+    /// Suggestable files sharing the exact file name of `missing`, ranked best first.
+    pub(super) fn same_name(&self) -> &[&'a RepoPath] {
+        &self.same_name
+    }
+
+    /// Compatible similar-stem candidates if already computed, else `None`.
+    pub(super) fn similar_stem(&self) -> Option<&[&'a RepoPath]> {
+        self.similar_stem.as_deref()
+    }
+
+    /// Computes and caches compatible similar-stem candidates on first call.
+    pub(super) fn ensure_similar_stems(
+        &mut self,
+        index: &'a PathIndex,
+        missing: &RepoPath,
+        kind: CandidateKind,
+    ) -> &[&'a RepoPath] {
+        self.similar_stem
+            .get_or_insert_with(|| similar_stems(index, missing, kind))
     }
 
     /// Suggestion naming up to [`MAX_SUGGESTIONS`] `eligible` candidates: files of the
@@ -440,16 +458,19 @@ impl<'a> MovedCandidates<'a> {
             let eligible = candidates.iter().filter(|path| eligible(path));
             code_list(eligible.take(MAX_SUGGESTIONS))
         };
-        let (moved, close) = (listed(&self.same_name), listed(&self.similar_stem));
-        if !moved.is_empty() {
+        let moved = listed(&self.same_name);
+        if moved.is_empty() {
+            let close = listed(self.similar_stem.as_deref().unwrap_or(&[]));
+            if close.is_empty() {
+                None
+            } else {
+                Some(format!("did you mean {close}?"))
+            }
+        } else {
             let name = missing.file_name();
             Some(format!(
                 "`{name}` exists at {moved}; update the {reference} to point there"
             ))
-        } else if !close.is_empty() {
-            Some(format!("did you mean {close}?"))
-        } else {
-            None
         }
     }
 
@@ -471,20 +492,15 @@ impl<'a> MovedCandidates<'a> {
 /// alphanumeric suffix after a non-leading `.` as a file extension (matching `path_refs`).
 fn split_name(path: &RepoPath) -> (&str, Option<&str>) {
     let name = path.file_name();
-    if let Some(ext) = path
-        .extension()
-        .filter(|ext| !ext.is_empty() && ext.chars().all(char::is_alphanumeric))
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.chars().all(char::is_alphanumeric)
     {
-        let stem = path.file_stem().unwrap_or(name);
         (stem, Some(ext))
     } else {
         (name, None)
     }
-}
-
-/// Parent directory slice of `path`, or `None` at the repository root.
-fn parent_dir(path: &RepoPath) -> Option<&str> {
-    path.as_str().rsplit_once('/').map(|(dir, _)| dir)
 }
 
 /// How many trailing `/` components `path` and `missing` have in common.
@@ -527,12 +543,19 @@ fn similar_stems<'a>(
     let wanted_lower = wanted_stem.to_lowercase();
     let exact = matches
         .iter()
-        .take_while(|file| split_name(file).0.to_lowercase() == wanted_lower)
+        .take_while(|file| {
+            let stem = split_name(file).0;
+            if stem.is_ascii() {
+                stem.eq_ignore_ascii_case(&wanted_lower)
+            } else {
+                stem.to_lowercase() == wanted_lower
+            }
+        })
         .count();
-    let missing_parent = parent_dir(missing);
+    let missing_parent = missing.parent_str();
     matches[..exact].sort_by_key(|path| {
         std::cmp::Reverse((
-            parent_dir(path) == missing_parent,
+            path.parent_str() == missing_parent,
             shared_parent_tail(path, missing),
         ))
     });
@@ -546,16 +569,11 @@ fn unfiltered_candidates<'a>(
     missing: &RepoPath,
     kind: CandidateKind,
 ) -> MovedCandidates<'a> {
-    let same_name = same_name(index, missing);
-    let similar_stem = if same_name.is_empty() {
-        similar_stems(index, missing, kind)
-    } else {
-        Vec::new()
-    };
-    MovedCandidates {
-        same_name,
-        similar_stem,
+    let mut candidates = MovedCandidates::same_name_only(index, missing);
+    if candidates.same_name().is_empty() {
+        candidates.ensure_similar_stems(index, missing, kind);
     }
+    candidates
 }
 
 /// Where a missing file probably went, with every candidate eligible. `reference` names
@@ -638,10 +656,47 @@ fn heading_path_exists(headings: &[Heading], path: &str) -> bool {
 /// cannot spell counts as a space, whitespace runs collapse, and case is ignored.
 fn heading_key(text: &str) -> String {
     const SPACED: &str = "!\"#$%&()*+,.:;<=>?@^`{|}~/[]\\";
-    let spaced: String = text
-        .chars()
-        .map(|ch| if SPACED.contains(ch) { ' ' } else { ch })
-        .collect();
-    let words: Vec<&str> = spaced.split_whitespace().collect();
-    words.join(" ").to_lowercase()
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    if text.is_ascii() {
+        for byte in text.bytes() {
+            if byte.is_ascii_whitespace() || byte == 0x0B || SPACED.as_bytes().contains(&byte) {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+            } else {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(byte.to_ascii_lowercase() as char);
+            }
+        }
+        return out;
+    }
+    for ch in text.chars() {
+        if ch.is_whitespace() || SPACED.contains(ch) {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out.to_lowercase()
+}
+
+#[cfg(test)]
+mod heading_key_tests {
+    use super::heading_key;
+
+    #[test]
+    fn heading_key_matches_ascii_vertical_tab_and_unicode_final_sigma() {
+        assert_eq!(heading_key("  A/B\x0BC!  "), "a b c");
+        assert_eq!(heading_key("ΌΔΟΣ! / ΠΌΛΙΣ"), "όδος πόλις");
+    }
 }

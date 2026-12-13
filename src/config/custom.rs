@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 
 use super::facts::FactsRule;
 use super::matchers::{DocMatcher, GlobList, compile_regex, require_non_blank};
@@ -134,28 +134,74 @@ impl VocabEntry {
             terms.push(term.trim());
         }
         terms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        let alternatives: Vec<String> = terms.iter().map(|term| bounded_literal(term)).collect();
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let shared_start = terms.iter().all(|term| term.starts_with(is_word));
+        let shared_end = terms.iter().all(|term| term.ends_with(is_word));
+        let alternatives: Vec<String> = terms
+            .iter()
+            .map(|term| {
+                let start = if !shared_start && term.starts_with(is_word) {
+                    r"\b"
+                } else {
+                    ""
+                };
+                let end = if !shared_end && term.ends_with(is_word) {
+                    r"\b"
+                } else {
+                    ""
+                };
+                format!("{start}{}{end}", regex::escape(term))
+            })
+            .collect();
+        let prefix = if shared_start { r"\b" } else { "" };
+        let suffix = if shared_end { r"\b" } else { "" };
+        let pattern = format!("(?i){prefix}(?:{}){suffix}", alternatives.join("|"));
         Ok(Self {
             prefer: prefer.to_owned(),
             avoid: avoid.to_vec(),
-            matcher: compile_regex(&format!("(?i)(?:{})", alternatives.join("|")), context)?,
+            matcher: compile_regex(&pattern, context)?,
         })
     }
 }
 
-/// Escapes `term` and adds word boundaries on the sides that end in a word character.
-fn bounded_literal(term: &str) -> String {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let start = if term.starts_with(is_word) { r"\b" } else { "" };
-    let end = if term.ends_with(is_word) { r"\b" } else { "" };
-    format!("{start}{}{end}", regex::escape(term))
+/// Compiled vocabulary entries with an optional [`RegexSet`] prefilter for single-pass
+/// whole-body matching.
+#[derive(Debug, Clone)]
+pub struct VocabSet {
+    /// Entries in declaration order.
+    pub entries: Vec<VocabEntry>,
+    /// Literal-only case-insensitive prefilter over each entry's `avoid` terms (without
+    /// `\b`, so `regex` uses its fast multi-literal engine); `None` if size limits
+    /// prevented building it. Exact word-boundary matching runs on each entry's `matcher`.
+    prefilter: Option<RegexSet>,
+}
+
+impl VocabSet {
+    /// Builds a [`VocabSet`] from compiled entries.
+    pub fn new(entries: Vec<VocabEntry>) -> Self {
+        let patterns = entries.iter().map(|entry| {
+            let escaped: Vec<String> = entry
+                .avoid
+                .iter()
+                .map(|term| regex::escape(term.trim()))
+                .collect();
+            format!("(?i)(?:{})", escaped.join("|"))
+        });
+        let prefilter = RegexSet::new(patterns).ok();
+        Self { entries, prefilter }
+    }
+
+    /// Returns the combined [`RegexSet`] prefilter when available.
+    pub fn prefilter(&self) -> Option<&RegexSet> {
+        self.prefilter.as_ref()
+    }
 }
 
 /// Where a vocabulary rule's terms come from.
 #[derive(Debug, Clone)]
 pub enum VocabularySource {
     /// Inline `terms`, compiled with the config.
-    Inline(Vec<VocabEntry>),
+    Inline(VocabSet),
     /// Markdown glossary (`**Term**: ... _Avoid_: ...`) read lazily when the rule runs.
     Glossary(RepoPath),
 }
@@ -200,7 +246,7 @@ impl VocabularyRule {
                     "`terms` and `from_markdown` are mutually exclusive; split them into two rules",
                 ));
             }
-            (terms, None) => VocabularySource::Inline(
+            (terms, None) => VocabularySource::Inline(VocabSet::new(
                 terms
                     .iter()
                     .enumerate()
@@ -212,7 +258,7 @@ impl VocabularyRule {
                         )
                     })
                     .collect::<Result<_, _>>()?,
-            ),
+            )),
         };
         Ok(Self {
             header,
@@ -640,22 +686,32 @@ mod tests {
     fn vocabulary_rule_compiles_inline_terms_or_defers_a_glossary() {
         let CustomRule::Vocabulary(inline) = only_rule(
             "[[rules.vocabulary]]\nid = 'terms'\nskip = [' E-Mail ']\n\
-             terms = [{ prefer = 'GitHub', avoid = ['Github', 'git hub'] }, { prefer = 'C++', avoid = ['cpp'] }]",
+             terms = [\
+               { prefer = 'GitHub', avoid = ['Github', 'git hub'] },\
+               { prefer = 'C++', avoid = ['cpp', 'c++'] },\
+               { prefer = 'Handle', avoid = ['@foo', 'bar'] }\
+             ]",
         ) else {
             panic!("expected a vocabulary rule");
         };
         assert!(inline.exclude_code_blocks && inline.exclude_inline_code);
         assert!(inline.skip.contains("e-mail"));
-        let VocabularySource::Inline(entries) = &inline.source else {
+        let VocabularySource::Inline(vocab) = &inline.source else {
             panic!("expected inline terms");
         };
-        let github = &entries[0].matcher;
+        assert!(vocab.prefilter().is_some());
+        let github = &vocab.entries[0].matcher;
         assert_eq!(
             github.find("use git hub or github").map(|m| m.as_str()),
             Some("git hub")
         );
         assert!(!github.is_match("githubber"));
-        assert!(entries[1].matcher.is_match("write CPP code"));
+        // Mixed word/non-word end boundary (`c++` vs `cpp`) and start boundary (`@foo` vs `bar`).
+        assert!(vocab.entries[1].matcher.is_match("write CPP code"));
+        assert!(vocab.entries[1].matcher.is_match("use C++ today"));
+        assert!(!vocab.entries[1].matcher.is_match("cpp2 or xC++"));
+        assert!(vocab.entries[2].matcher.is_match("ping @foo or bar"));
+        assert!(!vocab.entries[2].matcher.is_match("xbar or bar2"));
 
         let CustomRule::Vocabulary(lazy) = only_rule(
             "[[rules.vocabulary]]\nid = 'glossary'\nfrom_markdown = './docs/GLOSSARY.md'",

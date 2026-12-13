@@ -306,10 +306,19 @@ fn walk(roots: &WalkRoots, settings: &Settings) -> Result<BTreeSet<RepoPath>, Wo
     let base = roots.walk_root.clone();
     let mut builder = roots.builder();
     builder.filter_entry(move |entry| {
+        if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            return true;
+        }
         // A name that is no repository path is kept, so the loop below reports it.
         let relative = entry.path().strip_prefix(&base).unwrap_or(entry.path());
-        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-        !(is_dir && RepoPath::from_path(relative).is_ok_and(|dir| prune.is_match(&dir)))
+        let Some(raw) = relative.to_str() else {
+            return true;
+        };
+        if RepoPath::is_normalized(raw) {
+            !prune.is_match_str(raw)
+        } else {
+            !RepoPath::parse(raw).is_ok_and(|dir| prune.is_match(&dir))
+        }
     });
     let walker = builder.build();
 

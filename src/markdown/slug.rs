@@ -57,23 +57,67 @@ impl Slugger {
 
 /// Slugs `heading_text` under `dialect` without duplicate suffixing.
 pub fn slugify(heading_text: &str, dialect: SluggerDialect) -> String {
-    let kept = heading_text
-        .to_lowercase()
-        .nfc()
-        .filter(|&ch| is_slug_char(ch) || ch.is_whitespace())
-        .collect::<String>();
-    match dialect {
-        SluggerDialect::Gfm => kept
-            .chars()
-            .filter(|&ch| ch == ' ' || !ch.is_whitespace())
-            .map(|ch| if ch == ' ' { '-' } else { ch })
-            .collect(),
-        SluggerDialect::Toc => kept
-            .split(|ch: char| ch == '-' || ch.is_whitespace())
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("-"),
+    let mut out = String::with_capacity(heading_text.len());
+    if heading_text.is_ascii() {
+        match dialect {
+            SluggerDialect::Gfm => {
+                for byte in heading_text.bytes() {
+                    if byte == b' ' {
+                        out.push('-');
+                    } else if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+                        out.push(byte.to_ascii_lowercase() as char);
+                    }
+                }
+            }
+            SluggerDialect::Toc => {
+                let mut pending_dash = false;
+                for byte in heading_text.bytes() {
+                    if byte == b'-' || byte.is_ascii_whitespace() || byte == 0x0B {
+                        if !out.is_empty() {
+                            pending_dash = true;
+                        }
+                    } else if byte.is_ascii_alphanumeric() || byte == b'_' {
+                        if pending_dash {
+                            out.push('-');
+                            pending_dash = false;
+                        }
+                        out.push(byte.to_ascii_lowercase() as char);
+                    }
+                }
+            }
+        }
+        return out;
     }
+
+    let lowered = heading_text.to_lowercase();
+    match dialect {
+        SluggerDialect::Gfm => {
+            for ch in lowered.nfc() {
+                if ch == ' ' {
+                    out.push('-');
+                } else if is_slug_char(ch) {
+                    out.push(ch);
+                }
+            }
+        }
+        SluggerDialect::Toc => {
+            let mut pending_dash = false;
+            for ch in lowered.nfc() {
+                if ch == '-' || ch.is_whitespace() {
+                    if !out.is_empty() {
+                        pending_dash = true;
+                    }
+                } else if is_slug_char(ch) {
+                    if pending_dash {
+                        out.push('-');
+                        pending_dash = false;
+                    }
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Letters, numbers, combining marks, connector punctuation, and the hyphen.
@@ -141,8 +185,43 @@ mod tests {
             slugify("日本語 見出し", SluggerDialect::Gfm),
             "日本語-見出し"
         );
-        // Combining marks without a precomposed form survive (Devanagari virama).
+        // Combining marks without a precomposed form survive (Devanagari virama), and
+        // context-sensitive casing such as Greek Final_Sigma matches `str::to_lowercase`.
         assert_eq!(slugify("हिन्दी", SluggerDialect::Gfm), "हिन्दी");
+        assert_eq!(slugify("ΌΔΟΣ", SluggerDialect::Gfm), "όδος");
+        assert_eq!(slugify("ΌΔΟΣ", SluggerDialect::Toc), "όδος");
+
+        // Every ASCII byte (including vertical tab `\x0B`) matches the Unicode path.
+        for byte in 0u8..=127 {
+            let ch = byte as char;
+            let sample = format!("a{ch}b");
+            let unicode_ref = |dialect| {
+                let kept: String = sample
+                    .to_lowercase()
+                    .nfc()
+                    .filter(|&c| is_slug_char(c) || c.is_whitespace())
+                    .collect();
+                match dialect {
+                    SluggerDialect::Gfm => kept
+                        .chars()
+                        .filter(|&c| c == ' ' || !c.is_whitespace())
+                        .map(|c| if c == ' ' { '-' } else { c })
+                        .collect(),
+                    SluggerDialect::Toc => kept
+                        .split(|c: char| c == '-' || c.is_whitespace())
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("-"),
+                }
+            };
+            for dialect in [SluggerDialect::Gfm, SluggerDialect::Toc] {
+                assert_eq!(
+                    slugify(&sample, dialect),
+                    unicode_ref(dialect),
+                    "byte {byte:#x}"
+                );
+            }
+        }
     }
 
     #[test]

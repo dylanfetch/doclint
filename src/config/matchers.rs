@@ -66,6 +66,11 @@ impl GlobList {
         self.set.is_match(path.as_str())
     }
 
+    /// Returns `true` when any pattern matches a normalized repository-relative path slice.
+    pub(crate) fn is_match_str(&self, path: &str) -> bool {
+        self.set.is_match(path)
+    }
+
     /// Normalized source patterns in declaration order.
     pub fn patterns(&self) -> &[String] {
         &self.patterns

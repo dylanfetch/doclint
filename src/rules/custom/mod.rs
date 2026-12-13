@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use super::{DocContext, RuleId};
 use crate::CheckError;
 use crate::config::{
-    CompiledPolicy, CustomRule, RuleHeader, VocabEntry, VocabularyRule, VocabularySource,
+    CompiledPolicy, CustomRule, RuleHeader, VocabSet, VocabularyRule, VocabularySource,
 };
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
 use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
@@ -58,7 +58,9 @@ pub(crate) fn check(
                 match rule {
                     CustomRule::Pattern(rule) => pattern::check(&ctx, rule, &mut findings),
                     CustomRule::Vocabulary(rule) => {
-                        vocabulary::check(&ctx, rule, shared.entries(rule), &mut findings);
+                        if let Some(vocab) = shared.vocab(rule) {
+                            vocabulary::check(&ctx, rule, vocab, &mut findings);
+                        }
                     }
                     CustomRule::PathRefs(rule) => {
                         path_refs::collect(&ctx, rule, &mut sites, &mut findings);
@@ -102,8 +104,8 @@ pub(crate) fn check(
 
 /// What active rules share across documents, prepared once per run.
 struct Shared<'a> {
-    /// Compiled entries of every glossary an active vocabulary rule reads.
-    glossaries: BTreeMap<&'a RepoPath, Vec<VocabEntry>>,
+    /// Compiled vocabulary sets of every glossary an active vocabulary rule reads.
+    glossaries: BTreeMap<&'a RepoPath, VocabSet>,
     /// Loaded documents that link to each document; empty unless an active facts rule
     /// checks inbound links.
     inbound: facts::Inbound<'a>,
@@ -130,7 +132,7 @@ impl<'a> Shared<'a> {
                     }) if !glossaries.contains_key(glossary) => {
                         glossaries.insert(glossary, vocabulary::glossary_entries(glossary, docs)?);
                     }
-                    CustomRule::Facts(facts) => needs_inbound |= facts.needs().inbound_links,
+                    CustomRule::Facts(facts) => needs_inbound |= facts.needs_inbound_links(),
                     _ => {}
                 }
             }
@@ -146,13 +148,11 @@ impl<'a> Shared<'a> {
         })
     }
 
-    /// Terms `rule` enforces: its inline terms, or the entries of its glossary.
-    fn entries<'s>(&'s self, rule: &'s VocabularyRule) -> &'s [VocabEntry] {
+    /// Terms `rule` enforces: its inline terms, or the compiled glossary set.
+    fn vocab<'s>(&'s self, rule: &'s VocabularyRule) -> Option<&'s VocabSet> {
         match &rule.source {
-            VocabularySource::Inline(entries) => entries,
-            VocabularySource::Glossary(glossary) => {
-                self.glossaries.get(glossary).map_or(&[], Vec::as_slice)
-            }
+            VocabularySource::Inline(vocab) => Some(vocab),
+            VocabularySource::Glossary(glossary) => self.glossaries.get(glossary),
         }
     }
 }
@@ -195,10 +195,10 @@ fn source_files<'a>(
 
 /// Relative link from the directory of `from` to the file `to`.
 fn relative_link(from: &RepoPath, to: &RepoPath) -> String {
-    let parent = from.parent();
-    let dirs: Vec<&str> = parent
-        .iter()
-        .flat_map(|dir| dir.as_str().split('/'))
+    let dirs: Vec<&str> = from
+        .parent_str()
+        .into_iter()
+        .flat_map(|dir| dir.split('/'))
         .collect();
     let target: Vec<&str> = to.as_str().split('/').collect();
     let shared = dirs.iter().zip(&target).take_while(|(a, b)| a == b);

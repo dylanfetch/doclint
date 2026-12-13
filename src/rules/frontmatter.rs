@@ -443,8 +443,10 @@ fn naming(ctx: &DocContext<'_>, fields: &Fields<'_>, findings: &mut Vec<Finding>
                 .build(),
         );
     }
-    let parent = ctx.path.parent();
-    let directory = parent.as_ref().map_or("", RepoPath::file_name);
+    let directory = ctx
+        .path
+        .parent_str()
+        .map_or("", |dir| dir.rsplit('/').next().unwrap_or(dir));
     let dated = [
         (&schema.dir_date_matches, DatedName::Directory(directory)),
         (

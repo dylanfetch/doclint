@@ -16,9 +16,8 @@ use ureq::config::Config;
 
 use super::auth::{self, Credential, CredentialProblem};
 use super::catalog::{Catalog, Picodollars};
-use super::{DecisionRequest, Endpoint, EndpointError, EndpointKind, ModelRejection};
-use super::{QUESTION_TYPE, Score, Stop};
-use crate::diagnostic::{IncompleteReason, SemanticOutcome};
+use super::{DecisionRequest, Endpoint, EndpointKind, QUESTION_TYPE, Score, Stop};
+use crate::diagnostic::IncompleteReason;
 
 /// Environment variable holding the OpenRouter API key.
 pub const API_KEY_ENV: &str = "OPENROUTER_API_KEY";
@@ -66,10 +65,6 @@ pub enum Stage {
 /// What went wrong, as fixed vocabulary that is always safe to print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
-    /// The model ID failed the non-subscription guard.
-    Model(ModelRejection),
-    /// The endpoint origin was rejected.
-    Endpoint(EndpointError),
     /// OpenRouter inference needs an API key and none is set.
     MissingApiKey,
     /// An OpenRouter credential source exists but is invalid or unreadable.
@@ -99,10 +94,7 @@ impl ClientError {
     /// Typed cause for an incomplete semantic run.
     pub const fn reason(&self) -> IncompleteReason {
         match self.failure {
-            Failure::Model(_)
-            | Failure::Endpoint(_)
-            | Failure::MissingApiKey
-            | Failure::Credential(_) => IncompleteReason::PreconditionFailed,
+            Failure::MissingApiKey | Failure::Credential(_) => IncompleteReason::PreconditionFailed,
             Failure::Timeout | Failure::Transport => IncompleteReason::TransportError,
             Failure::Status(_) | Failure::ResponseTooLarge | Failure::MalformedResponse => {
                 IncompleteReason::UpstreamError
@@ -126,29 +118,6 @@ impl ClientError {
             remaining_items: None,
         }
     }
-
-    /// The fail-closed outcome this error gives a semantic run.
-    pub fn outcome(&self) -> SemanticOutcome {
-        self.stop().into()
-    }
-}
-
-impl From<ModelRejection> for ClientError {
-    fn from(rejection: ModelRejection) -> Self {
-        Self {
-            stage: Stage::Preflight,
-            failure: Failure::Model(rejection),
-        }
-    }
-}
-
-impl From<EndpointError> for ClientError {
-    fn from(error: EndpointError) -> Self {
-        Self {
-            stage: Stage::Preflight,
-            failure: Failure::Endpoint(error),
-        }
-    }
 }
 
 impl fmt::Display for ClientError {
@@ -159,8 +128,6 @@ impl fmt::Display for ClientError {
             Stage::Inference => "decision request failed after dispatch: ",
         })?;
         match self.failure {
-            Failure::Model(rejection) => rejection.fmt(f)?,
-            Failure::Endpoint(error) => error.fmt(f)?,
             Failure::MissingApiKey => write!(
                 f,
                 "OpenRouter inference needs an API key; run `doclint auth login` or set \
@@ -267,11 +234,6 @@ impl DecisionClient {
 
     pub(super) const fn from_credential(credential: Credential) -> Self {
         Self { credential }
-    }
-
-    /// A client using only the ambient [`API_KEY_ENV`] key, when one is set.
-    pub fn from_env() -> Self {
-        Self::from_credential(auth::resolve_env_credential())
     }
 
     /// A client using OpenRouter credentials in precedence order:
@@ -680,9 +642,9 @@ mod tests {
             assert_eq!((error.stage, error.failure), (Stage::Inference, failure));
             // A retry or a followed redirect would have reached the server again.
             assert_eq!(server.requests().len(), 1, "{failure:?}");
-            let outcome = error.outcome();
-            assert!(outcome.billing_uncertain(), "{failure:?}");
-            let shown = format!("{error} {error:?} {outcome:?} {:?}", error.source());
+            let stop = error.stop();
+            assert!(stop.billing_uncertain, "{failure:?}");
+            let shown = format!("{error} {error:?} {stop:?} {:?}", error.source());
             for secret in [LEAK, KEY, STATE, "127.0.0.1"] {
                 assert!(!shown.contains(secret), "{shown}");
             }
@@ -745,7 +707,7 @@ mod tests {
             let error = DecisionClient::catalog(&endpoint).expect_err("catalog failure");
             assert_eq!((error.stage, error.failure), (Stage::Catalog, failure));
             assert_eq!(error.reason(), reason);
-            assert!(!error.billing_uncertain() && !error.outcome().billing_uncertain());
+            assert!(!error.billing_uncertain() && !error.stop().billing_uncertain);
             let shown = error.to_string();
             assert!(
                 shown.starts_with("cannot read the model catalog: "),
@@ -777,20 +739,6 @@ mod tests {
             Failure::MalformedResponse,
             upstream,
         );
-
-        // Local rejections convert to the same error type without reaching any server.
-        let rejected: ClientError = ModelRejection::Blank.into();
-        let outcome = SemanticOutcome::Incomplete {
-            reason: IncompleteReason::PreconditionFailed,
-            detail: format!("decision request not sent: {}", ModelRejection::Blank),
-            billing_uncertain: false,
-            failed_item: None,
-            remaining_items: None,
-        };
-        assert_eq!(rejected.outcome(), outcome);
-        let rejected: ClientError = EndpointError::InsecureRemote.into();
-        assert_eq!(rejected.stage, Stage::Preflight);
-        assert_eq!(rejected.reason(), IncompleteReason::PreconditionFailed);
     }
 
     #[test]

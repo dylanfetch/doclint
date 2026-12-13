@@ -6,7 +6,7 @@ use std::ops::Range;
 use super::pattern::{SearchText, Skip, UrlSkip};
 use super::{Report, finding, prose_lines};
 use crate::CheckError;
-use crate::config::{ConfigError, VocabEntry, VocabularyRule, VocabularySource};
+use crate::config::{ConfigError, VocabEntry, VocabSet, VocabularyRule, VocabularySource};
 use crate::diagnostic::{Finding, FindingIdentity, RepoPath};
 use crate::rules::DocContext;
 use crate::workspace::{LoadedDocs, WorkspaceError};
@@ -22,13 +22,36 @@ use crate::workspace::{LoadedDocs, WorkspaceError};
 pub(super) fn check(
     ctx: &DocContext<'_>,
     rule: &VocabularyRule,
-    entries: &[VocabEntry],
+    vocab: &VocabSet,
     findings: &mut Vec<Finding>,
 ) {
     // A glossary is where the avoided spellings are written down.
     if matches!(&rule.source, VocabularySource::Glossary(glossary) if glossary == ctx.path) {
         return;
     }
+    let body = ctx
+        .doc
+        .source
+        .get(ctx.doc.parsed.body.clone())
+        .unwrap_or_default();
+    let skipped = |term: &str| !rule.skip.is_empty() && rule.skip.contains(&term.to_lowercase());
+    let matched_indices = if let Some(prefilter) = vocab.prefilter() {
+        let matches = prefilter.matches(body);
+        if !matches.matched_any() {
+            return;
+        }
+        let active: Vec<usize> = matches
+            .into_iter()
+            .filter(|&idx| !skipped(&vocab.entries[idx].prefer))
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        Some(active)
+    } else {
+        None
+    };
+
     let skip = Skip {
         code_blocks: rule.exclude_code_blocks,
         inline_code: rule.exclude_inline_code,
@@ -36,19 +59,29 @@ pub(super) fn check(
     };
     let text = SearchText::new(ctx.doc, skip);
     let body = text.body();
-    let skipped = |term: &str| rule.skip.contains(&term.to_lowercase());
     let mut hits: Vec<(Range<usize>, &VocabEntry)> = Vec::new();
-    for entry in entries.iter().filter(|entry| !skipped(&entry.prefer)) {
-        let matches = text.matches(&entry.matcher);
-        let enforced =
-            matches.filter(|found| !skipped(found.as_str()) && !is_slug_part(body, &found.range()));
-        hits.extend(enforced.map(|found| (found.range(), entry)));
+    if let Some(indices) = matched_indices {
+        for idx in indices {
+            let entry = &vocab.entries[idx];
+            let enforced = text
+                .matches(&entry.matcher)
+                .filter(|found| !skipped(found.as_str()) && !is_slug_part(body, &found.range()));
+            hits.extend(enforced.map(|found| (found.range(), entry)));
+        }
+    } else {
+        for entry in vocab.entries.iter().filter(|entry| !skipped(&entry.prefer)) {
+            let enforced = text
+                .matches(&entry.matcher)
+                .filter(|found| !skipped(found.as_str()) && !is_slug_part(body, &found.range()));
+            hits.extend(enforced.map(|found| (found.range(), entry)));
+        }
     }
     if hits.is_empty() {
         return;
     }
 
-    let preferred: Vec<Range<usize>> = entries
+    let preferred: Vec<Range<usize>> = vocab
+        .entries
         .iter()
         .flat_map(|entry| body.match_indices(entry.prefer.as_str()))
         .map(|(start, spelling)| start..start + spelling.len())
@@ -96,10 +129,7 @@ fn is_slug_part(body: &str, range: &Range<usize>) -> bool {
 /// the line. Terms without avoided spellings are definitions only. A glossary that
 /// declares no avoided spelling at all, or a malformed one, is an error: the rule
 /// would otherwise silently check nothing.
-pub(super) fn glossary_entries(
-    path: &RepoPath,
-    docs: &LoadedDocs,
-) -> Result<Vec<VocabEntry>, CheckError> {
+pub(super) fn glossary_entries(path: &RepoPath, docs: &LoadedDocs) -> Result<VocabSet, CheckError> {
     let Some(doc) = docs.get(path) else {
         return Err(CheckError::Workspace(WorkspaceError::Io {
             path: path.as_path().to_path_buf(),
@@ -137,7 +167,7 @@ pub(super) fn glossary_entries(
             "found no `**Term**: ... _Avoid_: spelling, ...` entry; add one, or remove the rule that reads this glossary",
         )));
     }
-    Ok(entries)
+    Ok(VocabSet::new(entries))
 }
 
 /// Splits a `**Term**: rest` line, with or without a list marker, into the term and the

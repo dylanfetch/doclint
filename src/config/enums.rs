@@ -1,12 +1,10 @@
 //! Single-source configuration enum vocabularies.
 //!
 //! Each enum declares its variants, wire spellings, and human/agent descriptions
-//! in one table so serde, `Display`, `FromStr`, `doclint schema`, and JSON Schema
-//! stay synchronized by construction.
+//! in one table so serde, `Display`, `doclint schema`, and JSON Schema stay
+//! synchronized by construction.
 
-use std::error::Error;
 use std::fmt;
-use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::{Value as JsonValue, json};
@@ -21,31 +19,6 @@ pub struct EnumVariant<T: Copy + 'static> {
     /// Concise description rendered by `doclint schema`.
     pub description: &'static str,
 }
-
-/// Error returned when parsing an unrecognized configuration enum spelling.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseEnumError {
-    /// Rust/schema name of the target vocabulary.
-    pub enum_name: &'static str,
-    /// Unrecognized input value.
-    pub input: String,
-    /// Valid canonical spellings for the target vocabulary.
-    pub expected: &'static [&'static str],
-}
-
-impl fmt::Display for ParseEnumError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invalid {} `{}`; expected one of: {}",
-            self.enum_name,
-            self.input,
-            self.expected.join(", ")
-        )
-    }
-}
-
-impl Error for ParseEnumError {}
 
 macro_rules! define_vocab_enum {
     (
@@ -88,13 +61,6 @@ macro_rules! define_vocab_enum {
                 }
             }
 
-            /// Human- and agent-readable description for this variant.
-            pub const fn description(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $desc,)+
-                }
-            }
-
             /// Parses a canonical wire spelling into a typed variant.
             pub fn parse_str(raw: &str) -> Option<Self> {
                 match raw {
@@ -115,18 +81,6 @@ macro_rules! define_vocab_enum {
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(self.as_str())
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = ParseEnumError;
-
-            fn from_str(raw: &str) -> Result<Self, Self::Err> {
-                Self::parse_str(raw).ok_or_else(|| ParseEnumError {
-                    enum_name: stringify!($name),
-                    input: raw.to_owned(),
-                    expected: Self::NAMES,
-                })
             }
         }
 
@@ -250,7 +204,6 @@ define_vocab_enum! {
 mod tests {
     use std::collections::HashSet;
     use std::fmt::{Debug, Display};
-    use std::str::FromStr;
 
     use serde::Serialize;
     use serde::de::DeserializeOwned;
@@ -262,14 +215,9 @@ mod tests {
         names: &[&str],
         schema: &JsonValue,
         expected_names: &[&str],
+        parse_str: fn(&str) -> Option<T>,
     ) where
-        T: Copy
-            + Eq
-            + Debug
-            + Display
-            + FromStr<Err = ParseEnumError>
-            + Serialize
-            + DeserializeOwned,
+        T: Copy + Eq + Debug + Display + Serialize + DeserializeOwned,
     {
         assert_eq!(names, expected_names);
         assert_eq!(variants.len(), names.len());
@@ -291,9 +239,7 @@ mod tests {
             );
             assert_ne!(spec.description.trim(), "");
             assert_eq!(spec.value.to_string(), spec.name);
-
-            let parsed = spec.name.parse::<T>().expect("canonical name must parse");
-            assert_eq!(parsed, spec.value);
+            assert_eq!(parse_str(spec.name), Some(spec.value));
 
             let json = serde_json::to_string(&spec.value).expect("serialize");
             assert_eq!(json, format!("\"{}\"", spec.name));
@@ -302,16 +248,7 @@ mod tests {
             assert_eq!(roundtrip, spec.value);
         }
 
-        let err = "unknown_spelling"
-            .parse::<T>()
-            .expect_err("must reject unknown");
-        assert_eq!(err.input, "unknown_spelling");
-        assert_eq!(err.expected, names);
-        let msg = err.to_string();
-        assert!(msg.contains("unknown_spelling"));
-        for &name in names {
-            assert!(msg.contains(name), "error `{msg}` missing `{name}`");
-        }
+        assert_eq!(parse_str("unknown_spelling"), None);
 
         let serde_err = serde_json::from_str::<T>("\"unknown_spelling\"")
             .expect_err("serde must reject unknown");
@@ -331,13 +268,10 @@ mod tests {
             SluggerDialect::NAMES,
             &SluggerDialect::json_schema(),
             &["gfm", "toc"],
+            SluggerDialect::parse_str,
         );
         assert_eq!(SluggerDialect::default(), SluggerDialect::Gfm);
         assert_eq!(SluggerDialect::Gfm.as_str(), "gfm");
-        assert_eq!(
-            SluggerDialect::Toc.description(),
-            SluggerDialect::VARIANTS[1].description
-        );
     }
 
     #[test]
@@ -347,6 +281,7 @@ mod tests {
             DocScope::NAMES,
             &DocScope::json_schema(),
             &["live", "archive", "frozen"],
+            DocScope::parse_str,
         );
         assert_eq!(DocScope::default(), DocScope::Live);
     }
@@ -358,6 +293,7 @@ mod tests {
             Severity::NAMES,
             &Severity::json_schema(),
             &["error", "warning"],
+            Severity::parse_str,
         );
         assert!(Severity::Error < Severity::Warning);
     }
@@ -375,6 +311,7 @@ mod tests {
                 "shared_entity_pair",
                 "claim_citation",
             ],
+            SemanticMode::parse_str,
         );
     }
 
@@ -387,6 +324,7 @@ mod tests {
             &[
                 "string", "int", "float", "number", "bool", "list", "map", "date",
             ],
+            FrontmatterType::parse_str,
         );
     }
 }

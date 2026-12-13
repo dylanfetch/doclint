@@ -401,7 +401,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         client: DecisionClient::for_endpoint(&setup.endpoint),
         diff_base,
     });
-    let (findings, semantic) = collect_findings(root, &policy, &selection, tier3.as_ref())?;
+    let (findings, semantic) = collect_findings(root, &policy, selection, tier3.as_ref())?;
 
     let complete = semantic
         .as_ref()
@@ -469,7 +469,7 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
         files: &files,
         diff_base,
     };
-    let selection = match Selection::select(root, &policy, request) {
+    let mut selection = match Selection::select(root, &policy, request) {
         // `Selection` owns file scoping; only its `--file` wording is replaced here.
         Err(WorkspaceError::MissingFile { path }) => {
             return Err(RubricError::NotATarget(path).into());
@@ -477,7 +477,7 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
         selection => selection?,
     };
     rubric::check_targets(&policy, &selection, custom, &cases)?;
-    let index = PathIndex::new(root, selection.inventory.clone());
+    let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
     let mut docs = LoadedDocs::load(&selection, &index, &policy)?;
     let rules = [custom];
     let context = Context::load(root, &policy, &index, &mut docs, &rules, diff_base)?;
@@ -616,15 +616,15 @@ struct Tier3<'a> {
 fn collect_findings(
     root: &Path,
     policy: &CompiledPolicy,
-    selection: &Selection,
+    mut selection: Selection,
     tier3: Option<&Tier3<'_>>,
 ) -> Result<(Vec<Finding>, Option<SemanticReport>), CheckError> {
-    let index = PathIndex::new(root, selection.inventory.clone());
-    let mut docs = LoadedDocs::load(selection, &index, policy)?;
+    let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
+    let mut docs = LoadedDocs::load(&selection, &index, policy)?;
     let extras = docs.check_extras(&index, policy);
     docs.load_extras(extras, &index, policy)?;
-    let mut findings = rules::check_builtins(policy, selection, &index, &docs)?;
-    findings.extend(rules::custom::check(policy, selection, &index, &docs)?);
+    let mut findings = rules::check_builtins(policy, &selection, &index, &docs)?;
+    findings.extend(rules::custom::check(policy, &selection, &index, &docs)?);
 
     let report = match tier3 {
         Some(tier3) => {

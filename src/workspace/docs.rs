@@ -41,12 +41,15 @@ impl LoadedDocs {
         index: &PathIndex,
         policy: &CompiledPolicy,
     ) -> Result<Self, WorkspaceError> {
-        let mut loaded = Self {
-            docs: BTreeMap::new(),
-            targets: selection.targets.iter().cloned().collect(),
-        };
-        loaded.load_extras(selection.targets.iter().cloned(), index, policy)?;
-        Ok(loaded)
+        let targets: BTreeSet<RepoPath> = selection.targets.iter().cloned().collect();
+        let pending: Vec<&RepoPath> = targets.iter().collect();
+        let loaded: Vec<Result<LoadedDoc, WorkspaceError>> = pending
+            .par_iter()
+            .map(|path| load_doc(path, index, policy))
+            .collect();
+        let loaded: Vec<LoadedDoc> = loaded.into_iter().collect::<Result<_, _>>()?;
+        let docs = targets.iter().cloned().zip(loaded).collect();
+        Ok(Self { docs, targets })
     }
 
     /// Loads `paths` that are not loaded yet; they never become lint targets.
@@ -134,25 +137,39 @@ impl LoadedDocs {
                 extras.insert(registry.index.clone());
             }
         }
+        let mut active_rules = vec![false; policy.custom_rules.len()];
         for (path, doc) in self.targets() {
             let doc_policy = policy.for_doc(path);
-            for rule in &policy.custom_rules {
+            for (idx, rule) in policy.custom_rules.iter().enumerate() {
                 if !doc_policy.custom_applies(rule) {
                     continue;
                 }
-                match rule {
-                    CustomRule::Vocabulary(vocabulary) => {
-                        if let VocabularySource::Glossary(glossary) = &vocabulary.source {
-                            extras.insert(glossary.clone());
-                        }
+                active_rules[idx] = true;
+                if let CustomRule::Facts(facts) = rule {
+                    for check in &facts.checks {
+                        extras.extend(per_target_fact_extras(check, doc, policy));
                     }
-                    CustomRule::Facts(facts) => {
-                        for check in &facts.checks {
-                            extras.extend(fact_extras(check, doc, index, policy));
-                        }
-                    }
-                    _ => {}
                 }
+            }
+        }
+        for (rule, active) in policy.custom_rules.iter().zip(active_rules) {
+            if !active {
+                continue;
+            }
+            match rule {
+                CustomRule::Vocabulary(vocabulary) => {
+                    if let VocabularySource::Glossary(glossary) = &vocabulary.source {
+                        extras.insert(glossary.clone());
+                    }
+                }
+                CustomRule::Facts(facts) => {
+                    for check in &facts.checks {
+                        if let FactCheck::RequireInboundFrom { sources } = check {
+                            extras.extend(matching_documents(index, policy, sources, &self.docs));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         extras.retain(|path| !self.docs.contains_key(path));
@@ -289,11 +306,10 @@ fn is_document(policy: &CompiledPolicy, path: &RepoPath) -> bool {
     is_markdown(path) || policy.settings.include_set.is_match(path)
 }
 
-/// Documents one fact check of a rule applying to `doc` reads beyond `doc` itself.
-fn fact_extras<'a>(
+/// Per-target documents one fact check of a rule applying to `doc` reads beyond `doc` itself.
+fn per_target_fact_extras<'a>(
     check: &'a FactCheck,
     doc: &'a LoadedDoc,
-    index: &'a PathIndex,
     policy: &'a CompiledPolicy,
 ) -> Box<dyn Iterator<Item = RepoPath> + 'a> {
     match check {
@@ -304,13 +320,11 @@ fn fact_extras<'a>(
             let linked = linked_documents(doc, policy, |_| true);
             Box::new(linked.filter(|path| targets.is_match(path)))
         }
-        FactCheck::RequireInboundFrom { sources } => {
-            Box::new(matching_documents(index, policy, sources))
-        }
         FactCheck::ForeignKey { .. }
         | FactCheck::RequireLinks { .. }
         | FactCheck::ForbidLinksTo { .. }
         | FactCheck::AllowLinksTo { .. }
+        | FactCheck::RequireInboundFrom { .. }
         | FactCheck::DateOrder { .. } => Box::new(std::iter::empty()),
     }
 }
@@ -329,15 +343,18 @@ fn linked_documents<'a>(
         .cloned()
 }
 
-/// Indexed documents matching `globs`.
+/// Unloaded indexed documents matching `globs`.
 fn matching_documents<'a>(
     index: &'a PathIndex,
     policy: &'a CompiledPolicy,
     globs: &'a GlobList,
+    loaded: &'a BTreeMap<RepoPath, LoadedDoc>,
 ) -> impl Iterator<Item = RepoPath> + 'a {
     let files = index.files().iter();
     files
-        .filter(move |path| globs.is_match(path) && is_document(policy, path))
+        .filter(move |path| {
+            !loaded.contains_key(*path) && globs.is_match(path) && is_document(policy, path)
+        })
         .cloned()
 }
 
