@@ -11,7 +11,7 @@ Repeatable, zero-dependency CLI in `scripts/eval/doclint_eval.py` for evaluating
 
 ### 1. Prepare Isolated Checkouts & Trace Shims
 
-Clones a pinned Git commit or copies a local repository/vault (skipping build dirs like `target/`, `node_modules/`, `.venv/`), creates a clean baseline commit per checkout, and generates trace shims and ready-to-use blind briefs:
+Clones a pinned Git commit or copies a local repository/vault (skipping build directories such as `target`, `node_modules`, and `.venv`), creates a clean baseline commit per checkout, and generates trace shims and ready-to-use blind briefs:
 
 ```bash
 python3 scripts/eval/doclint_eval.py prepare \
