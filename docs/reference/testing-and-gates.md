@@ -25,5 +25,5 @@ Run `python3 scripts/check.py` before pushing or starting review.
 
 - **Seeded-failure proof:** Every built-in rule and every customizable primitive (`kinds`, `pattern`, `vocabulary`, `path_refs`, `registry`, `generated`, `facts`, `file_url_roots`, `semantic` guards) must have both a positive seeded-defect test proving it fires with the expected code/remedy and a negative clean-doc test proving zero false positives (code blocks, inline code, link URLs, template headings).
 - **Test once at the right layer:** Keep unit-level edge cases in unit tests and end-to-end CLI/exit-code contracts in concise integration tests; avoid duplicating the same matrix at both layers or appending kitchen-sink `roundN_regressions_*` functions.
-- **Keep fixtures 100% generic:** Never commit private data, real client names, personal vault notes, or credentials into `tests/` or `examples/`.
+- **Keep fixtures 100% generic:** Never commit private data, real client names, personal vault notes, or credentials into `tests/` or example fixtures.
 - **Tag defect fixes with `Found-by:`:** End every correctness or crash fix commit with a `Found-by: <review|unit-test|integration-test|ci|operator>` trailer in the final trailer block, and preserve it on squash merges.
