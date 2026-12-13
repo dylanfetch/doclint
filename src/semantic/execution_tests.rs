@@ -158,7 +158,7 @@ fn lint_with(
         diff_base: flags.diff_base,
     };
     let (findings, report) =
-        collect_findings(tree.path(), &policy, &selection, Some(&tier3)).expect("lint");
+        collect_findings(tree.path(), &policy, selection, Some(&tier3)).expect("lint");
     let requests = server.map_or_default(MockServer::requests);
     let posted = requests.iter().filter_map(|request| {
         let (head, body) = request.split_once("\r\n\r\n")?;

@@ -215,6 +215,33 @@ fn is_host_name(host: &str) -> bool {
 /// Reports every match of a banned pattern, or one finding for a required pattern that
 /// matches nowhere in the searched body.
 pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec<Finding>) {
+    let body = ctx
+        .doc
+        .source
+        .get(ctx.doc.parsed.body.clone())
+        .unwrap_or_default();
+    let pattern = rule.regex.as_str();
+    let missing_required = || {
+        finding(
+            &rule.header,
+            ctx.path,
+            Report {
+                position: Position::Document,
+                identity: FindingIdentity::TextMatch(pattern.to_owned()),
+                message: format!(
+                    "nothing in the document matches the required pattern `{pattern}`"
+                ),
+                remedy: format!("add text that matches `{pattern}`"),
+            },
+        )
+    };
+    if !rule.regex.is_match(body) {
+        if rule.expectation == PatternExpectation::Require {
+            findings.push(missing_required());
+        }
+        return;
+    }
+
     let skip = Skip {
         code_blocks: rule.exclude_code_blocks,
         inline_code: rule.exclude_inline_code,
@@ -225,7 +252,6 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec
         },
     };
     let text = SearchText::new(ctx.doc, skip);
-    let pattern = rule.regex.as_str();
     let mut matches = text.matches(&rule.regex);
     match rule.expectation {
         // An empty match names no text to remove.
@@ -243,15 +269,7 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec
         }
         PatternExpectation::Require => {
             if matches.next().is_none() {
-                let report = Report {
-                    position: Position::Document,
-                    identity: FindingIdentity::TextMatch(pattern.to_owned()),
-                    message: format!(
-                        "nothing in the document matches the required pattern `{pattern}`"
-                    ),
-                    remedy: format!("add text that matches `{pattern}`"),
-                };
-                findings.push(finding(&rule.header, ctx.path, report));
+                findings.push(missing_required());
             }
         }
     }

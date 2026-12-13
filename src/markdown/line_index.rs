@@ -23,7 +23,8 @@ impl LineIndex {
     /// Builds the line-start table for `source`.
     pub fn new(source: &str) -> Self {
         let bytes = source.as_bytes();
-        let mut line_starts = vec![0];
+        let mut line_starts = Vec::with_capacity(bytes.len() / 40 + 1);
+        line_starts.push(0);
         for (idx, &byte) in bytes.iter().enumerate() {
             let is_break = match byte {
                 b'\n' => true,
@@ -56,8 +57,10 @@ impl LineIndex {
             .copied()
             .unwrap_or_default();
         let preceding = source.get(line_start..).map_or(0, |rest| {
-            rest.char_indices()
-                .take_while(|(idx, _)| line_start + idx < offset)
+            let end = offset.saturating_sub(line_start).min(rest.len());
+            rest.as_bytes()[..end]
+                .iter()
+                .filter(|&&byte| (byte & 0b1100_0000) != 0b1000_0000)
                 .count()
         });
         (line, NonZeroUsize::MIN.saturating_add(preceding))

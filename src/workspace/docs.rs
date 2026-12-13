@@ -41,12 +41,15 @@ impl LoadedDocs {
         index: &PathIndex,
         policy: &CompiledPolicy,
     ) -> Result<Self, WorkspaceError> {
-        let mut loaded = Self {
-            docs: BTreeMap::new(),
-            targets: selection.targets.iter().cloned().collect(),
-        };
-        loaded.load_extras(selection.targets.iter().cloned(), index, policy)?;
-        Ok(loaded)
+        let targets: BTreeSet<RepoPath> = selection.targets.iter().cloned().collect();
+        let pending: Vec<&RepoPath> = targets.iter().collect();
+        let loaded: Vec<Result<LoadedDoc, WorkspaceError>> = pending
+            .par_iter()
+            .map(|path| load_doc(path, index, policy))
+            .collect();
+        let loaded: Vec<LoadedDoc> = loaded.into_iter().collect::<Result<_, _>>()?;
+        let docs = targets.iter().cloned().zip(loaded).collect();
+        Ok(Self { docs, targets })
     }
 
     /// Loads `paths` that are not loaded yet; they never become lint targets.

@@ -374,7 +374,6 @@ impl Resolver<'_> {
         resolved: Result<RepoPath, RepoPathError>,
         decoded: &str,
     ) -> Result<Result<RepoTarget, LinkOutcome>, WorkspaceError> {
-        let decoded = decoded.to_owned();
         Ok(match resolved {
             Ok(path) => Ok(match self.index.kind(&path)? {
                 PathKind::File => RepoTarget::File(path),
@@ -382,8 +381,12 @@ impl Resolver<'_> {
                 PathKind::Missing => RepoTarget::Missing(path),
             }),
             Err(RepoPathError::Empty) => Ok(RepoTarget::Root),
-            Err(RepoPathError::EscapesRoot(_)) => Err(LinkOutcome::EscapesRoot { decoded }),
-            Err(RepoPathError::Absolute(_)) => Err(LinkOutcome::AbsoluteLocal { decoded }),
+            Err(RepoPathError::EscapesRoot(_)) => Err(LinkOutcome::EscapesRoot {
+                decoded: decoded.to_owned(),
+            }),
+            Err(RepoPathError::Absolute(_)) => Err(LinkOutcome::AbsoluteLocal {
+                decoded: decoded.to_owned(),
+            }),
             Err(RepoPathError::NullByte) => Err(LinkOutcome::Invalid(InvalidTarget::NullByte)),
             Err(RepoPathError::InvalidUtf8) => {
                 Err(LinkOutcome::Invalid(InvalidTarget::InvalidUtf8))

@@ -1,5 +1,6 @@
 //! Core diagnostic, path, verdict, semantic-outcome, and rule-summary domain types.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::error::Error;
 use std::ffi::OsStr;
@@ -58,8 +59,25 @@ impl Error for RepoPathError {}
 pub struct RepoPath(String);
 
 impl RepoPath {
+    /// Returns `true` when `raw` is already a normalized [`RepoPath`] string.
+    pub(crate) fn is_normalized(raw: &str) -> bool {
+        if raw.is_empty()
+            || raw.starts_with('/')
+            || raw.ends_with('/')
+            || raw.contains(['\0', '\\'])
+            || has_windows_drive_prefix(raw)
+        {
+            return false;
+        }
+        raw.split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    }
+
     /// Parses and normalizes a raw repository-relative path string.
     pub fn parse(raw: &str) -> Result<Self, RepoPathError> {
+        if Self::is_normalized(raw) {
+            return Ok(Self(raw.to_owned()));
+        }
         normalize_segments(&[], raw).map(Self)
     }
 
@@ -131,7 +149,11 @@ fn normalize_segments(base: &[&str], raw: &str) -> Result<String, RepoPathError>
 
     // Convert backslashes before component inspection so Windows-style traversals
     // (`..\secret`, `\etc\passwd`, `C:\foo`) are caught identically on every OS.
-    let unified = raw.replace('\\', "/");
+    let unified: Cow<'_, str> = if raw.contains('\\') {
+        Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(raw)
+    };
     if unified.starts_with('/') || has_windows_drive_prefix(&unified) {
         return Err(RepoPathError::Absolute(raw.to_owned()));
     }
@@ -1243,6 +1265,16 @@ mod tests {
             RepoPath::parse("docs/guide.md").expect("valid").as_str(),
             "docs/guide.md"
         );
+        assert!(RepoPath::is_normalized("docs/guide.md"));
+        assert!(RepoPath::is_normalized("a/C:/b"));
+        for unnormalized in [
+            "", ".", "..", "/a", "a/", "a//b", "a/./b", "a/../b", r"a\b", "C:/a", "a\0b",
+        ] {
+            assert!(
+                !RepoPath::is_normalized(unnormalized),
+                "expected !is_normalized for `{unnormalized}`"
+            );
+        }
         assert_eq!(
             RepoPath::parse("./docs//sub/guide.md/")
                 .expect("normalizes dot and duplicate slashes")

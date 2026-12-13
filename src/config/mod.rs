@@ -22,7 +22,7 @@ mod settings;
 
 pub use custom::{
     CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, PrefixRoot,
-    RegistryRule, RuleHeader, VocabEntry, VocabularyRule, VocabularySource,
+    RegistryRule, RuleHeader, VocabEntry, VocabSet, VocabularyRule, VocabularySource,
 };
 pub use enums::{DocScope, EnumVariant, FrontmatterType, SemanticMode, Severity, SluggerDialect};
 pub use facts::{FactCheck, FactsRule};

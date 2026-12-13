@@ -656,10 +656,47 @@ fn heading_path_exists(headings: &[Heading], path: &str) -> bool {
 /// cannot spell counts as a space, whitespace runs collapse, and case is ignored.
 fn heading_key(text: &str) -> String {
     const SPACED: &str = "!\"#$%&()*+,.:;<=>?@^`{|}~/[]\\";
-    let spaced: String = text
-        .chars()
-        .map(|ch| if SPACED.contains(ch) { ' ' } else { ch })
-        .collect();
-    let words: Vec<&str> = spaced.split_whitespace().collect();
-    words.join(" ").to_lowercase()
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    if text.is_ascii() {
+        for byte in text.bytes() {
+            if byte.is_ascii_whitespace() || byte == 0x0B || SPACED.as_bytes().contains(&byte) {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+            } else {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(byte.to_ascii_lowercase() as char);
+            }
+        }
+        return out;
+    }
+    for ch in text.chars() {
+        if ch.is_whitespace() || SPACED.contains(ch) {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out.to_lowercase()
+}
+
+#[cfg(test)]
+mod heading_key_tests {
+    use super::heading_key;
+
+    #[test]
+    fn heading_key_matches_ascii_vertical_tab_and_unicode_final_sigma() {
+        assert_eq!(heading_key("  A/B\x0BC!  "), "a b c");
+        assert_eq!(heading_key("ΌΔΟΣ! / ΠΌΛΙΣ"), "όδος πόλις");
+    }
 }

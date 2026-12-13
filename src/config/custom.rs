@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 
 use super::facts::FactsRule;
 use super::matchers::{DocMatcher, GlobList, compile_regex, require_non_blank};
@@ -151,11 +151,34 @@ fn bounded_literal(term: &str) -> String {
     format!("{start}{}{end}", regex::escape(term))
 }
 
+/// Compiled vocabulary entries with an optional [`RegexSet`] prefilter for single-pass
+/// whole-body matching.
+#[derive(Debug, Clone)]
+pub struct VocabSet {
+    /// Entries in declaration order.
+    pub entries: Vec<VocabEntry>,
+    /// Prefilter compiled from every entry's matcher; `None` if size limits prevented building it.
+    prefilter: Option<RegexSet>,
+}
+
+impl VocabSet {
+    /// Builds a [`VocabSet`] from compiled entries.
+    pub fn new(entries: Vec<VocabEntry>) -> Self {
+        let prefilter = RegexSet::new(entries.iter().map(|entry| entry.matcher.as_str())).ok();
+        Self { entries, prefilter }
+    }
+
+    /// Returns the combined [`RegexSet`] prefilter when available.
+    pub fn prefilter(&self) -> Option<&RegexSet> {
+        self.prefilter.as_ref()
+    }
+}
+
 /// Where a vocabulary rule's terms come from.
 #[derive(Debug, Clone)]
 pub enum VocabularySource {
     /// Inline `terms`, compiled with the config.
-    Inline(Vec<VocabEntry>),
+    Inline(VocabSet),
     /// Markdown glossary (`**Term**: ... _Avoid_: ...`) read lazily when the rule runs.
     Glossary(RepoPath),
 }
@@ -200,7 +223,7 @@ impl VocabularyRule {
                     "`terms` and `from_markdown` are mutually exclusive; split them into two rules",
                 ));
             }
-            (terms, None) => VocabularySource::Inline(
+            (terms, None) => VocabularySource::Inline(VocabSet::new(
                 terms
                     .iter()
                     .enumerate()
@@ -212,7 +235,7 @@ impl VocabularyRule {
                         )
                     })
                     .collect::<Result<_, _>>()?,
-            ),
+            )),
         };
         Ok(Self {
             header,
@@ -646,16 +669,17 @@ mod tests {
         };
         assert!(inline.exclude_code_blocks && inline.exclude_inline_code);
         assert!(inline.skip.contains("e-mail"));
-        let VocabularySource::Inline(entries) = &inline.source else {
+        let VocabularySource::Inline(vocab) = &inline.source else {
             panic!("expected inline terms");
         };
-        let github = &entries[0].matcher;
+        assert!(vocab.prefilter().is_some());
+        let github = &vocab.entries[0].matcher;
         assert_eq!(
             github.find("use git hub or github").map(|m| m.as_str()),
             Some("git hub")
         );
         assert!(!github.is_match("githubber"));
-        assert!(entries[1].matcher.is_match("write CPP code"));
+        assert!(vocab.entries[1].matcher.is_match("write CPP code"));
 
         let CustomRule::Vocabulary(lazy) = only_rule(
             "[[rules.vocabulary]]\nid = 'glossary'\nfrom_markdown = './docs/GLOSSARY.md'",
