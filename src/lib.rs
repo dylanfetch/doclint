@@ -884,9 +884,10 @@ mod tests {
         let text = rules_text(&policy);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), rules::BUILTIN_RULES.len() + 1);
-        // Columns are padded to the widest ID and state (`off (no kind has scope `frozen`)`).
+        // Columns are padded to the widest ID and state
+        // (`off (no kind declares frontmatter field constraints)`).
         let row = |id: &str, severity: &str, state: &str, summary: &str| {
-            format!("{id:<15}  tier1  {severity:<7}  {state:<32}  {summary}")
+            format!("{id:<15}  tier1  {severity:<7}  {state:<52}  {summary}")
         };
         assert_eq!(
             lines[0],

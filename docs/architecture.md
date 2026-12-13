@@ -46,7 +46,7 @@ Keep dependencies lean (`pulldown-cmark`, `ignore`, `rayon`, `regex`, `globset`,
   - `[[rules.semantic]]`: Compiles into a mode-tagged enum owning only the globs that mode uses; misplaced mode globs fail at compile time.
 
 ### 3. Rule Registry as Values (`BuiltinRule` / `RuleId`)
-- `BUILTIN_RULES` owns each built-in rule's `BuiltinRule` ID, tier, required `DocScope` (`Live`, or `Frozen` for `FRZ001`), default enablement, default severity, summary, and applicability predicate. Checkers take severity from the registry.
+- `BUILTIN_RULES` owns each built-in rule's `BuiltinRule` ID, tier, required `DocScope` (`Live`, or `Frozen` for `FRZ001`), `KindRequirement` (kind-level configuration required before `FMT002`–`FMT005` or `KND001`–`KND002` apply, while `FMT001` always applies to live targets), default enablement, default severity, summary, and applicability predicates. Checkers take severity from the registry.
 - One shared per-path applicability query replaces repeated `scope == Live && enabled && matches` checks.
 - One 3-state summary enum (`On`, `Conditional { detail }`, `Off { reason }`) is shared by `doclint rules` and `--explain` so an active rule can never carry a `disabled_reason`.
 - `--explain` includes a `kinds:` scope breakdown (matched counts per kind + unclassified) and keeps per-rule text compact by default, expanding full per-rule file lists only with `--explain --list-files`.
