@@ -157,22 +157,24 @@ def main() -> int:
         ("hygiene", lambda: check_hygiene(root)),
     ]
     if mode == "full" and has_cargo:
-        steps.extend([
-            ("cargo fmt --check", lambda: run_cmd(["cargo", "fmt", "--check"], cwd=root)),
-            (
-                "cargo clippy (--no-default-features)",
-                lambda: run_cmd(
-                    ["cargo", "clippy", "--no-default-features", "--all-targets", "--", "-D", "warnings"],
-                    cwd=root,
-                ),
-            ),
-            (
-                "cargo test (--no-default-features)",
-                lambda: run_cmd(["cargo", "test", "--no-default-features"], cwd=root),
-            ),
-            ("cargo clippy", lambda: run_cmd(["cargo", "clippy", "--all-targets", "--", "-D", "warnings"], cwd=root)),
-            ("cargo test", lambda: run_cmd(["cargo", "test"], cwd=root)),
-        ])
+        def cargo_step(*args: str) -> None:
+            cmd = ["cargo", *args]
+            steps.append((" ".join(cmd), lambda: run_cmd(cmd, cwd=root)))
+
+        cargo_step("fmt", "--all", "--check")
+        portable = ("-p", "doclint", "--no-default-features")
+        # Keep these invocations separate so workspace features cannot unify. The
+        # eval harness needs the default, full-featured binary built last.
+        for flags in (
+            portable,
+            (*portable, "--features", "native"),
+            (*portable, "--features", "cli"),
+            (*portable, "--features", "semantic"),
+            ("-p", "doclint-wasm"),
+            ("-p", "doclint"),
+        ):
+            cargo_step("clippy", *flags, "--all-targets", "--", "-D", "warnings")
+            cargo_step("test", *flags)
     if mode == "full" and (root / "scripts" / "eval").is_dir():
         steps.append(
             (

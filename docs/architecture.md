@@ -1,6 +1,6 @@
 # Architecture & v0.1 Design
 
-`doclint` (https://doclint.dev, MIT) is a single-binary, agent-first Rust linter and typechecker for Markdown code repositories and Obsidian knowledge vaults. It is designed to be **fast** (millisecond deterministic checks), **simple**, and **effortlessly customizable by AI agents** through a clean, self-describing `doclint.toml`.
+`doclint` (https://doclint.dev, MIT) is an agent-first Rust linter and typechecker for Markdown code repositories and Obsidian knowledge vaults. It is designed to be **fast** (millisecond deterministic checks), **simple**, and **effortlessly customizable by AI agents** through a clean, self-describing `doclint.toml`.
 
 ## Design Principles
 
@@ -23,7 +23,17 @@
 
 The native CLI and deterministic engine use `pulldown-cmark`, `ignore`, `rayon`, `regex`, `globset`, `serde`, `serde_json`, `toml`, `saphyr`, `strsim`, `clap`, `unicode-normalization`, and `html-escape`.
 
-The default Cargo feature `semantic` adds Tier 3 execution, `getrandom`, `sha2`, and `ureq` with `rustls` (`aws-lc-rs`). Neither build requires OpenSSL or Tokio. With `--no-default-features`, the library and CLI retain semantic config validation, selectors, summaries, and baseline identities. The CLI hides Tier 3 commands and flags and rejects them before I/O with exit `1`. Exit `75` remains reserved for an incomplete Tier 3 run.
+The crate root owns the public Rust API. Without defaults it provides `check_memory`, read-only reports and findings, schema rendering and version information. The default features are `cli` and `semantic`. Both imply `native`, which adds disk commands, traversal, Git and Rayon. Only `cli` enables Clap, the binary and CLI tests. Only `semantic` adds Tier 3 execution, `getrandom`, `sha2` and `ureq` with `rustls` (`aws-lc-rs`). All builds validate semantic declarations and baseline identities. The CLI built with `--no-default-features --features cli` hides Tier 3 commands and flags and rejects them before I/O with exit `1`. Exit `75` remains reserved for incomplete Tier 3 runs.
+
+### Snapshot and WebAssembly boundaries
+
+`check_memory(MemorySnapshot, &MemoryCheckOptions)` checks one complete replacement tree. Config comes from the options. The explicit baseline wins over a configured text-map path. Every normalized file contributes to ancestor directories and exact lookup. Only non-ignored files participate in selection, discovery, fallbacks, registries and suggestions. Assets provide existence only. A required text read fails closed. URL prefixes may describe any host or drive, but external mount targets are rejected at configuration time. There is no Git, frozen-change evidence, disk fallback, cache, credential lookup or semantic execution.
+
+Build `doclint-wasm` separately for `wasm32-unknown-unknown` to avoid workspace feature unification. The [build and Worker example](../README.md#standalone-webassembly) uses a compiled static import and an empty import object. The adapter depends on the portable core and returns its full JSON report. Only the three unique export names need unsafe attributes. Rust owns all buffers in an instance-local table.
+
+- `alloc(len: u32) -> u32` reserves a zeroed writable buffer in exported `memory`. Zero indicates a zero or invalid length or failed reservation.
+- `check_json(ptr: u32, len: u32) -> u64` borrows an exact live pair. The separate output's byte length occupies the high 32 bits and its offset the low 32 bits. Zero indicates an invalid pair or allocation failure. Decode UTF-8 input and output by byte length.
+- `dealloc(ptr: u32, len: u32)` frees one matching live buffer. Unknown or mismatched pairs do nothing. Refresh memory views after calls, copy the output, and free both buffers in a finally block. Use unsigned BigInt unpacking in JavaScript. Discard a trapped instance.
 
 ### 1. Single-Source Enum Vocabularies
 - Exhaustive, zero-dependency declarations for `SluggerDialect` (`gfm`, `toc`), `DuplicateHeadingSlugs` (`suffix`, `error`), `DocScope` (`live`, `archive`, `frozen`), `Severity` (`error`, `warning`), `SemanticMode` (`doc`, `diff`, `linked_pair`, `shared_entity_pair`, `claim_citation`), and `FrontmatterType` (`string`, `int`, `float`, `number`, `bool`, `list`, `map`, `date`).
@@ -56,7 +66,7 @@ The default Cargo feature `semantic` adds Tier 3 execution, `getrandom`, `sha2`,
 - `--explain` includes a `kinds:` scope breakdown (matched counts per kind + unclassified) and keeps per-rule text compact by default, expanding full per-rule file lists only with `--explain --list-files`.
 
 ### 4. Staged Workspace Loader & Parse-Once Link Graph
-- **Staged loader** shared by `check` and `lint-rubric`: `Selection` (targets, changed files, frozen changed paths, selected registry rules, single-owner `--file` scoping) → `PathIndex` (normalized `RepoPath` keys, file set, stem/name maps, disk/directory existence checks, wikilink resolution, and a remedy-only view that leaves out files below `.git` or `node_modules` at any depth) → `LoadedDocs` (parallel target parse + command-specific lazy extra-doc parse). `--list-files` without `--explain` stops before parsing.
+- **Staged loader** shared by `check_memory`, `check` and `lint-rubric`: `Selection` (targets, changed files, frozen changed paths, selected registry rules, single-owner `--file` scoping) → `PathIndex` (normalized `RepoPath` keys, file set, stem/name maps, source-specific file and directory checks, wikilink resolution, and a remedy-only view that leaves out files below `.git` or `node_modules` at any depth) → `LoadedDocs` (ordered target and lazy extra parsing, sequential for snapshots and parallel on disk). `--list-files` without `--explain` stops before parsing.
 - **Markdown & Frontmatter parser (`src/markdown/`):** `pulldown-cmark` AST with UTF-8 `LineIndex`, collect-all YAML 1.2 frontmatter (`saphyr`, each top-level entry storing `(value, line)`), `gfm` and `toc` heading sluggers, HTML element IDs and `<a name>` anchors, Obsidian `[[wikilinks]]`/`![[embeds]]`/`^block-ids`, `STR005` unclosed fenced code tracking, `claim_units`, and byte spans on parsed links/wikilinks.
 - **Heading IDs** come from one trailing literal attribute list or from the visible text. An explicit ID replaces the automatic slug and never consumes a suffix. The default `suffix` mode disambiguates automatic slugs in order. In `error` mode repeated slugs stay identical, so fragment checks use the published IDs even if `STR001` is disabled.
 - **Extended blocks** expose four-space admonition and tab bodies and balanced standalone JSX children to a single whole-body Markdown walk. Only that walk emits facts, with positions mapped to original source bytes. Wrapper props contribute no HTML anchors or `STR003` findings. Child HTML and code keep their ordinary semantics.
@@ -103,8 +113,9 @@ Keep modules focused by domain (avoid multi-thousand-line catch-alls):
 - `src/diagnostic.rs` & `src/baseline.rs` — `RepoPath`, `Finding`, `Position`, `FindingIdentity`, `Verdict`, `SemanticOutcome`, `RuleSummary`, `CheckReport`, `SemanticReport`, `RubricReport`, occurrence-counted baselines.
 - `src/rules/` — `BuiltinRule`/`RuleId` registry (`mod.rs`), `structure.rs`, `links.rs`, `frontmatter.rs`, and `custom/{mod,pattern,vocabulary,path_refs,registry,generated,facts}.rs`.
 - `src/semantic/` — model guard, endpoints, prepared requests, cache-first resolver, and the budgeted `execute` (`mod.rs`), OAuth PKCE login and user-config credential store (`auth.rs`), wire client (`client.rs`), priced model catalog (`catalog.rs`), JSONL replay cache (`cache.rs`), the five context modes (`context.rs`), reservation and settlement (`budget.rs`), `lint-rubric` case validation and comparison (`rubric.rs`).
-- `src/lib.rs` & `src/main.rs` — library entrypoints (`run`, `run_rubric`, `run_models`, `run_auth_login`, `run_auth_status`, `run_auth_logout`) and thin CLI layer.
-- `build.rs` — build identity for `--version`: the package version plus the short commit when the package directory is the top level of its own Git checkout (never a containing repository's), rebuilt when `HEAD`, its branch ref, or `packed-refs` changes. Nothing reads Git for the version at run time, and `doclint::VERSION` and the HTTP user agent stay the plain package version.
+- `src/lib.rs` owns the public API and shared deterministic pipeline. `src/memory.rs` normalizes snapshots, `src/native.rs` runs native commands, and `src/main.rs` handles the CLI.
+- `crates/doclint-wasm/src/lib.rs` owns the standalone JSON interface and buffer lifetimes.
+- `build.rs` — build identity for `--version`: the package version plus the short commit when the CLI is enabled and the package directory is the top level of its own Git checkout (never a containing repository's), rebuilt when `HEAD`, its branch ref, or `packed-refs` changes. Nothing reads Git for the version at run time, and `doclint::VERSION` and the HTTP user agent stay the plain package version.
 
 ## Distribution & Packaging Goal
 

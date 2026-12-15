@@ -14,7 +14,67 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | **Tier 2** | Whole-corpus relative links, `#heading`/`#anchor` candidates, Obsidian `[[wikilinks]]`/`![[embeds]]`/`#^block-ids`, mapped `file://` roots, backticked repo paths, registries, generated blocks, typed cross-doc facts, frozen scopes | Milliseconds, `$0`, offline | On |
 | **Tier 3** | Opt-in calibrated binary (`noul`) decision models (`--semantic`, `lint-rubric`) with split `inference_sha256` caching, hard `--max-cost` caps, non-subscription guardrails, and 5 context modes | Cached `$0` on replay; local loopback or OpenRouter | Opt-in |
 
-The default Cargo build includes all three tiers. For a smaller native CLI and library without the HTTP and TLS dependencies, run `cargo build --release --no-default-features`. This build still validates `[[rules.semantic]]`, reads mixed baselines, and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and the `lint-rubric`, `models`, and `auth` commands exit `1` with instructions to rebuild with `--features semantic`.
+The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config, reads mixed baselines, and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `1` in this build.
+
+## Checking a draft in memory
+
+Use `doclint` with `default-features = false` for the portable Rust library. Pass the **entire current tree** on each call. Omission deletes a file. Editing only the destination heading here reports `LNK002` in the unchanged source.
+
+```rust
+use doclint::{MemoryCheckOptions, MemorySnapshot, check_memory};
+
+let mut tree = MemorySnapshot::default();
+tree.documents.insert("index.md".into(), "[Guide](guide.md#setup)".into());
+tree.documents.insert("guide.md".into(), "# Install".into());
+let report = check_memory(tree, &MemoryCheckOptions::default())?;
+assert_eq!(report.findings()[0].code(), "LNK002");
+```
+
+- Supply UTF-8 text for lint targets and required extras such as glossaries and Markdown fragment targets. Use `assets` for existence-only paths. All paths must normalize to distinct files below the root. Direct links can reach ignored files.
+- Set `config_toml` explicitly or leave it empty for defaults. Explicit `baseline` text (including an empty string) overrides `settings.baseline`, which reads only from the text map.
+- The check runs Tiers 1 and 2 without disk, Git, writes or network access. There is no diff evidence, and `respect_gitignore` has no effect. Mount targets must be `.` or repository-relative directories. Absolute or escaping targets fail even if unused.
+
+### Standalone WebAssembly
+
+Install the target with `rustup target add wasm32-unknown-unknown` and build the companion alone with `cargo build --locked -p doclint-wasm --release --target wasm32-unknown-unknown`. Copy the resulting module from the target's release directory beside the Worker. It has zero imports and needs no WASI or JavaScript bindings.
+
+The UTF-8 request requires `documents`. The other fields below show their defaults. Unknown fields and duplicate document keys are errors.
+
+```json
+{"documents":{"index.md":"[Guide](guide.md#setup)","guide.md":"# Install"},"assets":[],"config_toml":"","baseline":null}
+```
+
+A [Worker static import](https://developers.cloudflare.com/workers/runtime-apis/webassembly/) supplies the compiled module. This example creates one instance per request, so a trap discards its state.
+
+```js
+import mod from "./doclint.wasm"
+
+export default {
+  async fetch(request) {
+    const w = new WebAssembly.Instance(mod, {}).exports
+    const input = new Uint8Array(await request.arrayBuffer())
+    const n = input.length
+    if (!n || n > 0x7fffffff) return new Response("Invalid size", {status: 400})
+    const p = w.alloc(n) >>> 0
+    if (!p) throw new Error("Allocation failed")
+    let q = 0, m = 0
+    try {
+      new Uint8Array(w.memory.buffer, p, n).set(input)
+      const pair = BigInt.asUintN(64, w.check_json(p, n))
+      q = Number(pair & 0xffffffffn)
+      m = Number(pair >> 32n)
+      if (!q || !m) throw new Error("Invalid buffer or allocation failure")
+      const output = new Uint8Array(w.memory.buffer, q, m).slice()
+      return new Response(output, {headers: {"content-type": "application/json"}})
+    } finally {
+      if (q) w.dealloc(q, m)
+      w.dealloc(p, n)
+    }
+  }
+}
+```
+
+The result is the full check report even for warnings or failures. Errors have the shape `{"error":{"kind":"input","message":"..."}}` with kind `input`, `check` or `render`. Limit request sizes to the host's memory and CPU budget. See the [buffer ownership contract](docs/architecture.md#snapshot-and-webassembly-boundaries).
 
 ## Commands
 

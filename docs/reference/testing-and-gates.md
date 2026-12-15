@@ -6,7 +6,14 @@ Single source of rules for local checks, pass stamps, `pre-push` enforcement, an
 
 Run `python3 scripts/check.py` before pushing or starting review.
 
-- **Fail-fast order & offline Cargo enforcement:** Runs fast decisive checks first — secret hygiene, then (in `full` mode) `cargo fmt --check`, `cargo clippy --no-default-features --all-targets -- -D warnings`, `cargo test --no-default-features`, `cargo clippy --all-targets -- -D warnings` (enforcing `[lints]` from `Cargo.toml` and `clippy.toml`), `cargo test`, and `eval harness tests` (`python3 -m unittest discover -s scripts/eval -p 'test_*.py'`), and finally, in both modes, `doclint (dogfood)`: `cargo run --quiet -- check .` lints this repository's own docs under the root `doclint.toml` and must report zero errors and zero warnings — stopping on the first failure (pass `--all` to run every step). Cargo steps run with `CARGO_NET_OFFLINE=true` unconditionally; provision dependencies beforehand with `cargo fetch --locked` when adding crates.
+Both modes start with secret hygiene and finish with `cargo run --quiet -- check .`, which must report zero errors and zero warnings. The gate stops on the first failure unless given `--all`. Cargo runs with `CARGO_NET_OFFLINE=true`. Provision new dependencies first with `cargo fetch --locked`.
+
+Full mode also runs these steps between hygiene and dogfood.
+
+1. Run `cargo fmt --all --check`.
+2. Run `cargo clippy --all-targets -- -D warnings` and `cargo test` separately for each build. Start with `-p doclint --no-default-features`, then add each of `--features native`, `--features cli` and `--features semantic` individually. Check `-p doclint-wasm` on the host, then `-p doclint` with defaults so the full binary is available for evaluation.
+3. Run `python3 -m unittest discover -s scripts/eval -p 'test_*.py'`.
+
 - **Reader-based diff scoping:** Docs-only diffs (`AGENTS.md`, `LICENSE`, `docs/**`) run fast `docs-only` mode; any Rust, script, config, `README.md`, packaging, workflow, or test change — or any failed/unavailable Git diff or merge-base lookup — fails closed to `full` mode. Pass `--full` to force all suites regardless of diff.
 - **Committed or fully staged tree required for stamp:** When `python3 scripts/check.py` passes with no unstaged tracked changes (`git diff --quiet`) and no untracked non-ignored files, it writes a pass stamp to `<git-dir>/doclint-check-stamp.json` keyed to `(git write-tree, merge-base, mode)`.
 
@@ -20,6 +27,12 @@ Run `python3 scripts/check.py` before pushing or starting review.
 ## Out-of-Gate Checks
 
 Never call paid remote decision-model APIs or live network endpoints during default `cargo test` or `python3 scripts/check.py`; keep unit/integration tests 100% offline (mock/local HTTP server or fixture parsing). For checks that cannot run inside the offline gate, split them strictly by who can run them:
+
+### Portable build and runtime
+
+Provision `rustup target add wasm32-unknown-unknown` and `cargo fetch --locked` first. Run `python3 scripts/check-wasm.py` offline to check the core, inspect both WASM normal and build dependency trees and the CLI-only tree, lint the adapter and build its release module. This stays separate from the host gate.
+
+For runtime verification, assert that `WebAssembly.Module.imports(mod)` is empty and instantiate with `{}`. Exercise the [Worker example](../../README.md#standalone-webassembly) in Node and, when available, local `workerd`. Expect `LNK002` on the unchanged index, then a pass after restoring the linked heading. Record the runtime results and module byte size.
 
 ### Agent-Runnable Live Checks (mandatory before handback when affected)
 
