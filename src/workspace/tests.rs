@@ -1602,11 +1602,11 @@ fn lazy_mdx_targets_use_their_own_parser_policy_without_expanding_selection() {
     let tree = TempTree::new("mdx-policy");
     tree.write(
         "index.md",
-        "[direct](guide.mdx#intro) [published](guide.html#intro) [plain](other.mdx) [[guide]]\n",
+        "---\ndate: 2020-01-01\n---\n[direct](guide.mdx#intro) [published](guide.html#intro) [plain](other.mdx) [[guide]]\n",
     );
     tree.write(
         "guide.mdx",
-        "---\nstatus: deprecated\n---\n<Aside>\n    ## Introduction {: #intro }\n</Aside>\n",
+        "---\nstatus: deprecated\nstart: 2025-01-01\nend: 2025-12-31\n---\n<Aside>\n    ## Introduction {: #intro }\n    [back](index.md)\n</Aside>\n",
     );
     tree.write("other.mdx", "---\nstatus: deprecated\n---\n## Ignored\n");
     let config = "\
@@ -1615,8 +1615,10 @@ jsx_component_files = ['**/*.mdx']
 link_extension_aliases = { '.html' = ['.mdx'] }
 
 [[rules.facts]]
-id = 'no-deprecated'
+id = 'mdx-facts'
 forbid_target_frontmatter = { status = ['deprecated'] }
+require_inbound_from = ['**/*.mdx']
+date_within_linked = { field = 'date', targets = ['**/*.mdx'], start = 'start', end = 'end' }
 
 [[rules.semantic]]
 id = 'pair-drift'
@@ -1630,7 +1632,7 @@ false = 'Consistent.'
     let extra = docs.builtin_extras(&policy);
     assert_eq!(names(&extra), ["guide.mdx"]);
     // Outside `settings.include`, `.mdx` files are loaded only for `#fragment` checks,
-    // never for fact frontmatter checks or Tier 3 semantic peer pairing.
+    // never for fact checks (frontmatter, date range, or inbound links) or Tier 3 peers.
     assert_eq!(names(&docs.check_extras(&index, &policy)), ["guide.mdx"]);
     let semantic_rules: Vec<_> = policy.custom_rules.iter().collect();
     assert!(
@@ -1643,7 +1645,17 @@ false = 'Consistent.'
         Selection::select(tree.path(), &policy, SelectionRequest::default()).expect("selection");
     let custom_findings =
         crate::rules::custom::check(&policy, &selection, &index, &docs).expect("custom rules");
-    assert!(custom_findings.is_empty(), "{custom_findings:?}");
+    // Only `require_inbound_from` fires because `guide.mdx` (outside `include`) does not
+    // count as an inbound linker, and neither `forbid_target_frontmatter` nor
+    // `date_within_linked` inspects `guide.mdx`'s frontmatter.
+    assert_eq!(custom_findings.len(), 1, "{custom_findings:?}");
+    assert_eq!(
+        custom_findings[0].identity,
+        crate::diagnostic::FindingIdentity::FactEdge {
+            relation: "require_inbound_from".to_owned(),
+            target: "**/*.mdx".to_owned(),
+        }
+    );
     let target = docs.get(&path("guide.mdx")).expect("MDX target");
     assert_eq!(target.parsed.anchors[0].id, "intro");
     assert!(!docs.is_target(&path("guide.mdx")));

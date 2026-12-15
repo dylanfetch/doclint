@@ -598,6 +598,14 @@ fn html_ids_come_from_opening_tags_outside_raw_text() {
 <a id="after-unclosed-block"></a>
 
 Inline <iframe src="x"/> <textarea><a id="fake"></textarea> <A NAME=legacy>.
+
+Unclosed inline <textarea> in paragraph.
+
+Next paragraph <a id="after-paragraph"></a>.
+
+## Heading with unclosed <iframe src="x">
+
+After heading <a id="after-heading"></a>.
 "#;
     let doc = parse(source);
     assert_eq!(
@@ -618,6 +626,9 @@ Inline <iframe src="x"/> <textarea><a id="fake"></textarea> <A NAME=legacy>.
             "after-self-closing",
             "after-unclosed-block",
             "legacy",
+            "after-paragraph",
+            "heading-with-unclosed",
+            "after-heading",
         ]
     );
     assert_eq!(
