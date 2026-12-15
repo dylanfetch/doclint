@@ -14,6 +14,7 @@ use serde::{Serialize, Serializer};
 
 use crate::config::{SemanticMode, Severity};
 use crate::rules::{BuiltinRule, CustomRuleId, RuleId};
+#[cfg(feature = "semantic")]
 use crate::semantic::{Accounting, Score};
 
 /// Validation failure when normalizing a [`RepoPath`].
@@ -861,6 +862,7 @@ impl fmt::Display for Verdict {
     }
 }
 
+#[cfg(feature = "semantic")]
 /// Tier 3 part of a report: whether the semantic run completed, and its cost evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SemanticReport {
@@ -871,6 +873,7 @@ pub struct SemanticReport {
     pub cost: Accounting,
 }
 
+#[cfg(feature = "semantic")]
 impl SemanticReport {
     /// Completion state with safe detail, optional failure-site line, and cost evidence.
     pub fn to_text(&self) -> String {
@@ -902,6 +905,7 @@ impl SemanticReport {
     }
 }
 
+#[cfg(feature = "semantic")]
 /// Formats the redacted failure-site and remaining-item summary for an incomplete run.
 fn format_semantic_stop(
     failed_item: Option<&SemanticFailureSite>,
@@ -938,6 +942,7 @@ pub struct CheckReport {
     errors: usize,
     warnings: usize,
     baselined: Option<usize>,
+    #[cfg(feature = "semantic")]
     semantic: Option<SemanticReport>,
     verdict: Verdict,
 }
@@ -951,6 +956,7 @@ struct CheckReportWire<'a> {
     warnings: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     baselined: Option<usize>,
+    #[cfg(feature = "semantic")]
     #[serde(skip_serializing_if = "Option::is_none")]
     semantic: Option<&'a SemanticReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -962,7 +968,7 @@ impl CheckReport {
     /// a baseline hid, or `None` when the run read no baseline.
     pub(crate) fn build(
         findings: Vec<Finding>,
-        semantic: Option<SemanticReport>,
+        #[cfg(feature = "semantic")] semantic: Option<SemanticReport>,
         baselined: Option<usize>,
     ) -> Self {
         let errors = findings
@@ -970,13 +976,17 @@ impl CheckReport {
             .filter(|finding| finding.severity == Severity::Error)
             .count();
         let warnings = findings.len() - errors;
+        #[cfg(feature = "semantic")]
         let outcome = semantic.as_ref().map(|semantic| &semantic.outcome);
+        #[cfg(not(feature = "semantic"))]
+        let outcome = None;
         Self {
             verdict: Verdict::from_counts(errors, warnings, outcome),
             findings,
             errors,
             warnings,
             baselined,
+            #[cfg(feature = "semantic")]
             semantic,
         }
     }
@@ -997,6 +1007,7 @@ impl CheckReport {
                 out.push_str("\n\n");
             }
         }
+        #[cfg(feature = "semantic")]
         if let Some(semantic) = &self.semantic {
             out.push_str(&semantic.to_text());
         }
@@ -1024,12 +1035,14 @@ impl CheckReport {
             errors: self.errors,
             warnings: self.warnings,
             baselined: self.baselined,
+            #[cfg(feature = "semantic")]
             semantic: self.semantic.as_ref(),
             findings: (!summary).then_some(self.findings.as_slice()),
         })
     }
 }
 
+#[cfg(feature = "semantic")]
 /// Label of a `lint-rubric` case: what the rule should decide about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1040,6 +1053,7 @@ pub enum RubricLabel {
     Fail,
 }
 
+#[cfg(feature = "semantic")]
 impl RubricLabel {
     /// Canonical lowercase wire spelling.
     pub const fn as_str(self) -> &'static str {
@@ -1050,6 +1064,7 @@ impl RubricLabel {
     }
 }
 
+#[cfg(feature = "semantic")]
 /// What a `lint-rubric` run decided about a case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1062,6 +1077,7 @@ pub enum RubricObserved {
     Unfinished,
 }
 
+#[cfg(feature = "semantic")]
 impl RubricObserved {
     /// Canonical lowercase wire spelling.
     pub const fn as_str(self) -> &'static str {
@@ -1073,6 +1089,7 @@ impl RubricObserved {
     }
 }
 
+#[cfg(feature = "semantic")]
 /// One labeled case of a `lint-rubric` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RubricCase {
@@ -1090,6 +1107,7 @@ pub struct RubricCase {
     pub scores: Vec<Score>,
 }
 
+#[cfg(feature = "semantic")]
 impl RubricCase {
     /// Highest `noul` score among finished items for this case, or `None` when none finished.
     pub fn max_score(&self) -> Option<Score> {
@@ -1112,6 +1130,7 @@ impl RubricCase {
     }
 }
 
+#[cfg(feature = "semantic")]
 #[derive(Serialize)]
 struct RubricCaseWire<'a> {
     path: &'a RepoPath,
@@ -1127,6 +1146,7 @@ struct RubricCaseWire<'a> {
     scores: &'a [Score],
 }
 
+#[cfg(feature = "semantic")]
 impl Serialize for RubricCase {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -1146,6 +1166,7 @@ impl Serialize for RubricCase {
     }
 }
 
+#[cfg(feature = "semantic")]
 /// Result of one `doclint lint-rubric` run: expected against observed, case by case.
 ///
 /// A mismatch fails the calibration whatever the rule's severity, and an incomplete
@@ -1161,6 +1182,7 @@ pub struct RubricReport {
     semantic: SemanticReport,
 }
 
+#[cfg(feature = "semantic")]
 impl RubricReport {
     /// Builds the report of `rule` for `cases`, reported in the order given.
     pub fn new(rule: RuleId, cases: Vec<RubricCase>, semantic: SemanticReport) -> Self {
@@ -1219,6 +1241,7 @@ impl RubricReport {
     }
 }
 
+#[cfg(feature = "semantic")]
 /// Formats score telemetry for a [`RubricCase`] line, returning empty when no items finished.
 fn format_rubric_scores(case: &RubricCase) -> String {
     let (Some(min), Some(max)) = (case.min_score(), case.max_score()) else {
@@ -1728,6 +1751,7 @@ mod tests {
         assert_eq!(comp_json, serde_json::json!({ "status": "complete" }));
     }
 
+    #[cfg(feature = "semantic")]
     #[test]
     fn semantic_failure_site_serializes_and_formats() {
         let site = SemanticFailureSite {
@@ -1802,6 +1826,7 @@ mod tests {
         assert_eq!(format_semantic_stop(None, None), None);
     }
 
+    #[cfg(feature = "semantic")]
     #[test]
     fn rubric_case_serializes_and_formats_scores_cleanly() {
         let score = |value| Score::new(value).expect("score");

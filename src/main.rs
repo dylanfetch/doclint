@@ -1,14 +1,14 @@
+#[cfg(not(feature = "semantic"))]
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use doclint::config::{CONFIG_FILE_NAME, CompiledPolicy};
-use doclint::{
-    AuthLoginOptions, AuthStatusOptions, BaselineAction, CheckMode, CheckOptions, ModelsOptions,
-    OutputFormat, RubricOptions,
-};
-use doclint::{Tier3Flags, init, schema};
+#[cfg(feature = "semantic")]
+use doclint::{AuthLoginOptions, AuthStatusOptions, ModelsOptions, RubricOptions};
+use doclint::{BaselineAction, CheckMode, CheckOptions, OutputFormat, Tier3Flags, init, schema};
 
 /// Fast, agent-first Markdown linter and typechecker.
 #[derive(Debug, Parser)]
@@ -48,8 +48,10 @@ enum Command {
     },
     /// Lint the Markdown documents below ROOT with the active built-in and custom rules.
     Check(CheckArgs),
+    #[cfg(feature = "semantic")]
     /// Calibrate one semantic rule: check that its criteria decide labeled documents as labeled.
     LintRubric(RubricArgs),
+    #[cfg(feature = "semantic")]
     /// List the pay-as-you-go decision models of the catalog with context length and prices.
     Models {
         #[command(flatten)]
@@ -58,13 +60,32 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
+    #[cfg(feature = "semantic")]
     /// Authenticate with OpenRouter for Tier 3 semantic checks.
     Auth {
         #[command(subcommand)]
         action: AuthCommand,
     },
+    #[cfg(not(feature = "semantic"))]
+    #[command(hide = true, disable_help_flag = true, disable_help_subcommand = true)]
+    LintRubric(UnavailableArgs),
+    #[cfg(not(feature = "semantic"))]
+    #[command(hide = true, disable_help_flag = true, disable_help_subcommand = true)]
+    Models(UnavailableArgs),
+    #[cfg(not(feature = "semantic"))]
+    #[command(hide = true, disable_help_flag = true, disable_help_subcommand = true)]
+    Auth(UnavailableArgs),
 }
 
+// Discard the whole invocation without interpreting or printing any values.
+#[cfg(not(feature = "semantic"))]
+#[derive(Debug, clap::Args)]
+struct UnavailableArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    _args: Vec<OsString>,
+}
+
+#[cfg(feature = "semantic")]
 #[derive(Debug, Subcommand)]
 enum AuthCommand {
     /// Authenticate with OpenRouter via browser OAuth PKCE and store the API key locally.
@@ -117,12 +138,14 @@ struct CheckArgs {
     #[command(flatten)]
     inspect: InspectArgs,
     /// Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`.
-    #[arg(long)]
+    #[arg(long, hide = !cfg!(feature = "semantic"))]
     semantic: bool,
+    #[cfg(feature = "semantic")]
     #[command(flatten)]
     execution: ExecutionArgs,
 }
 
+#[cfg(feature = "semantic")]
 /// Flags that let a Tier 3 run send requests and spend money.
 ///
 /// They stay raw strings: the library validates them, so a rejected value, which for an
@@ -141,6 +164,7 @@ struct ExecutionArgs {
     endpoint: Option<String>,
 }
 
+#[cfg(feature = "semantic")]
 #[derive(Debug, clap::Args)]
 struct RubricArgs {
     /// Lint root holding the documents and `doclint.toml`.
@@ -223,11 +247,17 @@ impl CheckArgs {
             diff_base: self.diff_base,
             format: self.format.into(),
             mode,
+            #[cfg(feature = "semantic")]
             tier3: Tier3Flags {
                 semantic: self.semantic,
                 model: self.execution.model,
                 max_cost: self.execution.max_cost,
                 endpoint: self.execution.endpoint,
+            },
+            #[cfg(not(feature = "semantic"))]
+            tier3: Tier3Flags {
+                semantic: self.semantic,
+                ..Tier3Flags::default()
             },
         }
     }
@@ -248,9 +278,40 @@ impl From<Format> for OutputFormat {
     }
 }
 
+/// Keep unavailable arguments opaque even when they look like invalid options.
+#[cfg(not(feature = "semantic"))]
+fn reduced_args() -> Vec<OsString> {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    match args.get(1).and_then(|arg| arg.to_str()) {
+        // Clap decodes long option names before considering a trailing positional.
+        Some("lint-rubric" | "models" | "auth") => args.insert(2, "--".into()),
+        Some("check") => {
+            // Only presence matters to tier3_setup. Never pass rejected values to
+            // clap, and leave positional paths after the option terminator alone.
+            let mut options = args.iter().skip(2).take_while(|arg| *arg != "--");
+            if options.any(|arg| {
+                let name = arg.as_encoded_bytes().split(|&byte| byte == b'=').next();
+                matches!(
+                    name,
+                    Some(b"--semantic" | b"--model" | b"--max-cost" | b"--endpoint")
+                )
+            }) {
+                args.truncate(2);
+                args.push("--semantic".into());
+            }
+        }
+        _ => {}
+    }
+    args
+}
+
 fn main() -> ExitCode {
+    #[cfg(feature = "semantic")]
+    let parsed = Cli::try_parse();
+    #[cfg(not(feature = "semantic"))]
+    let parsed = Cli::try_parse_from(reduced_args());
     // Exit code 2 is reserved for "warnings only" verdicts, so usage errors exit 1.
-    let cli = match Cli::try_parse() {
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(err) => {
             let _ = err.print();
@@ -292,6 +353,7 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
             let output = doclint::run(&args.into_options()).map_err(|err| err.to_string())?;
             return Ok((output.stdout, output.exit));
         }
+        #[cfg(feature = "semantic")]
         Command::LintRubric(args) => {
             let Some(model) = args.execution.model else {
                 return Err(
@@ -315,6 +377,7 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
             let output = doclint::run_rubric(&options).map_err(|err| err.to_string())?;
             return Ok((output.stdout, output.exit));
         }
+        #[cfg(feature = "semantic")]
         Command::Models { config, format } => {
             let origin = match std::env::var(doclint::MODELS_ORIGIN_ENV) {
                 Ok(origin) => Some(origin),
@@ -332,6 +395,7 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
             };
             doclint::run_models(&options).map_err(|err| err.to_string())
         }
+        #[cfg(feature = "semantic")]
         Command::Auth { action } => match action {
             AuthCommand::Login { no_browser } => {
                 let options = AuthLoginOptions { no_browser };
@@ -347,6 +411,10 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
             }
             AuthCommand::Logout => doclint::run_auth_logout().map_err(|err| err.to_string()),
         },
+        #[cfg(not(feature = "semantic"))]
+        Command::LintRubric(_) | Command::Models(_) | Command::Auth(_) => {
+            Err(doclint::SEMANTIC_UNAVAILABLE.to_owned())
+        }
         Command::Schema { section, format } => match format {
             Format::Text => schema::render_text(section.as_deref()),
             Format::Json => schema::render_json(section.as_deref()),

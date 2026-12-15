@@ -19,7 +19,13 @@ fn try_lint(
         diff_base,
     };
     let selection = Selection::select(tree.path(), &policy, request)?;
-    let (findings, _) = crate::collect_findings(tree.path(), &policy, selection, None)?;
+    let collected = crate::collect_findings(
+        tree.path(),
+        &policy,
+        selection,
+        #[cfg(feature = "semantic")]
+        None,
+    )?;
     let line = |finding: &crate::diagnostic::Finding| {
         // A built-in reports its registry severity; a custom rule the severity its header
         // declares, which is `error` unless a test says otherwise.
@@ -33,7 +39,7 @@ fn try_lint(
             (&finding.code, finding.location_display(), &finding.identity);
         format!("{code} {location} {identity} => {}", finding.remedy)
     };
-    Ok(findings.iter().map(line).collect())
+    Ok(collected.findings.iter().map(line).collect())
 }
 
 fn custom_severity(policy: &CompiledPolicy, id: &str) -> Severity {

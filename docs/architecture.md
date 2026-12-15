@@ -21,7 +21,9 @@
 
 ## Core Data Model
 
-Keep dependencies lean (`pulldown-cmark`, `ignore`, `rayon`, `regex`, `globset`, `serde`, `serde_json`, `toml`, `saphyr`, `sha2`, `strsim`, `clap`, `getrandom`, `ureq` with rustls, `unicode-normalization`, `html-escape` — no `tokio`, no OpenSSL) so incremental `cargo check` stays fast and release binaries stay small and standalone.
+The native CLI and deterministic engine use `pulldown-cmark`, `ignore`, `rayon`, `regex`, `globset`, `serde`, `serde_json`, `toml`, `saphyr`, `strsim`, `clap`, `unicode-normalization`, and `html-escape`.
+
+The default Cargo feature `semantic` adds Tier 3 execution, `getrandom`, `sha2`, and `ureq` with `rustls` (`aws-lc-rs`). Neither build requires OpenSSL or Tokio. With `--no-default-features`, the library and CLI retain semantic config validation, selectors, summaries, and baseline identities. The CLI hides Tier 3 commands and flags and rejects them before I/O with exit `1`. Exit `75` remains reserved for an incomplete Tier 3 run.
 
 ### 1. Single-Source Enum Vocabularies
 - Exhaustive, zero-dependency declarations for `SluggerDialect` (`gfm`, `toc`), `DuplicateHeadingSlugs` (`suffix`, `error`), `DocScope` (`live`, `archive`, `frozen`), `Severity` (`error`, `warning`), `SemanticMode` (`doc`, `diff`, `linked_pair`, `shared_entity_pair`, `claim_citation`), and `FrontmatterType` (`string`, `int`, `float`, `number`, `bool`, `list`, `map`, `date`).

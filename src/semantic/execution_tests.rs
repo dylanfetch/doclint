@@ -157,8 +157,7 @@ fn lint_with(
         client: DecisionClient::new(None),
         diff_base: flags.diff_base,
     };
-    let (findings, report) =
-        collect_findings(tree.path(), &policy, selection, Some(&tier3)).expect("lint");
+    let collected = collect_findings(tree.path(), &policy, selection, Some(&tier3)).expect("lint");
     let requests = server.map_or_default(MockServer::requests);
     let posted = requests.iter().filter_map(|request| {
         let (head, body) = request.split_once("\r\n\r\n")?;
@@ -166,8 +165,8 @@ fn lint_with(
         post.then(|| serde_json::from_str(body).expect("JSON body"))
     });
     Lint {
-        findings,
-        report: report.expect("semantic report"),
+        findings: collected.findings,
+        report: collected.semantic.expect("semantic report"),
         posts: posted.collect(),
         requests: requests.len(),
     }

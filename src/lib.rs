@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fmt::{self, Write as _};
+#[cfg(feature = "semantic")]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,11 +12,15 @@ use serde::Serialize;
 use baseline::{Baseline, BaselineError};
 use config::{CompiledPolicy, ConfigError, CustomRule, DocScope, RuleInfo};
 use config::{SemanticMode, SemanticRule};
-use diagnostic::{CheckReport, Finding, RepoPath, RubricReport, SemanticReport};
+use diagnostic::{CheckReport, Finding, RepoPath};
+#[cfg(feature = "semantic")]
+use diagnostic::{RubricReport, SemanticReport};
 use rules::{BuiltinRule, RuleId};
-use semantic::context::Context;
-use semantic::{ClientError, DecisionClient, Endpoint, EndpointError};
-use semantic::{RubricError, SemanticSetup, SetupError, rubric};
+#[cfg(feature = "semantic")]
+use semantic::{
+    ClientError, DecisionClient, Endpoint, EndpointError, RubricError, SemanticSetup, SetupError,
+    context::Context, rubric,
+};
 use workspace::{DiffScope, LoadedDocs, PathIndex, Selection, SelectionRequest, WorkspaceError};
 
 pub mod baseline;
@@ -27,11 +32,13 @@ mod link_url;
 pub mod markdown;
 pub mod rules;
 pub mod schema;
+#[cfg(feature = "semantic")]
 pub mod semantic;
 #[cfg(test)]
 mod testutil;
 pub mod workspace;
 
+#[cfg(feature = "semantic")]
 pub use semantic::{
     AuthError, AuthLoginOptions, AuthSource, AuthStatus, AuthStatusOptions, StoredFileStatus,
 };
@@ -161,6 +168,7 @@ pub struct CheckOptions {
     pub tier3: Tier3Flags,
 }
 
+#[cfg(feature = "semantic")]
 /// Typed arguments of `doclint lint-rubric`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RubricOptions {
@@ -203,8 +211,10 @@ pub enum CheckError {
     /// The flags contradict each other.
     Usage(String),
     /// A `--model`, `--endpoint`, or `--max-cost` value is invalid.
+    #[cfg(feature = "semantic")]
     Setup(SetupError),
     /// The rule or the labeled cases of `lint-rubric` cannot be calibrated.
+    #[cfg(feature = "semantic")]
     Rubric(RubricError),
     /// `doclint.toml` is unreadable or invalid.
     Config(ConfigError),
@@ -220,7 +230,9 @@ impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage(message) => f.write_str(message),
+            #[cfg(feature = "semantic")]
             Self::Setup(source) => source.fmt(f),
+            #[cfg(feature = "semantic")]
             Self::Rubric(source) => source.fmt(f),
             Self::Config(source) => source.fmt(f),
             Self::Workspace(source) => source.fmt(f),
@@ -234,7 +246,9 @@ impl Error for CheckError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Usage(_) => None,
+            #[cfg(feature = "semantic")]
             Self::Setup(source) => Some(source),
+            #[cfg(feature = "semantic")]
             Self::Rubric(source) => Some(source),
             Self::Config(source) => Some(source),
             Self::Workspace(source) => Some(source),
@@ -244,12 +258,14 @@ impl Error for CheckError {
     }
 }
 
+#[cfg(feature = "semantic")]
 impl From<SetupError> for CheckError {
     fn from(source: SetupError) -> Self {
         Self::Setup(source)
     }
 }
 
+#[cfg(feature = "semantic")]
 impl From<RubricError> for CheckError {
     fn from(source: RubricError) -> Self {
         Self::Rubric(source)
@@ -280,6 +296,7 @@ impl From<serde_json::Error> for CheckError {
     }
 }
 
+#[cfg(feature = "semantic")]
 /// Decides what the Tier 3 flags mean for `mode`, without any I/O.
 ///
 /// `Some` is a validated execution: a lint with `--semantic`. Inspection sends and costs
@@ -322,6 +339,19 @@ fn tier3_setup(mode: &CheckMode, flags: &Tier3Flags) -> Result<Option<SemanticSe
     }
 }
 
+/// Fixed usage error shared by unavailable commands and check flags.
+#[cfg(not(feature = "semantic"))]
+pub const SEMANTIC_UNAVAILABLE: &str =
+    "Tier 3 is unavailable in this build. Rebuild doclint with `--features semantic`.";
+
+#[cfg(not(feature = "semantic"))]
+fn tier3_setup(flags: &Tier3Flags) -> Result<(), CheckError> {
+    if flags != &Tier3Flags::default() {
+        return Err(CheckError::Usage(SEMANTIC_UNAVAILABLE.to_owned()));
+    }
+    Ok(())
+}
+
 /// The baseline a run reads or writes once the policy is known.
 ///
 /// A flag wins with its path as given; without one, a lint reads the `[settings] baseline`
@@ -349,7 +379,10 @@ fn effective_baseline(mode: &CheckMode, policy: &CompiledPolicy, root: &Path) ->
 /// could not start or finish.
 pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
+    #[cfg(feature = "semantic")]
     let setup = tier3_setup(&options.mode, &options.tier3)?;
+    #[cfg(not(feature = "semantic"))]
+    tier3_setup(&options.tier3)?;
     let policy = CompiledPolicy::load(root, options.config.as_deref())?;
     let baseline = effective_baseline(&options.mode, &policy, root);
     let accepted = match &baseline {
@@ -396,39 +429,32 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     };
 
     // OpenRouter credentials are read only by a Tier 3 run targeting OpenRouter.
+    #[cfg(feature = "semantic")]
     let tier3 = setup.as_ref().map(|setup| Tier3 {
         setup,
         client: DecisionClient::for_endpoint(&setup.endpoint),
         diff_base,
     });
-    let (findings, semantic) = collect_findings(root, &policy, selection, tier3.as_ref())?;
+    let collected = collect_findings(
+        root,
+        &policy,
+        selection,
+        #[cfg(feature = "semantic")]
+        tier3.as_ref(),
+    )?;
 
-    let complete = semantic
+    // An incomplete run never becomes a baseline: it reports what it has and exits 75.
+    #[cfg(feature = "semantic")]
+    let complete = collected
+        .semantic
         .as_ref()
         .is_none_or(|run| run.outcome.is_complete());
-    // An incomplete run never becomes a baseline: it reports what it has and exits 75.
+    #[cfg(not(feature = "semantic"))]
+    let complete = true;
     if let (BaselineAction::Write(path), true) = (&baseline, complete) {
-        Baseline::write(path, &findings)?;
-        let (path, count) = (path.display().to_string(), findings.len());
-        return Ok(success(if json {
-            to_json(&BaselineWritten {
-                baseline: &path,
-                findings: count,
-                semantic: semantic.as_ref(),
-            })?
-        } else {
-            let written = format!("Wrote baseline `{path}` accepting {count} finding(s).\n");
-            written + &semantic.map_or_else(String::new, |run| run.to_text())
-        }));
+        return Ok(success(collected.write_baseline(path, json)?));
     }
-    let (remaining, baselined) = match accepted {
-        Some(accepted) => {
-            let (remaining, hidden) = accepted.suppress_counted(findings);
-            (remaining, Some(hidden))
-        }
-        None => (findings, None),
-    };
-    let report = CheckReport::build(remaining, semantic, baselined);
+    let report = collected.into_report(accepted);
     Ok(CheckOutput {
         stdout: if json {
             report.to_json(summary)? + "\n"
@@ -439,15 +465,62 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     })
 }
 
+struct Collected {
+    findings: Vec<Finding>,
+    #[cfg(feature = "semantic")]
+    semantic: Option<SemanticReport>,
+}
+
+impl Collected {
+    fn write_baseline(&self, path: &Path, json: bool) -> Result<String, CheckError> {
+        Baseline::write(path, &self.findings)?;
+        let (path, count) = (path.display().to_string(), self.findings.len());
+        if json {
+            return Ok(to_json(&BaselineWritten {
+                baseline: &path,
+                findings: count,
+                #[cfg(feature = "semantic")]
+                semantic: self.semantic.as_ref(),
+            })?);
+        }
+        let written = format!("Wrote baseline `{path}` accepting {count} finding(s).\n");
+        #[cfg(feature = "semantic")]
+        let written = written
+            + &self
+                .semantic
+                .as_ref()
+                .map_or_else(String::new, SemanticReport::to_text);
+        Ok(written)
+    }
+
+    fn into_report(self, accepted: Option<Baseline>) -> CheckReport {
+        let (remaining, baselined) = match accepted {
+            Some(accepted) => {
+                let (remaining, hidden) = accepted.suppress_counted(self.findings);
+                (remaining, Some(hidden))
+            }
+            None => (self.findings, None),
+        };
+        CheckReport::build(
+            remaining,
+            #[cfg(feature = "semantic")]
+            self.semantic,
+            baselined,
+        )
+    }
+}
+
 /// JSON printed after `--write-baseline`; `semantic` is present for a Tier 3 run.
 #[derive(Serialize)]
 struct BaselineWritten<'a> {
     baseline: &'a str,
     findings: usize,
+    #[cfg(feature = "semantic")]
     #[serde(skip_serializing_if = "Option::is_none")]
     semantic: Option<&'a SemanticReport>,
 }
 
+#[cfg(feature = "semantic")]
 /// Runs `doclint lint-rubric`: decides the items of one semantic rule for labeled
 /// documents and reports whether each label was observed.
 ///
@@ -502,9 +575,11 @@ fn to_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(value).map(|json| json + "\n")
 }
 
+#[cfg(feature = "semantic")]
 /// Environment variable that points `doclint models` at a loopback catalog server.
 pub const MODELS_ORIGIN_ENV: &str = "DOCLINT_MODELS_ORIGIN";
 
+#[cfg(feature = "semantic")]
 /// Typed arguments of `doclint models`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelsOptions {
@@ -518,6 +593,7 @@ pub struct ModelsOptions {
     pub origin: Option<String>,
 }
 
+#[cfg(feature = "semantic")]
 /// Failure that stops `doclint models` before it has a catalog to print.
 #[derive(Debug)]
 pub enum ModelsError {
@@ -531,6 +607,7 @@ pub enum ModelsError {
     Json(serde_json::Error),
 }
 
+#[cfg(feature = "semantic")]
 impl fmt::Display for ModelsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -542,6 +619,7 @@ impl fmt::Display for ModelsError {
     }
 }
 
+#[cfg(feature = "semantic")]
 impl Error for ModelsError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
@@ -553,6 +631,7 @@ impl Error for ModelsError {
     }
 }
 
+#[cfg(feature = "semantic")]
 /// Runs `doclint models`: lists the pay-as-you-go decision models of the catalog.
 ///
 /// The config is validated before any network access. The one request is a public
@@ -570,6 +649,7 @@ pub fn run_models(options: &ModelsOptions) -> Result<String, ModelsError> {
     }
 }
 
+#[cfg(feature = "semantic")]
 /// Runs `doclint auth login`: authenticates with OpenRouter via browser OAuth PKCE and
 /// stores the resulting API key in the user's config directory.
 ///
@@ -582,6 +662,7 @@ pub fn run_auth_login(
     semantic::auth::login(options, output)
 }
 
+#[cfg(feature = "semantic")]
 /// Runs `doclint auth status`: reports OpenRouter authentication state and credential
 /// source without ever exposing the API key.
 pub fn run_auth_status(options: AuthStatusOptions) -> Result<String, AuthError> {
@@ -592,11 +673,13 @@ pub fn run_auth_status(options: AuthStatusOptions) -> Result<String, AuthError> 
     }
 }
 
+#[cfg(feature = "semantic")]
 /// Runs `doclint auth logout`: removes locally stored OpenRouter credentials idempotently.
 pub fn run_auth_logout() -> Result<String, AuthError> {
     semantic::auth::logout()
 }
 
+#[cfg(feature = "semantic")]
 /// What a lint needs to evaluate the semantic rules as well.
 struct Tier3<'a> {
     setup: &'a SemanticSetup,
@@ -617,8 +700,8 @@ fn collect_findings(
     root: &Path,
     policy: &CompiledPolicy,
     mut selection: Selection,
-    tier3: Option<&Tier3<'_>>,
-) -> Result<(Vec<Finding>, Option<SemanticReport>), CheckError> {
+    #[cfg(feature = "semantic")] tier3: Option<&Tier3<'_>>,
+) -> Result<Collected, CheckError> {
     let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
     let mut docs = LoadedDocs::load(&selection, &index, policy)?;
     let extras = docs.check_extras(&index, policy);
@@ -626,7 +709,8 @@ fn collect_findings(
     let mut findings = rules::check_builtins(policy, &selection, &index, &docs)?;
     findings.extend(rules::custom::check(policy, &selection, &index, &docs)?);
 
-    let report = match tier3 {
+    #[cfg(feature = "semantic")]
+    let semantic = match tier3 {
         Some(tier3) => {
             let has_diff = tier3.diff_base.is_some();
             let active = |rule: &&CustomRule| {
@@ -647,7 +731,11 @@ fn collect_findings(
         None => None,
     };
     Finding::sort(&mut findings);
-    Ok((findings, report))
+    Ok(Collected {
+        findings,
+        #[cfg(feature = "semantic")]
+        semantic,
+    })
 }
 
 /// How one run treats a rule, as opposed to how the config enables it.
