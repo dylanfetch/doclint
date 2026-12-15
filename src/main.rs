@@ -47,7 +47,7 @@ enum Command {
         path: PathBuf,
     },
     /// Lint the Markdown documents below ROOT with the active built-in and custom rules.
-    Check(CheckArgs),
+    Check(Box<CheckArgs>),
     #[cfg(feature = "semantic")]
     /// Calibrate one semantic rule: check that its criteria decide labeled documents as labeled.
     LintRubric(RubricArgs),
@@ -140,12 +140,10 @@ struct CheckArgs {
     /// Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`.
     #[arg(long, hide = !cfg!(feature = "semantic"))]
     semantic: bool,
-    #[cfg(feature = "semantic")]
     #[command(flatten)]
     execution: ExecutionArgs,
 }
 
-#[cfg(feature = "semantic")]
 /// Flags that let a Tier 3 run send requests and spend money.
 ///
 /// They stay raw strings: the library validates them, so a rejected value, which for an
@@ -153,14 +151,14 @@ struct CheckArgs {
 #[derive(Debug, clap::Args)]
 struct ExecutionArgs {
     /// Decision model ID, as listed by `doclint models`.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", hide = !cfg!(feature = "semantic"))]
     model: Option<String>,
     /// Hard spending cap of this run in USD [default: 0, which only free models and
     /// cache replays fit].
-    #[arg(long, value_name = "USD")]
+    #[arg(long, value_name = "USD", hide = !cfg!(feature = "semantic"))]
     max_cost: Option<String>,
     /// Loopback decision server to use instead of OpenRouter, such as `http://127.0.0.1:8080`.
-    #[arg(long, value_name = "ORIGIN")]
+    #[arg(long, value_name = "ORIGIN", hide = !cfg!(feature = "semantic"))]
     endpoint: Option<String>,
 }
 
@@ -247,17 +245,11 @@ impl CheckArgs {
             diff_base: self.diff_base,
             format: self.format.into(),
             mode,
-            #[cfg(feature = "semantic")]
             tier3: Tier3Flags {
                 semantic: self.semantic,
                 model: self.execution.model,
                 max_cost: self.execution.max_cost,
                 endpoint: self.execution.endpoint,
-            },
-            #[cfg(not(feature = "semantic"))]
-            tier3: Tier3Flags {
-                semantic: self.semantic,
-                ..Tier3Flags::default()
             },
         }
     }
@@ -278,27 +270,20 @@ impl From<Format> for OutputFormat {
     }
 }
 
-/// Keep unavailable arguments opaque even when they look like invalid options.
+/// Keep unavailable subcommand arguments opaque even when they look like invalid options
+/// or `doclint help <unavailable>`.
 #[cfg(not(feature = "semantic"))]
 fn reduced_args() -> Vec<OsString> {
     let mut args: Vec<_> = std::env::args_os().collect();
-    match args.get(1).and_then(|arg| arg.to_str()) {
+    match (
+        args.get(1).and_then(|arg| arg.to_str()),
+        args.get(2).and_then(|arg| arg.to_str()),
+    ) {
         // Clap decodes long option names before considering a trailing positional.
-        Some("lint-rubric" | "models" | "auth") => args.insert(2, "--".into()),
-        Some("check") => {
-            // Only presence matters to tier3_setup. Never pass rejected values to
-            // clap, and leave positional paths after the option terminator alone.
-            let mut options = args.iter().skip(2).take_while(|arg| *arg != "--");
-            if options.any(|arg| {
-                let name = arg.as_encoded_bytes().split(|&byte| byte == b'=').next();
-                matches!(
-                    name,
-                    Some(b"--semantic" | b"--model" | b"--max-cost" | b"--endpoint")
-                )
-            }) {
-                args.truncate(2);
-                args.push("--semantic".into());
-            }
+        (Some("lint-rubric" | "models" | "auth"), _) => args.insert(2, "--".into()),
+        (Some("help"), Some("lint-rubric" | "models" | "auth")) => {
+            args.remove(1);
+            args.insert(2, "--".into());
         }
         _ => {}
     }
