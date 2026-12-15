@@ -9,7 +9,7 @@ Every spawn explicitly names both model and effort (effort follows the role, nev
 | Role | Provider / Model | Effort | Notes |
 | --- | --- | --- | --- |
 | **Planning** | Codex `gpt-6.3-astra` | `high` | Non-trivial issue plans before coding; reviewed by Neon per [review-brief.md](review-brief.md) |
-| **Implementation** | Claude `claude-fable-5-2` | `high` | Code-writing agents run in host-managed isolated worktrees |
+| **Implementation** | Codex `gpt-6.3-astra` | `high` | Code-writing agents run in host-managed isolated worktrees |
 | **Research / exploration** | Claude `claude-sonnet-5-5` | `high` | Read-only codebase/docs exploration and retrieval |
 | **Routine non-code chores** | Codex `gpt-6-luna` **or** Claude `claude-haiku-5-5` | `high` | Fixed procedures requiring no code changes; never used for code work |
 
