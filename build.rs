@@ -32,7 +32,7 @@ fn main() -> io::Result<()> {
     let mut out = io::stdout().lock();
     // Naming any path replaces Cargo's default of rerunning on every package file change.
     writeln!(out, "cargo::rerun-if-changed=build.rs")?;
-    let commit = if is_own_checkout(&package) {
+    let commit = if env::var_os("CARGO_FEATURE_CLI").is_some() && is_own_checkout(&package) {
         for path in head_sources(&package) {
             writeln!(out, "cargo::rerun-if-changed={}", path.display())?;
         }

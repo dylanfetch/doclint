@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use doclint::config::{CONFIG_FILE_NAME, CompiledPolicy};
+use doclint::CONFIG_FILE_NAME;
+#[cfg(not(feature = "semantic"))]
+mod unavailable;
 #[cfg(feature = "semantic")]
 use doclint::{AuthLoginOptions, AuthStatusOptions, ModelsOptions, RubricOptions};
 use doclint::{BaselineAction, CheckMode, CheckOptions, OutputFormat, Tier3Flags, init, schema};
@@ -398,25 +400,22 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
         },
         #[cfg(not(feature = "semantic"))]
         Command::LintRubric(_) | Command::Models(_) | Command::Auth(_) => {
-            Err(doclint::SEMANTIC_UNAVAILABLE.to_owned())
+            Err(unavailable::SEMANTIC_UNAVAILABLE.to_owned())
         }
-        Command::Schema { section, format } => match format {
-            Format::Text => schema::render_text(section.as_deref()),
-            Format::Json => schema::render_json(section.as_deref()),
+        Command::Schema { section, format } => {
+            schema(section.as_deref(), format.into()).map_err(|err| err.to_string())
         }
-        .map_err(|err| err.to_string()),
         Command::Rules { config, format } => {
-            let policy = CompiledPolicy::load(Path::new("."), config.config.as_deref())
-                .map_err(|err| err.to_string())?;
+            let root = Path::new(".");
+            let config = config.config.as_deref();
             match format {
-                Format::Text => Ok(doclint::rules_text(&policy)),
-                Format::Json => doclint::rules_json(&policy)
-                    .map(|json| json + "\n")
-                    .map_err(|err| err.to_string()),
+                Format::Text => doclint::rules_text(root, config),
+                Format::Json => doclint::rules_json(root, config).map(|json| json + "\n"),
             }
+            .map_err(|err| err.to_string())
         }
         Command::Init { path } => {
-            init::write_starter(&path).map_err(|err| err.to_string())?;
+            init(&path).map_err(|err| err.to_string())?;
             Ok(format!(
                 "Created {}. Run `doclint schema` to see every section.\n",
                 path.display()

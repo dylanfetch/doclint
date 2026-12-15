@@ -3,25 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use super::{GitContext, GitError, malformed};
+use super::{Comparison, GitContext, GitError, malformed};
 use crate::diagnostic::RepoPath;
 
 /// Longest pathspec list, in bytes, passed to one `git diff` call.
 const PATHSPEC_BUDGET: usize = 16 * 1024;
 
-/// Which two states a hunk compares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Comparison {
-    /// Merge base of the diff base and `HEAD`, against `HEAD`.
-    Committed,
-    /// `HEAD` against the index.
-    Staged,
-    /// The index against the work tree.
-    Unstaged,
-    /// A file Git does not track, shown as added in full.
-    Untracked,
-}
-
+#[cfg(feature = "semantic")]
 impl Comparison {
     /// Lowercase name of the comparison.
     pub const fn as_str(self) -> &'static str {

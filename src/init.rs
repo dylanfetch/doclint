@@ -77,7 +77,7 @@ impl Error for InitError {
     }
 }
 
-/// Creates `path` with [`STARTER_CONFIG`], failing if anything already exists there.
+/// Creates `path` with the starter configuration, failing if anything already exists there.
 pub fn write_starter(path: &Path) -> Result<(), InitError> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -103,6 +103,17 @@ mod tests {
     use crate::config::{DEFAULT_IGNORE, DEFAULT_INCLUDE, compile_for_test};
 
     #[test]
+    fn writes_exact_starter_bytes() {
+        let tree = crate::testutil::TempTree::new("init");
+        let path = tree.path().join("doclint.toml");
+        write_starter(&path).expect("init");
+        assert_eq!(
+            std::fs::read(path).expect("starter"),
+            STARTER_CONFIG.as_bytes()
+        );
+    }
+
+    #[test]
     fn starter_config_compiles_to_the_zero_config_defaults() {
         let policy = compile_for_test(STARTER_CONFIG).expect("starter config must compile");
         assert_eq!(policy.settings.include_set.patterns(), DEFAULT_INCLUDE);
@@ -110,6 +121,8 @@ mod tests {
         assert_eq!(policy.settings.baseline, None);
         assert!(!policy.settings.respect_gitignore);
         let zero = compile_for_test("").expect("zero config").settings;
+        assert!(policy.settings.generated_targets.is_empty());
+        assert_eq!(policy.settings.link_fallbacks, zero.link_fallbacks);
         assert_eq!(policy.settings.external_schemes, zero.external_schemes);
         assert_eq!(
             policy.settings.duplicate_heading_slugs,

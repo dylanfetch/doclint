@@ -16,22 +16,40 @@ exclude = [
     "clippy.toml",
     "doclint.toml",
     "docs/",
+    "crates/",
     "packaging/",
     "scripts/",
 ]
 
+[workspace]
+members = ["crates/doclint-wasm"]
+default-members = ["."]
+resolver = "3"
+
+[[bin]]
+name = "doclint"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["cli"]
+
 [features]
-default = ["semantic"]
-semantic = ["dep:ureq", "dep:getrandom", "dep:sha2"]
+default = ["cli", "semantic"]
+cli = ["native", "dep:clap"]
+native = ["dep:ignore", "dep:rayon"]
+semantic = ["native", "dep:ureq", "dep:getrandom", "dep:sha2"]
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", optional = true, features = ["derive"] }
 getrandom = { version = "0.4", optional = true }
 globset = { version = "0.4", default-features = false }
 html-escape = "0.3"
-ignore = "0.4.35"
+ignore = { version = "0.4.35", optional = true }
 pulldown-cmark = { version = "0.13", default-features = false }
-rayon = "1"
+rayon = { version = "1", optional = true }
 regex = "1"
 saphyr = { version = "0.4", default-features = false }
 serde = { version = "1", features = ["derive"] }

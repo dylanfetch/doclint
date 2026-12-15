@@ -7,21 +7,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rayon::prelude::*;
-
 use super::{Report, finding};
 use crate::config::{PathRefsRule, RuleHeader};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathError, split_name};
+#[cfg(feature = "native")]
 use crate::git::{GitContext, IgnoreChecker, IgnoreQuery, IgnoreStatus};
 use crate::markdown::CodeBlockKind;
+use crate::rules::DocContext;
+#[cfg(feature = "native")]
+use crate::rules::MAX_SUGGESTIONS;
 use crate::rules::links::{CandidateKind, MovedCandidates};
-use crate::rules::{DocContext, MAX_SUGGESTIONS};
 use crate::workspace::{PathIndex, PathKind, WorkspaceError};
 
 /// Initial per-target candidate cap for the first `git check-ignore` batch.
 ///
-/// Must exceed [`MAX_SUGGESTIONS`] so normal runs settle in one batch while preventing
+/// Must exceed [`crate::rules::MAX_SUGGESTIONS`] so normal runs settle in one batch while preventing
 /// thousands of fuzzy matches from being piped to Git up front.
+#[cfg(feature = "native")]
 const INITIAL_CANDIDATE_BATCH: usize = 16;
 
 /// One written path reference waiting for its existence check.
@@ -240,7 +242,7 @@ fn starts_at_lint_root(path: &str) -> bool {
 /// candidates for missing files — are classified with `git check-ignore --stdin -z`.
 /// Clean runs where every referenced path exists with a compatible kind invoke no Git
 /// subprocess at all. If Git ignores enough candidates to leave fewer than
-/// [`MAX_SUGGESTIONS`] suggestions for any non-ignored missing target, follow-up batches
+/// [`crate::rules::MAX_SUGGESTIONS`] suggestions for any non-ignored missing target, follow-up batches
 /// reuse the same `gitlinks` snapshot until every remedy is complete. Outside a Git work
 /// tree every path is checked and every candidate stands. Only a confirmed absence is a
 /// finding; a failed Git or disk query is an error.
@@ -249,37 +251,51 @@ pub(super) fn settle(
     sites: &[Site<'_>],
     findings: &mut Vec<Finding>,
 ) -> Result<(), WorkspaceError> {
-    let mut survey = Survey::new(index, sites)?;
-    let initial = survey.initial_queries();
-    if initial.is_empty() {
-        return Ok(());
-    }
-    let git = GitContext::discover(index.root())?;
-    let mut checker = git.as_ref().map(GitContext::ignore_checker);
-    if let Some(checker) = &mut checker {
-        checker.classify(&initial)?;
-        loop {
-            let overflow = survey.overflow_queries(index, checker);
-            if overflow.is_empty() {
-                break;
-            }
-            checker.classify(&overflow)?;
+    let survey = Survey::new(index, sites)?;
+    #[cfg(feature = "native")]
+    if let Some(root) = index.disk_root() {
+        let mut survey = survey;
+        let initial = survey.initial_queries();
+        if initial.is_empty() {
+            return Ok(());
         }
-    }
-    let is_ignored = |path: &RepoPath, as_dir: bool| {
-        checker
-            .as_ref()
-            .is_some_and(|checker| checker.is_ignored(path, as_dir))
-    };
-    let offered = |candidate: &RepoPath| {
-        checker.as_ref().is_none_or(|checker| {
-            matches!(
-                checker.status(&IgnoreQuery::path(candidate.clone())),
-                Some(status) if status != IgnoreStatus::Ignored
-            )
-        })
-    };
+        let git = GitContext::discover(root)?;
+        let mut checker = git.as_ref().map(GitContext::ignore_checker);
+        if let Some(checker) = &mut checker {
+            checker.classify(&initial)?;
+            loop {
+                let overflow = survey.overflow_queries(index, checker);
+                if overflow.is_empty() {
+                    break;
+                }
+                checker.classify(&overflow)?;
+            }
+        }
+        let is_ignored = |path: &RepoPath, as_dir: bool| {
+            checker
+                .as_ref()
+                .is_some_and(|checker| checker.is_ignored(path, as_dir))
+        };
+        let offered = |candidate: &RepoPath| {
+            checker.as_ref().is_none_or(|checker| {
+                matches!(
+                    checker.status(&IgnoreQuery::path(candidate.clone())),
+                    Some(status) if status != IgnoreStatus::Ignored
+                )
+            })
+        };
 
+        return report_sites(survey, findings, is_ignored, offered);
+    }
+    report_sites(survey, findings, |_, _| false, |_| true)
+}
+
+fn report_sites(
+    mut survey: Survey<'_>,
+    findings: &mut Vec<Finding>,
+    is_ignored: impl Fn(&RepoPath, bool) -> bool,
+    offered: impl Fn(&RepoPath) -> bool + Copy,
+) -> Result<(), WorkspaceError> {
     let nowhere = MovedCandidates::default();
     for site in &survey.sites {
         let (written, target) = (site.written, &site.target);
@@ -391,15 +407,15 @@ impl<'a> Survey<'a> {
             }
         }
         let missing_list: Vec<&'a RepoPath> = missing_files.into_iter().collect();
-        let moved: BTreeMap<&'a RepoPath, MovedCandidates<'a>> = missing_list
-            .par_iter()
-            .map(|&target| {
+        let moved: BTreeMap<&'a RepoPath, MovedCandidates<'a>> = index
+            .map_ordered(&missing_list, |&target| {
                 let mut candidates = MovedCandidates::same_name_only(index, target);
                 if candidates.same_name().is_empty() {
                     candidates.ensure_similar_stems(index, target, CandidateKind::ExactType);
                 }
                 (target, candidates)
             })
+            .into_iter()
             .collect();
         Ok(Self {
             sites,
@@ -410,6 +426,7 @@ impl<'a> Survey<'a> {
     }
 
     /// `true` when Git ignore status can change whether `site` emits a finding or error.
+    #[cfg(feature = "native")]
     fn site_needs_git(&self, site: &Site<'_>) -> bool {
         self.unknown.contains_key(&site.target)
             || matches!(
@@ -421,6 +438,7 @@ impl<'a> Survey<'a> {
     /// The initial deduplicated ignore batch: every failing, mismatched, or unreadable
     /// target (with its trailing-slash spelling where it may be a directory) plus up to
     /// [`INITIAL_CANDIDATE_BATCH`] candidates for each missing file.
+    #[cfg(feature = "native")]
     fn initial_queries(&self) -> Vec<IgnoreQuery> {
         let mut asked: BTreeSet<IgnoreQuery> = BTreeSet::new();
         for site in &self.sites {
@@ -449,7 +467,8 @@ impl<'a> Survey<'a> {
     }
 
     /// Next ignore batch for any non-ignored missing file that still has fewer than
-    /// [`MAX_SUGGESTIONS`] verified non-ignored candidates and unchecked candidates left.
+    /// [`crate::rules::MAX_SUGGESTIONS`] verified non-ignored candidates and unchecked candidates left.
+    #[cfg(feature = "native")]
     fn overflow_queries(
         &mut self,
         index: &'a PathIndex,
@@ -516,6 +535,7 @@ impl<'a> Survey<'a> {
 /// Counts verified non-ignored candidates in the leading contiguous classified prefix of
 /// `candidates`, stopping at the first unchecked candidate so lower-ranked files already
 /// classified for another target cannot cut off higher-ranked unchecked ones.
+#[cfg(feature = "native")]
 fn settled_eligible(candidates: &[&RepoPath], checker: &IgnoreChecker<'_>) -> usize {
     let mut eligible = 0;
     for path in candidates {
@@ -537,7 +557,9 @@ fn settled_eligible(candidates: &[&RepoPath], checker: &IgnoreChecker<'_>) -> us
 mod tests {
     use super::*;
     use crate::config::{CustomRule, compile_for_test};
+    #[cfg(feature = "native")]
     use crate::testutil::TempTree;
+    #[cfg(feature = "native")]
     use crate::workspace::{Selection, SelectionRequest};
 
     fn rule(body: &str) -> PathRefsRule {
@@ -623,6 +645,7 @@ mod tests {
 
     /// The words of `written` that [`Survey`] keeps as references, and the ignore batch
     /// it plans for them, with a trailing `/` on a directory spelling.
+    #[cfg(feature = "native")]
     fn surveyed(
         tree: &TempTree,
         rule: &PathRefsRule,
@@ -656,6 +679,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native")]
     fn slash_noise_is_dropped_and_only_missing_or_mismatched_sites_query_git() {
         let tree = TempTree::new("path-refs-survey");
         for file in [
@@ -711,6 +735,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native")]
     fn cross_extension_and_extensionless_targets_do_not_pull_unrelated_candidates() {
         let tree = TempTree::new("path-refs-survey-extension-filter");
         for file in [

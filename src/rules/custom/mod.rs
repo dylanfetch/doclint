@@ -8,10 +8,8 @@
 //! `crate::semantic`.
 
 use std::collections::BTreeMap;
-use std::io;
-use std::ops::Range;
 
-use rayon::prelude::*;
+use std::ops::Range;
 
 use super::{DocContext, RuleId};
 use crate::CheckError;
@@ -48,9 +46,8 @@ pub(crate) fn check(
     }
     let targets: Vec<(&RepoPath, &LoadedDoc)> = docs.targets().collect();
     let shared = Shared::prepare(policy, docs, &targets)?;
-    let per_doc: Vec<(Vec<Finding>, Vec<path_refs::Site<'_>>)> = targets
-        .par_iter()
-        .map(|&target| {
+    let per_doc: Vec<(Vec<Finding>, Vec<path_refs::Site<'_>>)> =
+        index.map_ordered(&targets, |&target| {
             let ctx = DocContext::new(policy, index, docs, target);
             let (mut findings, mut sites) = (Vec::new(), Vec::new());
             let rules = policy.custom_rules.iter();
@@ -73,8 +70,7 @@ pub(crate) fn check(
                 }
             }
             (findings, sites)
-        })
-        .collect();
+        });
 
     let (mut findings, mut sites) = (Vec::new(), Vec::new());
     for (doc_findings, doc_sites) in per_doc {
@@ -91,10 +87,7 @@ pub(crate) fn check(
             continue;
         }
         let Some(doc) = docs.get(&rule.index) else {
-            return Err(CheckError::Workspace(WorkspaceError::Io {
-                path: rule.index.as_path().to_path_buf(),
-                source: io::Error::new(io::ErrorKind::NotFound, "the index was not loaded"),
-            }));
+            return Err(WorkspaceError::MissingText(rule.index.clone()).into());
         };
         let ctx = DocContext::new(policy, index, docs, (&rule.index, doc));
         registry::check(&ctx, rule, &mut findings);

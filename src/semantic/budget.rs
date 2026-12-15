@@ -10,7 +10,9 @@ use std::num::NonZeroU64;
 
 use serde::Serialize;
 
-use super::{Decision, DecisionClient, DecisionRequest, Picodollars, QuoteError, Rates};
+use super::{
+    ClientError, Decision, DecisionClient, DecisionRequest, Picodollars, QuoteError, Rates,
+};
 use super::{ModelPricing, SemanticSetup, Stop, Usage};
 use crate::diagnostic::IncompleteReason;
 
@@ -110,7 +112,7 @@ struct Price {
 impl Price {
     /// Bounds a request from the catalog entry, or says why no bound exists.
     fn of(setup: &SemanticSetup) -> Result<Self, Stop> {
-        let catalog = DecisionClient::catalog(&setup.endpoint).map_err(|error| error.stop())?;
+        let catalog = DecisionClient::catalog(&setup.endpoint).map_err(ClientError::stop)?;
         let unpriced =
             |error: QuoteError| Stop::precondition(format!("decision request not sent: {error}"));
         let model = catalog.find(&setup.model).map_err(unpriced)?;
@@ -194,7 +196,7 @@ impl<'a> Budget<'a> {
             price
         } else {
             let ready = self.client.preflight(&self.setup.endpoint);
-            ready.map_err(|error| error.stop())?;
+            ready.map_err(ClientError::stop)?;
             *self.price.insert(Price::of(self.setup)?)
         };
         let Some(left) = self.remaining.0.checked_sub(price.reserve.0) else {

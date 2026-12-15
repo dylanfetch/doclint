@@ -5,12 +5,13 @@
 use serde_json::{Value, json};
 
 use super::*;
+use super::{budget::ReportedCost, cache::CACHE_FILE};
 use crate::config::{CompiledPolicy, Severity};
 use crate::diagnostic::{Finding, Position, RepoPath};
 use crate::git::GitContext;
+use crate::native::{Tier3, collect_findings};
 use crate::testutil::{MockServer, Reply, TempTree};
 use crate::workspace::{Selection, SelectionRequest};
-use crate::{Tier3, collect_findings};
 
 /// Free without a context length; priced per token with a 1000-token window, so one
 /// request reserves 1000 × 0.000001 + 1000 × 0.000002 + 0.0001 = 0.0031 USD; and three

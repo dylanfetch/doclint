@@ -1,15 +1,20 @@
 //! Stage 2: path lookups and wikilink resolution over the non-ignored inventory.
 
 use std::collections::{BTreeSet, HashMap};
+#[cfg(feature = "native")]
 use std::fs;
+#[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
 
 use super::WorkspaceError;
 use crate::config::UNSUGGESTED_DIRS;
 use crate::diagnostic::{RepoPath, RepoPathError};
+#[cfg(feature = "native")]
 use crate::git::is_absent;
 
-/// What a repository path names on disk.
+use crate::memory::MemoryFiles;
+
+/// What a repository path names in the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
     /// A file, or a symbolic link to one.
@@ -31,10 +36,17 @@ pub enum WikiMatch {
     EscapesRoot,
 }
 
+#[derive(Debug, Clone)]
+enum Source {
+    Memory(MemoryFiles),
+    #[cfg(feature = "native")]
+    Disk(PathBuf),
+}
+
 /// Lookup tables over every non-ignored file below the lint root.
 #[derive(Debug, Clone)]
 pub struct PathIndex {
-    root: PathBuf,
+    source: Source,
     files: BTreeSet<RepoPath>,
     /// File name → files with that name, sorted.
     by_name: HashMap<String, Vec<RepoPath>>,
@@ -45,7 +57,16 @@ pub struct PathIndex {
 
 impl PathIndex {
     /// Indexes `inventory`, the non-ignored files below `root`.
+    #[cfg(feature = "native")]
     pub fn new(root: &Path, inventory: BTreeSet<RepoPath>) -> Self {
+        Self::build(Source::Disk(root.to_path_buf()), inventory)
+    }
+
+    pub(crate) fn memory(files: MemoryFiles, inventory: BTreeSet<RepoPath>) -> Self {
+        Self::build(Source::Memory(files), inventory)
+    }
+
+    fn build(source: Source, inventory: BTreeSet<RepoPath>) -> Self {
         let mut by_name: HashMap<String, Vec<RepoPath>> = HashMap::with_capacity(inventory.len());
         let mut markdown_by_stem: HashMap<String, Vec<RepoPath>> = HashMap::new();
         for path in &inventory {
@@ -64,16 +85,47 @@ impl PathIndex {
             }
         }
         Self {
-            root: root.to_path_buf(),
+            source,
             files: inventory,
             by_name,
             markdown_by_stem,
         }
     }
 
-    /// Lint root the index describes.
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// Only disk-backed runs may gather Git evidence.
+    #[cfg(feature = "native")]
+    pub(crate) fn disk_root(&self) -> Option<&Path> {
+        match &self.source {
+            Source::Memory(_) => None,
+            Source::Disk(root) => Some(root),
+        }
+    }
+
+    /// Map in input order, so parallel disk runs and sequential snapshots agree on errors.
+    pub(crate) fn map_ordered<T: Sync, U: Send>(
+        &self,
+        items: &[T],
+        f: impl Fn(&T) -> U + Sync + Send,
+    ) -> Vec<U> {
+        match &self.source {
+            Source::Memory(_) => items.iter().map(f).collect(),
+            #[cfg(feature = "native")]
+            Source::Disk(_) => {
+                use rayon::prelude::*;
+                items.par_iter().map(f).collect()
+            }
+        }
+    }
+
+    pub(super) fn read_text(&self, path: &RepoPath) -> Result<String, WorkspaceError> {
+        match &self.source {
+            Source::Memory(files) => files.text(path).map(str::to_owned),
+            #[cfg(feature = "native")]
+            Source::Disk(root) => {
+                let path = root.join(path.as_path());
+                fs::read_to_string(&path).map_err(|source| WorkspaceError::Io { path, source })
+            }
+        }
     }
 
     /// Every indexed file, sorted.
@@ -106,23 +158,36 @@ impl PathIndex {
         candidates.flatten().find(|path| self.files.contains(path))
     }
 
-    /// What `path` names, consulting the disk for anything outside the indexed files.
+    /// What `path` names, consulting the source for anything outside the indexed files.
     ///
     /// Ignored files and directories therefore still exist as link targets. Only a path
     /// that is truly absent is [`PathKind::Missing`]; an unreadable one is an error.
+    #[cfg_attr(
+        not(feature = "native"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Disk metadata failures propagate through this shared lookup"
+        )
+    )]
     pub fn kind(&self, path: &RepoPath) -> Result<PathKind, WorkspaceError> {
         if self.files.contains(path) {
             return Ok(PathKind::File);
         }
-        let on_disk = self.root.join(path.as_path());
-        match fs::metadata(&on_disk) {
-            Ok(metadata) if metadata.is_dir() => Ok(PathKind::Directory),
-            Ok(_) => Ok(PathKind::File),
-            Err(err) if is_absent(&err) => Ok(PathKind::Missing),
-            Err(source) => Err(WorkspaceError::Io {
-                path: on_disk,
-                source,
-            }),
+        match &self.source {
+            Source::Memory(files) => Ok(files.kind(path)),
+            #[cfg(feature = "native")]
+            Source::Disk(root) => {
+                let on_disk = root.join(path.as_path());
+                match fs::metadata(&on_disk) {
+                    Ok(metadata) if metadata.is_dir() => Ok(PathKind::Directory),
+                    Ok(_) => Ok(PathKind::File),
+                    Err(err) if is_absent(&err) => Ok(PathKind::Missing),
+                    Err(source) => Err(WorkspaceError::Io {
+                        path: on_disk,
+                        source,
+                    }),
+                }
+            }
         }
     }
 

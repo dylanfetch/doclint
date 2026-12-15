@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 
+use super::index::WikiMatch;
 use super::*;
 use crate::config::CompiledPolicy;
 #[cfg(feature = "semantic")]

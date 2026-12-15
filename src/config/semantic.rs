@@ -7,6 +7,7 @@ use super::{ConfigError, SemanticMode};
 
 /// Contrastive criteria of a binary decision-model predicate.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(feature = "semantic", test))]
 pub struct Criteria {
     /// Describes inputs that have the defect (the finding case).
     pub when_true: String,
@@ -24,20 +25,24 @@ pub enum SemanticContext {
     /// A matched document paired with each document it links to.
     LinkedPair {
         /// Restricts the linked side of the pair; `None` pairs with every link target.
+        #[cfg(any(feature = "semantic", test))]
         targets: Option<GlobList>,
     },
     /// Pairs of matched documents sharing the same value of a frontmatter field.
     SharedEntityPair {
         /// Frontmatter field whose shared value pairs documents.
+        #[cfg(any(feature = "semantic", test))]
         entity_field: String,
     },
     /// Paragraph or bullet claims paired with the documents they cite.
     ClaimCitation {
         /// Restricts cited documents; `None` checks every citation.
+        #[cfg(any(feature = "semantic", test))]
         targets: Option<GlobList>,
     },
 }
 
+#[cfg(any(feature = "native", test))]
 impl SemanticContext {
     /// Mode this context was declared with.
     pub const fn mode(&self) -> SemanticMode {
@@ -59,8 +64,10 @@ pub struct SemanticRule {
     /// Documents the rule checks.
     pub docs: DocMatcher,
     /// Contrastive criteria sent to the decision model.
+    #[cfg(any(feature = "semantic", test))]
     pub criteria: Criteria,
     /// Mode-specific context inputs.
+    #[cfg(any(feature = "native", test))]
     pub context: SemanticContext,
 }
 
@@ -75,14 +82,20 @@ impl SemanticRule {
             &raw.criteria.when_false,
             &format!("{context}.criteria.false"),
         )?;
+        let docs = DocMatcher::compile(raw.files.as_deref(), &raw.exclude, context)?;
+        let context = compile_context(raw, context)?;
+        #[cfg(not(any(feature = "native", test)))]
+        let _ = context;
         Ok(Self {
             header,
-            docs: DocMatcher::compile(raw.files.as_deref(), &raw.exclude, context)?,
+            docs,
+            #[cfg(any(feature = "semantic", test))]
             criteria: Criteria {
                 when_true: raw.criteria.when_true.clone(),
                 when_false: raw.criteria.when_false.clone(),
             },
-            context: compile_context(raw, context)?,
+            #[cfg(any(feature = "native", test))]
+            context,
         })
     }
 }
@@ -109,11 +122,19 @@ fn compile_context(raw: &RawSemantic, context: &str) -> Result<SemanticContext, 
         .map(|globs| GlobList::compile_non_empty(globs, &format!("{context}.targets")))
         .transpose()?;
 
+    #[cfg(not(any(feature = "semantic", test)))]
+    drop(targets);
     Ok(match mode {
         SemanticMode::Doc => SemanticContext::Doc,
         SemanticMode::Diff => SemanticContext::Diff,
-        SemanticMode::LinkedPair => SemanticContext::LinkedPair { targets },
-        SemanticMode::ClaimCitation => SemanticContext::ClaimCitation { targets },
+        SemanticMode::LinkedPair => SemanticContext::LinkedPair {
+            #[cfg(any(feature = "semantic", test))]
+            targets,
+        },
+        SemanticMode::ClaimCitation => SemanticContext::ClaimCitation {
+            #[cfg(any(feature = "semantic", test))]
+            targets,
+        },
         SemanticMode::SharedEntityPair => {
             let Some(entity_field) = raw.entity_field.as_deref() else {
                 return Err(ConfigError::invalid(
@@ -123,6 +144,7 @@ fn compile_context(raw: &RawSemantic, context: &str) -> Result<SemanticContext, 
             };
             require_non_blank(entity_field, &format!("{context}.entity_field"))?;
             SemanticContext::SharedEntityPair {
+                #[cfg(any(feature = "semantic", test))]
                 entity_field: entity_field.to_owned(),
             }
         }

@@ -11,6 +11,7 @@ use pulldown_cmark::{Options, Parser, Tag, TagEnd};
 use super::MarkdownOptions;
 use super::anchors::{self, Anchor, AnchorKind};
 use super::blocks::Input;
+#[cfg(any(feature = "semantic", test))]
 use super::claims::{ClaimTracker, ClaimUnit};
 use super::code::{self, CodeBlock, CodeBlockKind};
 use super::line_index::{LineIndex, SourceSpan, trim_range_end};
@@ -27,6 +28,7 @@ pub(super) struct BodyParts {
     pub link_destinations: Vec<Range<usize>>,
     pub code_blocks: Vec<CodeBlock>,
     pub inline_code: Vec<SourceSpan>,
+    #[cfg(any(feature = "semantic", test))]
     pub claim_units: Vec<ClaimUnit>,
 }
 
@@ -46,6 +48,7 @@ pub(super) fn walk(
         code: None,
         image_depth: 0,
         open_links: Vec::new(),
+        #[cfg(any(feature = "semantic", test))]
         claims: ClaimTracker::default(),
         parts: BodyParts::default(),
     };
@@ -67,7 +70,10 @@ pub(super) fn walk(
     walk.parts
         .link_destinations
         .sort_by_key(|range| range.start);
-    walk.parts.claim_units = walk.claims.finish(source, index);
+    #[cfg(any(feature = "semantic", test))]
+    {
+        walk.parts.claim_units = walk.claims.finish(source, index);
+    }
     walk.parts
 }
 
@@ -100,6 +106,7 @@ struct Walk<'a> {
     /// One entry per open link or image. For an inline one, the offset where the link
     /// text read so far ends, which is where its `](destination)` tail can begin.
     open_links: Vec<Option<usize>>,
+    #[cfg(any(feature = "semantic", test))]
     claims: ClaimTracker,
     parts: BodyParts,
 }
@@ -115,11 +122,15 @@ impl Walk<'_> {
         match event {
             Event::Start(tag) => self.start(tag, range),
             Event::End(tag) => self.end(tag, range),
-            Event::Text(text) => {
+            #[cfg(any(feature = "semantic", test))]
+            Event::Text(text)
+                if self.code.is_none() && self.heading.is_none() && self.image_depth == 0 =>
+            {
+                self.claims.text(&text);
+            }
+            Event::Text(_) => {
                 if let Some(code) = &mut self.code {
                     code.content_end = Some(range.end);
-                } else if self.heading.is_none() && self.image_depth == 0 {
-                    self.claims.text(&text);
                 }
             }
             Event::Code(_) => self.parts.inline_code.push(self.span(range)),
@@ -138,8 +149,11 @@ impl Walk<'_> {
                     has_image: false,
                 });
             }
+            #[cfg(any(feature = "semantic", test))]
             Tag::Paragraph => self.claims.start_paragraph(range),
+            #[cfg(any(feature = "semantic", test))]
             Tag::List(_) => self.claims.start_list(range.start),
+            #[cfg(any(feature = "semantic", test))]
             Tag::Item => self.claims.start_item(range.start),
             Tag::CodeBlock(kind) => {
                 self.code = Some(OpenCode {
@@ -176,8 +190,10 @@ impl Walk<'_> {
             }
             TagEnd::Paragraph => {
                 self.html.reset();
+                #[cfg(any(feature = "semantic", test))]
                 self.claims.end_paragraph();
             }
+            #[cfg(any(feature = "semantic", test))]
             TagEnd::Item => self.claims.end_item(range.end),
             TagEnd::CodeBlock => self.finish_code_block(range),
             TagEnd::Link => self.inline_destination(&range),

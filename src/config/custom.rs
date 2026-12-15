@@ -5,15 +5,19 @@ use std::collections::BTreeSet;
 
 use regex::{Regex, RegexSet};
 
+#[cfg(any(feature = "native", test))]
+use super::SemanticMode;
 use super::facts::FactsRule;
 use super::matchers::{DocMatcher, GlobList, compile_regex, require_non_blank};
 use super::raw::{
     RawGenerated, RawPathRefs, RawPattern, RawRegistry, RawRule, RawRules, RawVocabulary,
 };
 use super::semantic::SemanticRule;
-use super::{ConfigError, SemanticMode, Severity};
+use super::{ConfigError, Severity};
 use crate::diagnostic::RepoPath;
-use crate::rules::{CustomRuleId, RuleTier};
+use crate::rules::CustomRuleId;
+#[cfg(any(feature = "native", test))]
+use crate::rules::RuleTier;
 
 /// Header shared by every custom rule family.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +27,7 @@ pub struct RuleHeader {
     /// Severity of the rule's findings (default `error`).
     pub severity: Severity,
     /// Summary shown by `doclint rules` and `--explain`; never part of a finding.
+    #[cfg(any(feature = "native", test))]
     pub description: Option<String>,
     /// Finding message override; `None` keeps the family's per-finding message. It is
     /// also the rule's summary when `description` is unset.
@@ -48,6 +53,7 @@ impl RuleHeader {
         Ok(Self {
             id,
             severity: raw.severity().unwrap_or(Severity::Error),
+            #[cfg(any(feature = "native", test))]
             description: raw.description().map(str::to_owned),
             message: raw.message().map(str::to_owned),
             remedy: raw.remedy().map(str::to_owned),
@@ -454,6 +460,7 @@ impl CustomRule {
     }
 
     /// Engine tier the family executes in.
+    #[cfg(any(feature = "native", test))]
     pub const fn tier(&self) -> RuleTier {
         match self {
             Self::Pattern(_) | Self::Vocabulary(_) => RuleTier::Tier1,
@@ -486,6 +493,7 @@ impl CustomRule {
 
     /// One-line summary: the configured `description`, else the configured `message`,
     /// else a description generated from the rule's own keys.
+    #[cfg(any(feature = "native", test))]
     pub fn summary(&self) -> String {
         let header = self.header();
         if let Some(text) = header.description.as_ref().or(header.message.as_ref()) {
@@ -512,6 +520,7 @@ impl CustomRule {
     }
 
     /// Conditions beyond rule selection under which the rule runs, for rule summaries.
+    #[cfg(any(feature = "native", test))]
     pub(super) fn conditions(&self) -> Vec<String> {
         let mut conditions = Vec::new();
         match self {

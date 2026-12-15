@@ -3,13 +3,18 @@
 //! Every check dispatches on the stored [`LinkOccurrence`] outcome: nothing here splits,
 //! decodes, or resolves a destination again.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "native")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+#[cfg(feature = "native")]
 use std::fs;
+#[cfg(feature = "native")]
 use std::path::Path;
 
 use super::{BuiltinRule, DocContext, MAX_SUGGESTIONS, code_list, nearest, similar};
 use crate::diagnostic::{Finding, FindingIdentity, RepoPath, split_name};
+#[cfg(feature = "native")]
 use crate::git::{GitContext, GitError, IgnoreQuery, IgnoreStatus, is_absent};
 use crate::markdown::{Heading, WikilinkFragment};
 use crate::workspace::{
@@ -19,14 +24,33 @@ use crate::workspace::{
 
 /// Git supplies optional context for a remedy, never permission to drop a finding.
 pub(super) enum IgnoreEvidence {
+    #[cfg(feature = "native")]
     NotNeeded,
     OutsideWorkTree,
+    #[cfg(feature = "native")]
     Classified(BTreeMap<IgnoreQuery, IgnoreStatus>),
+    #[cfg(feature = "native")]
     Unavailable(GitError),
 }
 
 impl IgnoreEvidence {
-    pub(super) fn gather(root: &Path, targets: &[DocContext<'_>]) -> Self {
+    #[cfg(not(feature = "native"))]
+    pub(super) fn gather(_: &PathIndex, _: &[DocContext<'_>]) -> Self {
+        Self::OutsideWorkTree
+    }
+
+    #[cfg(not(feature = "native"))]
+    fn ignored(&self, _: &RepoPath, _: bool) -> bool {
+        match self {
+            Self::OutsideWorkTree => false,
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(super) fn gather(index: &PathIndex, targets: &[DocContext<'_>]) -> Self {
+        let Some(root) = index.disk_root() else {
+            return Self::OutsideWorkTree;
+        };
         let mut queries = BTreeSet::new();
         for ctx in targets
             .iter()
@@ -56,6 +80,7 @@ impl IgnoreEvidence {
         }
     }
 
+    #[cfg(feature = "native")]
     fn status(&self, query: &IgnoreQuery) -> Result<Option<IgnoreStatus>, &GitError> {
         match self {
             Self::NotNeeded | Self::OutsideWorkTree => Ok(None),
@@ -64,6 +89,7 @@ impl IgnoreEvidence {
         }
     }
 
+    #[cfg(feature = "native")]
     fn ignored(&self, path: &RepoPath, trailing_slash: bool) -> bool {
         let ignored = |query| matches!(self.status(&query), Ok(Some(IgnoreStatus::Ignored)));
         ignored(IgnoreQuery::path(path.clone()))
@@ -360,6 +386,13 @@ impl Site<'_> {
 
     /// `LNK003` for a `file:` URL no mount covers, unless it is exempt; `LNK001` and
     /// `LNK002` for a mapped one.
+    #[cfg_attr(
+        not(feature = "native"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Only native external mounts can fail during this shared link check"
+        )
+    )]
     fn file_url(
         &self,
         url: &FileUrl,
@@ -381,6 +414,7 @@ impl Site<'_> {
                 self.literal_space(url, findings);
                 self.repo_target(target, fragment, url.trailing_slash, findings);
             }
+            #[cfg(feature = "native")]
             FileLocation::External { mount, path } => {
                 self.literal_space(url, findings);
                 self.external_target(mount, path, findings)?;
@@ -418,6 +452,7 @@ impl Site<'_> {
     ///
     /// Only an active `LNK001` touches the disk outside the lint root. A path that can be
     /// neither found nor ruled out is an error, never a pass.
+    #[cfg(feature = "native")]
     fn external_target(
         &self,
         mount: &str,

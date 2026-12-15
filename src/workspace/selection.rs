@@ -1,20 +1,29 @@
 //! Stage 1: which files exist, which are lint targets, and what changed.
 
 use std::collections::BTreeSet;
+#[cfg(feature = "native")]
 use std::fs;
+#[cfg(feature = "native")]
 use std::io;
+#[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "native")]
 use ignore::WalkBuilder;
 
+#[cfg(feature = "native")]
 use super::WorkspaceError;
-use crate::config::{CompiledPolicy, CustomRule, DocScope, Settings};
+#[cfg(feature = "native")]
+use crate::config::Settings;
+use crate::config::{CompiledPolicy, CustomRule, DocScope};
 use crate::diagnostic::RepoPath;
+#[cfg(feature = "native")]
 use crate::git::{GitContext, is_absent};
 use crate::rules::CustomRuleId;
 
 /// Command-line scoping of a run.
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg(feature = "native")]
 pub struct SelectionRequest<'a> {
     /// Repeatable `--file` values, relative to the lint root. Empty means no `--file` scope.
     pub files: &'a [String],
@@ -28,7 +37,18 @@ pub enum DiffScope {
     /// No `--diff-base` was given, so change state does not narrow the targets.
     NotRequested,
     /// Every path changed since the diff base, sorted; empty when nothing changed.
+    #[cfg(feature = "native")]
     Changed(Vec<RepoPath>),
+}
+
+impl DiffScope {
+    fn paths(&self) -> Option<&[RepoPath]> {
+        match self {
+            Self::NotRequested => None,
+            #[cfg(feature = "native")]
+            Self::Changed(paths) => Some(paths),
+        }
+    }
 }
 
 /// Outcome of the repository walk and of `--file` / `--diff-base` scoping.
@@ -57,6 +77,7 @@ pub struct Selection {
 
 impl Selection {
     /// Walks `root` and applies `request`, asking Git for changed paths when a diff base is set.
+    #[cfg(feature = "native")]
     pub fn select(
         root: &Path,
         policy: &CompiledPolicy,
@@ -76,6 +97,7 @@ impl Selection {
     /// `settings.respect_gitignore` is `true` inside a Git repository. Hidden dotfiles,
     /// `.ignore` files, and symbolic links to directories are never skipped/followed on
     /// their own.
+    #[cfg(feature = "native")]
     pub fn with_diff(
         root: &Path,
         policy: &CompiledPolicy,
@@ -85,19 +107,36 @@ impl Selection {
         let settings = &policy.settings;
         let walk_roots = WalkRoots::resolve(root, settings)?;
         let inventory = walk(&walk_roots, settings)?;
-        let changed: Option<BTreeSet<&RepoPath>> = match &diff {
-            DiffScope::NotRequested => None,
-            DiffScope::Changed(paths) => Some(paths.iter().collect()),
-        };
-        let gitignored = match &changed {
+        let gitignored = match diff.paths() {
             Some(paths) if walk_roots.git_root.is_some() => {
                 gitignored_changed(&walk_roots, settings, paths)?
             }
             _ => BTreeSet::new(),
         };
-        let files = explicit_files(root, files, changed.as_ref())?;
+        let files = explicit_files(root, files, diff.paths())?;
+        Ok(Self::from_inventory(
+            policy,
+            inventory,
+            files.as_ref(),
+            diff,
+            &gitignored,
+        ))
+    }
+
+    /// Shared selection after gathering all source-specific evidence.
+    pub(crate) fn from_inventory(
+        policy: &CompiledPolicy,
+        inventory: BTreeSet<RepoPath>,
+        files: Option<&BTreeSet<RepoPath>>,
+        diff: DiffScope,
+        gitignored: &BTreeSet<RepoPath>,
+    ) -> Self {
+        let settings = &policy.settings;
+        let changed = diff
+            .paths()
+            .map(|paths| paths.iter().collect::<BTreeSet<_>>());
         let in_scope = |path: &RepoPath| {
-            settings.is_included(path) && files.as_ref().is_none_or(|files| files.contains(path))
+            settings.is_included(path) && files.is_none_or(|files| files.contains(path))
         };
 
         let targets = inventory
@@ -146,13 +185,13 @@ impl Selection {
                 (eligible && triggered).then(|| rule.header.id.clone())
             })
             .collect();
-        Ok(Self {
+        Self {
             inventory,
             targets,
             diff,
             frozen_changed,
             registries,
-        })
+        }
     }
 }
 
@@ -160,10 +199,11 @@ impl Selection {
 ///
 /// Each value must name a file on disk. A missing file is accepted only when it changed
 /// since the diff base, which is how a deleted document is named.
+#[cfg(feature = "native")]
 fn explicit_files(
     root: &Path,
     inputs: &[String],
-    changed: Option<&BTreeSet<&RepoPath>>,
+    changed: Option<&[RepoPath]>,
 ) -> Result<Option<BTreeSet<RepoPath>>, WorkspaceError> {
     if inputs.is_empty() {
         return Ok(None);
@@ -188,7 +228,7 @@ fn explicit_files(
                 });
             }
         };
-        if !is_file && !changed.is_some_and(|changed| changed.contains(&path)) {
+        if !is_file && changed.is_none_or(|changed| changed.binary_search(&path).is_err()) {
             return Err(WorkspaceError::MissingFile { path });
         }
         files.insert(path);
@@ -203,11 +243,13 @@ fn explicit_files(
 /// `walk_root`. Global Git excludes anchor to `git_root`, while traversal and returned
 /// [`RepoPath`]s stay relative to the lint root. Outside any Git repository (or when
 /// `respect_gitignore` is `false`), Git-ignore loading is disabled completely.
+#[cfg(feature = "native")]
 struct WalkRoots {
     walk_root: PathBuf,
     git_root: Option<PathBuf>,
 }
 
+#[cfg(feature = "native")]
 impl WalkRoots {
     fn resolve(root: &Path, settings: &Settings) -> Result<Self, WorkspaceError> {
         let root_error = |source| WorkspaceError::Root {
@@ -256,6 +298,7 @@ impl WalkRoots {
 }
 
 /// Nearest ancestor of canonical `dir` holding a `.git` directory or file.
+#[cfg(feature = "native")]
 fn enclosing_git_root(dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
     for ancestor in dir.ancestors() {
         let dot_git = ancestor.join(".git");
@@ -275,16 +318,17 @@ fn enclosing_git_root(dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
 
 /// Subset of `changed` paths excluded by Git ignore rules, short-circuiting paths already
 /// excluded by `settings.ignore_set` so pruned directories are never inspected.
-fn gitignored_changed<'a>(
+#[cfg(feature = "native")]
+fn gitignored_changed(
     roots: &WalkRoots,
     settings: &Settings,
-    changed: &BTreeSet<&'a RepoPath>,
-) -> Result<BTreeSet<&'a RepoPath>, WorkspaceError> {
+    changed: &[RepoPath],
+) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
     let mut ignored = BTreeSet::new();
     let Some(mut matcher) = roots.builder().build_matchers().into_iter().next() else {
         return Ok(ignored);
     };
-    for &path in changed {
+    for path in changed {
         if settings.ignore_set.is_match(path) {
             continue;
         }
@@ -293,7 +337,7 @@ fn gitignored_changed<'a>(
             return Err(WorkspaceError::Walk(err));
         }
         if verdict.is_ignore() {
-            ignored.insert(path);
+            ignored.insert(path.clone());
         }
     }
     Ok(ignored)
@@ -301,6 +345,7 @@ fn gitignored_changed<'a>(
 
 /// Lists every file below `roots.walk_root` that `settings.ignore` (and optional Git
 /// ignores) do not exclude.
+#[cfg(feature = "native")]
 fn walk(roots: &WalkRoots, settings: &Settings) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
     let prune = settings.dir_prune_set.clone();
     let base = roots.walk_root.clone();

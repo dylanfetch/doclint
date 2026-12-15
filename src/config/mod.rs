@@ -6,7 +6,9 @@
 
 use std::error::Error;
 use std::fmt;
+#[cfg(feature = "native")]
 use std::io;
+#[cfg(feature = "native")]
 use std::path::PathBuf;
 
 mod custom;
@@ -21,19 +23,23 @@ mod semantic;
 mod settings;
 
 pub use custom::{
-    CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, PrefixRoot,
-    RegistryRule, RuleHeader, VocabEntry, VocabSet, VocabularyRule, VocabularySource,
+    CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, RegistryRule,
+    RuleHeader, VocabEntry, VocabSet, VocabularyRule, VocabularySource,
 };
 pub use enums::{
     DocScope, DuplicateHeadingSlugs, EnumVariant, FrontmatterType, SemanticMode, Severity,
     SluggerDialect,
 };
 pub use facts::{FactCheck, FactsRule};
-pub use kinds::{Conditional, FieldSpec, FrontmatterSchema, Kind};
-pub use matchers::{DocMatcher, FullMatchRegex, GlobList};
-pub use policy::{CONFIG_FILE_NAME, CompiledPolicy, DocPolicy, RuleInfo};
-pub use selector::{OffReason, RuleSelection, RuleSet};
-pub use semantic::{Criteria, SemanticContext, SemanticRule};
+pub use kinds::{FieldSpec, FrontmatterSchema, Kind};
+pub use matchers::GlobList;
+#[cfg(feature = "native")]
+pub use policy::{CONFIG_FILE_NAME, RuleInfo};
+pub use policy::{CompiledPolicy, DocPolicy};
+#[cfg(feature = "native")]
+pub use semantic::SemanticRule;
+#[cfg(feature = "semantic")]
+pub use semantic::{Criteria, SemanticContext};
 pub use settings::{
     DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, FileUrlMount, LinkFallbacks,
     MountTarget, Settings, UNSUGGESTED_DIRS,
@@ -43,6 +49,7 @@ pub use settings::{
 #[derive(Debug)]
 pub enum ConfigError {
     /// The config file exists but could not be read, or an explicit path is missing.
+    #[cfg(feature = "native")]
     Read {
         /// Path that was read.
         path: PathBuf,
@@ -75,6 +82,7 @@ impl ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "native")]
             Self::Read { path, source } => {
                 write!(f, "cannot read config `{}`: {source}", path.display())
             }
@@ -89,6 +97,7 @@ impl fmt::Display for ConfigError {
 impl Error for ConfigError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            #[cfg(feature = "native")]
             Self::Read { source, .. } => Some(source),
             Self::Parse { .. } | Self::Invalid { .. } => None,
         }

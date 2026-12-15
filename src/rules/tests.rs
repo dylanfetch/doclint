@@ -19,7 +19,7 @@ fn try_lint(
         diff_base,
     };
     let selection = Selection::select(tree.path(), &policy, request)?;
-    let collected = crate::collect_findings(
+    let collected = crate::native::collect_findings(
         tree.path(),
         &policy,
         selection,
@@ -30,7 +30,7 @@ fn try_lint(
         // A built-in reports its registry severity; a custom rule the severity its header
         // declares, which is `error` unless a test says otherwise.
         let expected = match finding.code.as_builtin() {
-            Some(rule) => rule.default_severity(),
+            Some(rule) => rule.spec().default_severity,
             None => custom_severity(&policy, finding.code.as_str()),
         };
         assert_eq!(finding.severity, expected, "{}", finding.code);
@@ -269,7 +269,9 @@ fn missing_links_survive_non_repo_and_failed_git_discovery() {
     assert_eq!(lint(&tree, ""), expected);
     assert!(matches!(
         try_lint(&tree, PATH_REFS, None),
-        Err(CheckError::Workspace(WorkspaceError::Git(_)))
+        Err(CheckError(crate::CheckFailure::Workspace(
+            WorkspaceError::Git(_)
+        )))
     ));
 }
 
@@ -409,7 +411,10 @@ fn file_urls_are_checked_below_mounts_and_rejected_elsewhere() {
     tree.write("docs/a.md", unreadable);
     if cfg!(unix) {
         let err = try_lint(&tree, &mounted, None).expect_err("name too long");
-        let io = matches!(err, CheckError::Workspace(WorkspaceError::Io { .. }));
+        let io = matches!(
+            err,
+            CheckError(crate::CheckFailure::Workspace(WorkspaceError::Io { .. }))
+        );
         assert!(io, "{err}");
     }
     let disabled = mounted.replacen("include", "ignore_rules = ['LNK001']\ninclude", 1);
@@ -1006,7 +1011,10 @@ fn vocabulary_glossaries_are_read_lazily_and_validated() {
     let invalid = |glossary: &str| {
         tree.write("glossary.md", glossary);
         let err = try_lint(&tree, config, None).expect_err("invalid glossary");
-        assert!(matches!(err, CheckError::Config(_)), "{err}");
+        assert!(
+            matches!(err, CheckError(crate::CheckFailure::Config(_))),
+            "{err}"
+        );
         err.to_string()
     };
     let empty_list = invalid("**GitHub**: The forge.\n\n_Avoid_:\n");
@@ -1025,7 +1033,10 @@ fn vocabulary_glossaries_are_read_lazily_and_validated() {
     std::fs::remove_file(tree.path().join("glossary.md")).expect("remove glossary");
     let err = try_lint(&tree, config, None).expect_err("missing glossary");
     assert!(
-        matches!(err, CheckError::Workspace(WorkspaceError::Io { .. })),
+        matches!(
+            err,
+            CheckError(crate::CheckFailure::Workspace(WorkspaceError::Io { .. }))
+        ),
         "{err}"
     );
     std::fs::remove_file(tree.path().join("docs/a.md")).expect("remove target");
@@ -1127,7 +1138,10 @@ fn path_ref_rules_flag_missing_paths_unless_git_ignores_them() {
     plain.write(".git", "gitdir: ./no-such-git-dir\n");
     let err = try_lint(&plain, PATH_REFS, None).expect_err("unreadable repository");
     assert!(
-        matches!(err, CheckError::Workspace(WorkspaceError::Git(_))),
+        matches!(
+            err,
+            CheckError(crate::CheckFailure::Workspace(WorkspaceError::Git(_)))
+        ),
         "{err}"
     );
     plain.write(

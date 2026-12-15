@@ -1,9 +1,10 @@
-//! Document-level tests of the body walk through [`ParsedDoc::parse`].
+//! Document-level tests of the body walk through [`ParsedDoc::parse_with`].
 
+use super::claims::ClaimUnitKind;
 use super::*;
 
 fn parse(source: &str) -> ParsedDoc {
-    ParsedDoc::parse(source, SluggerDialect::Gfm)
+    ParsedDoc::parse_with(source, MarkdownOptions::default())
 }
 
 /// `(covered source text, start line, end line)` of a span.
@@ -72,7 +73,13 @@ fn leading_escape_does_not_create_a_custom_id() {
 #[test]
 fn slugger_dialect_is_applied_per_document() {
     let source = "## A - B\n\n## A - B\n";
-    let toc = ParsedDoc::parse(source, SluggerDialect::Toc);
+    let toc = ParsedDoc::parse_with(
+        source,
+        MarkdownOptions {
+            dialect: SluggerDialect::Toc,
+            ..MarkdownOptions::default()
+        },
+    );
     let slugs = |doc: &ParsedDoc| -> Vec<String> {
         doc.headings
             .iter()

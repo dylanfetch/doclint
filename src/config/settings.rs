@@ -168,6 +168,7 @@ pub struct Settings {
     /// Directories whose whole subtree is ignored, so a walker may skip them unread.
     pub dir_prune_set: GlobList,
     /// When `true`, also exclude files matched by Git ignore rules inside a Git repository.
+    #[cfg(any(feature = "native", test))]
     pub respect_gitignore: bool,
     /// Heading anchor slugger.
     pub slugger: SluggerDialect,
@@ -213,6 +214,7 @@ impl Settings {
             include_set: GlobList::compile(&include, "settings.include")?,
             dir_prune_set: GlobList::compile(&prunable, "settings.ignore")?,
             ignore_set,
+            #[cfg(any(feature = "native", test))]
             respect_gitignore: raw.respect_gitignore,
             slugger: raw.slugger,
             duplicate_heading_slugs: raw.duplicate_heading_slugs,
@@ -496,11 +498,6 @@ mod tests {
         assert_eq!(settings.root_link_base, None);
         assert!(settings.generated_targets.is_empty());
         assert_eq!(settings.link_fallbacks, LinkFallbacks::default());
-        let starter = compile_for_test(crate::init::STARTER_CONFIG)
-            .expect("starter")
-            .settings;
-        assert!(starter.generated_targets.is_empty());
-        assert_eq!(starter.link_fallbacks, settings.link_fallbacks);
         assert_eq!(settings.file_url_roots, []);
         assert_eq!(settings.ignore_unmounted_file_urls, [""; 0]);
         assert_eq!(settings.baseline, None);

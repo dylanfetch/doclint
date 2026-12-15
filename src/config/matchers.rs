@@ -63,7 +63,7 @@ impl GlobList {
 
     /// Returns `true` when any pattern matches `path`.
     pub fn is_match(&self, path: &RepoPath) -> bool {
-        self.set.is_match(path.as_str())
+        self.is_match_str(path.as_str())
     }
 
     /// Returns `true` when any pattern matches a normalized repository-relative path slice.
@@ -77,6 +77,7 @@ impl GlobList {
     }
 
     /// Returns `true` when the list holds no patterns and therefore matches nothing.
+    #[cfg(any(feature = "native", test))]
     pub fn is_empty(&self) -> bool {
         self.patterns.is_empty()
     }
@@ -109,6 +110,7 @@ impl DocMatcher {
     }
 
     /// Describes the restriction for rule summaries, or `None` when every document matches.
+    #[cfg(any(feature = "native", test))]
     pub fn restriction(&self) -> Option<String> {
         let files = self
             .files

@@ -1,6 +1,6 @@
 //! Markdown and YAML 1.2 frontmatter parser.
 //!
-//! [`ParsedDoc::parse`] turns one document into typed, positioned facts in a
+//! [`ParsedDoc::parse_with`] turns one document into typed, positioned facts in a
 //! single pass: frontmatter, headings, anchors, links, wikilinks, code ranges,
 //! raw HTML, and claim units. It is collect-all — broken frontmatter never stops
 //! the body from being parsed — and purely syntactic: link decoding, resolution
@@ -11,6 +11,7 @@
 
 mod anchors;
 mod blocks;
+#[cfg(any(feature = "semantic", test))]
 mod claims;
 mod code;
 mod frontmatter;
@@ -25,14 +26,14 @@ mod tests;
 use std::ops::Range;
 
 pub use anchors::{Anchor, AnchorKind};
-pub use claims::{ClaimUnit, ClaimUnitKind};
+#[cfg(any(feature = "semantic", test))]
+pub use claims::ClaimUnit;
 pub use code::{CodeBlock, CodeBlockKind};
 pub use frontmatter::{
-    FrontmatterEntry, FrontmatterItem, FrontmatterState, FrontmatterValue, FrontmatterWikilink,
-    SpanProvenance, is_calendar_date,
+    FrontmatterEntry, FrontmatterState, FrontmatterValue, SpanProvenance, is_calendar_date,
 };
 pub use line_index::{LineIndex, SourceSpan};
-pub use slug::{Slugger, slugify};
+
 pub use wikilinks::{BlockId, Wikilink, WikilinkFragment};
 
 use crate::config::{DuplicateHeadingSlugs, SluggerDialect};
@@ -139,21 +140,11 @@ pub struct ParsedDoc {
     /// Inline code spans, including their backticks.
     pub inline_code: Vec<SourceSpan>,
     /// Paragraph and list-item claim units.
+    #[cfg(any(feature = "semantic", test))]
     pub claim_units: Vec<ClaimUnit>,
 }
 
 impl ParsedDoc {
-    /// Parses `source`, slugging headings with `slugger`.
-    pub fn parse(source: &str, slugger: SluggerDialect) -> Self {
-        Self::parse_with(
-            source,
-            MarkdownOptions {
-                dialect: slugger,
-                ..MarkdownOptions::default()
-            },
-        )
-    }
-
     pub(crate) fn parse_with(source: &str, options: MarkdownOptions) -> Self {
         let line_index = LineIndex::new(source);
         let frontmatter = frontmatter::parse(source, &line_index);
@@ -184,6 +175,7 @@ impl ParsedDoc {
             link_destinations: parts.link_destinations,
             code_blocks: parts.code_blocks,
             inline_code: parts.inline_code,
+            #[cfg(any(feature = "semantic", test))]
             claim_units: parts.claim_units,
         }
     }

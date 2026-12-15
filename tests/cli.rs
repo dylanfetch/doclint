@@ -205,10 +205,13 @@ fn schema_prints_text_sections_and_json_schema() {
 fn rules_reports_effective_state_and_rejects_bad_configs() {
     let dir = workdir("rules");
     let zero_config = stdout(&doclint(&dir, &["rules"]));
-    assert_eq!(
-        zero_config.lines().count(),
-        doclint::rules::BUILTIN_RULES.len()
-    );
+    let rows: Vec<Value> =
+        serde_json::from_str(&stdout(&doclint(&dir, &["rules", "--format", "json"])))
+            .expect("rules JSON");
+    assert_eq!(zero_config.lines().count(), rows.len());
+    for (line, row) in zero_config.lines().zip(rows) {
+        assert_eq!(line.split_whitespace().next(), row["id"].as_str());
+    }
     assert!(zero_config.contains("Duplicate heading ID or reserved layout ID collision"));
     assert!(zero_config.contains("LNK001  tier2  error    on "));
     assert!(zero_config.contains("scheme:// link outside settings.external_schemes"));
@@ -268,17 +271,11 @@ fn rules_reports_effective_state_and_rejects_bad_configs() {
 #[test]
 fn init_creates_a_usable_config_and_never_overwrites() {
     let dir = workdir("init");
+    let before = stdout(&doclint(&dir, &["rules"]));
     let created = stdout(&doclint(&dir, &["init"]));
     assert!(created.starts_with("Created doclint.toml."));
     let config = dir.join("doclint.toml");
-    assert_eq!(
-        fs::read_to_string(&config).expect("read config"),
-        doclint::init::STARTER_CONFIG
-    );
-    assert_eq!(
-        stdout(&doclint(&dir, &["rules"])).lines().count(),
-        doclint::rules::BUILTIN_RULES.len()
-    );
+    assert_eq!(stdout(&doclint(&dir, &["rules"])), before);
 
     fs::write(&config, "# edited by hand\n").expect("edit config");
     let refused = failure(&doclint(&dir, &["init"]));

@@ -8,7 +8,6 @@ use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use rayon::prelude::*;
 use serde::{Serialize, Serializer};
 
 use crate::config::{
@@ -23,6 +22,7 @@ mod links;
 mod structure;
 
 #[cfg(test)]
+#[cfg(feature = "native")]
 mod tests;
 
 /// Reserved selector keyword handled by `doclint.toml` policy selectors.
@@ -31,6 +31,7 @@ pub const RESERVED_ALL_SELECTOR: &str = "ALL";
 /// Execution tier for a lint rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg(any(feature = "native", test))]
 pub enum RuleTier {
     /// Single-document deterministic AST, structure, frontmatter, pattern, and vocabulary checks.
     Tier1,
@@ -40,6 +41,7 @@ pub enum RuleTier {
     Tier3,
 }
 
+#[cfg(any(feature = "native", test))]
 impl RuleTier {
     /// Canonical lowercase wire spelling.
     pub const fn as_str(self) -> &'static str {
@@ -51,6 +53,7 @@ impl RuleTier {
     }
 }
 
+#[cfg(any(feature = "native", test))]
 impl fmt::Display for RuleTier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -104,6 +107,7 @@ impl KindRequirement {
 
     /// Explanation for `doclint rules` and `--explain` when no active kind satisfies this
     /// requirement; `None` when the rule requires no kind configuration.
+    #[cfg(any(feature = "native", test))]
     pub fn off_reason(self, only_non_live: bool) -> Option<String> {
         let kind = if only_non_live { "live kind" } else { "kind" };
         let clause = match self {
@@ -127,6 +131,7 @@ pub struct BuiltinRuleSpec {
     /// Canonical rule code (e.g. `LNK001`).
     pub code: &'static str,
     /// Engine tier where this rule executes.
+    #[cfg(any(feature = "native", test))]
     pub tier: RuleTier,
     /// Document scope required for this rule to apply.
     pub required_scope: DocScope,
@@ -137,6 +142,7 @@ pub struct BuiltinRuleSpec {
     /// Default diagnostic severity emitted by checkers.
     pub default_severity: Severity,
     /// Concise one-line rule summary for `doclint rules` and `--explain`.
+    #[cfg(any(feature = "native", test))]
     pub summary: &'static str,
 }
 
@@ -159,6 +165,7 @@ impl BuiltinRuleSpec {
 
     /// Explanation when no active kind satisfies this rule's kind-configuration
     /// requirement; `None` when the rule requires no kind configuration.
+    #[cfg(any(feature = "native", test))]
     pub fn unconfigured_reason(&self, only_non_live: bool) -> Option<String> {
         self.kind_requirement.off_reason(only_non_live)
     }
@@ -181,7 +188,7 @@ macro_rules! define_builtin_rules {
     ) => {
         /// Exhaustive enumeration of all built-in `doclint` rules.
         ///
-        /// Generated together with [`BUILTIN_RULES`], [`BuiltinRule::ALL`], and
+        /// Generated together with [`BUILTIN_RULES`] and
         /// [`BuiltinRule::spec`] from a single declaration so variants and registry
         /// metadata cannot drift.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -198,11 +205,13 @@ macro_rules! define_builtin_rules {
                 BuiltinRuleSpec {
                     rule: BuiltinRule::$variant,
                     code: $code,
+                    #[cfg(any(feature = "native", test))]
                     tier: $tier,
                     required_scope: $scope,
                     kind_requirement: $kind_requirement,
                     default_enabled: $enabled,
                     default_severity: $severity,
+                    #[cfg(any(feature = "native", test))]
                     summary: $summary,
                 },
             )+
@@ -210,6 +219,7 @@ macro_rules! define_builtin_rules {
 
         impl BuiltinRule {
             /// All built-in rules in canonical registry order.
+            #[cfg(test)]
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
 
             /// Returns the static metadata specification for this built-in rule.
@@ -401,11 +411,6 @@ impl BuiltinRule {
         self.spec().code
     }
 
-    /// Default diagnostic severity from [`BUILTIN_RULES`].
-    pub const fn default_severity(self) -> Severity {
-        self.spec().default_severity
-    }
-
     /// Resolves a canonical built-in code string (case-sensitive).
     pub fn from_code(code: &str) -> Option<Self> {
         BUILTIN_RULES
@@ -551,6 +556,7 @@ impl RuleId {
     }
 
     /// Returns `Some(BuiltinRule)` if this identifier names a built-in rule.
+    #[cfg(any(feature = "native", test))]
     pub const fn as_builtin(&self) -> Option<BuiltinRule> {
         match self {
             Self::Builtin(rule) => Some(*rule),
@@ -689,17 +695,14 @@ pub fn check_builtins(
         .targets()
         .map(|target| DocContext::new(policy, index, docs, target))
         .collect();
-    let evidence = links::IgnoreEvidence::gather(index.root(), &targets);
-    let per_doc: Vec<Result<Vec<Finding>, WorkspaceError>> = targets
-        .par_iter()
-        .map(|ctx| {
-            let mut findings = Vec::new();
-            structure::check(ctx, &mut findings);
-            frontmatter::check(ctx, &mut findings);
-            links::check(ctx, &evidence, &mut findings)?;
-            Ok(findings)
-        })
-        .collect();
+    let evidence = links::IgnoreEvidence::gather(index, &targets);
+    let per_doc: Vec<Result<Vec<Finding>, WorkspaceError>> = index.map_ordered(&targets, |ctx| {
+        let mut findings = Vec::new();
+        structure::check(ctx, &mut findings);
+        frontmatter::check(ctx, &mut findings);
+        links::check(ctx, &evidence, &mut findings)?;
+        Ok(findings)
+    });
     let mut findings = frontmatter::frozen_changes(policy, &selection.frozen_changed);
     for doc_findings in per_doc {
         findings.extend(doc_findings?);
