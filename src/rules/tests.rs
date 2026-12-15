@@ -130,6 +130,8 @@ fn published_links_check_anchors_only_after_finding_a_source() {
     let tree = TempTree::new("published-anchors");
     tree.write("about.md", "## Career\n");
     tree.write("guide/index.md", "## Start\n");
+    tree.write("changelog/0.4.0.md", "## Release\n");
+    tree.write("archive/v1.2.md", "## Notes\n");
     tree.write(
         "index.md",
         "\
@@ -157,8 +159,13 @@ fn published_links_check_anchors_only_after_finding_a_source() {
 [html](/about.html?ref=1#caree)
 [index](/guide/#star)
 [ok](/guide#start)
+[ver ok](/changelog/0.4.0#release)
+[ver bad frag](/changelog/0.4.0#releas)
+[ver moved](/rel/v1.2)
+[ver typo](/changelog/0.4.1)
 [typo](/aboout.html)
 [clean typo](/topics)
+[code miss](/topic.rs)
 ![image](/about.html)
 ",
     );
@@ -171,9 +178,13 @@ fn published_links_check_anchors_only_after_finding_a_source() {
             "LNK002 index.md:1:1 link:/about#caree => did you mean `#career`?",
             "LNK002 index.md:2:1 link:/about.html?ref=1#caree => did you mean `#career`?",
             "LNK002 index.md:3:1 link:/guide/#star => did you mean `#start`?",
-            "LNK001 index.md:5:1 link:/aboout.html => did you mean `about.md`?",
-            "LNK001 index.md:6:1 link:/topics => did you mean `topic.mdx`?",
-            "LNK001 index.md:7:1 link:/about.html => fix the link path, or create `about.html`",
+            "LNK002 index.md:6:1 link:/changelog/0.4.0#releas => did you mean `#release`?",
+            "LNK001 index.md:7:1 link:/rel/v1.2 => did you mean `archive/v1.2.md`?",
+            "LNK001 index.md:8:1 link:/changelog/0.4.1 => did you mean `changelog/0.4.0.md`?",
+            "LNK001 index.md:9:1 link:/aboout.html => did you mean `about.md`?",
+            "LNK001 index.md:10:1 link:/topics => did you mean `topic.mdx`?",
+            "LNK001 index.md:11:1 link:/topic.rs => fix the link path, or create `topic.rs`",
+            "LNK001 index.md:12:1 link:/about.html => fix the link path, or create `about.html`",
         ]
     );
 }

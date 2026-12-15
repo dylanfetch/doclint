@@ -153,6 +153,9 @@ pub(super) fn check(
 /// `LNK003` remedy for an absolute path that is not a `file:` URL.
 const RELATIVE_OR_MOUNTED: &str = "use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it";
 
+/// `LNK001` remedy when Git ignores a missing repository target.
+const IGNORED_TARGET_REMEDY: &str = "Git ignores this path. It may be generated at build time. Verify the build output before adding it to `settings.generated_targets`.";
+
 /// One link occurrence being checked.
 struct Site<'a> {
     ctx: &'a DocContext<'a>,
@@ -228,27 +231,44 @@ impl Site<'_> {
             (RepoTarget::Missing(path), _) => self.report(BuiltinRule::Lnk001, findings, || {
                 let message = format!("{} points at `{path}`, which does not exist", self.label());
                 let remedy = if self.evidence.ignored(path, trailing_slash) {
-                    "Git ignores this path. It may be generated at build time. Verify the build output before adding it to `settings.generated_targets`.".to_owned()
+                    IGNORED_TARGET_REMEDY.to_owned()
                 } else {
                     self.missing_remedy(path, trailing_slash)
                 };
                 (message, remedy)
             }),
             (RepoTarget::File(path), Some(fragment)) => self.anchor(path, fragment, findings),
-            (RepoTarget::File(_) | RepoTarget::Root | RepoTarget::Directory(_) | RepoTarget::Generated(_), _) => {}
+            (
+                RepoTarget::File(_)
+                | RepoTarget::Root
+                | RepoTarget::Directory(_)
+                | RepoTarget::Generated(_),
+                _,
+            ) => {}
         }
     }
 
     fn missing_remedy(&self, path: &RepoPath, trailing_slash: bool) -> String {
+        let mut appended_fallbacks: &[String] = &[];
         let kind = match self.link.kind {
             OccurrenceKind::Image => CandidateKind::ExactType,
             _ if !trailing_slash && matches!(self.link.outcome, LinkOutcome::Repo { .. }) => {
+                let fallbacks = &self.ctx.settings.link_fallbacks;
                 let (_, suffix) = split_name(path.file_name());
-                CandidateKind::MarkdownFriendly(self.ctx.settings.link_fallbacks.sources(suffix))
+                match suffix.and_then(|ext| fallbacks.alias_sources(ext)) {
+                    Some(sources) => CandidateKind::MarkdownFriendly(sources),
+                    None if suffix.is_none() => {
+                        CandidateKind::MarkdownFriendly(fallbacks.fallback_extensions())
+                    }
+                    None => {
+                        appended_fallbacks = fallbacks.fallback_extensions();
+                        CandidateKind::MarkdownFriendly(&[])
+                    }
+                }
             }
             _ => CandidateKind::MarkdownFriendly(&[]),
         };
-        let candidates = unfiltered_candidates(self.ctx.index, path, kind);
+        let candidates = unfiltered_candidates(self.ctx.index, path, kind, appended_fallbacks);
         candidates
             .suggestion(None, |_| true)
             .unwrap_or_else(|| format!("fix the link path, or create `{path}`"))
@@ -329,6 +349,7 @@ impl Site<'_> {
                         self.ctx.index,
                         target,
                         CandidateKind::MarkdownFriendly(&[]),
+                        &[],
                     )
                     .suggestion(Some((target, reference)), |_| true)
                 })
@@ -641,16 +662,64 @@ fn similar_stems<'a>(
     matches
 }
 
+/// Suggestable files of `index` matching `{missing.file_name()}{ext}` for any configured
+/// fallback extension `ext`, ranked by shared trailing parent directories then path order.
+fn same_name_with_fallbacks<'a>(
+    index: &'a PathIndex,
+    missing: &RepoPath,
+    fallbacks: &[String],
+) -> Vec<&'a RepoPath> {
+    let name = missing.file_name();
+    let mut named: Vec<&RepoPath> = Vec::new();
+    for ext in fallbacks {
+        let candidate = format!("{name}{ext}");
+        named.extend(index.remedy_files_named(&candidate));
+    }
+    named.sort_by_key(|path| std::cmp::Reverse(shared_parent_tail(path, missing)));
+    named
+}
+
+/// Suggestable files with a configured fallback extension whose dotted stem (such as
+/// `0.4.0` in `0.4.0.md` or `v1.2` in `v1.2.md`) is close to `missing`'s full file name.
+fn similar_dotted_clean_stems<'a>(
+    index: &'a PathIndex,
+    missing: &RepoPath,
+    fallbacks: &[String],
+) -> Vec<&'a RepoPath> {
+    let wanted = missing.file_name();
+    let stems = index.remedy_files().filter_map(|file| {
+        let (stem, ext) = split_name(file.file_name());
+        let matches_fallback =
+            ext.is_some_and(|ext| fallbacks.iter().any(|fallback| fallback == ext));
+        (matches_fallback && stem.contains('.')).then_some((stem, file))
+    });
+    similar(wanted, stems)
+}
+
 /// Candidates for callers with no per-candidate eligibility filter: skips the full stem
 /// scan whenever an exact file name already matches.
 fn unfiltered_candidates<'a>(
     index: &'a PathIndex,
     missing: &RepoPath,
     kind: CandidateKind<'_>,
+    appended_fallbacks: &[String],
 ) -> MovedCandidates<'a> {
     let mut candidates = MovedCandidates::same_name_only(index, missing);
+    if candidates.same_name().is_empty() && !appended_fallbacks.is_empty() {
+        candidates.same_name = same_name_with_fallbacks(index, missing, appended_fallbacks);
+    }
     if candidates.same_name().is_empty() {
         candidates.ensure_similar_stems(index, missing, kind);
+        if !appended_fallbacks.is_empty()
+            && candidates
+                .similar_stem()
+                .is_none_or(<[&RepoPath]>::is_empty)
+        {
+            let dotted = similar_dotted_clean_stems(index, missing, appended_fallbacks);
+            if !dotted.is_empty() {
+                candidates.similar_stem = Some(dotted);
+            }
+        }
     }
     candidates
 }

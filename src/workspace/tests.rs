@@ -131,6 +131,8 @@ fn published_links_use_exact_paths_then_ordered_indexed_sources() {
         "site/other/keep.txt",
         "site/other.md",
         "site/v1.2 notes.md",
+        "site/v1.2.md",
+        "site/changelog/0.4.0.md",
         "site/about..md",
         "site/.html.md",
         "site/private.md",
@@ -154,7 +156,7 @@ file_url_roots = { "/repo" = "." }
 [exact](/final) [ignored](/final.html) [exact ignored](/private.md) [hidden](/private)
 [dir](/section) [slash](/section/) [no index](/other/) [no slash](/other)
 [missing dir](/only/) [encoded](/only%2F?x) [escape](/%2E%2E/only) [double](/%256Fnly)
-[space](/v1.2%20notes) [dot](/about.) [dotfile](/.html) [chain](/only.web)
+[space](/v1.2%20notes) [ver](/v1.2#v) [rel](/changelog/0.4.0) [dot](/about.) [dotfile](/.html) [chain](/only.web)
 ![image](/only) ![dir](/section/) ![alias](/topic.html) [mount](file:///repo/site/only)
 [typo](/missing) [declared](/x/../missing.md#absent) ![img](/ghost.png)
 [mounted](file:///repo/site/missing.md) [same](#here) [[only.html]] ![[only.html]]
@@ -180,6 +182,8 @@ file_url_roots = { "/repo" = "." }
             "/%2E%2E/only => escapes /../only",
             "/%256Fnly => missing site/%6Fnly",
             "/v1.2%20notes => file site/v1.2 notes.md",
+            "/v1.2#v => file site/v1.2.md #v",
+            "/changelog/0.4.0 => file site/changelog/0.4.0.md",
             "/about. => file site/about..md",
             "/.html => file site/.html.md",
             "/only.web => missing site/only.web",

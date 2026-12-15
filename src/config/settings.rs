@@ -109,12 +109,15 @@ impl LinkFallbacks {
         })
     }
 
-    /// Source suffixes to try once, in order, for a dotted published suffix or a clean URL.
-    pub fn sources(&self, suffix: Option<&str>) -> &[String] {
-        match suffix {
-            None => &self.extensions,
-            Some(ext) => self.aliases.get(ext).map_or(&[], Vec::as_slice),
-        }
+    /// Source suffixes replacing a configured published extension, or `None` when
+    /// `suffix` has no alias.
+    pub fn alias_sources(&self, suffix: &str) -> Option<&[String]> {
+        self.aliases.get(suffix).map(Vec::as_slice)
+    }
+
+    /// Fallback extensions appended to clean-URL leaves whose suffix has no alias.
+    pub fn fallback_extensions(&self) -> &[String] {
+        &self.extensions
     }
 
     /// Literal filenames to try beneath an existing directory or the root.

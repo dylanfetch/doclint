@@ -453,11 +453,15 @@ impl Resolver<'_> {
     }
 
     fn source_file(&self, path: &RepoPath, policy: &LinkFallbacks) -> Option<RepoPath> {
-        let (stem, suffix) = split_name(path.file_name());
-        let candidates = policy
-            .sources(suffix)
+        let name = path.file_name();
+        let (stem, suffix) = split_name(name);
+        let (base, exts) = match suffix.and_then(|ext| policy.alias_sources(ext)) {
+            Some(sources) => (stem, sources),
+            None => (name, policy.fallback_extensions()),
+        };
+        let candidates = exts
             .iter()
-            .map(|ext| path.resolve_relative(&format!("{stem}{ext}")));
+            .map(|ext| path.resolve_relative(&format!("{base}{ext}")));
         self.index.first_indexed(candidates)
     }
 
