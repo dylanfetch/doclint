@@ -55,6 +55,7 @@ fn show_target(target: &RepoTarget) -> String {
         RepoTarget::Root => "root".to_owned(),
         RepoTarget::File(path) => format!("file {path}"),
         RepoTarget::Directory(path) => format!("dir {path}"),
+        RepoTarget::Generated(path) => format!("generated {path}"),
         RepoTarget::Missing(path) => format!("missing {path}"),
     }
 }
@@ -71,7 +72,9 @@ fn show(outcome: &LinkOutcome) -> String {
         None => String::new(),
     };
     match outcome {
-        LinkOutcome::Repo { target, fragment } => show_target(target) + &anchor(fragment),
+        LinkOutcome::Repo {
+            target, fragment, ..
+        } => show_target(target) + &anchor(fragment),
         LinkOutcome::Wiki {
             candidates,
             fragment,
@@ -85,6 +88,7 @@ fn show(outcome: &LinkOutcome) -> String {
         }
         LinkOutcome::EscapesRoot { decoded } => format!("escapes {decoded}"),
         LinkOutcome::AbsoluteLocal { decoded } => format!("absolute {decoded}"),
+        LinkOutcome::MalformedUrl => "malformed URL".to_owned(),
         LinkOutcome::Invalid(invalid) => format!("invalid {invalid:?}"),
         LinkOutcome::External { scheme } => format!("external {scheme}"),
         LinkOutcome::UnknownScheme { scheme } => format!("unknown scheme {scheme}"),
@@ -108,6 +112,123 @@ fn show(outcome: &LinkOutcome) -> String {
             format!("url {}{space}: {location}{}", url.path, anchor(fragment))
         }
     }
+}
+
+#[test]
+fn published_links_use_exact_paths_then_ordered_indexed_sources() {
+    let tree = TempTree::new("ws-published");
+    for file in [
+        "home.md",
+        "site/home.md",
+        "site/index.md",
+        "site/topic.md",
+        "site/topic.mdx",
+        "site/final",
+        "site/final.md",
+        "site/final.html",
+        "site/section/index.md",
+        "site/section.md",
+        "site/other/keep.txt",
+        "site/other.md",
+        "site/v1.2 notes.md",
+        "site/v1.2.md",
+        "site/changelog/0.4.0.md",
+        "site/about..md",
+        "site/.html.md",
+        "site/private.md",
+        "site/only.md",
+    ] {
+        tree.write(file, "");
+    }
+    let config = r#"[settings]
+root_link_base = "site"
+extend_ignore = ["site/private.md", "site/final.html"]
+link_fallback_extensions = [".mdx", ".md"]
+link_index_files = ["home.md", "index.md"]
+link_extension_aliases = { ".html" = [".md", ".mdx"], ".web" = [".html"] }
+generated_targets = ["site/final.html", "site/topic", "site/missing.md", "site/ghost.png"]
+file_url_roots = { "/repo" = "." }
+"#;
+    tree.write(
+        "read.md",
+        "\
+[base](/) [absolute](/topic?next=/about#%41) [alias](site/topic.html) [case](/topic.HTML)
+[exact](/final) [ignored](/final.html) [exact ignored](/private.md) [hidden](/private)
+[dir](/section) [slash](/section/) [no index](/other/) [no slash](/other)
+[missing dir](/only/) [encoded](/only%2F?x) [escape](/%2E%2E/only) [double](/%256Fnly)
+[space](/v1.2%20notes) [ver](/v1.2#v) [rel](/changelog/0.4.0) [dot](/about.) [dotfile](/.html) [chain](/only.web)
+![image](/only) ![dir](/section/) ![alias](/topic.html) [mount](file:///repo/site/only)
+[typo](/missing) [declared](/x/../missing.md#absent) ![img](/ghost.png)
+[mounted](file:///repo/site/missing.md) [same](#here) [[only.html]] ![[only.html]]
+",
+    );
+    assert_eq!(
+        outcomes(&tree, config, "read.md"),
+        [
+            "/ => file site/home.md",
+            "/topic?next=/about#%41 => file site/topic.mdx #A",
+            "site/topic.html => file site/topic.md",
+            "/topic.HTML => missing site/topic.HTML",
+            "/final => file site/final",
+            "/final.html => file site/final.html",
+            "/private.md => file site/private.md",
+            "/private => missing site/private",
+            "/section => file site/section/index.md",
+            "/section/ => file site/section/index.md",
+            "/other/ => dir site/other",
+            "/other => dir site/other",
+            "/only/ => missing site/only",
+            "/only%2F?x => missing site/only",
+            "/%2E%2E/only => escapes /../only",
+            "/%256Fnly => missing site/%6Fnly",
+            "/v1.2%20notes => file site/v1.2 notes.md",
+            "/v1.2#v => file site/v1.2.md #v",
+            "/changelog/0.4.0 => file site/changelog/0.4.0.md",
+            "/about. => file site/about..md",
+            "/.html => file site/.html.md",
+            "/only.web => missing site/only.web",
+            "/only => missing site/only",
+            "/section/ => dir site/section",
+            "/topic.html => missing site/topic.html",
+            "file:///repo/site/only => url /repo/site/only: /repo -> missing site/only",
+            "/missing => missing site/missing",
+            "/x/../missing.md#absent => generated site/missing.md #absent",
+            "/ghost.png => generated site/ghost.png",
+            "file:///repo/site/missing.md => url /repo/site/missing.md: /repo -> generated site/missing.md",
+            "#here => file read.md #here",
+            "only.html => unresolved",
+            "only.html => unresolved",
+        ]
+    );
+    tree.write("read.md", "[root](/#top)");
+    assert_eq!(outcomes(&tree, "", "read.md"), ["/#top => root #top"]);
+    assert_eq!(
+        outcomes(&tree, "[settings]\nlink_index_files=['home.md']", "read.md"),
+        ["/#top => file home.md #top"]
+    );
+}
+
+#[test]
+fn stray_delimiters_are_only_detected_immediately_before_a_leading_url() {
+    let tree = TempTree::new("ws-delimiters");
+    tree.write("a.md", "\
+[x](<(https://example.org)>) [y](<]https://example.org/a>) [web](https://example.org)
+[path](<dir/(https://example.org)>) [query](a.md?q=]https://example.org) [frag](#]https://example.org)
+[relative](//example.org/path) [local]((notes).md)
+");
+    assert_eq!(
+        outcomes(&tree, "", "a.md"),
+        [
+            "(https://example.org) => malformed URL",
+            "]https://example.org/a => malformed URL",
+            "https://example.org => external https",
+            "dir/(https://example.org) => missing dir/(https:/example.org)",
+            "a.md?q=]https://example.org => file a.md",
+            "#]https://example.org => file a.md #]https://example.org",
+            "//example.org/path => external ",
+            "(notes).md => missing (notes).md",
+        ]
+    );
 }
 
 #[test]
@@ -1111,6 +1232,9 @@ fn wikilinks_embeds_and_frontmatter_links_share_one_occurrence_list() {
 const EXTRAS_CONFIG: &str = "\
 [settings]
 extend_ignore = ['vendor/**']
+link_fallback_extensions = ['.md']
+link_extension_aliases = { '.html' = ['.md'] }
+generated_targets = ['specs/gone.md', 'vendor/lib.md']
 
 [[kinds]]
 name = 'loose'
@@ -1158,8 +1282,8 @@ fn extras_tree(name: &str) -> TempTree {
     let tree = TempTree::new(name);
     tree.write(
         "docs/guide.md",
-        "[a](../specs/api.md#auth) [again](../specs/api.md#auth) [[spec notes#Scope]]\n\
-         [plain](../specs/plain.md) [img](../assets/chart.png#frag) [dir](../specs/#frag)\n\
+        "[a](../specs/api.html#auth) [again](../specs/api#auth) [[spec notes#Scope]]\n\
+         [plain](../specs/plain) [img](../assets/chart.png#frag) [dir](../specs/#frag)\n\
          [ignored](../vendor/lib.md#frag) [gone](../specs/gone.md#frag) [self](#here)\n\n\
          # Heading [uncited](../people/ada.md)\n",
     );

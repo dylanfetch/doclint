@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 use super::{Report, finding};
 use crate::config::{PathRefsRule, RuleHeader};
-use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathError};
+use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathError, split_name};
 use crate::git::{GitContext, IgnoreChecker, IgnoreQuery, IgnoreStatus};
 use crate::markdown::CodeBlockKind;
 use crate::rules::links::{CandidateKind, MovedCandidates};
@@ -178,12 +178,10 @@ fn classify<'a>(written: &str, rule: &'a PathRefsRule) -> Option<Reference<'a>> 
         return None;
     }
     // A real extension is plain letters and digits, unlike the tail of `text/vnd.x+json`.
-    let extension = Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str());
-    let is_file = extension.is_some_and(|extension| {
-        !extension.is_empty() && extension.chars().all(char::is_alphanumeric)
-    });
+    let is_file = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| split_name(name).1.is_some());
     let spelling = if path.is_empty() || path.ends_with('/') {
         Spelling::Directory
     } else if is_file {
@@ -299,7 +297,7 @@ pub(super) fn settle(
             ),
             (Some(PathKind::Missing), _) => {
                 let moved = survey.moved.get(target).unwrap_or(&nowhere);
-                ("does not exist", moved.remedy(target, "reference", offered))
+                ("does not exist", moved.path_ref_remedy(target, offered))
             }
             (Some(PathKind::File), Spelling::Directory) => (
                 "is a file, not a directory",

@@ -74,7 +74,7 @@ exclude = ["docs/adr/0000-template.md"]
 **What the rule families check** beyond their one-line summaries; `doclint schema <section>` has every key.
 
 - **Registry scope:** a `[[rules.registry]]` rule checks its index once per run. Under `--diff-base` it also runs when the index did not change but a file matching `source_glob` was added, edited, deleted, or renamed, so a pull request that adds a document without listing it fails. The index then receives that rule's findings and no others, and `--file` still bounds where findings land: a changed document alone cannot report on an index outside the scope. `exclude` lists files the index need not link.
-- **Missing-file remedies:** `LNK001`, `LNK004`, and `[[rules.path_refs]]` share one candidate pool to name where a missing target may have moved: files of the same name first (ranked by shared trailing directories), then similar stems whose file extension matches the target (or extensionless and `.md` files for extensionless Markdown links and wikilinks). A file below `.git` or `node_modules` at any depth is never suggested, and a path reference also leaves out files Git ignores.
+- **Missing-file remedies:** `LNK001`, `LNK004`, and `[[rules.path_refs]]` share one candidate pool to name where a missing target may have moved: files of the same name first (ranked by shared trailing directories), then similar stems whose file extension matches the target (or extensionless and `.md` files for extensionless Markdown links and wikilinks). For ordinary links, `LNK001` also considers the configured source extensions and phrases possible moves as suggestions. A file below `.git` or `node_modules` at any depth is never suggested, and a path reference also leaves out files Git ignores.
 - **Directory references:** with `check_dirs = true`, a backticked path with a trailing `/`, a leading `./`, or a `prefix_roots` shorthand is always checked. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not findings.
 - **Frontmatter dates and severity:** `filename_date_matches = "date"` requires the `YYYY-MM-DD` prefix of the file name to equal that field, as `dir_date_matches` does for the parent directory; the two baseline separately. `severity = "warning"` on `[kinds.frontmatter.fields.<name>]` applies to every `FMT002`, `FMT004`, and `FMT005` date finding about that field, so a schema can be adopted one field at a time.
 - **Link allowlists:** `allow_links_to = ["notes/**"]` in `[[rules.facts]]` reports every link to another file outside the globs. It requires no link, and ignores external URLs and broken links.
@@ -84,6 +84,11 @@ exclude = ["docs/adr/0000-template.md"]
 
 ```toml
 [settings]
+# Link to built pages before the site is published.
+link_fallback_extensions = [".md", ".mdx"]
+link_index_files = ["index.md", "README.md"]
+link_extension_aliases = { ".html" = [".md", ".mdx"] }
+generated_targets = ["docs/reference/*.md"]
 # Accept app links beside the default http, https, mailto, tel, and ftp.
 extend_external_schemes = ["app", "ui"]
 # Not mounted on this machine: skipped instead of reported.
@@ -96,7 +101,9 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 "file://wsl$/Distro/home/me/vault" = "."
 ```
 
-- **Schemes:** `external_schemes` replaces the default list and `extend_external_schemes` adds to it. A `scheme://` link of any other scheme is `LNK001`, reported as written.
+- **Published links** use exact paths by default. With the settings above, `/about` and `/about.html` can resolve to `about.md`, and `/guide/` can resolve to the directory’s `index.md`. Existing files always win. Directories (including `/` under `root_link_base`) try only index filenames and remain valid without one. A trailing slash never selects a sibling file. Fallbacks try indexed files in order, match case exactly and apply once. Images, wikilinks and `file:` URLs keep their usual resolution. Include `**/*.mdx` in `settings.include` to check headings in MDX files.
+- **Generated targets** are lint-root-relative globs for build outputs. If a link, image or in-repo `file:` URL still has no target, only its original normalized path can match. Absent matches skip the missing-file error and provide no anchors or graph edges. Registry entries still need an existing file. Present files get normal checks. Git-ignored misses still produce `LNK001` with a hint to verify the build output.
+- **Schemes:** `external_schemes` replaces the default list and `extend_external_schemes` adds to it. An undeclared `scheme://` URL or one preceded by stray delimiters produces `LNK001` with the URL as written.
 - **Default ignores:** `.git`, `.doclint`, `node_modules`, `target`, `.venv`, `.venv-ci`, `dist`, `build`, `__pycache__`, and Obsidian's `.obsidian` and `.trash` are neither linted nor offered as wikilink targets. `ignore` replaces the list and `extend_ignore` adds to it. Set `respect_gitignore = true` (default `false`) to also exclude paths matched by `.gitignore`, `.git/info/exclude`, and global Git excludes when inside a Git repository; hidden dotfiles and `.ignore` files stay unaffected, and existing relative link targets on disk still resolve.
 - **`file:` URLs:** a link below a `file_url_roots` prefix is always checked (`LNK001`, `LNK002`); one below an `ignore_unmounted_file_urls` prefix is skipped; any other is `LNK003`. A prefix is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL that may name a host, and `file://host` alone exempts a whole host. Hosts and drive letters match in any case, the rest of the path exactly.
 - **Rejected at config load:** a prefix that is relative, root-only, or holds `.`/`..`, a `?query`, a `#fragment`, a port, or user info, and one that starts with two separators (`//host/share`, `\\host\share`): write `file://host/share` for another host, or one leading `/` for a local directory.

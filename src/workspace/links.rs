@@ -13,8 +13,8 @@ use html_escape::decode_html_entities;
 
 use super::WorkspaceError;
 use super::index::{PathIndex, PathKind, WikiMatch};
-use crate::config::{CompiledPolicy, FileUrlMount, MountTarget, Settings};
-use crate::diagnostic::{Position, RepoPath, RepoPathError};
+use crate::config::{CompiledPolicy, FileUrlMount, LinkFallbacks, MountTarget, Settings};
+use crate::diagnostic::{Position, RepoPath, RepoPathError, split_name};
 pub use crate::link_url::InvalidTarget;
 use crate::link_url::{Authority, FileAddress, below, percent_decode, scheme_of};
 use crate::markdown::{
@@ -59,6 +59,8 @@ pub enum RepoTarget {
     File(RepoPath),
     /// Existing directory.
     Directory(RepoPath),
+    /// Absent build output explicitly declared by the repository.
+    Generated(RepoPath),
     /// Nothing exists at this normalized, decoded path.
     Missing(RepoPath),
 }
@@ -102,6 +104,8 @@ pub struct FileUrl {
     /// `true` when the URL path was written with a literal space instead of `%20`.
     /// Independent of `location`: a URL can resolve and still be spelled invalidly.
     pub literal_space: bool,
+    /// Whether the decoded URL path ended in a separator before normalization.
+    pub trailing_slash: bool,
     /// Where the path leads.
     pub location: FileLocation,
 }
@@ -113,6 +117,8 @@ pub enum LinkOutcome {
     Repo {
         /// What the path names.
         target: RepoTarget,
+        /// Whether the decoded path ended in a separator before normalization.
+        trailing_slash: bool,
         /// Percent-decoded `#fragment`, when present and non-empty.
         fragment: Option<String>,
     },
@@ -140,6 +146,8 @@ pub enum LinkOutcome {
         /// Path after percent decoding.
         decoded: String,
     },
+    /// Stray opening or closing delimiters immediately precede a URL.
+    MalformedUrl,
     /// The destination cannot name a file.
     Invalid(InvalidTarget),
     /// `file:` URL.
@@ -167,20 +175,32 @@ impl LinkOutcome {
     /// Existing file inside the lint root that the link leads to, if any: a resolved
     /// repository or mounted `file:` link, or a wikilink's best candidate.
     pub fn target_file(&self) -> Option<&RepoPath> {
+        if let Self::Wiki { candidates, .. } = self {
+            return candidates.first();
+        }
+        match self.repo_target()? {
+            (RepoTarget::File(path), _) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Repository target and directory intent shared by ordinary links and in-repo mounts.
+    pub(crate) const fn repo_target(&self) -> Option<(&RepoTarget, bool)> {
         match self {
-            Self::Repo { target, .. }
+            Self::Repo {
+                target,
+                trailing_slash,
+                ..
+            }
             | Self::FileUrl {
                 url:
                     FileUrl {
                         location: FileLocation::Repo { target, .. },
+                        trailing_slash,
                         ..
                     },
                 ..
-            } => match target {
-                RepoTarget::File(path) => Some(path),
-                RepoTarget::Root | RepoTarget::Directory(_) | RepoTarget::Missing(_) => None,
-            },
-            Self::Wiki { candidates, .. } => candidates.first(),
+            } => Some((target, *trailing_slash)),
             _ => None,
         }
     }
@@ -344,6 +364,14 @@ impl Resolver<'_> {
             return Ok(LinkOutcome::External { scheme });
         }
 
+        let stripped =
+            destination.trim_start_matches(['(', ')', '[', ']', '{', '}', '<', '>', '"', '\'']);
+        if stripped.len() < destination.len()
+            && scheme_of(stripped).is_some_and(|(_, rest)| rest.starts_with("//"))
+        {
+            return Ok(LinkOutcome::MalformedUrl);
+        }
+
         let (path, fragment) = split_destination(destination);
         let decoded = match percent_decode(path) {
             Ok(decoded) => decoded,
@@ -362,8 +390,13 @@ impl Resolver<'_> {
         } else {
             self.source.resolve_relative(&decoded)
         };
-        Ok(match self.repo_target(resolved, &decoded)? {
-            Ok(target) => LinkOutcome::Repo { target, fragment },
+        let fallbacks = (link.kind == LinkKind::Link).then_some(&self.settings.link_fallbacks);
+        Ok(match self.repo_target(resolved, &decoded, fallbacks)? {
+            Ok(target) => LinkOutcome::Repo {
+                target,
+                fragment,
+                trailing_slash: decoded.ends_with(['/', '\\']),
+            },
             Err(outcome) => outcome,
         })
     }
@@ -373,14 +406,26 @@ impl Resolver<'_> {
         &self,
         resolved: Result<RepoPath, RepoPathError>,
         decoded: &str,
+        fallbacks: Option<&LinkFallbacks>,
     ) -> Result<Result<RepoTarget, LinkOutcome>, WorkspaceError> {
         Ok(match resolved {
             Ok(path) => Ok(match self.index.kind(&path)? {
                 PathKind::File => RepoTarget::File(path),
-                PathKind::Directory => RepoTarget::Directory(path),
-                PathKind::Missing => RepoTarget::Missing(path),
+                PathKind::Directory => self.directory(Some(path), fallbacks),
+                PathKind::Missing => {
+                    let source = fallbacks
+                        .filter(|_| !decoded.ends_with(['/', '\\']))
+                        .and_then(|policy| self.source_file(&path, policy));
+                    if let Some(source) = source {
+                        RepoTarget::File(source)
+                    } else if self.settings.generated_targets.is_match(&path) {
+                        RepoTarget::Generated(path)
+                    } else {
+                        RepoTarget::Missing(path)
+                    }
+                }
             }),
-            Err(RepoPathError::Empty) => Ok(RepoTarget::Root),
+            Err(RepoPathError::Empty) => Ok(self.directory(None, fallbacks)),
             Err(RepoPathError::EscapesRoot(_)) => Err(LinkOutcome::EscapesRoot {
                 decoded: decoded.to_owned(),
             }),
@@ -394,6 +439,32 @@ impl Resolver<'_> {
         })
     }
 
+    fn directory(&self, dir: Option<RepoPath>, fallbacks: Option<&LinkFallbacks>) -> RepoTarget {
+        if let Some(policy) = fallbacks {
+            let candidates = policy.index_files().iter().map(|name| match &dir {
+                Some(dir) => dir.join(name),
+                None => RepoPath::parse(name),
+            });
+            if let Some(file) = self.index.first_indexed(candidates) {
+                return RepoTarget::File(file);
+            }
+        }
+        dir.map_or(RepoTarget::Root, RepoTarget::Directory)
+    }
+
+    fn source_file(&self, path: &RepoPath, policy: &LinkFallbacks) -> Option<RepoPath> {
+        let name = path.file_name();
+        let (stem, suffix) = split_name(name);
+        let (base, exts) = match suffix.and_then(|ext| policy.alias_sources(ext)) {
+            Some(sources) => (stem, sources),
+            None => (name, policy.fallback_extensions()),
+        };
+        let candidates = exts
+            .iter()
+            .map(|ext| path.resolve_relative(&format!("{base}{ext}")));
+        self.index.first_indexed(candidates)
+    }
+
     /// Classifies the part of a `file:` URL after its scheme.
     ///
     /// A mount is tried first, so a mapped URL is always checked. Only a URL below no
@@ -401,7 +472,7 @@ impl Resolver<'_> {
     fn file_url(&self, rest: &str) -> Result<LinkOutcome, WorkspaceError> {
         let (location, fragment) = split_destination(rest);
         let literal_space = location.contains(' ');
-        let address = match FileAddress::from_link(location) {
+        let (address, trailing_slash) = match FileAddress::from_link(location) {
             Ok(address) => address,
             Err(invalid) => return Ok(LinkOutcome::Invalid(invalid)),
         };
@@ -421,6 +492,7 @@ impl Resolver<'_> {
             url: FileUrl {
                 path: address.path,
                 literal_space,
+                trailing_slash,
                 location,
             },
             fragment,
@@ -462,7 +534,7 @@ impl Resolver<'_> {
             MountTarget::Repo(dir) => dir.join(suffix),
         };
         Ok(self
-            .repo_target(resolved, url_path)?
+            .repo_target(resolved, url_path, None)?
             .map(|target| FileLocation::Repo {
                 mount: prefix,
                 target,

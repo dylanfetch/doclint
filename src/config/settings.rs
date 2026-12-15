@@ -1,6 +1,6 @@
 //! Compiled `[settings]`: file selection, link resolution inputs, and `file:` URL mounts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use super::custom::repo_path;
@@ -61,6 +61,103 @@ pub struct FileUrlMount {
     pub target: MountTarget,
 }
 
+/// Ordered, case-sensitive alternatives for ordinary Markdown links.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkFallbacks {
+    extensions: Vec<String>,
+    index_files: Vec<String>,
+    aliases: BTreeMap<String, Vec<String>>,
+}
+
+impl LinkFallbacks {
+    fn compile(raw: &RawSettings) -> Result<Self, ConfigError> {
+        let extensions = &raw.link_fallback_extensions;
+        let indexes = &raw.link_index_files;
+        check_alternatives(
+            extensions,
+            "settings.link_fallback_extensions",
+            check_extension,
+        )?;
+        check_alternatives(indexes, "settings.link_index_files", |name, key| {
+            if !RepoPath::is_normalized(name)
+                || name.trim().is_empty()
+                || name.contains(['/', ':', '*', '?', '[', ']', '{', '}'])
+                || name.chars().any(char::is_control)
+            {
+                return Err(ConfigError::invalid(
+                    key,
+                    format!("expected a single literal index filename, got `{name}`"),
+                ));
+            }
+            Ok(())
+        })?;
+        for (published, sources) in &raw.link_extension_aliases {
+            let key = "settings.link_extension_aliases";
+            check_extension(published, key)?;
+            if sources.is_empty() || sources.contains(published) {
+                return Err(ConfigError::invalid(
+                    key,
+                    format!("`{published}` must list source extensions other than itself"),
+                ));
+            }
+            check_alternatives(sources, key, check_extension)?;
+        }
+        Ok(Self {
+            extensions: extensions.clone(),
+            index_files: indexes.clone(),
+            aliases: raw.link_extension_aliases.clone(),
+        })
+    }
+
+    /// Source suffixes replacing a configured published extension, or `None` when
+    /// `suffix` has no alias.
+    pub fn alias_sources(&self, suffix: &str) -> Option<&[String]> {
+        self.aliases.get(suffix).map(Vec::as_slice)
+    }
+
+    /// Fallback extensions appended to clean-URL leaves whose suffix has no alias.
+    pub fn fallback_extensions(&self) -> &[String] {
+        &self.extensions
+    }
+
+    /// Literal filenames to try beneath an existing directory or the root.
+    pub fn index_files(&self) -> &[String] {
+        &self.index_files
+    }
+}
+
+fn check_alternatives(
+    values: &[String],
+    key: &str,
+    validate: impl Fn(&str, &str) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
+    let mut seen = BTreeSet::new();
+    for value in values {
+        validate(value, key)?;
+        if !seen.insert(value) {
+            return Err(ConfigError::invalid(
+                key,
+                format!("duplicate alternative `{value}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_extension(value: &str, key: &str) -> Result<(), ConfigError> {
+    if value
+        .strip_prefix('.')
+        .is_some_and(|ext| !ext.is_empty() && ext.chars().all(char::is_alphanumeric))
+    {
+        Ok(())
+    } else {
+        Err(ConfigError::invalid(
+            key,
+            format!("expected a dotted alphanumeric extension such as `.md`, got `{value}`"),
+        ))
+    }
+}
+
 /// Compiled `[settings]` table.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -80,6 +177,10 @@ pub struct Settings {
     pub reserved_heading_ids: BTreeSet<String>,
     /// Directory that root-relative links (`/guide.md`) resolve against; `None` is the lint root.
     pub root_link_base: Option<RepoPath>,
+    /// Missing repository paths expected to be generated at build time.
+    pub generated_targets: GlobList,
+    /// Optional published URL to indexed source mappings.
+    pub link_fallbacks: LinkFallbacks,
     /// `file:` URL mounts, longest prefix first.
     pub file_url_roots: Vec<FileUrlMount>,
     /// Canonical `file:` URL prefixes that are skipped when no mount covers them, longest
@@ -111,6 +212,11 @@ impl Settings {
             external_schemes: compile_schemes(raw)?,
             reserved_heading_ids: compile_reserved_ids(&raw.reserved_heading_ids)?,
             root_link_base: compile_root_link_base(raw.root_link_base.as_deref())?,
+            generated_targets: GlobList::compile(
+                &raw.generated_targets,
+                "settings.generated_targets",
+            )?,
+            link_fallbacks: LinkFallbacks::compile(raw)?,
             ignore_unmounted_file_urls: compile_exemptions(raw, &file_url_roots)?,
             file_url_roots,
             baseline: compile_baseline(raw.baseline.as_deref())?,
@@ -367,6 +473,13 @@ mod tests {
         );
         assert!(settings.reserved_heading_ids.is_empty());
         assert_eq!(settings.root_link_base, None);
+        assert!(settings.generated_targets.is_empty());
+        assert_eq!(settings.link_fallbacks, LinkFallbacks::default());
+        let starter = compile_for_test(crate::init::STARTER_CONFIG)
+            .expect("starter")
+            .settings;
+        assert!(starter.generated_targets.is_empty());
+        assert_eq!(starter.link_fallbacks, settings.link_fallbacks);
         assert_eq!(settings.file_url_roots, []);
         assert_eq!(settings.ignore_unmounted_file_urls, [""; 0]);
         assert_eq!(settings.baseline, None);
@@ -429,6 +542,54 @@ mod tests {
         assert!(gitignored.respect_gitignore);
         let err = compile_error("[settings]\nrespect_gitignore = 'yes'");
         assert!(err.contains("invalid type"), "{err}");
+    }
+
+    #[test]
+    fn link_alternatives_reject_ambiguous_or_nonliteral_paths() {
+        for (key, values) in [
+            ("generated_targets", &["['/absolute/**']", "['[']"][..]),
+            (
+                "link_fallback_extensions",
+                &[
+                    "['md']",
+                    "['.']",
+                    "['.md.md']",
+                    "['.a/b']",
+                    "['.md', '.md']",
+                ],
+            ),
+            (
+                "link_index_files",
+                &[
+                    "['']",
+                    "['.']",
+                    "['..']",
+                    "['../index.md']",
+                    "['a\\index.md']",
+                    "['*.md']",
+                    "['C:index']",
+                    "['index', 'index']",
+                ],
+            ),
+            (
+                "link_extension_aliases",
+                &[
+                    "{ html = ['.md'] }",
+                    "{ '.html' = [] }",
+                    "{ '.html' = ['.html'] }",
+                    "{ '.html' = ['.md', '.md'] }",
+                    "{ '.html' = ['../source'] }",
+                ],
+            ),
+        ] {
+            for value in values {
+                let error = compile_error(&format!("[settings]\n{key} = {value}"));
+                assert!(
+                    error.contains(&format!("settings.{key}")),
+                    "{value}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

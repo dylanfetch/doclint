@@ -8,7 +8,7 @@ use crate::config::RegistryRule;
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
 use crate::rules::DocContext;
 use crate::rules::links::written;
-use crate::workspace::{FileLocation, FileUrl, LinkOrigin, LinkOutcome, RepoTarget};
+use crate::workspace::{LinkOrigin, LinkOutcome, RepoTarget};
 
 /// Checks the index document in both directions.
 ///
@@ -68,24 +68,16 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &RegistryRule, findings: &mut Ve
 }
 
 /// `true` for a link that names a file inside the lint root and resolves to none, or a
-/// URL of an undeclared scheme. An exempt `file:` URL is no entry at all.
+/// malformed URL or URL of an undeclared scheme. An exempt `file:` URL is no entry at all.
 const fn leads_nowhere(outcome: &LinkOutcome) -> bool {
     matches!(
+        outcome.repo_target(),
+        Some((RepoTarget::Missing(_) | RepoTarget::Generated(_), _))
+    ) || matches!(
         outcome,
-        LinkOutcome::Repo {
-            target: RepoTarget::Missing(_),
-            ..
-        } | LinkOutcome::FileUrl {
-            url: FileUrl {
-                location: FileLocation::Repo {
-                    target: RepoTarget::Missing(_),
-                    ..
-                },
-                ..
-            },
-            ..
-        } | LinkOutcome::WikiUnresolved { .. }
+        LinkOutcome::WikiUnresolved { .. }
             | LinkOutcome::EscapesRoot { .. }
+            | LinkOutcome::MalformedUrl
             | LinkOutcome::Invalid(_)
             | LinkOutcome::UnknownScheme { .. }
     )

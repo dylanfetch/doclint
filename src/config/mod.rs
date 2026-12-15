@@ -32,8 +32,8 @@ pub use policy::{CONFIG_FILE_NAME, CompiledPolicy, DocPolicy, RuleInfo};
 pub use selector::{OffReason, RuleSelection, RuleSet};
 pub use semantic::{Criteria, SemanticContext, SemanticRule};
 pub use settings::{
-    DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, FileUrlMount, MountTarget, Settings,
-    UNSUGGESTED_DIRS,
+    DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, FileUrlMount, LinkFallbacks,
+    MountTarget, Settings, UNSUGGESTED_DIRS,
 };
 
 /// Failure to read, parse, or compile a `doclint.toml`.

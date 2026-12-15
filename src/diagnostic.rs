@@ -142,6 +142,20 @@ impl RepoPath {
     }
 }
 
+/// Splits a leaf into its stem and dotted alphanumeric suffix. Dotfiles without
+/// another dot and names like "v1.2 notes" have no such suffix.
+pub(crate) fn split_name(name: &str) -> (&str, Option<&str>) {
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.chars().all(char::is_alphanumeric)
+    {
+        (stem, Some(&name[stem.len()..]))
+    } else {
+        (name, None)
+    }
+}
+
 fn normalize_segments(base: &[&str], raw: &str) -> Result<String, RepoPathError> {
     if raw.contains('\0') {
         return Err(RepoPathError::NullByte);
