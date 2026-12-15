@@ -37,11 +37,7 @@ pub fn check_memory(
     let policy = CompiledPolicy::compile(&options.config_toml, Path::new("."))?;
     for mount in &policy.settings.file_url_roots {
         if matches!(mount.target, MountTarget::External(_)) {
-            return Err(ConfigError::invalid(
-                format!("settings.file_url_roots.\"{}\"", mount.prefix),
-                "external mount targets are unavailable in memory",
-            )
-            .into());
+            return Err(ConfigError::external_mount_unavailable(&mount.prefix).into());
         }
     }
     let files = MemoryFiles::new(snapshot)?;
@@ -77,38 +73,37 @@ pub(crate) struct MemoryFiles {
 
 fn file_path(raw: &str) -> Result<RepoPath, WorkspaceError> {
     if matches!(raw.rsplit(['/', '\\']).next(), Some("" | "." | "..")) {
-        return Err(WorkspaceError::InvalidSnapshot(format!(
-            "expected a file path, got `{raw}`"
-        )));
+        return Err(WorkspaceError::SnapshotNotAFile {
+            input: raw.to_owned(),
+        });
     }
-    RepoPath::parse(raw).map_err(|err| WorkspaceError::InvalidSnapshot(err.to_string()))
+    RepoPath::parse(raw).map_err(|source| WorkspaceError::SnapshotPath {
+        input: raw.to_owned(),
+        source,
+    })
 }
 
 impl MemoryFiles {
     fn new(snapshot: MemorySnapshot) -> Result<Self, WorkspaceError> {
-        let duplicate =
-            |path: &RepoPath| WorkspaceError::InvalidSnapshot(format!("duplicate file `{path}`"));
         let mut documents = BTreeMap::new();
         let mut assets = BTreeSet::new();
         for (raw, text) in snapshot.documents {
             let path = file_path(&raw)?;
             if documents.insert(path.clone(), text).is_some() {
-                return Err(duplicate(&path));
+                return Err(WorkspaceError::DuplicateFile(path));
             }
         }
         for raw in snapshot.assets {
             let path = file_path(&raw)?;
             if documents.contains_key(&path) || !assets.insert(path.clone()) {
-                return Err(duplicate(&path));
+                return Err(WorkspaceError::DuplicateFile(path));
             }
         }
         let mut directories = BTreeSet::new();
         for file in documents.keys().chain(&assets) {
             for dir in std::iter::successors(file.parent(), RepoPath::parent) {
                 if documents.contains_key(&dir) || assets.contains(&dir) {
-                    return Err(WorkspaceError::InvalidSnapshot(format!(
-                        "`{dir}` is both a file and a directory"
-                    )));
+                    return Err(WorkspaceError::FileAndDirectory(dir));
                 }
                 if !directories.insert(dir) {
                     break;

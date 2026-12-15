@@ -21,9 +21,17 @@ NATIVE = (
 def cargo(action: str, *args: str, capture: bool = False) -> str:
     cmd = ["cargo", action, "--locked", *args]
     print("+", *cmd, flush=True)
+    env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
+    cargo_bin = str(Path.home() / ".cargo" / "bin")
+    path = env.get("PATH", "")
+    if cargo_bin not in path.split(os.pathsep):
+        env["PATH"] = f"{cargo_bin}{os.pathsep}{path}" if path else cargo_bin
     result = subprocess.run(
-        cmd, cwd=ROOT, check=True, text=True,
-        env={**os.environ, "CARGO_NET_OFFLINE": "true"},
+        cmd,
+        cwd=ROOT,
+        check=True,
+        text=True,
+        env=env,
         stdout=subprocess.PIPE if capture else None,
     )
     return result.stdout or ""

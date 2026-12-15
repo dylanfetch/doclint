@@ -14,6 +14,8 @@ use html_escape::decode_html_entities;
 
 use super::WorkspaceError;
 use super::index::{PathIndex, PathKind, WikiMatch};
+#[cfg(not(feature = "native"))]
+use crate::config::ConfigError;
 use crate::config::{CompiledPolicy, FileUrlMount, LinkFallbacks, MountTarget, Settings};
 use crate::diagnostic::{Position, RepoPath, RepoPathError, split_name};
 pub use crate::link_url::InvalidTarget;
@@ -534,9 +536,9 @@ impl Resolver<'_> {
             }
             #[cfg(not(feature = "native"))]
             MountTarget::External(_) => {
-                return Err(WorkspaceError::InvalidSnapshot(format!(
-                    "external mount `{prefix}`"
-                )));
+                return Err(WorkspaceError::Config(
+                    ConfigError::external_mount_unavailable(&prefix),
+                ));
             }
             MountTarget::LintRoot => RepoPath::parse(suffix),
             MountTarget::Repo(dir) if suffix.is_empty() => Ok(dir.clone()),

@@ -98,12 +98,21 @@ check_dirs = true
 
 #[test]
 fn validates_the_entire_tree_before_filtering() {
+    use std::error::Error;
+
     for path in [
         "", ".", "/a", "C:\\a", "../x", "a\0b", "a/", "a\\", "a/.", "a/b/..",
     ] {
+        let err = check_memory(snapshot(&[], &[path]), &options("")).expect_err(path);
+        let msg = err.to_string();
+        assert!(msg.contains("invalid snapshot"), "{path}: {msg}");
+        assert!(msg.contains(path), "{path}: {msg}");
+    }
+    for path in ["/a", "C:\\a", "../x", "a\0b"] {
+        let err = check_memory(snapshot(&[], &[path]), &options("")).expect_err(path);
         assert!(
-            check_memory(snapshot(&[], &[path]), &options("")).is_err(),
-            "{path}"
+            err.source().and_then(Error::source).is_some(),
+            "{path} should retain RepoPathError source"
         );
     }
     for tree in [
@@ -188,12 +197,11 @@ fn explicit_baseline_wins_and_suppresses_only_accepted_occurrences() {
     assert_eq!((report.baselined(), report.errors()), (Some(1), 1));
     opts.baseline = Some("LNK001|a.md|link:gone.md\ninvalid".into());
     tree.assets.push("b.md".into());
-    assert!(
-        check_memory(tree, &opts)
-            .expect_err("baseline first")
-            .to_string()
-            .contains("record 2")
-    );
+    let err = check_memory(tree, &opts)
+        .expect_err("baseline first")
+        .to_string();
+    assert!(err.contains("record 2"), "{err}");
+    assert!(!err.contains("--write-baseline"), "{err}");
 }
 
 const CUSTOM: &str = r#"[settings]

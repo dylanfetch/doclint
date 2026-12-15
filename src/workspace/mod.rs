@@ -18,9 +18,9 @@ use std::io;
 #[cfg(feature = "native")]
 use std::path::PathBuf;
 
-use crate::diagnostic::RepoPath;
-#[cfg(feature = "native")]
-use crate::diagnostic::RepoPathError;
+#[cfg(not(feature = "native"))]
+use crate::config::ConfigError;
+use crate::diagnostic::{RepoPath, RepoPathError};
 #[cfg(feature = "native")]
 use crate::git::GitError;
 
@@ -49,8 +49,25 @@ pub use selection::{DiffScope, Selection};
 /// Failure to select, index, or load the workspace.
 #[derive(Debug)]
 pub enum WorkspaceError {
-    /// The snapshot cannot represent a tree of files.
-    InvalidSnapshot(String),
+    /// A snapshot key is not a valid repository path.
+    SnapshotPath {
+        /// Path as given in the snapshot.
+        input: String,
+        /// Why the path is rejected.
+        source: RepoPathError,
+    },
+    /// A snapshot key spells a directory or relative marker instead of a file.
+    SnapshotNotAFile {
+        /// Path as given in the snapshot.
+        input: String,
+    },
+    /// Two snapshot entries normalize to the same file path.
+    DuplicateFile(RepoPath),
+    /// One snapshot path is both a file and a parent directory of another file.
+    FileAndDirectory(RepoPath),
+    /// A config value cannot be evaluated without the `native` feature.
+    #[cfg(not(feature = "native"))]
+    Config(ConfigError),
     /// A selected document or required extra has no text.
     MissingText(RepoPath),
     /// The lint root is not a readable directory.
@@ -102,7 +119,21 @@ pub enum WorkspaceError {
 impl fmt::Display for WorkspaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSnapshot(detail) => write!(f, "invalid snapshot: {detail}"),
+            Self::SnapshotPath { input, source } => {
+                write!(f, "invalid snapshot path `{input}`: {source}")
+            }
+            Self::SnapshotNotAFile { input } => {
+                write!(f, "invalid snapshot: expected a file path, got `{input}`")
+            }
+            Self::DuplicateFile(path) => write!(f, "invalid snapshot: duplicate file `{path}`"),
+            Self::FileAndDirectory(path) => {
+                write!(
+                    f,
+                    "invalid snapshot: `{path}` is both a file and a directory"
+                )
+            }
+            #[cfg(not(feature = "native"))]
+            Self::Config(source) => source.fmt(f),
             Self::MissingText(path) => write!(f, "missing required text for `{path}`"),
             #[cfg(feature = "native")]
             Self::Root { root, source } => {
@@ -139,7 +170,13 @@ impl Error for WorkspaceError {
             Self::Git(source) => source.source(),
             #[cfg(feature = "native")]
             Self::MissingFile { .. } => None,
-            Self::InvalidSnapshot(_) | Self::MissingText(_) => None,
+            Self::SnapshotPath { source, .. } => Some(source),
+            #[cfg(not(feature = "native"))]
+            Self::Config(source) => Some(source),
+            Self::SnapshotNotAFile { .. }
+            | Self::DuplicateFile(_)
+            | Self::FileAndDirectory(_)
+            | Self::MissingText(_) => None,
         }
     }
 }

@@ -77,6 +77,13 @@ impl ConfigError {
             message: message.into(),
         }
     }
+
+    pub(crate) fn external_mount_unavailable(prefix: &str) -> Self {
+        Self::invalid(
+            format!("settings.file_url_roots.\"{prefix}\""),
+            "external mount targets are unavailable in memory",
+        )
+    }
 }
 
 impl fmt::Display for ConfigError {

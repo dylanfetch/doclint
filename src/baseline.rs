@@ -20,6 +20,16 @@ use crate::rules::RuleId;
 /// What one baseline record names: a rule, a file, and the item inside it.
 type Key = (RuleId, RepoPath, FindingIdentity);
 
+/// Where a baseline's text came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaselineOrigin {
+    /// A file on disk read by the CLI or native library.
+    #[cfg(feature = "native")]
+    Disk,
+    /// Text supplied directly in an in-memory snapshot check.
+    Memory,
+}
+
 /// Failure to read, validate, or publish a baseline file.
 #[derive(Debug)]
 pub enum BaselineError {
@@ -33,8 +43,10 @@ pub enum BaselineError {
     },
     /// A record is not a canonical `code|file|identity` triple.
     Malformed {
-        /// Baseline path.
+        /// Baseline path or snapshot label.
         path: PathBuf,
+        /// Where the baseline text came from.
+        origin: BaselineOrigin,
         /// 1-based record (line) number.
         record: usize,
         /// What is wrong with the record.
@@ -59,13 +71,22 @@ impl fmt::Display for BaselineError {
             }
             Self::Malformed {
                 path,
+                origin,
                 record,
                 detail,
-            } => write!(
-                f,
-                "malformed baseline `{}`, record {record}: {detail}; regenerate it with `--write-baseline`",
-                path.display()
-            ),
+            } => match origin {
+                #[cfg(feature = "native")]
+                BaselineOrigin::Disk => write!(
+                    f,
+                    "malformed baseline `{}`, record {record}: {detail}; regenerate it with `--write-baseline`",
+                    path.display()
+                ),
+                BaselineOrigin::Memory => write!(
+                    f,
+                    "malformed baseline `{}`, record {record}: {detail}",
+                    path.display()
+                ),
+            },
             #[cfg(feature = "native")]
             Self::Write { path, source } => {
                 write!(f, "cannot write baseline `{}`: {source}", path.display())
@@ -98,12 +119,17 @@ impl Baseline {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::from_text(path, &text)
+        Self::parse_for(path, BaselineOrigin::Disk, &text)
     }
 
     pub(crate) fn from_text(path: &Path, text: &str) -> Result<Self, BaselineError> {
+        Self::parse_for(path, BaselineOrigin::Memory, text)
+    }
+
+    fn parse_for(path: &Path, origin: BaselineOrigin, text: &str) -> Result<Self, BaselineError> {
         Self::parse(text).map_err(|(record, detail)| BaselineError::Malformed {
             path: path.to_path_buf(),
+            origin,
             record,
             detail,
         })
@@ -343,6 +369,7 @@ mod tests {
         tree.write("bad.txt", "LNK001|a.md\n");
         let err = Baseline::read(&tree.path().join("bad.txt")).expect_err("malformed");
         assert!(err.to_string().contains("bad.txt`, record 1: expected"));
+        assert!(err.to_string().contains("--write-baseline"));
         assert!(matches!(
             Baseline::read(&missing),
             Err(BaselineError::Read { .. })

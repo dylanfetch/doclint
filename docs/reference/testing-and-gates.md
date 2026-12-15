@@ -28,11 +28,11 @@ Full mode also runs these steps between hygiene and dogfood.
 
 Never call paid remote decision-model APIs or live network endpoints during default `cargo test` or `python3 scripts/check.py`; keep unit/integration tests 100% offline (mock/local HTTP server or fixture parsing). For checks that cannot run inside the offline gate, split them strictly by who can run them:
 
-### Portable build and runtime
+### Portable build and runtime (mandatory before handback when affected)
 
-Provision `rustup target add wasm32-unknown-unknown` and `cargo fetch --locked` first. Run `python3 scripts/check-wasm.py` offline to check the core, inspect both WASM normal and build dependency trees and the CLI-only tree, lint the adapter and build its release module. This stays separate from the host gate.
+Whenever a PR changes `Cargo.toml`, `Cargo.lock`, `build.rs`, `src/**`, `crates/**`, or `scripts/check-wasm.py`, run `python3 scripts/check-wasm.py` on the final gated head before handback (and re-run if later fixes or `origin/main` merges touch those paths). Provision `rustup target add wasm32-unknown-unknown` and `cargo fetch --locked` first; the script runs offline to check the core, inspect both WASM normal and build dependency trees and the CLI-only tree, lint the adapter, and build its release module. This stays separate from the host gate.
 
-For runtime verification, assert that `WebAssembly.Module.imports(mod)` is empty and instantiate with `{}`. Exercise the [Worker example](../../README.md#standalone-webassembly) in Node and, when available, local `workerd`. Expect `LNK002` on the unchanged index, then a pass after restoring the linked heading. Record the runtime results and module byte size.
+When `crates/doclint-wasm/**`, `src/memory.rs`, or the standalone WASM contract changes, also run runtime verification on the built module: assert that `WebAssembly.Module.imports(mod)` is empty and instantiate with `{}`. Exercise the [Worker example](../../README.md#standalone-webassembly) in Node and, when available, local `workerd`. Expect `LNK002` on the unchanged index, then a pass after restoring the linked heading. Record the runtime results and module byte size.
 
 ### Agent-Runnable Live Checks (mandatory before handback when affected)
 
