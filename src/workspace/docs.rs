@@ -13,7 +13,7 @@ use crate::config::{
     CompiledPolicy, CustomRule, FactCheck, GlobList, SemanticContext, VocabularySource,
 };
 use crate::diagnostic::RepoPath;
-use crate::markdown::{ClaimUnit, ParsedDoc};
+use crate::markdown::{ClaimUnit, MarkdownOptions, ParsedDoc};
 use crate::rules::BuiltinRule;
 
 /// One document read from disk, parsed once, with its links resolved once.
@@ -303,7 +303,9 @@ pub(crate) fn entity_members<'a>(
 /// `true` for a file that can be parsed as a document: Markdown by name, or matched by
 /// `settings.include`. Images, PDFs, and other assets are never loaded as documents.
 fn is_document(policy: &CompiledPolicy, path: &RepoPath) -> bool {
-    is_markdown(path) || policy.settings.include_set.is_match(path)
+    is_markdown(path)
+        || path.extension() == Some("mdx")
+        || policy.settings.include_set.is_match(path)
 }
 
 /// Per-target documents one fact check of a rule applying to `doc` reads beyond `doc` itself.
@@ -369,7 +371,16 @@ fn load_doc(
         path: on_disk,
         source,
     })?;
-    let parsed = ParsedDoc::parse(&source, policy.settings.slugger);
+    let settings = &policy.settings;
+    let parsed = ParsedDoc::parse_with(
+        &source,
+        MarkdownOptions {
+            dialect: settings.slugger,
+            duplicates: settings.duplicate_heading_slugs,
+            admonition_tabs: settings.admonition_tab_files.is_match(path),
+            jsx_components: settings.jsx_component_files.is_match(path),
+        },
+    );
     let links = resolve_links(path, &parsed, index, policy)?;
     Ok(LoadedDoc {
         source,

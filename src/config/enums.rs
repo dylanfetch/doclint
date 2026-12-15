@@ -139,6 +139,18 @@ define_vocab_enum! {
 }
 
 define_vocab_enum! {
+    /// How a renderer handles repeated automatic heading slugs.
+    #[derive(Default)]
+    pub enum DuplicateHeadingSlugs {
+        /// Issue distinct automatic slugs in document order.
+        #[default]
+        Suffix => ("suffix", "Append -1, -2, … to keep automatic slugs unique"),
+        /// Publish the raw slug for every heading.
+        Error => ("error", "Keep repeated slugs unchanged so STR001 reports collisions"),
+    }
+}
+
+define_vocab_enum! {
     /// Lifecycle scope assigned to a document kind.
     #[derive(Default)]
     pub enum DocScope {

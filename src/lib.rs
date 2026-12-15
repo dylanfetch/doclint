@@ -895,7 +895,7 @@ mod tests {
                 "STR001",
                 "error",
                 "on",
-                "Duplicate custom heading ID or reserved layout ID collision"
+                "Duplicate heading ID or reserved layout ID collision"
             )
         );
         assert_eq!(

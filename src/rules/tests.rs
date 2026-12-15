@@ -1911,3 +1911,174 @@ fn facts_rules_check_links_frontmatter_and_dates_across_documents() {
     }
     assert_eq!(lint(&tree, FACTS), NONE);
 }
+
+#[test]
+fn duplicate_policy_controls_publication_independently_of_str001() {
+    let tree = TempTree::new("published-headings");
+    let source = "## History {#early}\n## History\n## History\n## History\n[ok](#early) [repeat](#history-1)\n";
+    tree.write("a.md", source);
+    assert_eq!(lint(&tree, ""), NONE);
+    let config = "[settings]\nduplicate_heading_slugs = 'error'\n";
+    let missing = "LNK002 a.md:5:14 link:#history-1 => did you mean `#history`?";
+    assert_eq!(
+        lint(&tree, config),
+        [
+            "STR001 a.md:3:1 heading:history => rename this heading or give it an explicit ID other than `history`",
+            "STR001 a.md:4:1 heading:history => rename this heading or give it an explicit ID other than `history`",
+            missing,
+        ]
+    );
+    let links = format!("{config}ignore_rules = ['STR001']");
+    assert_eq!(lint(&tree, &links), [missing]);
+    tree.write("a.md", format!("{source}\n## New {{#history-1}}\n"));
+    assert_eq!(lint(&tree, &links), NONE);
+
+    tree.write("a.md", "## History\n## History {:#early}\n## History {: #history }\n\n<span id='history'></span>\n");
+    for mode in ["suffix", "error"] {
+        let config = format!(
+            "[settings]\nduplicate_heading_slugs = '{mode}'\nreserved_heading_ids = ['early']"
+        );
+        assert_eq!(
+            lint(&tree, &config),
+            [
+                "STR001 a.md:2:1 heading:early => rename the heading, or give it another ID such as `{#early-section}`",
+                "STR001 a.md:3:1 heading:history => give this heading an ID other than `history`",
+            ]
+        );
+    }
+}
+
+#[test]
+fn fragments_use_only_published_ids_but_kinds_and_wikilinks_use_visible_text() {
+    let tree = TempTree::new("fragment-metadata");
+    tree.write("a.md", "## Intro {: #start .chapter }\n[ok](#start) [[#Intro]]\n[missing](#intro)\n[guide](guide.html#keyring-provider) [span](guide.mdx#legacy)\n[typo](guide.mdx#keyring-provide)\n[repeat](guide.mdx#history-1)\n");
+    tree.write("guide.mdx", "<Callout>\n    ## Keyring provider {: #keyring-provider }\n    ## History\n    ## History\n    <span id='legacy'></span>\n</Callout>\n");
+    let config = r#"[settings]
+duplicate_heading_slugs = "error"
+jsx_component_files = ["**/*.mdx"]
+link_extension_aliases = { ".html" = [".mdx"] }
+[[kinds]]
+name = "chapter"
+files = ["a.md"]
+required_headings = ["Intro"]
+"#;
+    assert_eq!(
+        lint(&tree, config),
+        [
+            "LNK002 a.md:3:1 link:#intro => use one of the 1 anchor(s) this document declares, such as `#start`",
+            "LNK002 a.md:5:1 link:guide.mdx#keyring-provide => did you mean `#keyring-provider`?",
+            "LNK002 a.md:6:1 link:guide.mdx#history-1 => did you mean `#history`?",
+        ]
+    );
+}
+
+#[test]
+fn markdown_children_are_independent_opt_ins_and_report_each_use_once() {
+    let tree = TempTree::new("container-links");
+    let admonitions = "admonition_tab_files = ['a.md']\n";
+    let jsx = "jsx_component_files = ['a.md']\n";
+    let config = |keys: &str| format!("[settings]\n{keys}select = ['LNK001', 'LNK002']\n");
+    for opener in [
+        "!!! note",
+        "??? tip",
+        "???+ info \"Title\"",
+        "=== 'Tab'",
+        "=== \"Tab\"",
+    ] {
+        tree.write("a.md", format!("{opener}\n\n    [broken](missing)\n    ![image](absent.png)\n    [fragment](#gone)\n"));
+        assert_eq!(lint(&tree, &config(jsx)), NONE);
+        let found = lint(&tree, &config(admonitions));
+        assert_eq!(found.len(), 3, "{opener}");
+        assert!(found[0].starts_with("LNK001 a.md:3:5 link:missing "));
+        assert!(found[1].starts_with("LNK001 a.md:4:5 link:absent.png "));
+        assert!(found[2].starts_with("LNK002 a.md:5:5 link:#gone "));
+    }
+    for tag in [
+        "Aside", "Callout", "Details", "Dialog", "Section", "Table", "Link", "FAQ",
+    ] {
+        tree.write("a.md", format!("<{tag} id='prop'>\n    [broken](missing)\n    ![image](absent.png)\n</{tag}>\n[after](#prop)\n"));
+        assert_eq!(lint(&tree, &config(admonitions)), NONE);
+        let found = lint(&tree, &config(jsx));
+        assert_eq!(found.len(), 3, "{tag}");
+        assert!(found[0].starts_with("LNK001 a.md:2:5 link:missing "));
+        assert!(found[1].starts_with("LNK001 a.md:3:5 link:absent.png "));
+        assert!(found[2].starts_with("LNK002 a.md:5:1 link:#prop "));
+    }
+    tree.write("a.md", "<Tabs>\n  <TabItem>\n    !!! note\n        [broken](missing)\n\n    <DIV id='ok'>\n    [opaque](ignored)\n    </DIV>\n  </TabItem>\n</Tabs>\n[fragment](#ok)\n");
+    let found = lint(
+        &tree,
+        &format!("[settings]\n{admonitions}{jsx}select = ['LNK', 'STR003']"),
+    );
+    assert_eq!(found.len(), 2);
+    assert!(found[0].starts_with("LNK001 a.md:4:9 link:missing "));
+    assert!(found[1].starts_with("STR003 a.md:6:5 match:<DIV id='ok'> "));
+}
+
+#[test]
+fn admonition_fences_only_hint_and_report_when_they_reach_eof() {
+    let tree = TempTree::new("container-fences");
+    let config = "[settings]\nadmonition_tab_files = ['a.md']";
+    let start = "[link](#hidden)\n\n!!! note\n\n    ~~~md\n\n    ## Hidden\n    [code](missing)\n";
+    for tail in ["    ~~~\n", "## Outside\n"] {
+        tree.write("a.md", format!("{start}{tail}"));
+        let found = lint(&tree, config);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].starts_with("LNK002 a.md:1:1 link:#hidden "));
+        assert!(!found[0].contains("never closed"));
+    }
+    tree.write("a.md", start);
+    let found = lint(&tree, config);
+    assert_eq!(found.len(), 2);
+    assert!(found[0].contains("code fence opened on line 5 of this document is never closed"));
+    assert_eq!(
+        found[1],
+        "STR005 a.md:5:5 doc => add a closing ~~~ line where the code ends"
+    );
+}
+
+#[test]
+fn container_text_rules_use_original_prose_labels_and_exclusions() {
+    let tree = TempTree::new("container-text");
+    tree.write("a.md", "!!! note\n\n    TODO [TODO](TODO) `TODO`\n\n    <Aside>\n        TODO\n\n            TODO\n\n        ~~~\n        TODO\n        ~~~\n    </Aside>\n");
+    let hits = |overrides: &str, urls: &str| {
+        let config = format!(
+            "{NO_LINK_RULES}admonition_tab_files = ['a.md']\njsx_component_files = ['a.md']\n\
+            [[rules.pattern]]\nid = 'ban'\npattern = 'TODO'\n{overrides}\n{urls}\n\
+            [[rules.vocabulary]]\nid = 'terms'\nterms = [{{ prefer = 'done', avoid = ['TODO'] }}]\n{overrides}"
+        );
+        lint(&tree, &config)
+            .into_iter()
+            .map(|line| line.split(" match:").next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let prose = [
+        "ban a.md:3:5",
+        "terms a.md:3:5",
+        "ban a.md:3:11",
+        "terms a.md:3:11",
+        "ban a.md:6:9",
+        "terms a.md:6:9",
+    ];
+    assert_eq!(hits("", ""), prose);
+    assert_eq!(
+        hits(
+            "exclude_code_blocks = false\nexclude_inline_code = false",
+            "exclude_urls = false"
+        ),
+        [
+            prose[0],
+            prose[1],
+            prose[2],
+            prose[3],
+            "ban a.md:3:17",
+            "ban a.md:3:24",
+            "terms a.md:3:24",
+            prose[4],
+            prose[5],
+            "ban a.md:8:13",
+            "terms a.md:8:13",
+            "ban a.md:11:9",
+            "terms a.md:11:9",
+        ]
+    );
+}

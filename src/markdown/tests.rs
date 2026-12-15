@@ -40,8 +40,8 @@ fn headings_expose_visible_text_slugs_and_custom_ids() {
         [
             (1, "Title em code link", Some("title-em-code-link"), None, 1),
             (2, "Setext heading", Some("setext-heading"), None, 3),
-            (3, "Install", Some("install"), Some("setup"), 7),
-            (2, "Install", Some("install-1"), None, 9),
+            (3, "Install", None, Some("setup"), 7),
+            (2, "Install", Some("install"), None, 9),
             (4, "Brand bold", Some("brand-bold"), None, 11),
             (2, "Use {#not-an-id}", Some("use-not-an-id"), None, 13),
             (
@@ -51,7 +51,7 @@ fn headings_expose_visible_text_slugs_and_custom_ids() {
                 None,
                 15
             ),
-            (2, "Closed em", Some("closed-em"), Some("closed"), 17),
+            (2, "Closed em", None, Some("closed"), 17),
         ]
     );
     assert!(doc.headings.iter().all(|heading| !heading.is_ghost));
@@ -115,7 +115,7 @@ fn ghost_headings_are_flagged_and_declare_no_slug() {
 fn anchors_collect_slugs_custom_ids_and_html_anchors_in_order() {
     let source = "# Top {#start}\n\n\
                   <div>\n<a name=\"block-anchor\"></a>\n</div>\n\n\
-                  Text <a id=\"inline&amp;anchor\">here</a> and <span id=\"ignored\">x</span>.\n\n\
+                  Text <a id=\"inline&amp;anchor\">here</a> and <span id=\"visible\">x</span>.\n\n\
                   ```html\n<a id=\"in-code\"></a>\n```\n";
     let doc = parse(source);
     let seen: Vec<_> = doc
@@ -133,7 +133,6 @@ fn anchors_collect_slugs_custom_ids_and_html_anchors_in_order() {
     assert_eq!(
         seen,
         [
-            ("top", AnchorKind::HeadingSlug, "# Top {#start}", 1),
             ("start", AnchorKind::CustomId, "# Top {#start}", 1),
             (
                 "block-anchor",
@@ -147,6 +146,7 @@ fn anchors_collect_slugs_custom_ids_and_html_anchors_in_order() {
                 "<a id=\"inline&amp;anchor\">",
                 7
             ),
+            ("visible", AnchorKind::Html, "<span id=\"visible\">", 7),
         ]
     );
 }
@@ -541,4 +541,274 @@ fn documents_without_frontmatter_or_content_parse_cleanly() {
         2,
         "the BOM occupies column 1"
     );
+}
+
+#[test]
+fn heading_metadata_is_literal_and_overrides_automatic_slugs() {
+    for dialect in [SluggerDialect::Gfm, SluggerDialect::Toc] {
+        let source = "## History {: #early .section title=\"a b\" }\n\nHistory {.section}\n-----\n\n## History\n\n## {:#2026.début}\n\n## Next { #id }\n\n## Name {#alias .class}\n";
+        for (duplicates, repeated) in [
+            (DuplicateHeadingSlugs::Suffix, "history-1"),
+            (DuplicateHeadingSlugs::Error, "history"),
+        ] {
+            let doc = ParsedDoc::parse_with(
+                source,
+                MarkdownOptions {
+                    dialect,
+                    duplicates,
+                    ..MarkdownOptions::default()
+                },
+            );
+            assert_eq!(
+                doc.anchors
+                    .iter()
+                    .map(|a| a.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["early", "history", repeated, "2026.début", "id", "alias"]
+            );
+            assert_eq!(doc.headings[0].text, "History");
+            assert_eq!(doc.headings[1].text, "History");
+            assert!(doc.headings[3].is_ghost);
+        }
+    }
+    for marker in [
+        "{}",
+        "{: }",
+        "{box}",
+        "{#early} {box}",
+        "{like this}",
+        "/users/{id}",
+        "{#a #b}",
+        "{.}",
+        "{#a key=}",
+        "{key='a b}",
+        "{key=\"a\".bad}",
+        "{#a bad}",
+        "{#a #}",
+    ] {
+        let doc = parse(&format!("## Heading {marker}\n"));
+        assert_eq!(doc.headings[0].text, format!("Heading {marker}"));
+    }
+    for marker in [
+        r"\{: #id }",
+        "&#123;: #id }",
+        "{: &#35;id }",
+        "`{: #id }`",
+        "*{: #id }*",
+    ] {
+        let doc = parse(&format!("## Heading {marker}\n"));
+        assert_eq!(doc.headings[0].text, "Heading {: #id }");
+        assert_eq!(doc.headings[0].custom_id, None);
+    }
+}
+
+#[test]
+fn html_ids_come_from_opening_tags_outside_raw_text() {
+    let source = r#"<div ID='root' title="<span id='fake'>">
+<h1 id=a><h2 id=b><h3 id=c><H4 id=d><h5 id=e><h6 id=f>
+<script id='script'>const text = '<i id="fake">';</script>
+<style><span id=bad></style>
+<span name=no id="x&amp;y"></span><!-- <b id=hidden> -->
+</div>
+
+Inline <textarea><a id="fake"></textarea> <A NAME=legacy>.
+"#;
+    let doc = parse(source);
+    assert_eq!(
+        doc.anchors
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "root", "a", "b", "c", "d", "e", "f", "script", "x&y", "legacy"
+        ]
+    );
+    assert_eq!(
+        doc.anchors[0].span.slice(source),
+        r#"<div ID='root' title="<span id='fake'>">"#
+    );
+}
+
+fn extended(source: &str) -> ParsedDoc {
+    ParsedDoc::parse_with(
+        source,
+        MarkdownOptions {
+            admonition_tabs: true,
+            jsx_components: true,
+            ..MarkdownOptions::default()
+        },
+    )
+}
+
+#[test]
+fn container_spans_use_original_bytes_across_insertions_and_dedents() {
+    let source = concat!(
+        "\u{feff}---\r\nk: v\r\n---\r\n!!! note\r\n\r\n    α [x](bad)\r\n",
+        "<Tabs>\r\n  <TabItem label='a > b'>\r\n    β [y](bad2) `sample`\r\n",
+        "    ## Title {:#here}\r\n    <div id='real'>\r\n  </TabItem>\r\n</Tabs>\r\n[z](end)\r\n"
+    );
+    let doc = extended(source);
+    assert_eq!(doc.links[0].span.bytes, 38..46);
+    assert_eq!(doc.link_destinations[0], 42..45);
+    let uses: Vec<_> = doc
+        .links
+        .iter()
+        .map(|link| {
+            let span = &link.span;
+            (span.slice(source), span.line.get(), span.col.get())
+        })
+        .collect();
+    assert_eq!(
+        uses,
+        [("[x](bad)", 6, 7), ("[y](bad2)", 9, 7), ("[z](end)", 14, 1)]
+    );
+    assert_eq!(
+        doc.link_destinations
+            .iter()
+            .map(|span| &source[span.clone()])
+            .collect::<Vec<_>>(),
+        ["bad", "bad2", "end"]
+    );
+    assert_eq!(doc.inline_code[0].slice(source), "`sample`");
+    assert_eq!(doc.headings[0].span.slice(source), "## Title {:#here}");
+    assert_eq!(doc.anchors[1].span.slice(source), "<div id='real'>");
+    assert_eq!(doc.raw_html.len(), 1);
+    assert_eq!(
+        extent(source, &doc.raw_html[0]),
+        ("<div id='real'>", 11, 11)
+    );
+    assert_eq!(
+        doc.claim_units[2].span.slice(source),
+        "β [y](bad2) `sample`"
+    );
+}
+
+#[test]
+fn containers_share_references_and_slug_order_without_replaying_links() {
+    let source = r#"## Topic
+[before][in]
+
+!!! note
+    [direct](one)
+
+    === "Nested"
+
+        <Aside id="prop">
+            ## Topic
+            ![use][out]
+
+            [in]: inside.md
+        </Aside>
+    [dedent](two)
+[after][in]
+
+[out]: outside.png
+## Topic
+"#;
+    let doc = extended(source);
+    assert_eq!(
+        doc.links
+            .iter()
+            .map(|link| (link.span.slice(source), link.destination.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("[before][in]", "inside.md"),
+            ("[direct](one)", "one"),
+            ("![use][out]", "outside.png"),
+            ("[dedent](two)", "two"),
+            ("[after][in]", "inside.md")
+        ]
+    );
+    assert_eq!(
+        doc.link_destinations
+            .iter()
+            .map(|span| &source[span.clone()])
+            .collect::<Vec<_>>(),
+        ["one", "inside.md", "two", "outside.png"]
+    );
+    assert_eq!(
+        doc.anchors
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>(),
+        ["topic", "topic-1", "topic-2"]
+    );
+    assert_eq!(doc.raw_html, []);
+}
+
+#[test]
+fn child_code_and_comments_cannot_close_or_open_containers() {
+    let source = r"<Callout>
+    [first](one)
+
+        [hidden](code)
+        </Callout>
+
+    ~~~
+    </Callout>
+
+    !!! note
+        [hidden](fenced) [[hidden]] ^hidden
+    ~~~
+
+    <!--
+    </Callout>
+    -->
+    [last](two) `[hidden](inline)` [[visible]] ^visible
+</Callout>
+[after](three)
+";
+    let doc = extended(source);
+    assert_eq!(
+        doc.links
+            .iter()
+            .map(|link| link.destination.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two", "three"]
+    );
+    assert_eq!(doc.wikilinks.len(), 1);
+    assert_eq!(doc.block_ids.len(), 1);
+    assert_eq!(doc.code_blocks.len(), 2);
+    assert!(matches!(doc.code_blocks[0].kind, CodeBlockKind::Indented));
+    assert!(matches!(
+        doc.code_blocks[1].kind,
+        CodeBlockKind::Fenced { closed: true, .. }
+    ));
+    assert_eq!(doc.raw_html.len(), 1);
+    assert_eq!(
+        doc.raw_html[0].slice(source),
+        "<!--\n    </Callout>\n    -->"
+    );
+}
+
+#[test]
+fn ambiguous_containers_keep_commonmark_behavior() {
+    for source in [
+        "!!!\n\n    [code](bad)\n",
+        "???\n\n    [code](bad)\n",
+        "Title\n===\n\n    [code](bad)\n",
+        "=== unquoted\n\n    [code](bad)\n",
+        "    !!! note\n\n        [code](bad)\n",
+        "    <Callout>\n    [code](bad)\n    </Callout>\n",
+        "<Callout />\n[html](bad)\n",
+        "<Callout>\n[html](bad)\n</Other>\n",
+        "<Outer>\n<Inner>\n[html](bad)\n</Outer>\n</Inner>\n",
+        "<DIV>\n<Aside>\n[html](bad)\n</Aside>\n</DIV>\n",
+        "<DETAILS>\n[html](bad)\n</DETAILS>\n",
+        "<A>\n[html](bad)\n</A>\n",
+        "<!--\n!!! tip\n    [html](bad)\n<Callout>\n[html](bad)\n</Callout>\n-->\n",
+        "```md\n!!! tip\n    [code](bad)\n<Aside>\n[code](bad)\n</Aside>\n```\n",
+    ] {
+        assert_eq!(extended(source), parse(source), "{source}");
+    }
+}
+
+#[test]
+fn adjacent_components_after_child_html_still_expose_markdown() {
+    let source = "<Aside>\n<div id='child'>text</div>\n</Aside>\n<Aside>\n[next](two)\n</Aside>\n";
+    let doc = extended(source);
+    assert_eq!(doc.links.len(), 1);
+    assert_eq!(doc.links[0].span.slice(source), "[next](two)");
+    assert_eq!(doc.raw_html.len(), 1);
+    assert_eq!(doc.raw_html[0].slice(source), "<div id='child'>text</div>");
 }

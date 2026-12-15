@@ -15,16 +15,17 @@ use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::config::SluggerDialect;
+use crate::config::{DuplicateHeadingSlugs, SluggerDialect};
 
-/// Stateful per-document slugger that keeps heading slugs unique.
+/// Stateful per-document slugger for automatic heading IDs.
 ///
-/// Repeated slugs gain `-1`, `-2`, … suffixes in document order. A suffix that
+/// By default repeated slugs gain `-1`, `-2`, … suffixes in document order. A suffix that
 /// would collide with an already issued slug is skipped, so `foo`, `foo-1`, `foo`
 /// yields `foo`, `foo-1`, `foo-2`.
 #[derive(Debug, Clone)]
 pub struct Slugger {
     dialect: SluggerDialect,
+    duplicates: DuplicateHeadingSlugs,
     /// Issued slug → number of suffixes already derived from it.
     issued: HashMap<String, usize>,
 }
@@ -32,16 +33,21 @@ pub struct Slugger {
 impl Slugger {
     /// Creates an empty slugger for one document.
     pub fn new(dialect: SluggerDialect) -> Self {
+        Self::with_policy(dialect, DuplicateHeadingSlugs::default())
+    }
+
+    pub(super) fn with_policy(dialect: SluggerDialect, duplicates: DuplicateHeadingSlugs) -> Self {
         Self {
             dialect,
+            duplicates,
             issued: HashMap::new(),
         }
     }
 
-    /// Returns the next unique slug for `heading_text`.
+    /// Returns the next automatic slug for `heading_text`.
     pub fn slug(&mut self, heading_text: &str) -> String {
         let base = slugify(heading_text, self.dialect);
-        if base.is_empty() {
+        if self.duplicates == DuplicateHeadingSlugs::Error || base.is_empty() {
             return base;
         }
         let mut candidate = base.clone();

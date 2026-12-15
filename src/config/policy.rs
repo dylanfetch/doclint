@@ -701,7 +701,7 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
                 "id": "STR001",
                 "tier": "tier1",
                 "severity": "error",
-                "summary": "Duplicate custom heading ID or reserved layout ID collision",
+                "summary": "Duplicate heading ID or reserved layout ID collision",
                 "state": "on",
             })
         );

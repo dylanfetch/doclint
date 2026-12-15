@@ -8,13 +8,14 @@ use std::ops::Range;
 use pulldown_cmark::{CodeBlockKind as FenceKind, Event, HeadingLevel, LinkType};
 use pulldown_cmark::{Options, Parser, Tag, TagEnd};
 
+use super::MarkdownOptions;
 use super::anchors::{self, Anchor, AnchorKind};
+use super::blocks::Input;
 use super::claims::{ClaimTracker, ClaimUnit};
 use super::code::{self, CodeBlock, CodeBlockKind};
 use super::line_index::{LineIndex, SourceSpan, trim_range_end};
 use super::slug::Slugger;
 use super::{Heading, Link, LinkKind, LinkSyntax};
-use crate::config::SluggerDialect;
 
 /// Body facts produced by the event walk.
 #[derive(Debug, Default)]
@@ -34,12 +35,13 @@ pub(super) fn walk(
     source: &str,
     index: &LineIndex,
     body: Range<usize>,
-    dialect: SluggerDialect,
+    policy: MarkdownOptions,
 ) -> BodyParts {
     let mut walk = Walk {
         source,
         index,
-        slugger: Slugger::new(dialect),
+        slugger: Slugger::with_policy(policy.dialect, policy.duplicates),
+        html: anchors::HtmlAnchors::default(),
         heading: None,
         code: None,
         image_depth: 0,
@@ -52,9 +54,10 @@ pub(super) fn walk(
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS;
-    let mut events = Parser::new_ext(text, options).into_offset_iter();
+    let input = Input::new(text, policy, options);
+    let mut events = Parser::new_ext(&input.text, options).into_offset_iter();
     // The one place body-relative parser offsets become document offsets.
-    let in_document = |range: Range<usize>| body.start + range.start..body.start + range.end;
+    let in_document = |range| input.document_range(range, body.start);
     for (event, range) in events.by_ref() {
         walk.event(event, in_document(range));
     }
@@ -90,6 +93,7 @@ struct Walk<'a> {
     source: &'a str,
     index: &'a LineIndex,
     slugger: Slugger,
+    html: anchors::HtmlAnchors,
     heading: Option<OpenHeading>,
     code: Option<OpenCode>,
     image_depth: usize,
@@ -226,31 +230,26 @@ impl Walk<'_> {
             .unwrap_or_default();
         let (text, custom_id) = anchors::split_custom_id(&open.text, literal_source);
         let is_ghost = anchors::is_ghost_heading(text, open.has_image);
-        let slug = (!is_ghost)
+        let slug = (custom_id.is_none() && !is_ghost)
             .then(|| self.slugger.slug(text))
             .filter(|slug| !slug.is_empty());
         let span = self.span(trim_range_end(self.source, range));
-        let declared = [
-            (slug.clone(), AnchorKind::HeadingSlug),
-            (custom_id.map(str::to_owned), AnchorKind::CustomId),
-        ];
-        for (id, kind) in declared {
-            if let Some(id) = id {
-                self.parts.anchors.push(Anchor {
-                    id,
-                    kind,
-                    span: span.clone(),
-                });
-            }
-        }
-        self.parts.headings.push(Heading {
+        let heading = Heading {
             level: open.level,
             text: text.to_owned(),
             slug,
             custom_id: custom_id.map(str::to_owned),
             is_ghost,
             span,
-        });
+        };
+        if let Some((id, kind)) = heading.anchor() {
+            self.parts.anchors.push(Anchor {
+                id: id.to_owned(),
+                kind,
+                span: heading.span.clone(),
+            });
+        }
+        self.parts.headings.push(heading);
     }
 
     fn finish_code_block(&mut self, range: Range<usize>) {
@@ -271,10 +270,10 @@ impl Walk<'_> {
         self.parts.code_blocks.push(CodeBlock { kind, span });
     }
 
-    /// Records a raw HTML block or inline tag and the `<a>` anchors it declares.
+    /// Records a raw HTML block or inline tag and the anchors it declares.
     fn raw_html(&mut self, range: Range<usize>) {
         let html = self.source.get(range.clone()).unwrap_or_default();
-        for anchor in anchors::html_anchors(html) {
+        for anchor in self.html.scan(html) {
             let tag = range.start + anchor.tag.start..range.start + anchor.tag.end;
             self.parts.anchors.push(Anchor {
                 id: anchor.id,

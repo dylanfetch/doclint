@@ -10,6 +10,7 @@
 //! lines and columns resolved through the document's single [`LineIndex`].
 
 mod anchors;
+mod blocks;
 mod claims;
 mod code;
 mod frontmatter;
@@ -34,7 +35,16 @@ pub use line_index::{LineIndex, SourceSpan};
 pub use slug::{Slugger, slugify};
 pub use wikilinks::{BlockId, Wikilink, WikilinkFragment};
 
-use crate::config::SluggerDialect;
+use crate::config::{DuplicateHeadingSlugs, SluggerDialect};
+
+/// Parser policy for one document, including lazily loaded link targets.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MarkdownOptions {
+    pub dialect: SluggerDialect,
+    pub duplicates: DuplicateHeadingSlugs,
+    pub admonition_tabs: bool,
+    pub jsx_components: bool,
+}
 
 /// ATX (`# Title`) or setext heading in the document body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +53,7 @@ pub struct Heading {
     pub level: u8,
     /// Visible text: inline markup, image alt text, and any `{#id}` marker removed.
     pub text: String,
-    /// Unique slug of `text` under the document's slugger dialect; `None` when
-    /// the text has nothing to slug.
+    /// Automatic slug, absent for an explicit ID or text with nothing to slug.
     pub slug: Option<String>,
     /// Explicit `{#id}` written at the end of the heading.
     pub custom_id: Option<String>,
@@ -52,6 +61,18 @@ pub struct Heading {
     pub is_ghost: bool,
     /// Source extent of the whole heading.
     pub span: SourceSpan,
+}
+
+impl Heading {
+    /// The only fragment published by this heading, if any.
+    pub(crate) fn anchor(&self) -> Option<(&str, AnchorKind)> {
+        if let Some(id) = &self.custom_id {
+            return Some((id, AnchorKind::CustomId));
+        }
+        self.slug
+            .as_deref()
+            .map(|slug| (slug, AnchorKind::HeadingSlug))
+    }
 }
 
 /// Whether a [`Link`] points at a resource or embeds it.
@@ -124,13 +145,23 @@ pub struct ParsedDoc {
 impl ParsedDoc {
     /// Parses `source`, slugging headings with `slugger`.
     pub fn parse(source: &str, slugger: SluggerDialect) -> Self {
+        Self::parse_with(
+            source,
+            MarkdownOptions {
+                dialect: slugger,
+                ..MarkdownOptions::default()
+            },
+        )
+    }
+
+    pub(crate) fn parse_with(source: &str, options: MarkdownOptions) -> Self {
         let line_index = LineIndex::new(source);
         let frontmatter = frontmatter::parse(source, &line_index);
         let body_start = frontmatter
             .body_start_offset()
             .max(frontmatter::bom_len(source));
         let body = body_start..source.len();
-        let parts = walk::walk(source, &line_index, body.clone(), slugger);
+        let parts = walk::walk(source, &line_index, body.clone(), options);
 
         let mut code_ranges: Vec<Range<usize>> = parts
             .code_blocks

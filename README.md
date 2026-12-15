@@ -80,7 +80,25 @@ exclude = ["docs/adr/0000-template.md"]
 - **Link allowlists:** `allow_links_to = ["notes/**"]` in `[[rules.facts]]` reports every link to another file outside the globs. It requires no link, and ignores external URLs and broken links.
 - **Vocabulary:** an avoided spelling is not flagged inside a URL, with or without a scheme (`example.com/org/repo`), nor as one hyphen-joined part of an identifier (`tool-5-upgrade`). A spelling with a hyphen of its own, such as `e-mail`, is matched whole.
 
-**Links, schemes, and default ignores** are `[settings]` keys; `doclint schema settings` lists them all.
+**Heading anchors** follow `[settings] slugger` (`"gfm"` or `"toc"`). A trailing attribute list such as `{#intro}`, `{: #intro .chapter }` or `{.chapter title="Part one"}` is removed from visible text. Bare braces such as `{box}` stay visible. An explicit ID replaces the automatic anchor and consumes no suffix in either mode. HTML elements can also declare an `id`, and `<a>` can declare a `name`.
+
+`duplicate_heading_slugs` defaults to `"suffix"`. The headings `History {#early}`, `History`, `History` publish `early`, `history`, `history-1`. Choose `"error"` for sites that publish `history` twice. Then `STR001` reports the collision and `LNK002` rejects `#history-1` unless the page actually declares it.
+
+**Markdown extensions** are opt-in by path. Enable either or both on files that use these conventions.
+
+```toml
+[settings]
+include = ["**/*.md", "**/*.mdx"]
+duplicate_heading_slugs = "error"
+admonition_tab_files = ["docs/**/*.md"]
+jsx_component_files = ["**/*.mdx"]
+```
+
+- `admonition_tab_files` parses four-space Markdown bodies under `!!! note`, `??? note`, `???+ note` and quoted tabs such as `=== "Example"`.
+- `jsx_component_files` parses Markdown between balanced, standalone component tags such as `<Aside>` and `</Aside>`. Wrapper properties publish no HTML IDs. Shared child indentation is removed for parsing, and deeper indentation can still form code blocks.
+- Both glob lists default to `[]` and leave file selection unchanged. Links to `.mdx` fragments are checked even outside `include`. Add `**/*.mdx` to `include` to lint those files directly.
+
+**Links, schemes, and default ignores** are also configured in `[settings]`. Run `doclint schema settings` for all keys.
 
 ```toml
 [settings]
@@ -101,7 +119,7 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 "file://wsl$/Distro/home/me/vault" = "."
 ```
 
-- **Published links** use exact paths by default. With the settings above, `/about` and `/about.html` can resolve to `about.md`, and `/guide/` can resolve to the directory’s `index.md`. Existing files always win. Directories (including `/` under `root_link_base`) try only index filenames and remain valid without one. A trailing slash never selects a sibling file. Fallbacks try indexed files in order, match case exactly and apply once. Images, wikilinks and `file:` URLs keep their usual resolution. Include `**/*.mdx` in `settings.include` to check headings in MDX files.
+- **Published links** use exact paths by default. With the settings above, `/about` and `/about.html` can resolve to `about.md`, and `/guide/` can resolve to the directory’s `index.md`. Existing files always win. Directories (including `/` under `root_link_base`) try only index filenames and remain valid without one. A trailing slash never selects a sibling file. Fallbacks try indexed files in order, match case exactly and apply once. Images, wikilinks and `file:` URLs keep their usual resolution.
 - **Generated targets** are lint-root-relative globs for build outputs. If a link, image or in-repo `file:` URL still has no target, only its original normalized path can match. Absent matches skip the missing-file error and provide no anchors or graph edges. Registry entries still need an existing file. Present files get normal checks. Git-ignored misses still produce `LNK001` with a hint to verify the build output.
 - **Schemes:** `external_schemes` replaces the default list and `extend_external_schemes` adds to it. An undeclared `scheme://` URL or one preceded by stray delimiters produces `LNK001` with the URL as written.
 - **Default ignores:** `.git`, `.doclint`, `node_modules`, `target`, `.venv`, `.venv-ci`, `dist`, `build`, `__pycache__`, and Obsidian's `.obsidian` and `.trash` are neither linted nor offered as wikilink targets. `ignore` replaces the list and `extend_ignore` adds to it. Set `respect_gitignore = true` (default `false`) to also exclude paths matched by `.gitignore`, `.git/info/exclude`, and global Git excludes when inside a Git repository; hidden dotfiles and `.ignore` files stay unaffected, and existing relative link targets on disk still resolve.

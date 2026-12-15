@@ -1596,3 +1596,32 @@ source_glob = 'adr/**'
     let err = select(&bad, cfg, &[]).expect_err("malformed gitignore");
     assert!(matches!(err, WorkspaceError::Walk(_)), "{err}");
 }
+
+#[test]
+fn lazy_mdx_targets_use_their_own_parser_policy_without_expanding_selection() {
+    let tree = TempTree::new("mdx-policy");
+    tree.write(
+        "index.md",
+        "[direct](guide.mdx#intro) [published](guide.html#intro) [[guide]]\n",
+    );
+    tree.write(
+        "guide.mdx",
+        "<Aside>\n    ## Introduction {: #intro }\n</Aside>\n",
+    );
+    tree.write("other.mdx", "## Ignored\n");
+    let config = "[settings]\njsx_component_files = ['**/*.mdx']\nlink_extension_aliases = { '.html' = ['.mdx'] }";
+    let (index, policy, mut docs) = load(&tree, config);
+    assert_eq!(names(docs.targets().map(|(path, _)| path)), ["index.md"]);
+    let extra = docs.builtin_extras(&policy);
+    assert_eq!(names(&extra), ["guide.mdx"]);
+    docs.load_extras(extra, &index, &policy)
+        .expect("load targets");
+    let target = docs.get(&path("guide.mdx")).expect("MDX target");
+    assert_eq!(target.parsed.anchors[0].id, "intro");
+    assert!(!docs.is_target(&path("guide.mdx")));
+    let source = docs.get(&path("index.md")).expect("source");
+    assert!(matches!(
+        source.links[2].outcome,
+        LinkOutcome::WikiUnresolved { .. }
+    ));
+}
