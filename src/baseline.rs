@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+#[cfg(feature = "native")]
 use std::fs;
+#[cfg(feature = "native")]
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -18,10 +20,21 @@ use crate::rules::RuleId;
 /// What one baseline record names: a rule, a file, and the item inside it.
 type Key = (RuleId, RepoPath, FindingIdentity);
 
+/// Where a baseline's text came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaselineOrigin {
+    /// A file on disk read by the CLI or native library.
+    #[cfg(feature = "native")]
+    Disk,
+    /// Text supplied directly in an in-memory snapshot check.
+    Memory,
+}
+
 /// Failure to read, validate, or publish a baseline file.
 #[derive(Debug)]
 pub enum BaselineError {
     /// The file could not be read as UTF-8 text.
+    #[cfg(feature = "native")]
     Read {
         /// Baseline path.
         path: PathBuf,
@@ -30,14 +43,17 @@ pub enum BaselineError {
     },
     /// A record is not a canonical `code|file|identity` triple.
     Malformed {
-        /// Baseline path.
+        /// Baseline path or snapshot label.
         path: PathBuf,
+        /// Where the baseline text came from.
+        origin: BaselineOrigin,
         /// 1-based record (line) number.
         record: usize,
         /// What is wrong with the record.
         detail: String,
     },
     /// The file could not be staged or moved into place.
+    #[cfg(feature = "native")]
     Write {
         /// Path that was being written or renamed.
         path: PathBuf,
@@ -49,18 +65,29 @@ pub enum BaselineError {
 impl fmt::Display for BaselineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "native")]
             Self::Read { path, source } => {
                 write!(f, "cannot read baseline `{}`: {source}", path.display())
             }
             Self::Malformed {
                 path,
+                origin,
                 record,
                 detail,
-            } => write!(
-                f,
-                "malformed baseline `{}`, record {record}: {detail}; regenerate it with `--write-baseline`",
-                path.display()
-            ),
+            } => match origin {
+                #[cfg(feature = "native")]
+                BaselineOrigin::Disk => write!(
+                    f,
+                    "malformed baseline `{}`, record {record}: {detail}; regenerate it with `--write-baseline`",
+                    path.display()
+                ),
+                BaselineOrigin::Memory => write!(
+                    f,
+                    "malformed baseline `{}`, record {record}: {detail}",
+                    path.display()
+                ),
+            },
+            #[cfg(feature = "native")]
             Self::Write { path, source } => {
                 write!(f, "cannot write baseline `{}`: {source}", path.display())
             }
@@ -71,6 +98,7 @@ impl fmt::Display for BaselineError {
 impl Error for BaselineError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            #[cfg(feature = "native")]
             Self::Read { source, .. } | Self::Write { source, .. } => Some(source),
             Self::Malformed { .. } => None,
         }
@@ -85,13 +113,23 @@ pub struct Baseline {
 
 impl Baseline {
     /// Reads and validates the baseline at `path`.
+    #[cfg(feature = "native")]
     pub fn read(path: &Path) -> Result<Self, BaselineError> {
         let text = fs::read_to_string(path).map_err(|source| BaselineError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::parse(&text).map_err(|(record, detail)| BaselineError::Malformed {
+        Self::parse_for(path, BaselineOrigin::Disk, &text)
+    }
+
+    pub(crate) fn from_text(path: &Path, text: &str) -> Result<Self, BaselineError> {
+        Self::parse_for(path, BaselineOrigin::Memory, text)
+    }
+
+    fn parse_for(path: &Path, origin: BaselineOrigin, text: &str) -> Result<Self, BaselineError> {
+        Self::parse(text).map_err(|(record, detail)| BaselineError::Malformed {
             path: path.to_path_buf(),
+            origin,
             record,
             detail,
         })
@@ -108,6 +146,7 @@ impl Baseline {
     }
 
     /// Renders one record per finding, in the order given.
+    #[cfg(any(feature = "native", test))]
     pub fn render(findings: &[Finding]) -> String {
         let mut out = String::new();
         for finding in findings {
@@ -125,6 +164,7 @@ impl Baseline {
     ///
     /// The records are staged in a sibling file and renamed over `path`, so a failed
     /// write never leaves a truncated baseline behind.
+    #[cfg(feature = "native")]
     pub fn write(path: &Path, findings: &[Finding]) -> Result<(), BaselineError> {
         let mut staged = path.as_os_str().to_owned();
         staged.push(format!(".tmp-{}", std::process::id()));
@@ -172,7 +212,7 @@ impl Baseline {
     }
 }
 
-/// Parses one `code|file|identity` record, accepting only the spelling [`Baseline::render`] emits.
+/// Parses one `code|file|identity` record, accepting only the canonical spelling.
 fn parse_record(line: &str) -> Result<Key, String> {
     let fields: Vec<&str> = line.split('|').collect();
     let &[code, file, identity] = fields.as_slice() else {
@@ -200,6 +240,7 @@ mod tests {
     use crate::config::Severity;
     use crate::diagnostic::Position;
     use crate::rules::BuiltinRule;
+    #[cfg(feature = "native")]
     use crate::testutil::TempTree;
 
     fn finding(file: &str, line: usize, identity: FindingIdentity) -> Finding {
@@ -301,6 +342,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native")]
     fn write_publishes_atomically_and_reports_failures() {
         let tree = TempTree::new("baseline-write");
         let path = tree.path().join("baseline.txt");
@@ -327,6 +369,7 @@ mod tests {
         tree.write("bad.txt", "LNK001|a.md\n");
         let err = Baseline::read(&tree.path().join("bad.txt")).expect_err("malformed");
         assert!(err.to_string().contains("bad.txt`, record 1: expected"));
+        assert!(err.to_string().contains("--write-baseline"));
         assert!(matches!(
             Baseline::read(&missing),
             Err(BaselineError::Read { .. })

@@ -1,0 +1,389 @@
+//! External consumers use only the crate root, including in portable builds.
+
+use doclint::{
+    CheckReport, Finding, MemoryCheckOptions, MemorySnapshot, OutputFormat, Position, Severity,
+    Verdict, check_memory, schema,
+};
+
+fn snapshot(documents: &[(&str, &str)], assets: &[&str]) -> MemorySnapshot {
+    MemorySnapshot {
+        documents: documents
+            .iter()
+            .map(|&(path, text)| (path.to_owned(), text.to_owned()))
+            .collect(),
+        assets: assets.iter().map(|&path| path.to_owned()).collect(),
+    }
+}
+
+fn options(config: &str) -> MemoryCheckOptions {
+    MemoryCheckOptions {
+        config_toml: config.to_owned(),
+        baseline: None,
+    }
+}
+
+fn codes(report: &CheckReport) -> Vec<&str> {
+    report.findings().iter().map(Finding::code).collect()
+}
+
+#[test]
+fn unchanged_source_tracks_heading_edits_deletion_and_restoration() {
+    let mut tree = snapshot(
+        &[
+            ("index.md", "[Guide](guide.md#setup)"),
+            ("guide.md", "# Setup"),
+        ],
+        &[],
+    );
+    let run = |tree: &MemorySnapshot| {
+        check_memory(tree.clone(), &MemoryCheckOptions::default()).expect("check")
+    };
+    assert_eq!(run(&tree).verdict(), Verdict::Pass);
+    tree.documents.insert("guide.md".into(), "# Install".into());
+    let broken = run(&tree);
+    assert_eq!(
+        (broken.errors(), broken.warnings(), broken.baselined()),
+        (1, 0, None)
+    );
+    assert_eq!(broken.verdict(), Verdict::Fail);
+    let finding = &broken.findings()[0];
+    assert_eq!((finding.code(), finding.file()), ("LNK002", "index.md"));
+    assert_eq!(finding.severity(), Severity::Error);
+    assert!(matches!(finding.position(), Position::At { .. }));
+    assert_eq!(finding.identity(), "link:guide.md#setup");
+    assert!(finding.message().contains("setup"));
+    assert!(finding.remedy().contains("install"));
+    assert!(broken.to_text(false).contains("LNK002"));
+    tree.documents.remove("guide.md");
+    assert_eq!(codes(&run(&tree)), ["LNK001"]);
+    tree.documents.insert("./guide.md".into(), "# Setup".into());
+    assert_eq!(run(&tree).verdict(), Verdict::Pass);
+}
+
+#[test]
+fn direct_links_see_ignored_files_and_directories_but_discovery_does_not() {
+    let config = r#"[settings]
+include = ["index.md"]
+ignore = ["hidden/**"]
+link_fallback_extensions = [".md"]
+[[rules.path_refs]]
+id = "paths"
+check_dirs = true
+"#;
+    let tree = snapshot(
+        &[
+            (
+                "index.md",
+                "![picture](img/icon.png) [dir](img/) [file](hidden/page.md#ok) [lazy](guide.mdx#wrong)\n\n[missing](old/page.md) [fallback](hidden/page) [[page]]\n\n`img/` `img/icon.png/` `old/page.md`",
+            ),
+            ("hidden/page.md", "# Ok\n[ignored](x)"),
+            ("guide.mdx", "# Setup"),
+        ],
+        &["img/icon.png"],
+    );
+    let report = check_memory(tree, &options(config)).expect("check");
+    let mut found = codes(&report);
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        ["LNK001", "LNK001", "LNK002", "LNK004", "paths", "paths"]
+    );
+    assert!(
+        report
+            .findings()
+            .iter()
+            .all(|f| f.file() == "index.md" && !f.remedy().contains("hidden/page.md"))
+    );
+}
+
+#[test]
+fn validates_the_entire_tree_before_filtering() {
+    use std::error::Error;
+
+    for path in [
+        "", ".", "/a", "C:\\a", "../x", "a\0b", "a/", "a\\", "a/.", "a/b/..",
+    ] {
+        let err = check_memory(snapshot(&[], &[path]), &options("")).expect_err(path);
+        let msg = err.to_string();
+        assert!(msg.contains("invalid snapshot"), "{path}: {msg}");
+        assert!(msg.contains(path), "{path}: {msg}");
+    }
+    for path in ["/a", "C:\\a", "../x", "a\0b"] {
+        let err = check_memory(snapshot(&[], &[path]), &options("")).expect_err(path);
+        assert!(
+            err.source().and_then(Error::source).is_some(),
+            "{path} should retain RepoPathError source"
+        );
+    }
+    for tree in [
+        snapshot(&[("build/a", ""), ("build/./a", "")], &[]),
+        snapshot(&[], &["b", "a/../b"]),
+        snapshot(&[("a/b", "")], &["a\\b"]),
+        snapshot(&[("a/b/c", "")], &["a"]),
+        snapshot(&[("build/a", "")], &["build/a/b"]),
+    ] {
+        let error = check_memory(tree, &options("")).expect_err("tree conflict");
+        assert!(error.to_string().contains("invalid snapshot"));
+    }
+    for config in [
+        "[oops",
+        "[[rules.semantic]]\nid='s'\nmode='linked_pair'\ntargets=['[']\ncriteria={true='x',false='y'}",
+    ] {
+        assert!(check_memory(MemorySnapshot::default(), &options(config)).is_err());
+    }
+}
+
+#[test]
+fn schema_is_available_without_native_features() {
+    assert!(
+        schema(Some("settings"), OutputFormat::Text)
+            .expect("schema")
+            .contains("baseline")
+    );
+    assert!(
+        schema(None, OutputFormat::Json)
+            .expect("schema")
+            .contains("properties")
+    );
+    assert!(schema(Some("missing"), OutputFormat::Text).is_err());
+}
+
+#[test]
+fn file_urls_stay_inside_the_snapshot() {
+    for target in ["/data", "C:/data", "../data", "a/../../data"] {
+        let config = format!("[settings.file_url_roots]\n'/unused' = '{target}'");
+        let err =
+            check_memory(MemorySnapshot::default(), &options(&config)).expect_err("external mount");
+        assert!(err.to_string().contains("settings.file_url_roots"));
+    }
+    let config = r"[settings]
+ignore_unmounted_file_urls = ['file://skip']
+[settings.file_url_roots]
+'/repo' = '.'
+'/repo/sub' = 'docs'
+'file://nas/share' = 'docs'
+'C:/work' = '.'
+";
+    let tree = snapshot(
+        &[
+            (
+                "index.md",
+                "[local](file:///repo/sub/b.md#yes) [remote](file://nas/share/b.md#no) [drive](file:///C:/work/index.md) [ignored](file://skip/nothing) [absent](file:///repo/missing)",
+            ),
+            ("docs/b.md", "# Yes"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        codes(&check_memory(tree, &options(config)).expect("mounts")),
+        ["LNK002", "LNK001"]
+    );
+}
+
+#[test]
+fn explicit_baseline_wins_and_suppresses_only_accepted_occurrences() {
+    let mut opts = options("[settings]\nbaseline='build/accepted'");
+    let mut tree = snapshot(&[("a.md", "[one](gone.md) [two](gone.md)")], &[]);
+    assert!(check_memory(tree.clone(), &opts).is_err());
+    opts.baseline = Some(String::new());
+    let empty = check_memory(tree.clone(), &opts).expect("explicit empty");
+    assert_eq!((empty.baselined(), empty.errors()), (Some(0), 2));
+    opts.baseline = None;
+    tree.documents.insert(
+        "build/accepted".into(),
+        "tone|a.md|semantic:doc:document\nLNK001|a.md|link:gone.md\n".into(),
+    );
+    let report = check_memory(tree.clone(), &opts).expect("mixed baseline");
+    assert_eq!((report.baselined(), report.errors()), (Some(1), 1));
+    opts.baseline = Some("LNK001|a.md|link:gone.md\ninvalid".into());
+    tree.assets.push("b.md".into());
+    let err = check_memory(tree, &opts)
+        .expect_err("baseline first")
+        .to_string();
+    assert!(err.contains("record 2"), "{err}");
+    assert!(!err.contains("--write-baseline"), "{err}");
+}
+
+const CUSTOM: &str = r#"[settings]
+include = ["index.md"]
+[[rules.registry]]
+id = "inventory"
+index = "index.md"
+source_glob = "img/*.png"
+[[rules.vocabulary]]
+id = "terms"
+from_markdown = "terms.md"
+[[rules.facts]]
+id = "references"
+forbid_target_frontmatter = { status = ["retired"] }
+require_inbound_from = ["hubs/*.md"]
+[[rules.pattern]]
+id = "word"
+pattern = "outdated"
+[[rules.generated]]
+id = "toc"
+files = ["index.md"]
+start_marker = "<!-- start -->"
+end_marker = "<!-- end -->"
+"#;
+
+fn custom_tree() -> MemorySnapshot {
+    snapshot(
+        &[
+            ("index.md", "outdated [old](page.md)"),
+            ("page.md", "---\nstatus: retired\n---\n"),
+            ("hubs/one.md", "[index](../index.md)"),
+            ("terms.md", "**Current**: correct. _Avoid_: outdated"),
+        ],
+        &["img/b.png", "img/a.png"],
+    )
+}
+
+#[test]
+fn assets_cover_registry_sources_and_required_extras_must_have_text() {
+    let mut tree = custom_tree();
+    let check = |tree| check_memory(tree, &options(CUSTOM)).expect("rules");
+    let report = check(tree.clone());
+    let mut found = codes(&report);
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            "inventory",
+            "inventory",
+            "references",
+            "terms",
+            "toc",
+            "word"
+        ]
+    );
+    tree.assets.reverse();
+    assert_eq!(
+        check(tree.clone()).to_json(false).expect("reordered"),
+        report.to_json(false).expect("report")
+    );
+    tree.documents.remove("hubs/one.md");
+    assert_eq!(
+        codes(&check(tree))
+            .iter()
+            .filter(|&&c| c == "references")
+            .count(),
+        2
+    );
+
+    for path in ["index.md", "terms.md", "page.md", "hubs/one.md"] {
+        let mut tree = custom_tree();
+        tree.documents.remove(path);
+        tree.assets.push(path.into());
+        let err = check_memory(tree, &options(CUSTOM)).expect_err("required text");
+        assert!(err.to_string().contains(path), "{err}");
+    }
+    let err = check_memory(
+        snapshot(&[("a.md", "[b](b.mdx#x)")], &["b.mdx"]),
+        &options(""),
+    )
+    .expect_err("lazy target");
+    assert!(err.to_string().contains("b.mdx"));
+}
+
+#[test]
+fn registry_loading_and_emission_have_different_scopes() {
+    let opts = options(
+        "[settings]\ninclude=['guide.md']\n[[rules.registry]]\nid='list'\nindex='index.md'\nsource_glob='img/*'",
+    );
+    let mut tree = snapshot(&[("guide.md", "# Guide")], &["img/logo.png"]);
+    let err = check_memory(tree.clone(), &opts).expect_err("required index");
+    assert!(err.to_string().contains("index.md"));
+    tree.documents.insert("index.md".into(), String::new());
+    let report = check_memory(tree, &opts).expect("index outside include");
+    assert_eq!(report.verdict(), Verdict::Pass);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn native_non_git_and_memory_reports_are_identical() {
+    use doclint::{BaselineAction, CheckMode, CheckOptions, Tier3Flags, run};
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("doclint-parity-{}", std::process::id()));
+    fs::create_dir(&root).expect("new tree");
+    let tree = custom_tree();
+    fs::write(root.join(doclint::CONFIG_FILE_NAME), CUSTOM).expect("config");
+    for (path, bytes) in tree
+        .documents
+        .iter()
+        .map(|(p, t)| (p, t.as_bytes()))
+        .chain(tree.assets.iter().map(|p| (p, &[0xff][..])))
+    {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        fs::write(path, bytes).expect("fixture");
+    }
+    let native = run(&CheckOptions {
+        root: root.clone(),
+        config: None,
+        files: vec![],
+        diff_base: None,
+        format: OutputFormat::Json,
+        mode: CheckMode::Lint {
+            summary: false,
+            deny_warnings: false,
+            baseline: BaselineAction::None,
+        },
+        tier3: Tier3Flags::default(),
+    })
+    .expect("disk");
+    let memory = check_memory(tree, &options(CUSTOM)).expect("memory");
+    assert_eq!(native.stdout, memory.to_json(false).expect("JSON") + "\n");
+    assert!(
+        doclint::rules_text(&root, None)
+            .expect("text")
+            .contains("inventory")
+    );
+    assert!(
+        doclint::rules_json(&root, None)
+            .expect("json")
+            .contains("inventory")
+    );
+    fs::remove_dir_all(root).expect("clean up");
+}
+
+#[cfg(all(unix, feature = "native"))]
+#[test]
+fn memory_never_reads_the_working_directory_or_asks_git() {
+    use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+    if env::var_os("DOCLINT_SNAPSHOT_CHILD").is_some() {
+        let opts = options("[settings]\nrespect_gitignore=true\n[[rules.path_refs]]\nid='paths'");
+        let tree = snapshot(&[("index.md", "[a](old/a.rs) `old/a.rs`")], &["new/a.rs"]);
+        let report = check_memory(tree, &opts).expect("no Git or disk");
+        assert_eq!(codes(&report), ["LNK001", "paths"]);
+        assert!(
+            report
+                .findings()
+                .iter()
+                .all(|f| f.remedy().contains("new/a.rs"))
+        );
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snapshot-isolation");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("old")).expect("directory");
+    fs::write(dir.join("old/a.rs"), "").expect("disk decoy");
+    fs::write(dir.join("doclint.toml"), "[invalid").expect("config decoy");
+    fs::write(dir.join("git"), "#!/bin/sh\n: >git-called\nexit 1\n").expect("Git shim");
+    fs::set_permissions(dir.join("git"), fs::Permissions::from_mode(0o755)).expect("executable");
+    let result = Command::new(env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "memory_never_reads_the_working_directory_or_asks_git",
+        ])
+        .current_dir(&dir)
+        .env("PATH", &dir)
+        .env("DOCLINT_SNAPSHOT_CHILD", "1")
+        .output()
+        .expect("child");
+    assert!(!dir.join("git-called").exists());
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "{result:?}"
+    );
+}

@@ -6,23 +6,34 @@
 //! and `selector::enablement` allows it for that kind. The per-document query and the rule
 //! summaries both go through `CompiledPolicy::activity`.
 
+#[cfg(feature = "native")]
 use std::fs;
+#[cfg(feature = "native")]
 use std::io;
+#[cfg(any(feature = "native", test))]
 use std::iter;
 use std::path::Path;
 
+#[cfg(any(feature = "native", test))]
 use serde::Serialize;
 
+#[cfg(any(feature = "native", test))]
+use super::Severity;
 use super::custom::{CustomRule, compile_rules};
 use super::kinds::Kind;
 use super::raw::RawConfig;
 use super::selector::{OffReason, RuleSelection, SelectorResolver, enablement};
 use super::settings::Settings;
-use super::{ConfigError, DocScope, Severity};
-use crate::diagnostic::{RepoPath, RuleSummary};
-use crate::rules::{BUILTIN_RULES, BuiltinRule, BuiltinRuleSpec, RuleId, RuleTier};
+use super::{ConfigError, DocScope};
+use crate::diagnostic::RepoPath;
+#[cfg(any(feature = "native", test))]
+use crate::diagnostic::RuleSummary;
+#[cfg(any(feature = "native", test))]
+use crate::rules::{BUILTIN_RULES, RuleId, RuleTier};
+use crate::rules::{BuiltinRule, BuiltinRuleSpec};
 
 /// File name of the config looked up in the lint root.
+#[cfg(feature = "native")]
 pub const CONFIG_FILE_NAME: &str = "doclint.toml";
 
 /// Fully validated policy compiled from `doclint.toml` (or zero-config defaults).
@@ -44,6 +55,7 @@ impl CompiledPolicy {
     /// Without `explicit`, `<lint_root>/doclint.toml` is read and a genuinely absent file yields
     /// the zero-config defaults; broken symlinks and other read failures still return
     /// [`ConfigError::Read`]. An `explicit` path must exist.
+    #[cfg(feature = "native")]
     pub fn load(lint_root: &Path, explicit: Option<&Path>) -> Result<Self, ConfigError> {
         let path = explicit.map_or_else(|| lint_root.join(CONFIG_FILE_NAME), Path::to_path_buf);
         match fs::read_to_string(&path) {
@@ -103,6 +115,7 @@ impl CompiledPolicy {
     }
 
     /// Effective state of every built-in and custom rule, for `doclint rules` and `--explain`.
+    #[cfg(any(feature = "native", test))]
     pub fn rule_summaries(&self) -> Vec<RuleInfo> {
         let builtins = BUILTIN_RULES.iter().map(|spec| RuleInfo {
             id: RuleId::Builtin(spec.rule),
@@ -143,6 +156,7 @@ impl CompiledPolicy {
     }
 
     /// Folds per-kind activity and rule-specific `conditions` into one [`RuleSummary`].
+    #[cfg(any(feature = "native", test))]
     fn summarize(&self, subject: Subject<'_>, mut conditions: Vec<String>) -> RuleSummary {
         // A registry only runs on its index. Other kinds cannot enable it.
         if let Subject::Custom(CustomRule::Registry(registry)) = subject {
@@ -260,6 +274,7 @@ impl Subject<'_> {
         }
     }
 
+    #[cfg(any(feature = "native", test))]
     fn unconfigured_reason(&self, only_non_live: bool) -> Option<String> {
         match self {
             Self::Builtin(spec) => spec.unconfigured_reason(only_non_live),
@@ -311,6 +326,7 @@ impl<'a> DocPolicy<'a> {
 
 /// One row of `doclint rules`: a rule with its effective state under the policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg(any(feature = "native", test))]
 pub struct RuleInfo {
     /// Rule code.
     pub id: RuleId,
@@ -383,6 +399,7 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
     }
 
     #[test]
+    #[cfg(feature = "native")]
     fn load_gives_zero_config_only_for_a_missing_default_file() {
         let root = Path::new("/nonexistent-doclint-root");
         let policy = CompiledPolicy::load(root, None).expect("zero config");
@@ -407,6 +424,7 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
 
     #[cfg(unix)]
     #[test]
+    #[cfg(feature = "native")]
     fn load_rejects_dangling_default_symlink_and_follows_valid_symlink() {
         use std::os::unix::fs::symlink;
         use std::path::PathBuf;

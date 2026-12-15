@@ -7,12 +7,15 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+#[cfg(feature = "native")]
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
 
 use html_escape::decode_html_entities;
 
 use super::WorkspaceError;
 use super::index::{PathIndex, PathKind, WikiMatch};
+#[cfg(not(feature = "native"))]
+use crate::config::ConfigError;
 use crate::config::{CompiledPolicy, FileUrlMount, LinkFallbacks, MountTarget, Settings};
 use crate::diagnostic::{Position, RepoPath, RepoPathError, split_name};
 pub use crate::link_url::InvalidTarget;
@@ -77,6 +80,7 @@ pub enum FileLocation {
     },
     /// Below a mount that maps outside the lint root; whether `path` exists is left to
     /// the rule that reports it.
+    #[cfg(feature = "native")]
     External {
         /// Matching `settings.file_url_roots` prefix.
         mount: String,
@@ -523,11 +527,18 @@ impl Resolver<'_> {
     ) -> Result<Result<FileLocation, LinkOutcome>, WorkspaceError> {
         let prefix = mount.prefix.clone();
         let resolved = match &mount.target {
+            #[cfg(feature = "native")]
             MountTarget::External(dir) => {
                 return Ok(Ok(FileLocation::External {
                     mount: prefix,
                     path: join_below(dir, suffix),
                 }));
+            }
+            #[cfg(not(feature = "native"))]
+            MountTarget::External(_) => {
+                return Err(WorkspaceError::Config(
+                    ConfigError::external_mount_unavailable(&prefix),
+                ));
             }
             MountTarget::LintRoot => RepoPath::parse(suffix),
             MountTarget::Repo(dir) if suffix.is_empty() => Ok(dir.clone()),
@@ -544,6 +555,7 @@ impl Resolver<'_> {
 
 /// Appends the segments of `suffix` to `dir` as text. `Path::join` would let a segment
 /// such as `C:` replace the directory on Windows; appended text always stays below it.
+#[cfg(feature = "native")]
 fn join_below(dir: &Path, suffix: &str) -> PathBuf {
     let mut joined = dir.as_os_str().to_owned();
     let mut needs_separator =

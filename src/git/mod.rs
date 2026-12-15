@@ -18,12 +18,28 @@ use std::thread;
 use crate::diagnostic::RepoPath;
 
 mod changes;
+#[cfg(any(feature = "semantic", test))]
 mod diff;
+
+/// Which two states a hunk compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Comparison {
+    /// Merge base of the diff base and `HEAD`, against `HEAD`.
+    Committed,
+    /// `HEAD` against the index.
+    Staged,
+    /// The index against the work tree.
+    Unstaged,
+    /// A file Git does not track, shown as added in full.
+    #[cfg(any(feature = "semantic", test))]
+    Untracked,
+}
 
 #[cfg(test)]
 mod tests;
 
-pub use diff::{Comparison, Hunk, LineRange};
+#[cfg(feature = "semantic")]
+pub use diff::Hunk;
 
 /// Failure of a Git query.
 #[derive(Debug)]
@@ -187,24 +203,9 @@ impl GitContext {
     }
 
     /// Lint root every query runs in.
+    #[cfg(any(feature = "semantic", test))]
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// Classifies `paths` with one `git check-ignore --stdin -z` call.
-    ///
-    /// Paths below a symbolic link or a submodule make `git check-ignore` abort the whole
-    /// batch, so they are classified first and never sent. Duplicates are sent once.
-    pub fn check_ignore(
-        &self,
-        paths: &[RepoPath],
-    ) -> Result<BTreeMap<RepoPath, IgnoreStatus>, GitError> {
-        let queries: Vec<IgnoreQuery> = paths.iter().cloned().map(IgnoreQuery::path).collect();
-        let statuses = self.check_ignore_queries(&queries)?;
-        Ok(statuses
-            .into_iter()
-            .map(|(query, status)| (query.path, status))
-            .collect())
     }
 
     /// Starts a reusable batched `git check-ignore` classifier for this work tree.

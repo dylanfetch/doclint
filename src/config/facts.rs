@@ -6,6 +6,7 @@ use super::ConfigError;
 use super::custom::RuleHeader;
 use super::matchers::{DocMatcher, GlobList, require_non_blank};
 use super::raw::RawFacts;
+#[cfg(any(feature = "native", test))]
 use crate::rules::code_list;
 
 /// One typed fact check of a facts rule.
@@ -65,6 +66,7 @@ pub enum FactCheck {
 
 impl FactCheck {
     /// Short phrase naming what this check enforces, for rule summaries.
+    #[cfg(any(feature = "native", test))]
     fn summary(&self) -> String {
         match self {
             Self::ForeignKey { field, targets } => {
@@ -149,6 +151,7 @@ impl FactsRule {
     }
 
     /// One-line summary generated from the declared checks, in schema order.
+    #[cfg(any(feature = "native", test))]
     pub(super) fn summary(&self) -> String {
         let checks: Vec<String> = self.checks.iter().map(FactCheck::summary).collect();
         checks.join(" · ")

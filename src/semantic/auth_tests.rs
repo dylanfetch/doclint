@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::*;
 use crate::diagnostic::IncompleteReason;
-use crate::semantic::{DecisionClient, Stage};
+use crate::semantic::{DecisionClient, client::Stage};
 use crate::testutil::{MockServer, Reply, TempTree};
 
 const CODE_SENTINEL: &str = "or-code-CODESENTINEL";

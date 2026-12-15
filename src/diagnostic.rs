@@ -7,13 +7,16 @@ use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::num::NonZeroUsize;
 use std::path::Path;
+#[cfg(feature = "native")]
 use std::process::ExitCode;
 
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 use crate::config::{SemanticMode, Severity};
-use crate::rules::{BuiltinRule, CustomRuleId, RuleId};
+#[cfg(feature = "semantic")]
+use crate::rules::CustomRuleId;
+use crate::rules::{BuiltinRule, RuleId};
 #[cfg(feature = "semantic")]
 use crate::semantic::{Accounting, Score};
 
@@ -83,6 +86,7 @@ impl RepoPath {
     }
 
     /// Parses and normalizes a repository-relative [`Path`].
+    #[cfg(any(feature = "native", test))]
     pub fn from_path(path: &Path) -> Result<Self, RepoPathError> {
         let raw = path.to_str().ok_or(RepoPathError::InvalidUtf8)?;
         Self::parse(raw)
@@ -247,7 +251,7 @@ pub enum Position {
 
 impl Position {
     /// Constructs a 1-based line/column position.
-    pub const fn at(line: NonZeroUsize, col: NonZeroUsize) -> Self {
+    pub(crate) const fn at(line: NonZeroUsize, col: NonZeroUsize) -> Self {
         Self::At { line, col }
     }
 }
@@ -514,32 +518,64 @@ impl Serialize for FindingIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
     /// Rule identifier (`Builtin` or validated `Custom`).
-    pub code: RuleId,
+    pub(crate) code: RuleId,
     /// Diagnostic severity (`error` or `warning`).
-    pub severity: Severity,
+    pub(crate) severity: Severity,
     /// Normalized repository-relative path of the offending file.
-    pub file: RepoPath,
+    pub(crate) file: RepoPath,
     /// Source location (`Document` omits `line`/`col` in JSON and `:line:col` in text).
     #[serde(flatten)]
-    pub position: Position,
+    pub(crate) position: Position,
     /// Concise problem statement.
-    pub message: String,
+    pub(crate) message: String,
     /// Concrete one-line fix or candidate suggestion.
-    pub remedy: String,
+    pub(crate) remedy: String,
     /// Stable baseline item identity (never derived from line numbers).
-    pub identity: FindingIdentity,
+    pub(crate) identity: FindingIdentity,
 }
 
 impl Finding {
+    /// Rule code, including configured custom IDs.
+    pub fn code(&self) -> &str {
+        self.code.as_str()
+    }
+    /// Normalized repository-relative file name.
+    pub fn file(&self) -> &str {
+        self.file.as_str()
+    }
+    /// Location within the document.
+    pub const fn position(&self) -> Position {
+        self.position
+    }
+    /// Effective severity.
+    pub const fn severity(&self) -> Severity {
+        self.severity
+    }
+    /// Description of the problem.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+    /// Suggested repair.
+    pub fn remedy(&self) -> &str {
+        &self.remedy
+    }
+    /// Canonical item identity used in baselines.
+    pub fn identity(&self) -> String {
+        self.identity.canonical()
+    }
+
     /// Starts a typed builder for a built-in rule, taking its code and default
     /// severity directly from [`crate::rules::BUILTIN_RULES`].
-    pub fn for_builtin(rule: BuiltinRule, file: RepoPath) -> FindingBuilder<Missing, Missing> {
+    pub(crate) fn for_builtin(
+        rule: BuiltinRule,
+        file: RepoPath,
+    ) -> FindingBuilder<Missing, Missing> {
         let spec = rule.spec();
         Self::builder(RuleId::Builtin(rule), spec.default_severity, file)
     }
 
     /// Starts a typed builder for any rule identifier and severity.
-    pub fn builder(
+    pub(crate) fn builder(
         code: impl Into<RuleId>,
         severity: Severity,
         file: RepoPath,
@@ -556,17 +592,17 @@ impl Finding {
     }
 
     /// Sorts findings in the single deterministic order shared by reports and baselines.
-    pub fn sort(findings: &mut [Self]) {
+    pub(crate) fn sort(findings: &mut [Self]) {
         findings.sort();
     }
 
     /// Formats `file` or `file:line:col`, omitting `:line:col` for [`Position::Document`].
-    pub fn location_display(&self) -> String {
+    pub(crate) fn location_display(&self) -> String {
         format_location(&self.file, self.position)
     }
 
     /// Formats this finding for human- and agent-readable text reports.
-    pub fn format_text(&self) -> String {
+    pub(crate) fn format_text(&self) -> String {
         format!(
             "{}[{}] {}: {}\n  remedy: {}",
             self.severity,
@@ -695,6 +731,7 @@ fn format_location(file: &RepoPath, position: Position) -> String {
 /// Typed cause of an incomplete Tier 3 semantic execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg(feature = "semantic")]
 pub enum IncompleteReason {
     /// Remaining `--max-cost` budget was insufficient before dispatching a request.
     BudgetExhausted,
@@ -706,6 +743,7 @@ pub enum IncompleteReason {
     PreconditionFailed,
 }
 
+#[cfg(feature = "semantic")]
 impl IncompleteReason {
     /// Canonical lowercase wire spelling.
     pub const fn as_str(self) -> &'static str {
@@ -718,6 +756,7 @@ impl IncompleteReason {
     }
 }
 
+#[cfg(feature = "semantic")]
 impl fmt::Display for IncompleteReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -730,6 +769,7 @@ impl fmt::Display for IncompleteReason {
 /// deterministic item subject — never document text, prompts, headers, response bodies,
 /// or credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg(feature = "semantic")]
 pub struct SemanticFailureSite {
     /// Semantic rule ID being evaluated when execution stopped.
     pub rule: CustomRuleId,
@@ -744,6 +784,7 @@ pub struct SemanticFailureSite {
     pub subject: String,
 }
 
+#[cfg(feature = "semantic")]
 impl SemanticFailureSite {
     /// Formats `file` or `file:line:col`, omitting `:line:col` for [`Position::Document`].
     pub fn location_display(&self) -> String {
@@ -757,6 +798,7 @@ impl SemanticFailureSite {
 /// overloading booleans or zeroed costs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[cfg(feature = "semantic")]
 pub enum SemanticOutcome {
     /// All scheduled semantic checks finished deterministically.
     Complete,
@@ -777,6 +819,7 @@ pub enum SemanticOutcome {
     },
 }
 
+#[cfg(feature = "semantic")]
 impl SemanticOutcome {
     /// Returns `true` when all semantic checks completed.
     pub const fn is_complete(&self) -> bool {
@@ -817,11 +860,12 @@ impl Verdict {
     /// Passing `None` for `semantic` represents a deterministic-only run where Tier 3 was
     /// not requested. Any `Some(SemanticOutcome::Incomplete { .. })` takes fail-closed
     /// precedence and yields [`Verdict::Incomplete`].
-    pub const fn from_counts(
+    pub(crate) const fn from_counts(
         errors: usize,
         warnings: usize,
-        semantic: Option<&SemanticOutcome>,
+        #[cfg(feature = "semantic")] semantic: Option<&SemanticOutcome>,
     ) -> Self {
+        #[cfg(feature = "semantic")]
         if let Some(SemanticOutcome::Incomplete { .. }) = semantic {
             return Self::Incomplete;
         }
@@ -851,6 +895,7 @@ impl Verdict {
     }
 
     /// Maps this verdict to a [`std::process::ExitCode`].
+    #[cfg(feature = "native")]
     pub fn to_exit_code(self, deny_warnings: bool) -> ExitCode {
         ExitCode::from(self.exit_code(deny_warnings))
     }
@@ -964,6 +1009,23 @@ struct CheckReportWire<'a> {
 }
 
 impl CheckReport {
+    /// Number of reported errors.
+    pub const fn errors(&self) -> usize {
+        self.errors
+    }
+    /// Number of reported warnings.
+    pub const fn warnings(&self) -> usize {
+        self.warnings
+    }
+    /// Hidden occurrences, or `None` when the check read no baseline.
+    pub const fn baselined(&self) -> Option<usize> {
+        self.baselined
+    }
+    /// Unsuppressed findings in report order.
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
     /// Builds the report for the `findings` left to report. `baselined` is how many more
     /// a baseline hid, or `None` when the run read no baseline.
     pub(crate) fn build(
@@ -978,10 +1040,14 @@ impl CheckReport {
         let warnings = findings.len() - errors;
         #[cfg(feature = "semantic")]
         let outcome = semantic.as_ref().map(|semantic| &semantic.outcome);
-        #[cfg(not(feature = "semantic"))]
-        let outcome = None;
+
         Self {
-            verdict: Verdict::from_counts(errors, warnings, outcome),
+            verdict: Verdict::from_counts(
+                errors,
+                warnings,
+                #[cfg(feature = "semantic")]
+                outcome,
+            ),
             findings,
             errors,
             warnings,
@@ -1265,6 +1331,7 @@ fn format_rubric_scores(case: &RubricCase) -> String {
 /// Active states (`On` and `Conditional`) cannot carry a disabled reason by construction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[cfg(any(feature = "native", test))]
 pub enum RuleSummary {
     /// Rule is unconditionally active.
     On,
@@ -1280,6 +1347,7 @@ pub enum RuleSummary {
     },
 }
 
+#[cfg(any(feature = "native", test))]
 impl fmt::Display for RuleSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1699,7 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn verdict_exit_codes_and_semantic_outcome_precedence() {
+    fn verdict_exit_codes() {
         assert_eq!(Verdict::Pass.exit_code(false), 0);
         assert_eq!(Verdict::Pass.exit_code(true), 0);
         assert_eq!(Verdict::Warn.exit_code(false), 2);
@@ -1708,9 +1776,15 @@ mod tests {
         assert_eq!(Verdict::Fail.exit_code(true), 1);
         assert_eq!(Verdict::Incomplete.exit_code(false), 75);
         assert_eq!(Verdict::Incomplete.exit_code(true), 75);
+        #[cfg(feature = "native")]
         assert_eq!(Verdict::Pass.to_exit_code(false), ExitCode::SUCCESS);
+        #[cfg(feature = "native")]
         assert_eq!(Verdict::Incomplete.to_exit_code(false), ExitCode::from(75));
+    }
 
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn semantic_outcome_precedence() {
         let complete = SemanticOutcome::Complete;
         assert!(complete.is_complete());
 

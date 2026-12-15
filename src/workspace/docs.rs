@@ -1,9 +1,6 @@
 //! Stage 3: parsed documents with their resolved links.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-
-use rayon::prelude::*;
 
 use super::WorkspaceError;
 use super::index::{PathIndex, is_markdown};
@@ -20,7 +17,7 @@ use crate::markdown::ClaimUnit;
 use crate::markdown::{MarkdownOptions, ParsedDoc};
 use crate::rules::BuiltinRule;
 
-/// One document read from disk, parsed once, with its links resolved once.
+/// One document from the source, parsed once, with its links resolved once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedDoc {
     /// File contents.
@@ -39,7 +36,7 @@ pub struct LoadedDocs {
 }
 
 impl LoadedDocs {
-    /// Reads, parses, and resolves every target of `selection` in parallel.
+    /// Reads, parses, and resolves every target of `selection` in path order.
     pub fn load(
         selection: &Selection,
         index: &PathIndex,
@@ -47,10 +44,8 @@ impl LoadedDocs {
     ) -> Result<Self, WorkspaceError> {
         let targets: BTreeSet<RepoPath> = selection.targets.iter().cloned().collect();
         let pending: Vec<&RepoPath> = targets.iter().collect();
-        let loaded: Vec<Result<LoadedDoc, WorkspaceError>> = pending
-            .par_iter()
-            .map(|path| load_doc(path, index, policy))
-            .collect();
+        let loaded: Vec<Result<LoadedDoc, WorkspaceError>> =
+            index.map_ordered(&pending, |path| load_doc(path, index, policy));
         let loaded: Vec<LoadedDoc> = loaded.into_iter().collect::<Result<_, _>>()?;
         let docs = targets.iter().cloned().zip(loaded).collect();
         Ok(Self { docs, targets })
@@ -73,10 +68,8 @@ impl LoadedDocs {
             .into_iter()
             .filter(|path| !self.docs.contains_key(path))
             .collect();
-        let loaded: Vec<Result<LoadedDoc, WorkspaceError>> = pending
-            .par_iter()
-            .map(|path| load_doc(path, index, policy))
-            .collect();
+        let loaded: Vec<Result<LoadedDoc, WorkspaceError>> =
+            index.map_ordered(&pending, |path| load_doc(path, index, policy));
         let loaded: Vec<LoadedDoc> = loaded.into_iter().collect::<Result<_, _>>()?;
         self.docs.extend(pending.into_iter().zip(loaded));
         Ok(())
@@ -88,6 +81,7 @@ impl LoadedDocs {
     }
 
     /// `true` when `path` is a lint target whose findings are reported.
+    #[cfg(any(feature = "semantic", all(test, feature = "native")))]
     pub fn is_target(&self, path: &RepoPath) -> bool {
         self.targets.contains(path)
     }
@@ -395,11 +389,7 @@ fn load_doc(
     index: &PathIndex,
     policy: &CompiledPolicy,
 ) -> Result<LoadedDoc, WorkspaceError> {
-    let on_disk = index.root().join(path.as_path());
-    let source = fs::read_to_string(&on_disk).map_err(|source| WorkspaceError::Io {
-        path: on_disk,
-        source,
-    })?;
+    let source = index.read_text(path)?;
     let settings = &policy.settings;
     let parsed = ParsedDoc::parse_with(
         &source,

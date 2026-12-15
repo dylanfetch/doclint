@@ -92,7 +92,7 @@ pub struct ClientError {
 
 impl ClientError {
     /// Typed cause for an incomplete semantic run.
-    pub const fn reason(&self) -> IncompleteReason {
+    pub const fn reason(self) -> IncompleteReason {
         match self.failure {
             Failure::MissingApiKey | Failure::Credential(_) => IncompleteReason::PreconditionFailed,
             Failure::Timeout | Failure::Transport => IncompleteReason::TransportError,
@@ -104,12 +104,12 @@ impl ClientError {
 
     /// `true` once an inference request was dispatched: whatever failed afterwards, the
     /// provider may have accepted and billed it.
-    pub const fn billing_uncertain(&self) -> bool {
+    pub const fn billing_uncertain(self) -> bool {
         matches!(self.stage, Stage::Inference)
     }
 
     /// The fail-closed stop this error gives a semantic run.
-    pub fn stop(&self) -> Stop {
+    pub fn stop(self) -> Stop {
         Stop {
             reason: self.reason(),
             detail: self.to_string(),

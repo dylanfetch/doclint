@@ -1,6 +1,5 @@
 //! `[[rules.vocabulary]]`: avoided spellings, from inline terms or a Markdown glossary.
 
-use std::io;
 use std::ops::Range;
 
 use super::pattern::{SearchText, Skip, UrlSkip};
@@ -131,10 +130,7 @@ fn is_slug_part(body: &str, range: &Range<usize>) -> bool {
 /// would otherwise silently check nothing.
 pub(super) fn glossary_entries(path: &RepoPath, docs: &LoadedDocs) -> Result<VocabSet, CheckError> {
     let Some(doc) = docs.get(path) else {
-        return Err(CheckError::Workspace(WorkspaceError::Io {
-            path: path.as_path().to_path_buf(),
-            source: io::Error::new(io::ErrorKind::NotFound, "the glossary was not loaded"),
-        }));
+        return Err(WorkspaceError::MissingText(path.clone()).into());
     };
     let mut entries = Vec::new();
     let mut term: Option<&str> = None;
@@ -162,7 +158,7 @@ pub(super) fn glossary_entries(path: &RepoPath, docs: &LoadedDocs) -> Result<Voc
         entries.push(VocabEntry::compile(prefer, &avoid, &context)?);
     }
     if entries.is_empty() {
-        return Err(CheckError::Config(ConfigError::invalid(
+        return Err(CheckError::from(ConfigError::invalid(
             format!("glossary `{path}`"),
             "found no `**Term**: ... _Avoid_: spelling, ...` entry; add one, or remove the rule that reads this glossary",
         )));

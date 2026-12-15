@@ -31,11 +31,6 @@ pub struct Slugger {
 }
 
 impl Slugger {
-    /// Creates an empty slugger for one document.
-    pub fn new(dialect: SluggerDialect) -> Self {
-        Self::with_policy(dialect, DuplicateHeadingSlugs::default())
-    }
-
     pub(super) fn with_policy(dialect: SluggerDialect, duplicates: DuplicateHeadingSlugs) -> Self {
         Self {
             dialect,
@@ -145,7 +140,7 @@ mod tests {
     use super::*;
 
     fn slugs(dialect: SluggerDialect, headings: &[&str]) -> Vec<String> {
-        let mut slugger = Slugger::new(dialect);
+        let mut slugger = Slugger::with_policy(dialect, DuplicateHeadingSlugs::default());
         headings.iter().map(|text| slugger.slug(text)).collect()
     }
 

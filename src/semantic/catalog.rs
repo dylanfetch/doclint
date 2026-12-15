@@ -296,11 +296,6 @@ impl Catalog {
         Some(Self { models })
     }
 
-    /// The models, sorted by ID.
-    pub fn models(&self) -> &[CatalogModel] {
-        &self.models
-    }
-
     /// Finds the model with exactly this ID.
     pub fn find(&self, id: &ModelId) -> Result<&CatalogModel, QuoteError> {
         let mut matches = self.models.iter().filter(|model| model.id == *id);
@@ -308,19 +303,6 @@ impl Catalog {
             (Some(model), None) => Ok(model),
             (Some(_), Some(_)) => Err(QuoteError::AmbiguousModel),
             (None, _) => Err(QuoteError::UnknownModel),
-        }
-    }
-
-    /// Upper cost bound of one request to `id` within the given token bounds.
-    pub fn quote(
-        &self,
-        id: &ModelId,
-        input_tokens: u64,
-        output_tokens: u64,
-    ) -> Result<Picodollars, QuoteError> {
-        match &self.find(id)?.pricing {
-            ModelPricing::Quotable(rates) => rates.quote(input_tokens, output_tokens),
-            ModelPricing::Unavailable { reason } => Err(QuoteError::Unavailable(reason.clone())),
         }
     }
 
@@ -415,7 +397,7 @@ mod tests {
         assert!(!requests[0].to_ascii_lowercase().contains("authorization"));
 
         // Sorted by ID; the extraction-only, chat-only, and subscription entries are gone.
-        let ids: Vec<&str> = catalog.models().iter().map(|row| row.id.as_str()).collect();
+        let ids: Vec<&str> = catalog.models.iter().map(|row| row.id.as_str()).collect();
         let listed = [
             "acme/huge",
             "acme/null-request",
@@ -473,7 +455,10 @@ mod tests {
             })
         );
 
-        let quote = |id: &str, input, output| catalog.quote(&model(id), input, output);
+        let quote = |id: &str, input, output| match &catalog.find(&model(id))?.pricing {
+            ModelPricing::Quotable(rates) => rates.quote(input, output),
+            ModelPricing::Unavailable { reason } => Err(QuoteError::Unavailable(reason.clone())),
+        };
         // 1000 × 0.000000042 + 10 × 0.000000002 + 0.0001, exactly.
         assert_eq!(
             quote("typesafe/jev-1.13", 1000, 10),

@@ -41,7 +41,7 @@ macro_rules! define_vocab_enum {
 
         impl $name {
             /// Exhaustive single-source variant metadata table for schema generation.
-            pub const VARIANTS: &'static [EnumVariant<Self>] = &[
+            pub(crate) const VARIANTS: &'static [EnumVariant<Self>] = &[
                 $(
                     EnumVariant {
                         value: Self::$variant,
@@ -52,7 +52,7 @@ macro_rules! define_vocab_enum {
             ];
 
             /// Canonical wire spellings in declaration order.
-            pub const NAMES: &'static [&'static str] = &[$($wire),+];
+            pub(crate) const NAMES: &'static [&'static str] = &[$($wire),+];
 
             /// Canonical wire spelling for this variant.
             pub const fn as_str(self) -> &'static str {
@@ -62,7 +62,7 @@ macro_rules! define_vocab_enum {
             }
 
             /// Parses a canonical wire spelling into a typed variant.
-            pub fn parse_str(raw: &str) -> Option<Self> {
+            pub(crate) fn parse_str(raw: &str) -> Option<Self> {
                 match raw {
                     $($wire => Some(Self::$variant),)+
                     _ => None,
@@ -70,7 +70,7 @@ macro_rules! define_vocab_enum {
             }
 
             /// JSON Schema fragment derived directly from [`Self::NAMES`].
-            pub fn json_schema() -> JsonValue {
+            pub(crate) fn json_schema() -> JsonValue {
                 json!({
                     "type": "string",
                     "enum": Self::NAMES,

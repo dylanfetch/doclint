@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::diff::{Comparison, LineRange};
+use super::diff::LineRange;
 use super::*;
 use crate::testutil::TempTree;
 
@@ -17,6 +17,10 @@ fn paths(raw: &[&str]) -> Vec<RepoPath> {
     raw.iter().map(|raw| path(raw)).collect()
 }
 
+fn queries(raw: &[&str]) -> Vec<IgnoreQuery> {
+    paths(raw).into_iter().map(IgnoreQuery::path).collect()
+}
+
 fn context(tree: &TempTree) -> GitContext {
     GitContext::require(tree.path()).expect("work tree")
 }
@@ -26,9 +30,9 @@ fn names(paths: &[RepoPath]) -> Vec<&str> {
 }
 
 /// Paths of `statuses` that have `wanted`.
-fn with_status(statuses: &BTreeMap<RepoPath, IgnoreStatus>, wanted: IgnoreStatus) -> Vec<&str> {
+fn with_status(statuses: &BTreeMap<IgnoreQuery, IgnoreStatus>, wanted: IgnoreStatus) -> Vec<&str> {
     let matching = statuses.iter().filter(|(_, status)| **status == wanted);
-    matching.map(|(path, _)| path.as_str()).collect()
+    matching.map(|(query, _)| query.path.as_str()).collect()
 }
 
 #[test]
@@ -83,8 +87,8 @@ fn check_ignore_handles_batches_larger_than_the_pipe_buffers() {
 
     let git = context(&repo);
     let (done, result) = mpsc::channel();
-    let query = batch.clone();
-    thread::spawn(move || done.send(git.check_ignore(&query)));
+    let query: Vec<_> = batch.iter().cloned().map(IgnoreQuery::path).collect();
+    thread::spawn(move || done.send(git.check_ignore_queries(&query)));
     let statuses = result
         .recv_timeout(Duration::from_secs(60))
         .expect("check-ignore must not deadlock")
@@ -122,7 +126,7 @@ fn check_ignore_classifies_from_a_nested_root_and_reports_no_matches() {
     repo.write("docs/private/note.md", "");
     let git = GitContext::require(&repo.path().join("docs")).expect("nested root");
 
-    let query = paths(&[
+    let query = queries(&[
         "guide.md",
         "api.gen.md",
         "private/note.md",
@@ -132,7 +136,7 @@ fn check_ignore_classifies_from_a_nested_root_and_reports_no_matches() {
         "glob*[x].md",
         "api.gen.md",
     ]);
-    let statuses = git.check_ignore(&query).expect("classified");
+    let statuses = git.check_ignore_queries(&query).expect("classified");
     assert_eq!(statuses.len(), 7, "duplicates are sent once");
     assert_eq!(
         with_status(&statuses, IgnoreStatus::Ignored),
@@ -150,14 +154,18 @@ fn check_ignore_classifies_from_a_nested_root_and_reports_no_matches() {
 
     // Exit status 1 ("nothing ignored") is an answer, and an empty batch runs nothing.
     let clean = git
-        .check_ignore(&paths(&["guide.md", "drafts/plan.md"]))
+        .check_ignore_queries(&queries(&["guide.md", "drafts/plan.md"]))
         .expect("no matches");
     assert!(
         clean
             .values()
             .all(|status| *status == IgnoreStatus::NotIgnored)
     );
-    assert!(git.check_ignore(&[]).expect("empty batch").is_empty());
+    assert!(
+        git.check_ignore_queries(&[])
+            .expect("empty batch")
+            .is_empty()
+    );
 }
 
 #[cfg(unix)]
@@ -177,7 +185,7 @@ fn check_ignore_keeps_symlink_and_submodule_paths_out_of_the_batch() {
         &format!("160000,{head},vendor/module"),
     ]);
 
-    let query = paths(&[
+    let query = queries(&[
         "link/note.md",
         "link/deep/trace.log",
         "vendor/module/trace.log",
@@ -187,7 +195,7 @@ fn check_ignore_keeps_symlink_and_submodule_paths_out_of_the_batch() {
         "real/note.md",
     ]);
     let statuses = context(&repo)
-        .check_ignore(&query)
+        .check_ignore_queries(&query)
         .expect("boundaries do not abort");
     assert_eq!(
         with_status(&statuses, IgnoreStatus::BeyondSymlink),
@@ -244,10 +252,13 @@ fn check_ignore_keeps_symlink_and_submodule_paths_out_of_the_batch() {
     let locked = repo.path().join("locked");
     let set_mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode));
     set_mode(0o000).expect("lock directory");
-    let via_symlink = context(&repo).check_ignore(&paths(&["alias/deep/note.md", "real/note.md"]));
+    let via_symlink =
+        context(&repo).check_ignore_queries(&queries(&["alias/deep/note.md", "real/note.md"]));
     let direct_unreadable = fs::symlink_metadata(locked.join("deep")).is_err();
     let direct = if direct_unreadable {
-        Some(context(&repo).check_ignore(&paths(&["locked/deep/note.md", "real/note.md"])))
+        Some(
+            context(&repo).check_ignore_queries(&queries(&["locked/deep/note.md", "real/note.md"])),
+        )
     } else {
         None
     };
@@ -295,7 +306,7 @@ fn fatal_git_errors_propagate_with_their_diagnostics() {
 
     repo.write(".git/index", "corrupt");
     let err = git
-        .check_ignore(&paths(&["note.md"]))
+        .check_ignore_queries(&queries(&["note.md"]))
         .expect_err("corrupt index");
     assert!(
         matches!(

@@ -30,18 +30,11 @@ pub(crate) mod rubric;
 #[cfg(test)]
 mod execution_tests;
 
-pub use auth::{
-    AuthError, AuthLoginOptions, AuthSource, AuthStatus, AuthStatusOptions, CredentialProblem,
-    StoredFileStatus,
-};
-pub use budget::{Accounting, ReportedCost};
-pub use cache::{CACHE_FILE, CacheError, DecisionCache};
-pub use catalog::{
-    Catalog, CatalogModel, ModelPricing, Picodollars, PricingGap, QuoteError, Rates,
-};
-pub use client::{
-    API_KEY_ENV, ApiKey, ClientError, Decision, DecisionClient, Failure, Stage, Usage,
-};
+pub use auth::{AuthError, AuthLoginOptions, AuthStatusOptions};
+pub use budget::Accounting;
+pub use cache::{CacheError, DecisionCache};
+pub use catalog::{ModelPricing, Picodollars, QuoteError, Rates};
+pub use client::{ClientError, Decision, DecisionClient, Usage};
 pub use rubric::RubricError;
 
 /// Provider namespaces that bill a subscription seat or exist only inside an agent
@@ -481,7 +474,7 @@ impl fmt::Debug for DecisionRequest<'_> {
     }
 }
 
-/// How [`resolve`] obtained a score.
+/// How [`resolve_with`] obtained a score.
 #[derive(Debug)]
 pub enum Resolution {
     /// Replayed from the cache at no cost: nothing was sent and there is no fresh usage.
@@ -505,19 +498,7 @@ impl Resolution {
     }
 }
 
-/// Replays `request` from `cache`, or sends it once and records the validated score.
-///
-/// A failed inference is never recorded, and a failed cache write never repeats the
-/// request: it is reported beside the decision it could not persist.
-pub fn resolve(
-    client: &DecisionClient,
-    cache: &mut DecisionCache,
-    request: &DecisionRequest<'_>,
-) -> Result<Resolution, ClientError> {
-    resolve_with(cache, request, || client.decide(request))
-}
-
-/// Cache-first resolver behind [`resolve`] and the budgeted run: `on_miss` is called at
+/// Cache-first resolver for the budgeted run: `on_miss` is called at
 /// most once, only when `cache` has no score for `request`, and only its success is recorded.
 fn resolve_with<E>(
     cache: &mut DecisionCache,
@@ -734,6 +715,8 @@ fn drive(
 
 #[cfg(test)]
 mod tests {
+    use super::cache::CACHE_FILE;
+    use super::client::Failure;
     use super::*;
     use crate::testutil::{MockServer, Reply, TempTree};
 
@@ -932,11 +915,12 @@ mod tests {
         let client = DecisionClient::new(None);
         let mut cache = DecisionCache::open(tree.path()).expect("open");
 
-        let failed = resolve(&client, &mut cache, &request).expect_err("upstream failure");
+        let failed = resolve_with(&mut cache, &request, || client.decide(&request))
+            .expect_err("upstream failure");
         assert_eq!(failed.failure, Failure::Status(503));
         assert_eq!(cache.lookup(&request.inference_key()), None);
 
-        let fresh = resolve(&client, &mut cache, &request).expect("fresh");
+        let fresh = resolve_with(&mut cache, &request, || client.decide(&request)).expect("fresh");
         assert!(matches!(
             &fresh,
             Resolution::Fresh { decision, cache_write: Ok(()) } if decision.usage.input_tokens == 9
@@ -944,7 +928,8 @@ mod tests {
         assert_eq!(Some(fresh.score()), Score::new(0.75));
         let mut reopened = DecisionCache::open(tree.path()).expect("reopen");
         for cache in [&mut cache, &mut reopened] {
-            let replayed = resolve(&client, cache, &request).expect("replay");
+            let replayed =
+                resolve_with(cache, &request, || client.decide(&request)).expect("replay");
             assert!(matches!(replayed, Resolution::Replayed(score) if score == fresh.score()));
         }
         // One failed and one successful POST; neither replay sent anything.
@@ -966,7 +951,10 @@ mod tests {
         // A file where the cache directory belongs makes every write fail.
         tree.write(".doclint", "not a directory");
 
-        let resolution = resolve(&DecisionClient::new(None), &mut cache, &request).expect("fresh");
+        let resolution = resolve_with(&mut cache, &request, || {
+            DecisionClient::new(None).decide(&request)
+        })
+        .expect("fresh");
         let Resolution::Fresh {
             decision,
             cache_write: Err(CacheError::Io { .. }),
