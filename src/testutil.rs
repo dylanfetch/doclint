@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "semantic")]
 mod http;
 
+#[cfg(feature = "semantic")]
 pub(crate) use http::{MockServer, Reply};
 
 static NEXT_TREE: AtomicUsize = AtomicUsize::new(0);

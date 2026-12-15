@@ -2,17 +2,24 @@
 //! and `auth` commands.
 
 use std::fs;
+#[cfg(feature = "semantic")]
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+#[cfg(feature = "semantic")]
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+#[cfg(feature = "semantic")]
+use std::process::Stdio;
+use std::process::{Command, Output};
+#[cfg(feature = "semantic")]
 use std::time::Duration;
 
 use serde_json::Value;
 
+#[cfg(feature = "semantic")]
 #[path = "../src/testutil/http.rs"]
 mod http;
 
+#[cfg(feature = "semantic")]
 use http::{MockServer, Reply};
 
 /// Fresh, empty working directory for one test.
@@ -1364,9 +1371,97 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
     );
 }
 
+const TONE_RULE: &str = "[[rules.semantic]]\nid = 'tone'\n\
+     criteria = { true = 'The tone is hostile.', false = 'The tone is neutral.' }\n\n\
+     [[rules.semantic]]\nid = 'churn'\nmode = 'diff'\n\
+     criteria = { true = 'The change is noise.', false = 'The change is meaningful.' }\n";
+
+#[test]
+fn ordinary_checks_read_mixed_baselines() {
+    let dir = workdir("mixed-baseline");
+    let config = format!("[settings]\nselect = ['LNK001', 'tone']\n{TONE_RULE}");
+    fs::write(dir.join("doclint.toml"), &config).expect("write config");
+    fs::write(dir.join("a.md"), BROKEN_LINK).expect("write document");
+    fs::write(
+        dir.join("accepted.txt"),
+        "tone|a.md|semantic:doc:document\nLNK001|a.md|link:gone.md\n",
+    )
+    .expect("write mixed baseline");
+
+    let checked = report(
+        &doclint(
+            &dir,
+            &["check", "--baseline", "accepted.txt", "--format", "json"],
+        ),
+        0,
+    );
+    let checked: Value = serde_json::from_str(&checked).expect("report");
+    assert_eq!(checked["baselined"], 1);
+    assert!(checked.get("semantic").is_none());
+}
+
+#[cfg(not(feature = "semantic"))]
+#[test]
+fn unavailable_commands_and_flags_are_hidden_and_rejected_before_io() {
+    let dir = workdir("no-semantic");
+    fs::write(dir.join("doclint.toml"), "[broken").expect("write invalid config");
+    let commands = stdout(&doclint(&dir, &["--help"]));
+    for command in ["lint-rubric", "models", "auth"] {
+        assert!(!commands.contains(command), "{commands}");
+    }
+    let help = stdout(&doclint(&dir, &["check", "--help"]));
+    for flag in ["--semantic", "--model", "--max-cost", "--endpoint"] {
+        assert!(!help.contains(flag), "{help}");
+    }
+
+    for args in [
+        &["check", "--semantic"][..],
+        &["check", "--explain", "--semantic"],
+        &["check", "--model", "SECRET"],
+        &["check", "--max-cost=SECRET"],
+        &["check", "--endpoint=SECRET"],
+        &["lint-rubric"],
+        &["lint-rubric", "--endpoint=SECRET"],
+        &["models", "--format=SECRET"],
+        &["auth"],
+        &["auth", "login", "--help", "SECRET"],
+        &["help", "lint-rubric"],
+        &["help", "models"],
+        &["help", "auth"],
+    ] {
+        let error = failure(&doclint(&dir, args));
+        assert_eq!(
+            error,
+            "doclint: error: Tier 3 is unavailable in this build. Rebuild doclint with `--features semantic`.\n",
+            "{args:?}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let output = Command::new(env!("CARGO_BIN_EXE_doclint"))
+            .current_dir(&dir)
+            .arg("auth")
+            .arg(std::ffi::OsStr::from_bytes(b"--SECRET\xff"))
+            .output()
+            .expect("run auth with a non-UTF-8 argument");
+        assert_eq!(failure(&output), failure(&doclint(&dir, &["auth"])));
+    }
+    assert!(!dir.join(".doclint").exists());
+
+    let path = dir.join("--semantic");
+    fs::create_dir(&path).expect("create root named like a flag");
+    assert_eq!(
+        stdout(&doclint(&dir, &["check", "--", "--semantic"])),
+        "verdict: pass (0 errors, 0 warnings)\n"
+    );
+}
+
+#[cfg(feature = "semantic")]
 const MODELS_ORIGIN: &str = "DOCLINT_MODELS_ORIGIN";
 
 /// Loopback listener that never blocks, with its `http://` origin.
+#[cfg(feature = "semantic")]
 fn listener() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     listener.set_nonblocking(true).expect("non-blocking");
@@ -1378,6 +1473,7 @@ fn listener() -> (TcpListener, String) {
 }
 
 /// Asserts that nothing ever connected to `listener`.
+#[cfg(feature = "semantic")]
 fn assert_untouched(listener: &TcpListener) {
     let attempt = listener.accept().map(|_| ());
     assert_eq!(
@@ -1386,6 +1482,7 @@ fn assert_untouched(listener: &TcpListener) {
     );
 }
 
+#[cfg(feature = "semantic")]
 const CATALOG: &str = r#"{"data":[
     {"id":"typesafe/jev-1.13","context_length":32768,
      "architecture":{"output_modalities":["decisions"]},"endpoints":["/api/alpha/decisions"],
@@ -1397,6 +1494,7 @@ const CATALOG: &str = r#"{"data":[
      "endpoints":["/api/alpha/extractions"],"pricing":{"prompt":"0","completion":"0"}}
 ]}"#;
 
+#[cfg(feature = "semantic")]
 #[test]
 fn models_lists_the_catalog_without_credentials_proxies_or_side_effects() {
     let dir = workdir("models");
@@ -1456,6 +1554,7 @@ fn models_lists_the_catalog_without_credentials_proxies_or_side_effects() {
     assert!(!dir.join(".doclint").exists());
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
     let dir = workdir("models-failures");
@@ -1505,6 +1604,7 @@ fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
     assert_untouched(&idle);
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn models_and_lint_rubric_read_an_alternate_config_before_any_request() {
     let dir = workdir("config-flag-tier3");
@@ -1574,6 +1674,7 @@ fn models_and_lint_rubric_read_an_alternate_config_before_any_request() {
 
 /// A free model without a context length, and a per-token model whose 1000-token window
 /// bounds one request at 1000 × 0.000001 + 1000 × 0.000002 + 0.0001 = 0.0031 USD.
+#[cfg(feature = "semantic")]
 const DECIDERS: &str = r#"{"data":[
     {"id":"local/free","architecture":{"output_modalities":["decisions"]},
      "pricing":{"prompt":"0","completion":"0"}},
@@ -1582,19 +1683,18 @@ const DECIDERS: &str = r#"{"data":[
 ]}"#;
 
 /// A decision with this defect probability, metering 10 input tokens and 1 output token.
+#[cfg(feature = "semantic")]
 fn verdict(noul: &str) -> Reply {
     Reply::json(&format!(
         r#"{{"answers":{{"defect":{{"type":"noul","noul":{noul}}}}},"usage":{{"input_tokens":10,"output_tokens":1}}}}"#
     ))
 }
 
-const TONE_RULE: &str = "[[rules.semantic]]\nid = 'tone'\n\
-     criteria = { true = 'The tone is hostile.', false = 'The tone is neutral.' }\n\n\
-     [[rules.semantic]]\nid = 'churn'\nmode = 'diff'\n\
-     criteria = { true = 'The change is noise.', false = 'The change is meaningful.' }\n";
+#[cfg(feature = "semantic")]
 const FREE_COST: &str = "settled 0 USD of --max-cost 0 USD (catalog 0 USD; ";
 
 /// A lint root with a hostile and a friendly document under `config`.
+#[cfg(feature = "semantic")]
 fn semantic_dir(name: &str, config: &str) -> PathBuf {
     let dir = workdir(name);
     fs::write(dir.join("doclint.toml"), config).expect("write config");
@@ -1603,6 +1703,7 @@ fn semantic_dir(name: &str, config: &str) -> PathBuf {
     dir
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() {
     let config = TONE_RULE.replacen("id = 'tone'", "id = 'tone'\nseverity = 'warning'", 1);
@@ -1702,6 +1803,7 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
     assert_eq!(server.requests().len(), 3);
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn tier3_flags_are_validated_before_anything_is_read_or_sent() {
     let dir = semantic_dir("semantic-flags", TONE_RULE);
@@ -1772,6 +1874,7 @@ fn tier3_flags_are_validated_before_anything_is_read_or_sent() {
     assert!(!dir.join(".doclint").exists());
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     let dir = semantic_dir("semantic-incomplete", TONE_RULE);
@@ -1862,6 +1965,7 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     assert_eq!(server.requests().len(), 5);
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn semantic_http_502_names_failing_item_without_blaming_credentials() {
     let dir = semantic_dir("semantic-http-502", TONE_RULE);
@@ -1891,6 +1995,7 @@ fn semantic_http_502_names_failing_item_without_blaming_credentials() {
     );
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn lint_rubric_compares_labels_with_what_the_rule_decides() {
     let config = TONE_RULE.to_owned()
@@ -2066,6 +2171,7 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
 
 /// Runs `doclint` with isolated user config directories (`XDG_CONFIG_HOME`, `HOME`,
 /// `APPDATA`) and `OPENROUTER_API_KEY` removed unless overridden in `env`.
+#[cfg(feature = "semantic")]
 fn doclint_auth_cmd(dir: &Path, cfg_root: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let home = cfg_root.join("home");
     let _ = fs::create_dir_all(&home);
@@ -2080,12 +2186,14 @@ fn doclint_auth_cmd(dir: &Path, cfg_root: &Path, args: &[&str], env: &[(&str, &s
     cmd
 }
 
+#[cfg(feature = "semantic")]
 fn doclint_auth(dir: &Path, cfg_root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     doclint_auth_cmd(dir, cfg_root, args, env)
         .output()
         .expect("run doclint auth")
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn auth_status_and_logout_report_sources_without_leaking_keys() {
     let dir = workdir("auth-status-logout");
@@ -2204,6 +2312,7 @@ fn auth_status_and_logout_report_sources_without_leaking_keys() {
     assert!(!dir.join(".doclint").exists());
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn auth_login_no_browser_prints_openrouter_url_and_rejects_denied_callback_offline() {
     let dir = workdir("auth-login-offline");
@@ -2285,6 +2394,7 @@ fn auth_login_no_browser_prints_openrouter_url_and_rejects_denied_callback_offli
     assert!(!cfg.join("doclint").join("auth.json").exists());
 }
 
+#[cfg(feature = "semantic")]
 #[test]
 fn semantic_check_missing_credentials_guides_to_auth_login_and_env_var() {
     let dir = semantic_dir("semantic-missing-auth", TONE_RULE);

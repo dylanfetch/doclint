@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use super::*;
-use crate::config::{CompiledPolicy, CustomRule};
+use crate::config::CompiledPolicy;
+#[cfg(feature = "semantic")]
+use crate::config::CustomRule;
 use crate::git::GitError;
 use crate::markdown::{FrontmatterState, SpanProvenance, WikilinkFragment};
 use crate::testutil::TempTree;
@@ -1342,42 +1344,50 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
             "vendor/lib.md",
         ]
     );
-    // Tier 3 reads exactly the peers its context builders send, per requested rule: the
-    // `targets` of a pair rule, every document an entity rule matches, and for a claim
-    // rule the documents cited inside a paragraph or list item. An ignored file and a
-    // document linked from a heading only are never opened.
-    let rule = |id: &str| {
-        let mut rules = policy.custom_rules.iter();
-        rules
-            .find(|rule| rule.header().id.as_str() == id)
-            .expect("rule")
-    };
-    let specs = ["specs/api.md", "specs/plain.md", "specs/spec notes.md"];
-    let extras_of = |rules: &[&CustomRule]| docs.rubric_extras(&index, &policy, rules);
-    assert_eq!(names(&extras_of(&[rule("pair")])), specs);
-    assert_eq!(names(&extras_of(&[rule("cited")])), specs);
-    assert_eq!(names(&extras_of(&[rule("entity")])), ["teams/web.md"]);
-    assert_eq!(names(&extras_of(&[rule("owners"), rule("terms")])), [""; 0]);
-    let semantic: Vec<&CustomRule> = policy.custom_rules.iter().collect();
-    let rubric = extras_of(&semantic);
-    assert_eq!(
-        names(&rubric),
-        [
-            "specs/api.md",
-            "specs/plain.md",
-            "specs/spec notes.md",
-            "teams/web.md"
-        ]
-    );
+    #[cfg(feature = "semantic")]
+    let requested = {
+        // Tier 3 reads exactly the peers its context builders send, per requested rule: the
+        // `targets` of a pair rule, every document an entity rule matches, and for a claim
+        // rule the documents cited inside a paragraph or list item. An ignored file and a
+        // document linked from a heading only are never opened.
+        let rule = |id: &str| {
+            let mut rules = policy.custom_rules.iter();
+            rules
+                .find(|rule| rule.header().id.as_str() == id)
+                .expect("rule")
+        };
+        let specs = ["specs/api.md", "specs/plain.md", "specs/spec notes.md"];
+        let extras_of = |rules: &[&CustomRule]| docs.rubric_extras(&index, &policy, rules);
+        assert_eq!(names(&extras_of(&[rule("pair")])), specs);
+        assert_eq!(names(&extras_of(&[rule("cited")])), specs);
+        assert_eq!(names(&extras_of(&[rule("entity")])), ["teams/web.md"]);
+        assert_eq!(names(&extras_of(&[rule("owners"), rule("terms")])), [""; 0]);
+        let semantic: Vec<&CustomRule> = policy.custom_rules.iter().collect();
+        let rubric = extras_of(&semantic);
+        assert_eq!(
+            names(&rubric),
+            [
+                "specs/api.md",
+                "specs/plain.md",
+                "specs/spec notes.md",
+                "teams/web.md"
+            ]
+        );
 
-    let requested: BTreeSet<RepoPath> = check.union(&rubric).cloned().collect();
+        let requested: BTreeSet<RepoPath> = check.union(&rubric).cloned().collect();
+        assert_eq!(requested.len(), 9);
+        requested
+    };
+    #[cfg(not(feature = "semantic"))]
+    let requested = check;
+    let expected = 3 + requested.len();
     docs.load_extras(requested.clone(), &index, &policy)
         .expect("extras");
     let before = docs.clone();
     docs.load_extras(requested, &index, &policy)
         .expect("cached extras");
     assert_eq!(docs.iter().count(), before.iter().count());
-    assert_eq!(docs.iter().count(), 12);
+    assert_eq!(docs.iter().count(), expected);
     assert_eq!(
         names(docs.targets().map(|(path, _)| path)),
         ["docs/guide.md", "loose/notes.md", "teams/core.md"]
@@ -1634,11 +1644,14 @@ false = 'Consistent.'
     // Outside `settings.include`, `.mdx` files are loaded only for `#fragment` checks,
     // never for fact checks (frontmatter, date range, or inbound links) or Tier 3 peers.
     assert_eq!(names(&docs.check_extras(&index, &policy)), ["guide.mdx"]);
-    let semantic_rules: Vec<_> = policy.custom_rules.iter().collect();
-    assert!(
-        docs.rubric_extras(&index, &policy, &semantic_rules)
-            .is_empty()
-    );
+    #[cfg(feature = "semantic")]
+    {
+        let semantic_rules: Vec<_> = policy.custom_rules.iter().collect();
+        assert!(
+            docs.rubric_extras(&index, &policy, &semantic_rules)
+                .is_empty()
+        );
+    }
     docs.load_extras(extra, &index, &policy)
         .expect("load targets");
     let selection =

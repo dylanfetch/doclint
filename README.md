@@ -14,6 +14,8 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | **Tier 2** | Whole-corpus relative links, `#heading`/`#anchor` candidates, Obsidian `[[wikilinks]]`/`![[embeds]]`/`#^block-ids`, mapped `file://` roots, backticked repo paths, registries, generated blocks, typed cross-doc facts, frozen scopes | Milliseconds, `$0`, offline | On |
 | **Tier 3** | Opt-in calibrated binary (`noul`) decision models (`--semantic`, `lint-rubric`) with split `inference_sha256` caching, hard `--max-cost` caps, non-subscription guardrails, and 5 context modes | Cached `$0` on replay; local loopback or OpenRouter | Opt-in |
 
+The default Cargo build includes all three tiers. For a smaller native CLI and library without the HTTP and TLS dependencies, run `cargo build --release --no-default-features`. This build still validates `[[rules.semantic]]`, reads mixed baselines, and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and the `lint-rubric`, `models`, and `auth` commands exit `1` with instructions to rebuild with `--features semantic`.
+
 ## Commands
 
 | Command | What it does |

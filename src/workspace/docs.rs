@@ -7,13 +7,17 @@ use rayon::prelude::*;
 
 use super::WorkspaceError;
 use super::index::{PathIndex, is_markdown};
-use super::links::{LinkOccurrence, LinkOrigin, LinkOutcome, resolve_links};
+#[cfg(feature = "semantic")]
+use super::links::LinkOrigin;
+use super::links::{LinkOccurrence, LinkOutcome, resolve_links};
 use super::selection::Selection;
-use crate::config::{
-    CompiledPolicy, CustomRule, FactCheck, GlobList, SemanticContext, Settings, VocabularySource,
-};
+#[cfg(feature = "semantic")]
+use crate::config::SemanticContext;
+use crate::config::{CompiledPolicy, CustomRule, FactCheck, GlobList, Settings, VocabularySource};
 use crate::diagnostic::RepoPath;
-use crate::markdown::{ClaimUnit, MarkdownOptions, ParsedDoc};
+#[cfg(feature = "semantic")]
+use crate::markdown::ClaimUnit;
+use crate::markdown::{MarkdownOptions, ParsedDoc};
 use crate::rules::BuiltinRule;
 
 /// One document read from disk, parsed once, with its links resolved once.
@@ -186,6 +190,7 @@ impl LoadedDocs {
     /// `linked_pair` and `claim_citation` rules read the peers [`semantic_peers`] names,
     /// and a `shared_entity_pair` rule that applies to some target reads every document
     /// [`entity_members`] names. `doc` and `diff` rules read nothing else.
+    #[cfg(feature = "semantic")]
     pub fn rubric_extras(
         &self,
         index: &PathIndex,
@@ -229,6 +234,7 @@ pub(crate) fn links_elsewhere<'a>(
 
 /// One document a link-following semantic rule pairs with the document that links to it.
 #[derive(Debug, Clone, Copy)]
+#[cfg(feature = "semantic")]
 pub(crate) struct SemanticPeer<'a> {
     /// First link to the peer: in the document for `linked_pair`, in `unit` for
     /// `claim_citation`.
@@ -247,6 +253,7 @@ pub(crate) struct SemanticPeer<'a> {
 /// (never an ignored file, an asset, or the document itself) that matches the rule's
 /// `targets`. `linked_pair` keeps one peer per document. `claim_citation` keeps one per
 /// claim unit, and only for a body link written entirely inside that unit.
+#[cfg(feature = "semantic")]
 pub(crate) fn semantic_peers<'a>(
     index: &PathIndex,
     policy: &CompiledPolicy,
@@ -295,6 +302,7 @@ pub(crate) fn semantic_peers<'a>(
 
 /// Indexed documents `rule` applies to: the candidates a `shared_entity_pair` rule
 /// pairs. Ignored files are not indexed, so they are never paired.
+#[cfg(feature = "semantic")]
 pub(crate) fn entity_members<'a>(
     index: &'a PathIndex,
     policy: &'a CompiledPolicy,

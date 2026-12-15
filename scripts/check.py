@@ -159,6 +159,17 @@ def main() -> int:
     if mode == "full" and has_cargo:
         steps.extend([
             ("cargo fmt --check", lambda: run_cmd(["cargo", "fmt", "--check"], cwd=root)),
+            (
+                "cargo clippy (--no-default-features)",
+                lambda: run_cmd(
+                    ["cargo", "clippy", "--no-default-features", "--all-targets", "--", "-D", "warnings"],
+                    cwd=root,
+                ),
+            ),
+            (
+                "cargo test (--no-default-features)",
+                lambda: run_cmd(["cargo", "test", "--no-default-features"], cwd=root),
+            ),
             ("cargo clippy", lambda: run_cmd(["cargo", "clippy", "--all-targets", "--", "-D", "warnings"], cwd=root)),
             ("cargo test", lambda: run_cmd(["cargo", "test"], cwd=root)),
         ])
