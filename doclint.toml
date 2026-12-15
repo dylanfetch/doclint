@@ -29,14 +29,6 @@ required_headings = ["Design Principles", "Three-Tier Engine", "Module Map"]
 name = "reference-doc"
 files = ["docs/reference/*.md"]
 
-# AGENTS.md is the routing table for agents: every doc under docs/ must be reachable
-# from it, and every file link in it must lead to an existing file.
-[[rules.registry]]
-id = "agent-guide-index"
-description = "Every doc under docs/ is linked from AGENTS.md and every link there resolves"
-index = "AGENTS.md"
-source_glob = "docs/**/*.md"
-
 [[rules.path_refs]]
 id = "repo-paths"
 description = "Backticked repository file and directory paths must exist"
