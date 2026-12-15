@@ -10,10 +10,10 @@ use super::index::{PathIndex, is_markdown};
 use super::links::{LinkOccurrence, LinkOrigin, LinkOutcome, resolve_links};
 use super::selection::Selection;
 use crate::config::{
-    CompiledPolicy, CustomRule, FactCheck, GlobList, SemanticContext, VocabularySource,
+    CompiledPolicy, CustomRule, FactCheck, GlobList, SemanticContext, Settings, VocabularySource,
 };
 use crate::diagnostic::RepoPath;
-use crate::markdown::{ClaimUnit, ParsedDoc};
+use crate::markdown::{ClaimUnit, MarkdownOptions, ParsedDoc};
 use crate::rules::BuiltinRule;
 
 /// One document read from disk, parsed once, with its links resolved once.
@@ -108,10 +108,14 @@ impl LoadedDocs {
             let doc_policy = policy.for_doc(path);
             let anchors = doc_policy.builtin_applies(BuiltinRule::Lnk002);
             let wiki_anchors = doc_policy.builtin_applies(BuiltinRule::Lnk004);
-            extras.extend(linked_documents(doc, policy, |outcome| {
-                let is_wiki = matches!(outcome, LinkOutcome::Wiki { .. });
-                outcome.has_fragment() && if is_wiki { wiki_anchors } else { anchors }
-            }));
+            extras.extend(linked_documents_matching(
+                doc,
+                |path| is_fragment_target(policy, path),
+                |outcome| {
+                    let is_wiki = matches!(outcome, LinkOutcome::Wiki { .. });
+                    outcome.has_fragment() && if is_wiki { wiki_anchors } else { anchors }
+                },
+            ));
         }
         extras.retain(|path| !self.docs.contains_key(path));
         extras
@@ -262,7 +266,7 @@ pub(crate) fn semantic_peers<'a>(
     let mut peers = Vec::new();
     for (link, peer) in links_elsewhere(path, doc) {
         let wanted = targets.as_ref().is_none_or(|globs| globs.is_match(peer));
-        if !wanted || !index.files().contains(peer) || !is_document(policy, peer) {
+        if !wanted || !index.files().contains(peer) || !is_document(&policy.settings, peer) {
             continue;
         }
         let unit = if cited {
@@ -297,13 +301,21 @@ pub(crate) fn entity_members<'a>(
     rule: &'a CustomRule,
 ) -> impl Iterator<Item = &'a RepoPath> + 'a {
     let files = index.files().iter();
-    files.filter(move |path| is_document(policy, path) && policy.for_doc(path).custom_applies(rule))
+    files.filter(move |path| {
+        is_document(&policy.settings, path) && policy.for_doc(path).custom_applies(rule)
+    })
 }
 
 /// `true` for a file that can be parsed as a document: Markdown by name, or matched by
 /// `settings.include`. Images, PDFs, and other assets are never loaded as documents.
-fn is_document(policy: &CompiledPolicy, path: &RepoPath) -> bool {
-    is_markdown(path) || policy.settings.include_set.is_match(path)
+pub(crate) fn is_document(settings: &Settings, path: &RepoPath) -> bool {
+    is_markdown(path) || settings.include_set.is_match(path)
+}
+
+/// `true` for a file that can be loaded lazily to validate `#fragment` targets: any
+/// document plus `.mdx` files even when outside `settings.include`.
+fn is_fragment_target(policy: &CompiledPolicy, path: &RepoPath) -> bool {
+    is_document(&policy.settings, path) || path.extension() == Some("mdx")
 }
 
 /// Per-target documents one fact check of a rule applying to `doc` reads beyond `doc` itself.
@@ -335,11 +347,20 @@ fn linked_documents<'a>(
     policy: &'a CompiledPolicy,
     wanted: impl Fn(&LinkOutcome) -> bool + 'a,
 ) -> impl Iterator<Item = RepoPath> + 'a {
+    linked_documents_matching(doc, |path| is_document(&policy.settings, path), wanted)
+}
+
+/// Existing targets matching `accept_path` that the links of `doc` accepted by `wanted` lead to.
+fn linked_documents_matching<'a>(
+    doc: &'a LoadedDoc,
+    accept_path: impl Fn(&RepoPath) -> bool + 'a,
+    wanted: impl Fn(&LinkOutcome) -> bool + 'a,
+) -> impl Iterator<Item = RepoPath> + 'a {
     doc.links
         .iter()
         .filter(move |link| wanted(&link.outcome))
         .filter_map(|link| link.outcome.target_file())
-        .filter(|path| is_document(policy, path))
+        .filter(move |path| accept_path(path))
         .cloned()
 }
 
@@ -353,7 +374,9 @@ fn matching_documents<'a>(
     let files = index.files().iter();
     files
         .filter(move |path| {
-            !loaded.contains_key(*path) && globs.is_match(path) && is_document(policy, path)
+            !loaded.contains_key(*path)
+                && globs.is_match(path)
+                && is_document(&policy.settings, path)
         })
         .cloned()
 }
@@ -369,7 +392,16 @@ fn load_doc(
         path: on_disk,
         source,
     })?;
-    let parsed = ParsedDoc::parse(&source, policy.settings.slugger);
+    let settings = &policy.settings;
+    let parsed = ParsedDoc::parse_with(
+        &source,
+        MarkdownOptions {
+            dialect: settings.slugger,
+            duplicates: settings.duplicate_heading_slugs,
+            admonition_tabs: settings.admonition_tab_files.is_match(path),
+            jsx_components: settings.jsx_component_files.is_match(path),
+        },
+    );
     let links = resolve_links(path, &parsed, index, policy)?;
     Ok(LoadedDoc {
         source,

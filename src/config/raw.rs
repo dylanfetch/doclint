@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::enums::{DocScope, FrontmatterType, SemanticMode, Severity, SluggerDialect};
+use super::enums::{
+    DocScope, DuplicateHeadingSlugs, FrontmatterType, SemanticMode, Severity, SluggerDialect,
+};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -28,6 +30,9 @@ pub(super) struct RawSettings {
     pub select: Option<Vec<String>>,
     pub ignore_rules: Vec<String>,
     pub slugger: SluggerDialect,
+    pub duplicate_heading_slugs: DuplicateHeadingSlugs,
+    pub admonition_tab_files: Vec<String>,
+    pub jsx_component_files: Vec<String>,
     pub external_schemes: Option<Vec<String>>,
     pub extend_external_schemes: Vec<String>,
     pub reserved_heading_ids: Vec<String>,

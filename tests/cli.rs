@@ -169,6 +169,10 @@ fn schema_prints_text_sections_and_json_schema() {
     assert!(settings.contains("  extend_external_schemes  (list of strings; default [])"));
     assert!(settings.contains("  \"file://wsl$/Distro/home/me/vault\" = \".\""));
 
+    assert!(settings.contains("duplicate_heading_slugs  (suffix | error; default \"suffix\")"));
+    assert!(settings.contains("admonition_tab_files"));
+    assert!(settings.contains("jsx_component_files"));
+
     let pattern = stdout(&doclint(&dir, &["schema", "rules.pattern"]));
     assert!(pattern.starts_with("[[rules.pattern]] — "));
     assert!(pattern.contains("exclude_urls  (bool; default true)"));
@@ -198,6 +202,7 @@ fn rules_reports_effective_state_and_rejects_bad_configs() {
         zero_config.lines().count(),
         doclint::rules::BUILTIN_RULES.len()
     );
+    assert!(zero_config.contains("Duplicate heading ID or reserved layout ID collision"));
     assert!(zero_config.contains("LNK001  tier2  error    on "));
     assert!(zero_config.contains("scheme:// link outside settings.external_schemes"));
     assert!(zero_config.contains(
@@ -615,6 +620,42 @@ fn a_changed_source_runs_its_registry_rule_on_an_unchanged_index() {
     assert_eq!(
         report(&doclint(&dir, &diff), 0),
         "verdict: pass (0 errors, 0 warnings)\n"
+    );
+}
+
+#[test]
+fn duplicate_heading_and_container_findings_round_trip_through_baselines() {
+    let dir = workdir("heading-baseline");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nduplicate_heading_slugs = 'error'\nadmonition_tab_files = ['a.md']",
+    )
+    .expect("config");
+    fs::write(
+        dir.join("a.md"),
+        "## History\n## History\n## History\n!!! tip\n\n    [gone](#history-1)\n",
+    )
+    .expect("source");
+    let json: Value =
+        serde_json::from_str(&report(&doclint(&dir, &["check", "--format", "json"]), 1))
+            .expect("report");
+    for i in 0..2 {
+        assert_eq!(
+            json["findings"][i]["message"],
+            "duplicate heading ID `history`, first used on line 1"
+        );
+    }
+    stdout(&doclint(
+        &dir,
+        &["check", "--write-baseline", "accepted.txt"],
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.join("accepted.txt")).expect("baseline"),
+        "STR001|a.md|heading:history\nSTR001|a.md|heading:history\nLNK002|a.md|link:#history-1\n"
+    );
+    assert_eq!(
+        report(&doclint(&dir, &["check", "--baseline", "accepted.txt"]), 0),
+        "verdict: pass (0 errors, 0 warnings, 3 baselined)\n"
     );
 }
 

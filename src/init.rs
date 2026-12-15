@@ -15,6 +15,12 @@ pub const STARTER_CONFIG: &str = r#"# doclint configuration — https://doclint.
 [settings]
 # Markdown files to lint, relative to the lint root (the directory `doclint check` runs on).
 include = ["**/*.md"]
+# Report duplicate automatic heading slugs instead of adding numeric suffixes.
+# duplicate_heading_slugs = "error"
+# Parse Markdown inside admonitions, tabs or JSX components. Add "**/*.mdx"
+# to include above to lint MDX files directly.
+# admonition_tab_files = ["docs/**/*.md"]
+# jsx_component_files = ["**/*.mdx"]
 # Added to the default ignores (.git, .doclint, node_modules, target, .venv, dist, build,
 # .obsidian, .trash, ...).
 extend_ignore = []
@@ -105,6 +111,12 @@ mod tests {
         assert!(!policy.settings.respect_gitignore);
         let zero = compile_for_test("").expect("zero config").settings;
         assert_eq!(policy.settings.external_schemes, zero.external_schemes);
+        assert_eq!(
+            policy.settings.duplicate_heading_slugs,
+            zero.duplicate_heading_slugs
+        );
+        assert!(policy.settings.admonition_tab_files.is_empty());
+        assert!(policy.settings.jsx_component_files.is_empty());
         assert!(STARTER_CONFIG.contains("\n# respect_gitignore = true\n"));
         assert!(STARTER_CONFIG.contains("\n# extend_external_schemes = [\"app\"]\n"));
         assert_eq!(

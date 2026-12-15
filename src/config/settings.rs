@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use super::custom::repo_path;
 use super::matchers::{GlobList, require_non_blank};
 use super::raw::RawSettings;
-use super::{ConfigError, SluggerDialect};
+use super::{ConfigError, DuplicateHeadingSlugs, SluggerDialect};
 use crate::diagnostic::{RepoPath, RepoPathError};
 use crate::link_url::{Authority, FileAddress, below};
 
@@ -171,6 +171,12 @@ pub struct Settings {
     pub respect_gitignore: bool,
     /// Heading anchor slugger.
     pub slugger: SluggerDialect,
+    /// Whether to suffix repeated automatic heading slugs.
+    pub duplicate_heading_slugs: DuplicateHeadingSlugs,
+    /// Documents with Markdown inside indented admonitions and tabs.
+    pub admonition_tab_files: GlobList,
+    /// Documents with Markdown inside standalone JSX components.
+    pub jsx_component_files: GlobList,
     /// Lowercase URL schemes treated as external links.
     pub external_schemes: BTreeSet<String>,
     /// Heading IDs reserved by the rendering layout.
@@ -209,6 +215,15 @@ impl Settings {
             ignore_set,
             respect_gitignore: raw.respect_gitignore,
             slugger: raw.slugger,
+            duplicate_heading_slugs: raw.duplicate_heading_slugs,
+            admonition_tab_files: GlobList::compile(
+                &raw.admonition_tab_files,
+                "settings.admonition_tab_files",
+            )?,
+            jsx_component_files: GlobList::compile(
+                &raw.jsx_component_files,
+                "settings.jsx_component_files",
+            )?,
             external_schemes: compile_schemes(raw)?,
             reserved_heading_ids: compile_reserved_ids(&raw.reserved_heading_ids)?,
             root_link_base: compile_root_link_base(raw.root_link_base.as_deref())?,
@@ -465,6 +480,12 @@ mod tests {
             );
         }
         assert_eq!(settings.slugger, SluggerDialect::Gfm);
+        assert_eq!(
+            settings.duplicate_heading_slugs,
+            DuplicateHeadingSlugs::Suffix
+        );
+        assert!(settings.admonition_tab_files.is_empty());
+        assert!(settings.jsx_component_files.is_empty());
         assert!(
             settings
                 .external_schemes
@@ -616,6 +637,15 @@ mod tests {
             ),
             ("root_link_base = '/abs'", "must be relative"),
             ("slugger = 'github'", "gfm"),
+            ("duplicate_heading_slugs = 'warn'", "suffix"),
+            (
+                "admonition_tab_files = ['[']",
+                "settings.admonition_tab_files",
+            ),
+            (
+                "jsx_component_files = ['/abs']",
+                "settings.jsx_component_files",
+            ),
             ("unknown_key = true", "unknown field"),
         ] {
             let err = compile_error(&format!("[settings]\n{toml}"));

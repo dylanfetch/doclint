@@ -10,8 +10,8 @@ use std::fmt::{self, Write as _};
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::config::{
-    DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, DocScope, EnumVariant,
-    FrontmatterType, SemanticMode, Severity, SluggerDialect,
+    DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, DocScope, DuplicateHeadingSlugs,
+    EnumVariant, FrontmatterType, SemanticMode, Severity, SluggerDialect,
 };
 
 /// Name of the root section describing the whole file.
@@ -306,6 +306,9 @@ fn settings_section() -> Section {
             optional("select", Type::Selectors, "", "Exact set of enabled rules: `ALL`, rule IDs, or ID prefixes. Unset enables every default-on rule."),
             optional("ignore_rules", Type::Selectors, "[]", "Rules switched off everywhere. Wins over every `select`."),
             optional("slugger", vocabulary(SluggerDialect::VARIANTS, SluggerDialect::json_schema()), "\"gfm\"", "Heading anchor slugger."),
+            optional("duplicate_heading_slugs", vocabulary(DuplicateHeadingSlugs::VARIANTS, DuplicateHeadingSlugs::json_schema()), "\"suffix\"", "Repeated automatic heading slugs. An explicit heading ID always replaces the automatic slug."),
+            optional("admonition_tab_files", Type::Globs, "[]", "Parse four-space Markdown bodies of admonitions and quoted tabs in matching files. Does not expand include."),
+            optional("jsx_component_files", Type::Globs, "[]", "Parse Markdown inside balanced standalone JSX component tags in matching files. Does not expand include."),
             optional("external_schemes", Type::Texts, &toml_list(DEFAULT_EXTERNAL_SCHEMES), "URL schemes treated as external links and not resolved. Setting it replaces the defaults; `[]` leaves none. Any other `scheme://` link is `LNK001`."),
             optional("extend_external_schemes", Type::Texts, "[]", "Appended to `external_schemes` or to its defaults, such as `[\"app\", \"ui\"]`."),
             optional("reserved_heading_ids", Type::Texts, "[]", "Heading IDs the rendering layout reserves; a heading that uses one is `STR001`."),
@@ -319,6 +322,10 @@ fn settings_section() -> Section {
             optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`. The file must exist: create it with `doclint check --write-baseline PATH`."),
         ],
         example: r#"[settings]
+include = ["**/*.md", "**/*.mdx"]
+duplicate_heading_slugs = "error"
+admonition_tab_files = ["docs/**/*.md"]
+jsx_component_files = ["**/*.mdx"]
 extend_ignore = ["vendor/**"]
 # Skip files matched by .gitignore, .git/info/exclude, and global Git excludes.
 # respect_gitignore = true
@@ -833,6 +840,10 @@ mod tests {
 
         let settings = &root["properties"]["settings"]["properties"];
         assert_eq!(settings["slugger"]["enum"], json!(SluggerDialect::NAMES));
+        assert_eq!(
+            settings["duplicate_heading_slugs"]["enum"],
+            json!(DuplicateHeadingSlugs::NAMES)
+        );
         assert_eq!(
             settings["file_url_roots"]["additionalProperties"]["type"],
             "string"

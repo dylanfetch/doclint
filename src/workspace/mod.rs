@@ -28,7 +28,7 @@ mod selection;
 mod tests;
 
 pub use docs::{LoadedDoc, LoadedDocs};
-pub(crate) use docs::{entity_members, links_elsewhere, semantic_peers};
+pub(crate) use docs::{entity_members, is_document, links_elsewhere, semantic_peers};
 pub use index::{PathIndex, PathKind, WikiMatch};
 pub use links::{
     FileLocation, FileUrl, InvalidTarget, LinkOccurrence, LinkOrigin, LinkOutcome, OccurrenceKind,

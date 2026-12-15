@@ -10,21 +10,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use super::{Report, finding};
-use crate::config::{FactCheck, FactsRule, GlobList};
+use crate::config::{FactCheck, FactsRule, GlobList, Settings};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
 use crate::markdown::{FrontmatterState, FrontmatterValue, is_calendar_date};
 use crate::rules::frontmatter::{at_line, scalar_text};
 use crate::rules::links::written;
 use crate::rules::{DocContext, code_list};
-use crate::workspace::{LinkOccurrence, LinkOrigin, LoadedDocs, links_elsewhere};
+use crate::workspace::{LinkOccurrence, LinkOrigin, LoadedDocs, is_document, links_elsewhere};
 
 /// Loaded documents that link to each document.
 pub(super) type Inbound<'a> = BTreeMap<&'a RepoPath, BTreeSet<&'a RepoPath>>;
 
 /// Builds the reverse link map over every loaded document, targets and extras alike.
-pub(super) fn inbound(docs: &LoadedDocs) -> Inbound<'_> {
-    let mut linkers: Inbound<'_> = BTreeMap::new();
+pub(super) fn inbound<'a>(settings: &Settings, docs: &'a LoadedDocs) -> Inbound<'a> {
+    let mut linkers: Inbound<'a> = BTreeMap::new();
     for (source, doc) in docs.iter() {
+        if !is_document(settings, source) {
+            continue;
+        }
         for (_, target) in links_elsewhere(source, doc) {
             linkers.entry(target).or_default().insert(source);
         }
@@ -172,6 +175,9 @@ impl Facts<'_> {
         reports: &mut Vec<Report>,
     ) {
         for &(link, target) in &self.linked {
+            if !is_document(self.ctx.settings, target) {
+                continue;
+            }
             let Some(doc) = self.ctx.docs.get(target) else {
                 continue;
             };
@@ -295,7 +301,10 @@ impl Facts<'_> {
         };
         let mut seen = BTreeSet::new();
         for &(_, target) in &self.linked {
-            if !targets.is_match(target) || !seen.insert(target) {
+            if !targets.is_match(target)
+                || !is_document(self.ctx.settings, target)
+                || !seen.insert(target)
+            {
                 continue;
             }
             let Some(doc) = self.ctx.docs.get(target) else {

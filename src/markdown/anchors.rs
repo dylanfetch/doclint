@@ -1,5 +1,5 @@
-//! Link-fragment anchors: heading slugs, custom `{#id}` heading IDs, and HTML
-//! `<a id|name>` anchors, plus ghost-heading detection.
+//! Link-fragment anchors: heading slugs, explicit heading IDs, and HTML
+//! element IDs, plus ghost-heading detection.
 
 use std::ops::Range;
 
@@ -14,7 +14,7 @@ pub enum AnchorKind {
     HeadingSlug,
     /// Explicit `{#id}` suffix on a heading.
     CustomId,
-    /// `id` or `name` attribute of a raw HTML `<a>` tag.
+    /// HTML element ID or legacy anchor name.
     Html,
 }
 
@@ -25,11 +25,11 @@ pub struct Anchor {
     pub id: String,
     /// Declaration syntax.
     pub kind: AnchorKind,
-    /// Source extent of the declaring heading or `<a>` tag.
+    /// Source extent of the declaring heading or HTML tag.
     pub span: SourceSpan,
 }
 
-/// Splits a trailing `{#custom-id}` marker off collected heading text.
+/// Splits a trailing attribute list off collected heading text.
 ///
 /// `literal_source` is the raw source of the heading's final run of plain text
 /// (`""` when the heading ends in inline code, emphasis, a link, or HTML). The
@@ -42,10 +42,21 @@ pub(super) fn split_custom_id<'t>(
 ) -> (&'t str, Option<&'t str>) {
     let trimmed = text.trim_end();
     let marker = trimmed.strip_suffix('}').and_then(|head| {
-        let open = head.rfind('{')?;
-        let id = head[open + 1..].strip_prefix('#')?;
-        let well_formed =
-            !id.is_empty() && !id.contains(|ch: char| ch.is_whitespace() || "#}\\".contains(ch));
+        // Braces inside quoted values belong to the value, even at the end.
+        let mut quote = None;
+        let open = head.rfind(|ch| {
+            if let Some(end) = quote {
+                if ch == end {
+                    quote = None;
+                }
+            } else if matches!(ch, '\'' | '"') {
+                quote = Some(ch);
+            } else {
+                return ch == '{';
+            }
+            false
+        })?;
+        let HeadingAttributes { id } = heading_attributes(&head[open + 1..])?;
         let before_marker = literal_source.trim_end().strip_suffix(&trimmed[open..])?;
         let escaped = before_marker
             .chars()
@@ -54,12 +65,76 @@ pub(super) fn split_custom_id<'t>(
             .count()
             % 2
             == 1;
-        (well_formed && !escaped).then_some((open, id))
+        (!escaped).then_some((open, id))
     });
     match marker {
-        Some((open, id)) => (text[..open].trim(), Some(id)),
+        Some((open, id)) => (text[..open].trim(), id),
         None => (text.trim(), None),
     }
+}
+
+/// A valid list can contain only classes and key/value pairs.
+struct HeadingAttributes<'a> {
+    id: Option<&'a str>,
+}
+
+fn heading_attributes(attributes: &str) -> Option<HeadingAttributes<'_>> {
+    let mut rest = attributes.trim();
+    rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    if rest.is_empty() || rest.contains('\\') {
+        return None;
+    }
+    let mut id = None;
+    while !rest.is_empty() {
+        if rest.starts_with(['#', '.']) {
+            let (item, tail) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+            let value = &item[1..];
+            if value.is_empty() || value.contains(['#', '}', '=', '"', '\'']) {
+                return None;
+            }
+            if item.starts_with('#') && id.replace(value).is_some() {
+                return None;
+            }
+            rest = tail;
+        } else {
+            let (key, raw) = rest.split_once('=')?;
+            if !valid_key(key) {
+                return None;
+            }
+            let (_, tail) = attribute_value(raw, true)?;
+            rest = tail;
+        }
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest = rest.trim_start();
+    }
+    Some(HeadingAttributes { id })
+}
+
+fn valid_key(key: &str) -> bool {
+    key.starts_with(|ch: char| ch.is_ascii_alphabetic() || "_:".contains(ch))
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_:.-".contains(ch))
+}
+
+fn attribute_value(raw: &str, heading: bool) -> Option<(&str, &str)> {
+    if let quote @ ('"' | '\'') = raw.chars().next()? {
+        let (value, rest) = raw[1..].split_once(quote)?;
+        return Some((value, rest));
+    }
+    let end = raw
+        .find(|ch: char| ch.is_whitespace() || ch == '>')
+        .unwrap_or(raw.len());
+    let (value, rest) = raw.split_at(end);
+    if value.is_empty()
+        || value.contains(['"', '\'', '=', '<', '`'])
+        || (heading && value.contains('}'))
+    {
+        return None;
+    }
+    Some((value, rest))
 }
 
 /// A ghost heading renders nothing: no visible text and no image.
@@ -67,99 +142,124 @@ pub(super) fn is_ghost_heading(visible_text: &str, has_image: bool) -> bool {
     !has_image && visible_text.trim().is_empty()
 }
 
-/// `id`/`name` value declared by an HTML `<a>` tag, positioned within the scanned HTML.
+/// One declaration positioned within an HTML event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HtmlAnchor {
-    /// Entity-decoded attribute value.
     pub id: String,
-    /// Byte range of the whole `<a …>` tag within the scanned HTML.
     pub tag: Range<usize>,
 }
 
-/// Extracts every non-empty `id` and `name` attribute of `<a>` tags in raw `html`.
-///
-/// Comments are skipped, tag and attribute names match case-insensitively, and
-/// values are HTML-entity decoded.
-pub(super) fn html_anchors(html: &str) -> Vec<HtmlAnchor> {
-    let mut anchors = Vec::new();
-    let mut cursor = 0;
-    while let Some(open) = html[cursor..].find('<').map(|rel| cursor + rel) {
-        let after = &html[open + 1..];
-        if after.starts_with("!--") {
-            cursor = after
-                .find("-->")
-                .map_or(html.len(), |end| open + 1 + end + 3);
-            continue;
-        }
-        // Consume complete opening tags so quoted attributes cannot declare anchors.
-        cursor = open + 1;
-        let Some(name_end) = after.find(|ch: char| ch.is_ascii_whitespace() || "/>".contains(ch))
-        else {
-            break;
-        };
-        let (name, body) = after.split_at(name_end);
-        if name.is_empty() || name.contains('<') {
-            continue;
-        }
-        let Some((attributes, consumed)) = read_attributes(body) else {
-            continue;
-        };
-        cursor += name_end + consumed;
-        if !name.eq_ignore_ascii_case("a") {
-            continue;
-        }
-        let tag = open..cursor;
-        anchors.extend(
-            attributes
-                .into_iter()
-                .filter(|(name, value)| is_anchor_attribute(name) && !value.is_empty())
-                .map(|(_, value)| HtmlAnchor {
-                    id: decode_html_entities(value).into_owned(),
-                    tag: tag.clone(),
-                }),
-        );
+/// Inline raw-text elements can span multiple HTML events.
+#[derive(Default)]
+pub(super) struct HtmlAnchors {
+    raw_text: Option<&'static str>,
+}
+
+impl HtmlAnchors {
+    pub fn reset(&mut self) {
+        self.raw_text = None;
     }
-    anchors
-}
 
-fn is_anchor_attribute(name: &str) -> bool {
-    name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
-}
-
-/// Reads `name[=value]` pairs up to the closing `>`.
-///
-/// Returns the pairs and the bytes consumed through `>`, or `None` when the tag
-/// or a quoted value is never closed.
-fn read_attributes(tag_body: &str) -> Option<(Vec<(&str, &str)>, usize)> {
-    let mut attributes = Vec::new();
-    let mut rest = tag_body;
-    loop {
-        rest = rest.trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch == '/');
-        if rest.starts_with('>') {
-            return Some((attributes, tag_body.len() - rest.len() + 1));
+    pub fn scan(&mut self, html: &str) -> Vec<HtmlAnchor> {
+        let mut anchors = Vec::new();
+        let mut cursor = 0;
+        while let Some(open) = html[cursor..].find('<').map(|rel| cursor + rel) {
+            cursor = open + 1;
+            let after = &html[cursor..];
+            if let Some(raw) = self.raw_text {
+                if let Some(end) = after.strip_prefix('/').and_then(|s| s.split_once('>'))
+                    && end.0.trim_end().eq_ignore_ascii_case(raw)
+                {
+                    self.raw_text = None;
+                    cursor = html.len() - end.1.len();
+                }
+                continue;
+            }
+            if after.starts_with("!--") || after.starts_with("![CDATA[") || after.starts_with('?') {
+                let close = if after.starts_with("!--") {
+                    "-->"
+                } else if after.starts_with('?') {
+                    "?>"
+                } else {
+                    "]]>"
+                };
+                cursor = after
+                    .find(close)
+                    .map_or(html.len(), |end| cursor + end + close.len());
+                continue;
+            }
+            let Some(tag) = opening_tag(after) else {
+                continue;
+            };
+            cursor += tag.len;
+            for (key, value) in tag.attributes {
+                if !value.is_empty()
+                    && (key.eq_ignore_ascii_case("id")
+                        || tag.name.eq_ignore_ascii_case("a") && key.eq_ignore_ascii_case("name"))
+                {
+                    anchors.push(HtmlAnchor {
+                        id: decode_html_entities(value).into_owned(),
+                        tag: open..cursor,
+                    });
+                }
+            }
+            if !tag.self_closing {
+                self.raw_text = [
+                    "script", "style", "textarea", "title", "iframe", "xmp", "noembed", "noframes",
+                ]
+                .into_iter()
+                .find(|name| tag.name.eq_ignore_ascii_case(name));
+            }
         }
-        let name_len = rest.find(|ch: char| ch.is_ascii_whitespace() || "=>/".contains(ch))?;
-        let (name, after_name) = rest.split_at(name_len);
-        if name.contains('<') {
-            // Not a well-formed tag; bail out so the caller rescans from the next `<`.
+        anchors
+    }
+}
+
+/// One syntactically complete opening tag. Length excludes the initial `<`.
+pub(super) struct OpeningTag<'a> {
+    pub name: &'a str,
+    pub len: usize,
+    pub self_closing: bool,
+    attributes: Vec<(&'a str, &'a str)>,
+}
+
+/// Consume through the unquoted `>` so pseudo-tags in attribute values stay opaque.
+pub(super) fn opening_tag(after: &str) -> Option<OpeningTag<'_>> {
+    let end = after.find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')?;
+    let (name, mut rest) = after.split_at(end);
+    if !name.starts_with(|ch: char| ch.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut attributes = Vec::new();
+    loop {
+        let trimmed = rest.trim_ascii_start();
+        if let Some((tail, self_closing)) = trimmed
+            .strip_prefix('>')
+            .map(|tail| (tail, false))
+            .or_else(|| trimmed.strip_prefix("/>").map(|tail| (tail, true)))
+        {
+            return Some(OpeningTag {
+                name,
+                len: after.len() - tail.len(),
+                self_closing,
+                attributes,
+            });
+        }
+        if rest.len() == trimmed.len() {
             return None;
         }
-        let after_name = after_name.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
-        let Some(after_equals) = after_name.strip_prefix('=') else {
-            // Valueless attribute; `name` is non-empty here, so the scan advances.
-            rest = after_name;
-            continue;
-        };
-        let raw = after_equals.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
-        let (value, remainder) = match raw.chars().next()? {
-            quote @ ('"' | '\'') => {
-                let close = raw[1..].find(quote)?;
-                (&raw[1..=close], &raw[close + 2..])
-            }
-            _ => raw.split_at(raw.find(|ch: char| ch.is_ascii_whitespace() || ch == '>')?),
-        };
-        attributes.push((name, value));
-        rest = remainder;
+        let end = trimmed.find(|ch: char| ch.is_ascii_whitespace() || "=>/".contains(ch))?;
+        let (key, tail) = trimmed.split_at(end);
+        if !valid_key(key) {
+            return None;
+        }
+        if let Some(raw) = tail.trim_ascii_start().strip_prefix('=') {
+            let (value, tail) = attribute_value(raw.trim_ascii_start(), false)?;
+            attributes.push((key, value));
+            rest = tail;
+        } else {
+            rest = tail;
+        }
     }
 }
 
@@ -179,7 +279,19 @@ mod tests {
             split_plain("Install{#a.b:c-d_e}  "),
             ("Install", Some("a.b:c-d_e"))
         );
+        assert_eq!(
+            split_plain("History {: #early .section title=\"a b\" }"),
+            ("History", Some("early"))
+        );
+        assert_eq!(split_plain("History {.section}"), ("History", None));
+        assert_eq!(split_plain("{:#2026.début}"), ("", Some("2026.début")));
+        assert_eq!(split_plain("Next { #id }"), ("Next", Some("id")));
+        assert_eq!(split_plain("Name {#alias .class}"), ("Name", Some("alias")));
         assert_eq!(split_plain("{#only-id}"), ("", Some("only-id")));
+        assert_eq!(
+            split_plain("Install {#setup title='A {label}'}"),
+            ("Install", Some("setup"))
+        );
         assert_eq!(split_plain("Ünï {#ünï}"), ("Ünï", Some("ünï")));
         // Earlier inline markup is fine as long as the marker itself is literal text.
         assert_eq!(
@@ -196,10 +308,22 @@ mod tests {
     fn text_without_a_well_formed_trailing_marker_stays_visible() {
         for text in [
             "Plain heading",
+            "Empty object {}",
+            "Empty colon {: }",
+            "Marker {box}",
+            "Trailing {#early} {box}",
             "Options {like this}",
+            "GET /users/{id}",
             "Empty {#}",
+            "Empty class {.}",
+            "Two ids {#a #b}",
             "Spaced {#a b}",
             "Double {##x}",
+            "Missing value {#a key=}",
+            "Unterminated {key='a b}",
+            "Glued {key=\"a\".bad}",
+            "Trailing bare {#a bad}",
+            "Trailing hash {#a #}",
             "Marker {#id} first",
             "Unclosed {#id",
             "Brace {#a}b}",
@@ -236,7 +360,8 @@ mod tests {
     }
 
     fn ids(html: &str) -> Vec<(String, &str)> {
-        html_anchors(html)
+        HtmlAnchors::default()
+            .scan(html)
             .into_iter()
             .map(|anchor| (anchor.id, &html[anchor.tag]))
             .collect()
@@ -283,8 +408,8 @@ mod tests {
         );
         for html in [
             r#"<a href="x">link</a>"#,
-            r#"<div id="not-an-anchor-tag"></div>"#,
-            r#"<abbr id="abbr">x</abbr>"#,
+            r#"<div name="not-an-anchor-tag"></div>"#,
+            r#"<abbr id="abbr"oops>x</abbr>"#,
             r#"<!-- <a id="commented"> -->"#,
             r#"<a id="">empty</a>"#,
             r#"<a data-id="x" idx="y">"#,

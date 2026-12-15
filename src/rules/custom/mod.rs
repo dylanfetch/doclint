@@ -138,7 +138,7 @@ impl<'a> Shared<'a> {
             }
         }
         let inbound = if needs_inbound {
-            facts::inbound(docs)
+            facts::inbound(&policy.settings, docs)
         } else {
             BTreeMap::new()
         };

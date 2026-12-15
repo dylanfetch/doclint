@@ -221,7 +221,7 @@ macro_rules! define_builtin_rules {
 }
 
 define_builtin_rules! {
-    /// Duplicate custom heading ID or reserved layout ID collision.
+    /// Duplicate heading ID or reserved layout ID collision.
     Str001 => {
         code: "STR001",
         tier: RuleTier::Tier1,
@@ -229,7 +229,7 @@ define_builtin_rules! {
         kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
-        summary: "Duplicate custom heading ID or reserved layout ID collision",
+        summary: "Duplicate heading ID or reserved layout ID collision",
     },
     /// Empty ghost heading with no visible title text.
     Str002 => {
