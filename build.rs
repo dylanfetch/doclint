@@ -32,11 +32,22 @@ fn main() -> io::Result<()> {
     let mut out = io::stdout().lock();
     // Naming any path replaces Cargo's default of rerunning on every package file change.
     writeln!(out, "cargo::rerun-if-changed=build.rs")?;
-    let commit = if env::var_os("CARGO_FEATURE_CLI").is_some() && is_own_checkout(&package) {
-        for path in head_sources(&package) {
-            writeln!(out, "cargo::rerun-if-changed={}", path.display())?;
+    let commit = if env::var_os("CARGO_FEATURE_CLI").is_some() {
+        if is_own_checkout(&package) {
+            for path in head_sources(&package) {
+                writeln!(out, "cargo::rerun-if-changed={}", path.display())?;
+            }
+            head_commit(&package)
+        } else {
+            // `cargo package` verifies an unpacked copy under the same build-script hash as
+            // the checkout. Watching Cargo's packaged-only `Cargo.toml.orig` (relative to the
+            // active manifest dir) stays fresh in published crates and forces a rerun when
+            // returning to the checkout, where that file does not exist.
+            if package.join("Cargo.toml.orig").exists() {
+                writeln!(out, "cargo::rerun-if-changed=Cargo.toml.orig")?;
+            }
+            None
         }
-        head_commit(&package)
     } else {
         None
     };
