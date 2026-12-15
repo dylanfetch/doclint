@@ -156,6 +156,10 @@ pub(super) struct HtmlAnchors {
 }
 
 impl HtmlAnchors {
+    pub fn reset(&mut self) {
+        self.raw_text = None;
+    }
+
     pub fn scan(&mut self, html: &str) -> Vec<HtmlAnchor> {
         let mut anchors = Vec::new();
         let mut cursor = 0;
@@ -199,11 +203,13 @@ impl HtmlAnchors {
                     });
                 }
             }
-            self.raw_text = [
-                "script", "style", "textarea", "title", "iframe", "xmp", "noembed", "noframes",
-            ]
-            .into_iter()
-            .find(|name| tag.name.eq_ignore_ascii_case(name));
+            if !tag.self_closing {
+                self.raw_text = [
+                    "script", "style", "textarea", "title", "iframe", "xmp", "noembed", "noframes",
+                ]
+                .into_iter()
+                .find(|name| tag.name.eq_ignore_ascii_case(name));
+            }
         }
         anchors
     }
@@ -213,6 +219,7 @@ impl HtmlAnchors {
 pub(super) struct OpeningTag<'a> {
     pub name: &'a str,
     pub len: usize,
+    pub self_closing: bool,
     attributes: Vec<(&'a str, &'a str)>,
 }
 
@@ -226,13 +233,15 @@ pub(super) fn opening_tag(after: &str) -> Option<OpeningTag<'_>> {
     let mut attributes = Vec::new();
     loop {
         let trimmed = rest.trim_ascii_start();
-        if let Some(tail) = trimmed
+        if let Some((tail, self_closing)) = trimmed
             .strip_prefix('>')
-            .or_else(|| trimmed.strip_prefix("/>"))
+            .map(|tail| (tail, false))
+            .or_else(|| trimmed.strip_prefix("/>").map(|tail| (tail, true)))
         {
             return Some(OpeningTag {
                 name,
                 len: after.len() - tail.len(),
+                self_closing,
                 attributes,
             });
         }
@@ -270,6 +279,14 @@ mod tests {
             split_plain("Install{#a.b:c-d_e}  "),
             ("Install", Some("a.b:c-d_e"))
         );
+        assert_eq!(
+            split_plain("History {: #early .section title=\"a b\" }"),
+            ("History", Some("early"))
+        );
+        assert_eq!(split_plain("History {.section}"), ("History", None));
+        assert_eq!(split_plain("{:#2026.début}"), ("", Some("2026.début")));
+        assert_eq!(split_plain("Next { #id }"), ("Next", Some("id")));
+        assert_eq!(split_plain("Name {#alias .class}"), ("Name", Some("alias")));
         assert_eq!(split_plain("{#only-id}"), ("", Some("only-id")));
         assert_eq!(
             split_plain("Install {#setup title='A {label}'}"),
@@ -291,10 +308,22 @@ mod tests {
     fn text_without_a_well_formed_trailing_marker_stays_visible() {
         for text in [
             "Plain heading",
+            "Empty object {}",
+            "Empty colon {: }",
+            "Marker {box}",
+            "Trailing {#early} {box}",
             "Options {like this}",
+            "GET /users/{id}",
             "Empty {#}",
+            "Empty class {.}",
+            "Two ids {#a #b}",
             "Spaced {#a b}",
             "Double {##x}",
+            "Missing value {#a key=}",
+            "Unterminated {key='a b}",
+            "Glued {key=\"a\".bad}",
+            "Trailing bare {#a bad}",
+            "Trailing hash {#a #}",
             "Marker {#id} first",
             "Unclosed {#id",
             "Brace {#a}b}",

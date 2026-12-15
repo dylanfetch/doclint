@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 
 use super::{BuiltinRule, DocContext};
 use crate::diagnostic::{Finding, FindingIdentity};
-use crate::markdown::Heading;
+use crate::markdown::{AnchorKind, Heading};
 
 /// Runs the structure rules that apply to the document.
 pub(super) fn check(ctx: &DocContext<'_>, findings: &mut Vec<Finding>) {
@@ -70,41 +70,38 @@ pub(super) fn check(ctx: &DocContext<'_>, findings: &mut Vec<Finding>) {
 
 /// `STR001`: check each published heading ID against its first use and layout reservations.
 fn heading_ids(ctx: &DocContext<'_>, findings: &mut Vec<Finding>) {
-    let mut first_use: BTreeMap<&str, (NonZeroUsize, bool)> = BTreeMap::new();
+    let mut first_use: BTreeMap<&str, (NonZeroUsize, AnchorKind)> = BTreeMap::new();
     let finding = |heading: &Heading, id: &str| {
         ctx.finding(BuiltinRule::Str001)
             .position(heading.span.position())
             .identity(FindingIdentity::Heading(id.to_owned()))
     };
     for heading in &ctx.doc.parsed.headings {
-        let is_custom = heading.custom_id.is_some();
-        let Some((id, _)) = heading.anchor() else {
+        let Some((id, kind)) = heading.anchor() else {
             continue;
         };
-        if let Some(&(first, first_is_custom)) = first_use.get(id) {
-            let (message, remedy) = if is_custom {
-                (
+        if let Some(&(first, first_kind)) = first_use.get(id) {
+            let (message, remedy) = match (kind, first_kind) {
+                (AnchorKind::CustomId, _) => (
                     format!("duplicate heading ID `{{#{id}}}`, first used on line {first}"),
                     format!("give this heading an ID other than `{id}`"),
-                )
-            } else if first_is_custom {
-                (
+                ),
+                (_, AnchorKind::CustomId) => (
                     format!(
                         "duplicate heading ID `{id}`, first used as `{{#{id}}}` on line {first}"
                     ),
                     format!(
                         "rename this heading or change `{{#{id}}}` on line {first} so their IDs differ"
                     ),
-                )
-            } else {
-                (
+                ),
+                _ => (
                     format!("duplicate heading ID `{id}`, first used on line {first}"),
                     format!("rename this heading or give it an explicit ID other than `{id}`"),
-                )
+                ),
             };
             findings.push(finding(heading, id).message(message).remedy(remedy).build());
         } else {
-            first_use.insert(id, (heading.span.line, is_custom));
+            first_use.insert(id, (heading.span.line, kind));
         }
         if ctx.settings.reserved_heading_ids.contains(id) {
             let message = format!("heading ID `{id}` is reserved by the rendering layout");

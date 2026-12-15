@@ -179,7 +179,7 @@ fn component(line: &str) -> Option<Marker<'_>> {
         (close.strip_suffix('>')?.trim_end(), true)
     } else {
         let tag = anchors::opening_tag(after)?;
-        if tag.len != after.len() || line.ends_with("/>") {
+        if tag.len != after.len() || tag.self_closing {
             return None;
         }
         (tag.name, false)

@@ -1602,26 +1602,54 @@ fn lazy_mdx_targets_use_their_own_parser_policy_without_expanding_selection() {
     let tree = TempTree::new("mdx-policy");
     tree.write(
         "index.md",
-        "[direct](guide.mdx#intro) [published](guide.html#intro) [[guide]]\n",
+        "[direct](guide.mdx#intro) [published](guide.html#intro) [plain](other.mdx) [[guide]]\n",
     );
     tree.write(
         "guide.mdx",
-        "<Aside>\n    ## Introduction {: #intro }\n</Aside>\n",
+        "---\nstatus: deprecated\n---\n<Aside>\n    ## Introduction {: #intro }\n</Aside>\n",
     );
-    tree.write("other.mdx", "## Ignored\n");
-    let config = "[settings]\njsx_component_files = ['**/*.mdx']\nlink_extension_aliases = { '.html' = ['.mdx'] }";
+    tree.write("other.mdx", "---\nstatus: deprecated\n---\n## Ignored\n");
+    let config = "\
+[settings]
+jsx_component_files = ['**/*.mdx']
+link_extension_aliases = { '.html' = ['.mdx'] }
+
+[[rules.facts]]
+id = 'no-deprecated'
+forbid_target_frontmatter = { status = ['deprecated'] }
+
+[[rules.semantic]]
+id = 'pair-drift'
+mode = 'linked_pair'
+[rules.semantic.criteria]
+true = 'Contradicts.'
+false = 'Consistent.'
+";
     let (index, policy, mut docs) = load(&tree, config);
     assert_eq!(names(docs.targets().map(|(path, _)| path)), ["index.md"]);
     let extra = docs.builtin_extras(&policy);
     assert_eq!(names(&extra), ["guide.mdx"]);
+    // Outside `settings.include`, `.mdx` files are loaded only for `#fragment` checks,
+    // never for fact frontmatter checks or Tier 3 semantic peer pairing.
+    assert_eq!(names(&docs.check_extras(&index, &policy)), ["guide.mdx"]);
+    let semantic_rules: Vec<_> = policy.custom_rules.iter().collect();
+    assert!(
+        docs.rubric_extras(&index, &policy, &semantic_rules)
+            .is_empty()
+    );
     docs.load_extras(extra, &index, &policy)
         .expect("load targets");
+    let selection =
+        Selection::select(tree.path(), &policy, SelectionRequest::default()).expect("selection");
+    let custom_findings =
+        crate::rules::custom::check(&policy, &selection, &index, &docs).expect("custom rules");
+    assert!(custom_findings.is_empty(), "{custom_findings:?}");
     let target = docs.get(&path("guide.mdx")).expect("MDX target");
     assert_eq!(target.parsed.anchors[0].id, "intro");
     assert!(!docs.is_target(&path("guide.mdx")));
     let source = docs.get(&path("index.md")).expect("source");
     assert!(matches!(
-        source.links[2].outcome,
+        source.links[3].outcome,
         LinkOutcome::WikiUnresolved { .. }
     ));
 }

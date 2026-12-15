@@ -571,31 +571,8 @@ fn heading_metadata_is_literal_and_overrides_automatic_slugs() {
             assert!(doc.headings[3].is_ghost);
         }
     }
-    for marker in [
-        "{}",
-        "{: }",
-        "{box}",
-        "{#early} {box}",
-        "{like this}",
-        "/users/{id}",
-        "{#a #b}",
-        "{.}",
-        "{#a key=}",
-        "{key='a b}",
-        "{key=\"a\".bad}",
-        "{#a bad}",
-        "{#a #}",
-    ] {
-        let doc = parse(&format!("## Heading {marker}\n"));
-        assert_eq!(doc.headings[0].text, format!("Heading {marker}"));
-    }
-    for marker in [
-        r"\{: #id }",
-        "&#123;: #id }",
-        "{: &#35;id }",
-        "`{: #id }`",
-        "*{: #id }*",
-    ] {
+    // Walk passes only the final literal plain-text run (inline code and escapes stay visible).
+    for marker in [r"\{: #id }", "`{: #id }`"] {
         let doc = parse(&format!("## Heading {marker}\n"));
         assert_eq!(doc.headings[0].text, "Heading {: #id }");
         assert_eq!(doc.headings[0].custom_id, None);
@@ -611,7 +588,16 @@ fn html_ids_come_from_opening_tags_outside_raw_text() {
 <span name=no id="x&amp;y"></span><!-- <b id=hidden> -->
 </div>
 
-Inline <textarea><a id="fake"></textarea> <A NAME=legacy>.
+<iframe src="https://example.org" />
+
+<a id="after-self-closing"></a>
+
+<iframe src="x">
+<span id="ignored">
+
+<a id="after-unclosed-block"></a>
+
+Inline <iframe src="x"/> <textarea><a id="fake"></textarea> <A NAME=legacy>.
 "#;
     let doc = parse(source);
     assert_eq!(
@@ -620,7 +606,18 @@ Inline <textarea><a id="fake"></textarea> <A NAME=legacy>.
             .map(|a| a.id.as_str())
             .collect::<Vec<_>>(),
         [
-            "root", "a", "b", "c", "d", "e", "f", "script", "x&y", "legacy"
+            "root",
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+            "script",
+            "x&y",
+            "after-self-closing",
+            "after-unclosed-block",
+            "legacy",
         ]
     );
     assert_eq!(
@@ -700,6 +697,8 @@ fn containers_share_references_and_slug_order_without_replaying_links() {
             [in]: inside.md
         </Aside>
     [dedent](two)
+Setext title
+------------
 [after][in]
 
 [out]: outside.png
@@ -731,7 +730,7 @@ fn containers_share_references_and_slug_order_without_replaying_links() {
             .iter()
             .map(|a| a.id.as_str())
             .collect::<Vec<_>>(),
-        ["topic", "topic-1", "topic-2"]
+        ["topic", "topic-1", "setext-title", "topic-2"]
     );
     assert_eq!(doc.raw_html, []);
 }

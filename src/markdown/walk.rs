@@ -123,7 +123,7 @@ impl Walk<'_> {
                 }
             }
             Event::Code(_) => self.parts.inline_code.push(self.span(range)),
-            Event::InlineHtml(_) => self.raw_html(range),
+            Event::InlineHtml(_) => self.raw_html(range, false),
             _ => {}
         }
     }
@@ -150,7 +150,7 @@ impl Walk<'_> {
                     content_end: None,
                 });
             }
-            Tag::HtmlBlock => self.raw_html(range),
+            Tag::HtmlBlock => self.raw_html(range, true),
             Tag::Link {
                 link_type,
                 dest_url,
@@ -170,8 +170,14 @@ impl Walk<'_> {
 
     fn end(&mut self, tag: TagEnd, range: Range<usize>) {
         match tag {
-            TagEnd::Heading(_) => self.finish_heading(range),
-            TagEnd::Paragraph => self.claims.end_paragraph(),
+            TagEnd::Heading(_) => {
+                self.html.reset();
+                self.finish_heading(range);
+            }
+            TagEnd::Paragraph => {
+                self.html.reset();
+                self.claims.end_paragraph();
+            }
             TagEnd::Item => self.claims.end_item(range.end),
             TagEnd::CodeBlock => self.finish_code_block(range),
             TagEnd::Link => self.inline_destination(&range),
@@ -271,7 +277,10 @@ impl Walk<'_> {
     }
 
     /// Records a raw HTML block or inline tag and the anchors it declares.
-    fn raw_html(&mut self, range: Range<usize>) {
+    fn raw_html(&mut self, range: Range<usize>, is_block: bool) {
+        if is_block {
+            self.html.reset();
+        }
         let html = self.source.get(range.clone()).unwrap_or_default();
         for anchor in self.html.scan(html) {
             let tag = range.start + anchor.tag.start..range.start + anchor.tag.end;
@@ -280,6 +289,9 @@ impl Walk<'_> {
                 kind: AnchorKind::Html,
                 span: self.span(tag),
             });
+        }
+        if is_block {
+            self.html.reset();
         }
         let span = self.span(trim_range_end(self.source, range));
         self.parts.raw_html.push(span);
