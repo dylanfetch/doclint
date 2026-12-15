@@ -1,6 +1,6 @@
 # Periodic cleanup reviews
 
-Review the whole repository periodically or after a substantial refactor or dependency upgrade. For a [PR review](review-brief.md) or [post-merge cleanup](development-workflow.md#6-merge-when-ready), follow the linked procedure.
+Review the whole repository periodically or after a substantial refactor or dependency upgrade. For a [PR review](pr-review.md) or [post-merge cleanup](development-workflow.md#6-merge-when-ready), follow the linked procedure.
 
 Start with an open question. What has become harder to change, verify, or remove? Follow the evidence across code, tests, scripts and docs. Use the seven audits below to catch blind spots after that first pass.
 

@@ -19,11 +19,29 @@ Run `python3 scripts/check.py` before pushing or starting review.
 
 ## Out-of-Gate Checks
 
-- **Live Tier 3 decision-model API tests:** Never call paid remote decision-model APIs during default `cargo test` or `python3 scripts/check.py`. Keep unit/integration tests 100% offline (mock/local HTTP server or fixture parsing). When changing remote HTTP/parsing code, run a tiny manual smoke test with `--max-cost 0.01` and report exact spend and model in the PR body.
+Never call paid remote decision-model APIs or live network endpoints during default `cargo test` or `python3 scripts/check.py`; keep unit/integration tests 100% offline (mock/local HTTP server or fixture parsing). For checks that cannot run inside the offline gate, split them strictly by who can run them:
+
+### Agent-Runnable Live Checks (mandatory before handback when affected)
+
+When a PR changes live OpenRouter HTTP, catalog/pricing parsing, or auth-exchange code (`src/semantic/client.rs`, `src/semantic/catalog.rs`, `src/semantic/auth.rs`), run these on the final gated head (after Round 2) before handing back:
+
+1. **Live catalog check:** Run `cargo run --quiet -- models` (public, `$0`, no API key required) when catalog fetching, parsing, or model filtering changed.
+2. **Live decision smoke check (when credentials are configured):** When changing remote inference/parsing code and `OPENROUTER_API_KEY` or stored `auth.json` is configured, run a minimal `--semantic` or `lint-rubric` smoke test capped at `--max-cost 0.01` and report exact model and spend in the PR body.
+
+Fix anything broken, re-run `python3 scripts/check.py`, and re-verify before handback. Re-run if later fixes or `origin/main` merges change the affected code. Never classify a check you can run from the CLI as owner-only.
+
+### Owner-Only Checks
+
+Checks that genuinely require the owner's browser, credentials, or external accounts:
+
+- **Interactive OpenRouter OAuth PKCE (`doclint auth login`):** Real browser redirect to OpenRouter's OAuth consent screen and callback exchange against the owner's OpenRouter account.
+- **Paid OpenRouter inference smoke checks when unauthenticated:** Live `--semantic` or `lint-rubric` checks with `--max-cost 0.01` when `doclint auth status` reports no configured credentials in the agent environment.
+- **External release/registry publishing:** Tagging GitHub Releases or publishing to crates.io, PyPI, or npm.
+
+State plainly in the PR body what ran (at what head, plus exact model and spend for live inference) and what remains owner-only; never report an unrun check as passed. Whenever owner-only checks remain at handback, give the owner **short, concrete manual test steps**.
 
 ## Test Hygiene & Seeded-Failure Discipline
 
-- **Seeded-failure proof:** Every built-in rule and every customizable primitive (`kinds`, `pattern`, `vocabulary`, `path_refs`, `registry`, `generated`, `facts`, `file_url_roots`, `semantic` guards) must have both a positive seeded-defect test proving it fires with the expected code/remedy and a negative clean-doc test proving zero false positives (code blocks, inline code, link URLs, template headings).
+- **Seeded-failure proof (gate, linter, diagnostic & hook checks only):** Whenever adding, moving, or narrowing a quality-gate check (`scripts/check.py`), `doclint.toml` rule, lint/diagnostic, Git hook (`scripts/hooks/pre-push`), or a `doclint` built-in/custom linter rule (`kinds`, `pattern`, `vocabulary`, `path_refs`, `registry`, `generated`, `facts`, `file_url_roots`, `semantic` guards), prove it fires on a seeded defect (and for linter rules, stays clean on valid docs: code blocks, inline code, link URLs, template headings). Do **not** run manual code-mutation rituals on routine product unit tests.
 - **Test once at the right layer:** Keep unit-level edge cases in unit tests and end-to-end CLI/exit-code contracts in concise integration tests; avoid duplicating the same matrix at both layers or appending kitchen-sink `roundN_regressions_*` functions.
 - **Keep fixtures 100% generic:** Never commit private data, real client names, personal vault notes, or credentials into `tests/` or example fixtures.
-- **Tag defect fixes with `Found-by:`:** End every correctness or crash fix commit with a `Found-by: <review|unit-test|integration-test|ci|operator>` trailer in the final trailer block, and preserve it on squash merges.

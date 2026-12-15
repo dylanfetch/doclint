@@ -5,63 +5,59 @@ Default end-to-end path for a non-trivial change in `dylanfetch/doclint`, from i
 | Step | What happens | Owner of the rules |
 | --- | --- | --- |
 | 1 | [Track the work in an issue](#1-track-the-work-in-an-issue) | this file |
-| 2 | [Plan and review non-trivial work](#2-plan-and-review-non-trivial-work) | this file + [review-brief.md](review-brief.md) |
+| 2 | [Plan and review non-trivial work](#2-plan-and-review-non-trivial-work) | this file + [plan-review.md](plan-review.md) |
 | 3 | [Work on a branch and open a PR](#3-work-on-a-branch-and-open-a-pr) | this file + [rust-standards.md](rust-standards.md) |
 | 4 | [Run local checks before review](#4-run-local-checks-before-review) | [testing-and-gates.md](testing-and-gates.md) |
-| 5 | [Run PR review rounds and answer them](#5-run-pr-review) | [review-brief.md](review-brief.md) |
-| 6 | [Merge when ready and clean up](#6-merge-when-ready) | this file |
+| 5 | [Run PR review rounds and answer them](#5-run-pr-review) | this file + [pr-review.md](pr-review.md) |
+| 6 | [Merge when ready and clean up](#6-merge-when-ready) | this file + [testing-and-gates.md](testing-and-gates.md) |
 
 ## 1. Track the Work in an Issue
 
 - **GitHub Issues (`dylanfetch/doclint`)** is the live tracker for features, bugs, and tech debt. Pick up an issue or file one stating the problem, expected behavior, and compatibility invariants.
-- **Multi-phase initiatives:** Group ordered phases under one lean tracking issue holding **pointers, execution waves, and owner decision gates only** — never copied child specs or appended PR logs. Check items off as PRs merge, and close the tracker when the last phase lands.
-- **Right-size work before starting:** Keep each implementation issue/PR focused on one coherent vertical or module slice (roughly ~500–1,500 counted LOC including tests). Split multi-subsystem milestones into separate small issues rather than shipping 5k+ LOC mega-PRs.
+- **Multi-phase initiatives:** Group ordered phases under one lean tracking issue holding **pointers, execution waves, and owner decision gates only** — never copied child specs or appended PR logs. For multi-PR or long-running issues, keep one replace-in-place status comment on the issue rather than local notes. Check items off as PRs merge, and close the tracker when the last phase lands.
+- **Right-size work before starting:** Keep each issue/PR focused on one coherent vertical or module slice; file out-of-scope improvements as separate issues and leave them out of the current PR.
 
 ## 2. Plan and Review Non-Trivial Work
 
 - **Trigger:** Write and review a plan **before the first code edit** for new features, CLI/config schema changes, architectural changes, and multi-file refactors. Skip for trivial single-file bug fixes, copy/style tweaks, docs edits, and pure record PRs.
 - **Plan home & contents:** Write the plan into the issue body (or one replace-in-place `## Implementation Plan` comment):
-  - Approach and data structures — name the explicit state/transition owners and model non-atomic external uncertainty explicitly instead of overloading `false`/`0`.
+  - Approach and data structures — model non-atomic external uncertainty explicitly instead of collapsing failures into `false`/`0`/`null`.
   - **Existing owners & siblings:** repo search results naming which existing owner to reuse or extract and which sibling consumers/writers must stay in sync (`doclint schema`, `doclint rules`, `doclint init`, docs).
-  - Files to touch (including affected docs), compatibility invariants, proving checks (including seeded-failure tests), and whole-diff scope in files/lines (**never time estimates**).
+  - Files to touch (including affected docs), compatibility invariants, and proving checks.
 - **Scoping:** Plan only the next phase. Extract and land a shared contract owner first rather than shipping parallel copies in one megadiff.
-- **1-reviewer plan review (cap: 1 round; 2 max):** Run 1 fresh reviewer per [review-brief.md](review-brief.md) (Mode 1) before coding. Revise in place for verified Major findings and start coding — run a second round only if architecture changes or the owner asks; never loop for `PLAN_READY`.
-- **Settled-plan contract:** Once plan-reviewed and verified Major findings are addressed, depart only where live code contradicts the plan (recording why in the PR body). Missed existing owners, unsearched duplicates, or missed contract siblings count as false factual premises that PR review may reopen.
+- **1-reviewer plan review (cap: 1 round; 2 max):** Run 1 fresh reviewer per [plan-review.md](plan-review.md) before coding (for delegating planning or implementation itself, see [subagent-delegation.md](subagent-delegation.md)). Revise in place for verified Major findings and start coding — run a second round only if architecture changes or the owner asks; never loop for `PLAN_READY`. Once reviewed, record any live-code departures in the PR body ([pr-review.md](pr-review.md#reviewer-rules)).
 
 ## 3. Work on a Branch and Open a PR
 
-- **One branch per issue** (or tightly related group of issues), cut from a freshly fetched `origin/main` in an isolated worktree.
+- **One branch per issue** (or tightly related group of issues), cut from a freshly fetched `origin/main` in a host-managed isolated worktree. Assign concurrent work to disjoint code/file areas.
 - **Do not stack on an unmerged PR** unless the owner explicitly asks to stack.
 - **Worktree bootstrap:** Run `bash scripts/install-hooks.sh` in a fresh worktree so `pre-push` enforces the local gate.
-- **Commit and push as you go:** Commit coherent steps locally, update or delete affected docs in the same PR, and end defect-fix commits with a `Found-by: <review|unit-test|integration-test|ci|operator>` trailer in the final trailer block. Push at passing milestones, or push a WIP checkpoint to a draft/feature branch using `CHECKPOINT_REASON="..."` before long operations or usage limits.
+- **Commit and push as you go:** Commit coherent chunks locally and update or delete affected docs in the same PR. Push at passing milestones, or push a WIP checkpoint to a draft/feature branch using `CHECKPOINT_REASON="..."` before long operations or usage limits.
 - **The PR body carries:**
   - A GitHub closing keyword repeated for **every** issue the PR finishes (`Closes #10, Closes #11`; `Fixes #<n>` for a bug). Reserve `Refs #<n>` strictly for partial PRs that leave work open on the issue.
   - Every departure from a reviewed plan, with its live-code reason.
-  - What was verified and what was **not** run: the local gate result, any out-of-gate checks (e.g., live OpenRouter decision-model checks), and any skipped review round. Never report an unrun check as passed.
-- **Opening the PR is not a handback point.** Continue directly through Steps 4 and 5 without stopping to ask whether to run review, then stop before merging (unless merge was pre-authorized).
+  - What was verified (local gate result, any applicable agent-runnable live checks), any skipped review round, and any remaining owner-only checks with manual test steps. Never report an unrun check as passed.
+- **Opening the PR is not a handback point.** Continue directly through Steps 4–6 (up to handback) without stopping to ask whether to run review or applicable live checks, then stop before merging unless merge was pre-authorized.
 
 ## 4. Run Local Checks Before Review
 
-Run `python3 scripts/check.py` before pushing or starting review. [testing-and-gates.md](testing-and-gates.md) owns the gate's steps and the `pre-push` WIP checkpoint override.
-
-- **Run the gate on a committed or fully staged tree.** With unstaged edits, a gate can pass without writing a valid pass stamp for the tree you push.
-- **Run applicable out-of-gate checks** (e.g., live decision-model smoke tests when changing Tier 3 HTTP/parsing code) and state plainly what ran and what did not.
+Run `python3 scripts/check.py` on a **committed or fully staged tree** before pushing or starting review. [testing-and-gates.md](testing-and-gates.md) owns the gate steps, pass-stamp contract, out-of-gate checks, and WIP checkpoint override.
 
 ## 5. Run PR Review
 
-[review-brief.md](review-brief.md) owns reviewer model assignments, review scopes, verdict format, "What Is NOT a Finding", shared-account rules, and spawn templates. The loop around it:
+[pr-review.md](pr-review.md) owns reviewer model assignments, review scopes, verdict format, "What Is NOT a Finding", and spawn templates. The author loop around it:
 
 1. **Push the exact head you want reviewed** before starting reviewers.
 2. **Run Round 1** on the whole PR (2 fresh cross-family reviewers in parallel for product code; 1 for non-product code).
-3. **Fix findings you agree with** (in commits carrying `Found-by: review`), re-run `python3 scripts/check.py`, and push. Answer the round in **one** PR comment under the standard attribution header (`Agent: author | Model: <slug-or-N/A> | Reasoning effort: <effort-or-N/A> | Head: <short-sha>`): for each finding, state the fixing commit (or brief decline reason) and the test or check that verified it.
-4. **Run Round 2 (hard cap: 2 PR rounds total):** Spawn 1 fresh reviewer (fixing commits only) only if Round-1 fixes changed behavior or test evidence. Fix verified Round-2 findings locally, re-run the gate, resolve threads, and **stop** — never spawn Round 3+ chasing `Approve`. Escalate to the owner only if genuinely blocked.
+3. **Fix findings you agree with** in coherent commits, re-run `python3 scripts/check.py`, and push. Reviews are advisory: if you disagree — or [What Is NOT a Finding](pr-review.md#what-is-not-a-finding) permits it — leave the code unchanged and state why briefly (never appease or loop for sign-off; keep review history out of code comments). Answer the round in **one** PR comment under `Agent: author | Model: <slug-or-N/A> | Reasoning effort: <effort-or-N/A> | Head: <short-sha>`, listing each finding's fixing commit (or decline reason) and verifying check.
+4. **Run Round 2 (hard cap: 2 PR rounds total):** Spawn 1 fresh reviewer (fixing commits only) only if Round-1 fixes changed behavior or test evidence. Fix verified Round-2 findings locally, re-run the gate, resolve threads, and **stop** — never spawn Round 3+ chasing `Approve`.
 
 ## 6. Merge When Ready
 
-- **Merge-ready:** capped review rounds done (≤2), threads resolved, local gate green on final head, and affected out-of-gate checks re-run after late fixes/base updates.
-- **Stop before merging:** Hand back PR link, final head, and gate/review state — unless the owner pre-authorized merge (*"merge when green"*) or approved the PR. Upfront authorization never covers newly uncovered one-way doors, decision reversals, or cost increases.
-- **Pre-merge review-worktree cleanup:** Before squash-merging, retire clean review worktrees against `origin/<pr-branch>`.
-- **Merge mechanics:** Fetch `origin`; if `origin/main` advanced, merge it in, re-run `python3 scripts/check.py`, push, and re-check before merging. Squash-merge pinned to the verified head (`gh pr merge <N> --squash --match-head-commit <gated-sha>`), preserving `Found-by:` trailers in the final trailer block via `--body` when fixing defects.
+- **Pre-handback live checks:** When a PR changes live OpenRouter HTTP, catalog/pricing parsing, or auth-exchange code, run the applicable agent-runnable live checks on the final gated head (after Round 2) before handback ([testing-and-gates.md](testing-and-gates.md#out-of-gate-checks)). Fix anything broken, re-run `python3 scripts/check.py`, and re-verify before handback.
+- **Merge-ready:** Capped review rounds done (≤2), threads resolved, local gate green on final head, and any applicable agent-runnable live checks passed on that final head (re-run after late fixes or `origin/main` merges).
+- **Stop before merging:** Hand back the PR link, final head SHA, gate/review/live-check state, and — if owner-only checks remain — short manual test steps. Do not merge unless the owner pre-authorized it (*"merge when green"*) or approved the PR; upfront authorization never covers newly uncovered one-way doors, decision reversals, or cost increases.
+- **Merge mechanics:** Fetch `origin`; if `origin/main` advanced, merge it in, re-run `python3 scripts/check.py` (and applicable live checks if affected code changed), push, and re-check before merging. Squash-merge pinned to the verified head: `gh pr merge <N> --squash --match-head-commit <gated-sha>`.
 - **After the merge:**
   1. Confirm every finished issue closed, and close manually any whose closing keyword was missed.
   2. Run `git fetch origin --prune`.
