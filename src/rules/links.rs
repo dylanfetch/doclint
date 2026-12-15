@@ -3,33 +3,96 @@
 //! Every check dispatches on the stored [`LinkOccurrence`] outcome: nothing here splits,
 //! decodes, or resolves a destination again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
 use super::{BuiltinRule, DocContext, MAX_SUGGESTIONS, code_list, nearest, similar};
-use crate::diagnostic::{Finding, FindingIdentity, RepoPath};
-use crate::git::is_absent;
+use crate::diagnostic::{Finding, FindingIdentity, RepoPath, split_name};
+use crate::git::{GitContext, GitError, IgnoreQuery, IgnoreStatus, is_absent};
 use crate::markdown::{Heading, WikilinkFragment};
 use crate::workspace::{
     FileLocation, FileUrl, InvalidTarget, LinkOccurrence, LinkOutcome, LoadedDoc, OccurrenceKind,
     PathIndex, RepoTarget, WorkspaceError,
 };
 
+/// Git supplies optional context for a remedy, never permission to drop a finding.
+pub(super) enum IgnoreEvidence {
+    NotNeeded,
+    OutsideWorkTree,
+    Classified(BTreeMap<IgnoreQuery, IgnoreStatus>),
+    Unavailable(GitError),
+}
+
+impl IgnoreEvidence {
+    pub(super) fn gather(root: &Path, targets: &[DocContext<'_>]) -> Self {
+        let mut queries = BTreeSet::new();
+        for ctx in targets
+            .iter()
+            .filter(|ctx| ctx.applies(BuiltinRule::Lnk001))
+        {
+            for link in &ctx.doc.links {
+                if let Some((RepoTarget::Missing(path), trailing_slash)) =
+                    link.outcome.repo_target()
+                {
+                    queries.insert(IgnoreQuery::path(path.clone()));
+                    if trailing_slash {
+                        queries.insert(IgnoreQuery::dir(path.clone()));
+                    }
+                }
+            }
+        }
+        if queries.is_empty() {
+            return Self::NotNeeded;
+        }
+        match GitContext::discover(root) {
+            Ok(Some(git)) => match git.check_ignore_queries(&Vec::from_iter(queries)) {
+                Ok(statuses) => Self::Classified(statuses),
+                Err(err) => Self::Unavailable(err),
+            },
+            Ok(None) => Self::OutsideWorkTree,
+            Err(err) => Self::Unavailable(err),
+        }
+    }
+
+    fn status(&self, query: &IgnoreQuery) -> Result<Option<IgnoreStatus>, &GitError> {
+        match self {
+            Self::NotNeeded | Self::OutsideWorkTree => Ok(None),
+            Self::Unavailable(err) => Err(err),
+            Self::Classified(statuses) => Ok(statuses.get(query).copied()),
+        }
+    }
+
+    fn ignored(&self, path: &RepoPath, trailing_slash: bool) -> bool {
+        let ignored = |query| matches!(self.status(&query), Ok(Some(IgnoreStatus::Ignored)));
+        ignored(IgnoreQuery::path(path.clone()))
+            || (trailing_slash && ignored(IgnoreQuery::dir(path.clone())))
+    }
+}
+
 /// Runs the link rules that apply to the document over each of its link occurrences.
 ///
 /// Fails only when a mapped external `file:` target can be neither found nor ruled out.
 pub(super) fn check(
     ctx: &DocContext<'_>,
+    evidence: &IgnoreEvidence,
     findings: &mut Vec<Finding>,
 ) -> Result<(), WorkspaceError> {
     for link in &ctx.doc.links {
-        let site = Site { ctx, link };
+        let site = Site {
+            ctx,
+            link,
+            evidence,
+        };
         match &link.outcome {
             LinkOutcome::External { .. } => {}
-            LinkOutcome::Repo { target, fragment } => {
-                site.repo_target(target, fragment.as_deref(), findings);
+            LinkOutcome::Repo {
+                target,
+                fragment,
+                trailing_slash,
+            } => {
+                site.repo_target(target, fragment.as_deref(), *trailing_slash, findings);
             }
             LinkOutcome::FileUrl { url, fragment } => {
                 site.file_url(url, fragment.as_deref(), findings)?;
@@ -48,6 +111,12 @@ pub(super) fn check(
             LinkOutcome::EscapesRoot { .. } => site.report(site.broken_rule(), findings, || {
                 let message = format!("{} points outside the lint root", site.label());
                 (message, "link to a file inside the lint root".to_owned())
+            }),
+            LinkOutcome::MalformedUrl => site.report(BuiltinRule::Lnk001, findings, || {
+                (
+                    format!("{} contains a malformed URL", site.label()),
+                    "remove stray delimiters around the URL".to_owned(),
+                )
             }),
             LinkOutcome::Invalid(reason) => site.report(site.broken_rule(), findings, || {
                 let decoded = match reason {
@@ -88,6 +157,7 @@ const RELATIVE_OR_MOUNTED: &str = "use a relative link, or map the directory in 
 struct Site<'a> {
     ctx: &'a DocContext<'a>,
     link: &'a LinkOccurrence,
+    evidence: &'a IgnoreEvidence,
 }
 
 impl Site<'_> {
@@ -151,21 +221,37 @@ impl Site<'_> {
         &self,
         target: &RepoTarget,
         fragment: Option<&str>,
+        trailing_slash: bool,
         findings: &mut Vec<Finding>,
     ) {
         match (target, fragment) {
             (RepoTarget::Missing(path), _) => self.report(BuiltinRule::Lnk001, findings, || {
-                let kind = if self.link.kind == OccurrenceKind::Image {
-                    CandidateKind::ExactType
-                } else {
-                    CandidateKind::MarkdownFriendly
-                };
                 let message = format!("{} points at `{path}`, which does not exist", self.label());
-                (message, missing_remedy(self.ctx.index, path, kind, "link"))
+                let remedy = if self.evidence.ignored(path, trailing_slash) {
+                    "Git ignores this path. It may be generated at build time. Verify the build output before adding it to `settings.generated_targets`.".to_owned()
+                } else {
+                    self.missing_remedy(path, trailing_slash)
+                };
+                (message, remedy)
             }),
             (RepoTarget::File(path), Some(fragment)) => self.anchor(path, fragment, findings),
-            (RepoTarget::File(_) | RepoTarget::Root | RepoTarget::Directory(_), _) => {}
+            (RepoTarget::File(_) | RepoTarget::Root | RepoTarget::Directory(_) | RepoTarget::Generated(_), _) => {}
         }
+    }
+
+    fn missing_remedy(&self, path: &RepoPath, trailing_slash: bool) -> String {
+        let kind = match self.link.kind {
+            OccurrenceKind::Image => CandidateKind::ExactType,
+            _ if !trailing_slash && matches!(self.link.outcome, LinkOutcome::Repo { .. }) => {
+                let (_, suffix) = split_name(path.file_name());
+                CandidateKind::MarkdownFriendly(self.ctx.settings.link_fallbacks.sources(suffix))
+            }
+            _ => CandidateKind::MarkdownFriendly(&[]),
+        };
+        let candidates = unfiltered_candidates(self.ctx.index, path, kind);
+        candidates
+            .suggestion(None, |_| true)
+            .unwrap_or_else(|| format!("fix the link path, or create `{path}`"))
     }
 
     /// `LNK002`: `fragment` must be an anchor of the document at `path`.
@@ -239,8 +325,12 @@ impl Site<'_> {
             };
             let remedy = target
                 .and_then(|target| {
-                    unfiltered_candidates(self.ctx.index, target, CandidateKind::MarkdownFriendly)
-                        .suggestion(target, reference, |_| true)
+                    unfiltered_candidates(
+                        self.ctx.index,
+                        target,
+                        CandidateKind::MarkdownFriendly(&[]),
+                    )
+                    .suggestion(Some((target, reference)), |_| true)
                 })
                 .unwrap_or_else(|| "fix the target name, or create the note".to_owned());
             (format!("{} matches no file", self.label()), remedy)
@@ -268,7 +358,7 @@ impl Site<'_> {
             }
             FileLocation::Repo { target, .. } => {
                 self.literal_space(url, findings);
-                self.repo_target(target, fragment, findings);
+                self.repo_target(target, fragment, url.trailing_slash, findings);
             }
             FileLocation::External { mount, path } => {
                 self.literal_space(url, findings);
@@ -374,25 +464,31 @@ pub(super) fn written(link: &LinkOccurrence) -> String {
 
 /// How a missing target's extension constrains fuzzy stem candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CandidateKind {
+pub(super) enum CandidateKind<'a> {
     /// Match only files with the target's extension (case-insensitive), or extensionless
     /// files when the target has none.
     ExactType,
     /// Match the target's extension when explicit; when extensionless, match Markdown
     /// (`.md`, case-insensitive) or extensionless files.
-    MarkdownFriendly,
+    /// Also accept the configured source suffixes for an ordinary Markdown link.
+    MarkdownFriendly(&'a [String]),
 }
 
-impl CandidateKind {
+impl CandidateKind<'_> {
     /// `true` when a file with extension `actual` may be suggested for a target with
     /// extension `wanted`.
     fn allows(self, wanted: Option<&str>, actual: Option<&str>) -> bool {
+        if let (Self::MarkdownFriendly(sources), Some(ext)) = (self, actual)
+            && sources.iter().any(|source| source == ext)
+        {
+            return true;
+        }
         match (wanted, actual) {
             (Some(wanted), Some(actual)) => wanted.eq_ignore_ascii_case(actual),
             (Some(_), None) => false,
             (None, None) => true,
             (None, Some(actual)) => {
-                self == Self::MarkdownFriendly && actual.eq_ignore_ascii_case("md")
+                matches!(self, Self::MarkdownFriendly(_)) && actual.eq_ignore_ascii_case(".md")
             }
         }
     }
@@ -440,7 +536,7 @@ impl<'a> MovedCandidates<'a> {
         &mut self,
         index: &'a PathIndex,
         missing: &RepoPath,
-        kind: CandidateKind,
+        kind: CandidateKind<'_>,
     ) -> &[&'a RepoPath] {
         self.similar_stem
             .get_or_insert_with(|| similar_stems(index, missing, kind))
@@ -448,10 +544,10 @@ impl<'a> MovedCandidates<'a> {
 
     /// Suggestion naming up to [`MAX_SUGGESTIONS`] `eligible` candidates: files of the
     /// same name, else files with the most similar compatible stems, else `None`.
-    pub(super) fn suggestion(
+    /// Only a caller supplying a redirect asks for an imperative same-name remedy.
+    fn suggestion(
         &self,
-        missing: &RepoPath,
-        reference: &str,
+        redirect: Option<(&RepoPath, &str)>,
         eligible: impl Fn(&RepoPath) -> bool,
     ) -> Option<String> {
         let listed = |candidates: &[&RepoPath]| {
@@ -459,47 +555,30 @@ impl<'a> MovedCandidates<'a> {
             code_list(eligible.take(MAX_SUGGESTIONS))
         };
         let moved = listed(&self.same_name);
-        if moved.is_empty() {
-            let close = listed(self.similar_stem.as_deref().unwrap_or(&[]));
-            if close.is_empty() {
-                None
-            } else {
-                Some(format!("did you mean {close}?"))
-            }
-        } else {
+        if let Some((missing, reference)) = redirect
+            && !moved.is_empty()
+        {
             let name = missing.file_name();
-            Some(format!(
+            return Some(format!(
                 "`{name}` exists at {moved}; update the {reference} to point there"
-            ))
+            ));
         }
+        let close = if moved.is_empty() {
+            listed(self.similar_stem.as_deref().unwrap_or(&[]))
+        } else {
+            moved
+        };
+        (!close.is_empty()).then(|| format!("did you mean {close}?"))
     }
 
-    /// Remedy naming up to [`MAX_SUGGESTIONS`] `eligible` candidates: files of the same
-    /// name, else files with the most similar names, else how to fix or create the
-    /// path. `reference` names what the author edits, such as `link`.
-    pub(super) fn remedy(
+    /// Path references only suggest files that passed the Git eligibility check.
+    pub(super) fn path_ref_remedy(
         &self,
         missing: &RepoPath,
-        reference: &str,
         eligible: impl Fn(&RepoPath) -> bool,
     ) -> String {
-        self.suggestion(missing, reference, eligible)
-            .unwrap_or_else(|| format!("fix the {reference} path, or create `{missing}`"))
-    }
-}
-
-/// Splits `path`'s file name into `(stem, extension)`, treating only a non-empty
-/// alphanumeric suffix after a non-leading `.` as a file extension (matching `path_refs`).
-fn split_name(path: &RepoPath) -> (&str, Option<&str>) {
-    let name = path.file_name();
-    if let Some((stem, ext)) = name.rsplit_once('.')
-        && !stem.is_empty()
-        && !ext.is_empty()
-        && ext.chars().all(char::is_alphanumeric)
-    {
-        (stem, Some(ext))
-    } else {
-        (name, None)
+        self.suggestion(Some((missing, "reference")), eligible)
+            .unwrap_or_else(|| format!("fix the reference path, or create `{missing}`"))
     }
 }
 
@@ -532,11 +611,11 @@ fn same_name<'a>(index: &'a PathIndex, missing: &RepoPath) -> Vec<&'a RepoPath> 
 fn similar_stems<'a>(
     index: &'a PathIndex,
     missing: &RepoPath,
-    kind: CandidateKind,
+    kind: CandidateKind<'_>,
 ) -> Vec<&'a RepoPath> {
-    let (wanted_stem, wanted_ext) = split_name(missing);
+    let (wanted_stem, wanted_ext) = split_name(missing.file_name());
     let stems = index.remedy_files().filter_map(|file| {
-        let (stem, ext) = split_name(file);
+        let (stem, ext) = split_name(file.file_name());
         kind.allows(wanted_ext, ext).then_some((stem, file))
     });
     let mut matches = similar(wanted_stem, stems);
@@ -544,7 +623,7 @@ fn similar_stems<'a>(
     let exact = matches
         .iter()
         .take_while(|file| {
-            let stem = split_name(file).0;
+            let stem = split_name(file.file_name()).0;
             if stem.is_ascii() {
                 stem.eq_ignore_ascii_case(&wanted_lower)
             } else {
@@ -567,24 +646,13 @@ fn similar_stems<'a>(
 fn unfiltered_candidates<'a>(
     index: &'a PathIndex,
     missing: &RepoPath,
-    kind: CandidateKind,
+    kind: CandidateKind<'_>,
 ) -> MovedCandidates<'a> {
     let mut candidates = MovedCandidates::same_name_only(index, missing);
     if candidates.same_name().is_empty() {
         candidates.ensure_similar_stems(index, missing, kind);
     }
     candidates
-}
-
-/// Where a missing file probably went, with every candidate eligible. `reference` names
-/// what the author edits, such as `link`.
-pub(super) fn missing_remedy(
-    index: &PathIndex,
-    missing: &RepoPath,
-    kind: CandidateKind,
-    reference: &str,
-) -> String {
-    unfiltered_candidates(index, missing, kind).remedy(missing, reference, |_| true)
 }
 
 /// Remedy for a fragment that names nothing in `target`: the nearest candidates, else how

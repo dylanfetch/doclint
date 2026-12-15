@@ -271,7 +271,7 @@ define_builtin_rules! {
         severity: Severity::Error,
         summary: "Unclosed fenced code block reaching end of file",
     },
-    /// Broken relative link, mapped `file://` link target, or URL of an undeclared scheme.
+    /// Missing link target, malformed URL, or URL of an undeclared scheme.
     Lnk001 => {
         code: "LNK001",
         tier: RuleTier::Tier2,
@@ -279,7 +279,7 @@ define_builtin_rules! {
         kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
-        summary: "Broken relative link, mapped file:// link target, or scheme:// link outside settings.external_schemes",
+        summary: "Missing link or mapped file:// target after fallbacks and generated_targets, malformed URL, or scheme:// link outside settings.external_schemes",
     },
     /// Broken `#anchor` heading or HTML anchor target.
     Lnk002 => {
@@ -685,15 +685,18 @@ pub fn check_builtins(
     index: &PathIndex,
     docs: &LoadedDocs,
 ) -> Result<Vec<Finding>, WorkspaceError> {
-    let targets: Vec<(&RepoPath, &LoadedDoc)> = docs.targets().collect();
+    let targets: Vec<_> = docs
+        .targets()
+        .map(|target| DocContext::new(policy, index, docs, target))
+        .collect();
+    let evidence = links::IgnoreEvidence::gather(index.root(), &targets);
     let per_doc: Vec<Result<Vec<Finding>, WorkspaceError>> = targets
         .par_iter()
-        .map(|&target| {
-            let ctx = DocContext::new(policy, index, docs, target);
+        .map(|ctx| {
             let mut findings = Vec::new();
-            structure::check(&ctx, &mut findings);
-            frontmatter::check(&ctx, &mut findings);
-            links::check(&ctx, &mut findings)?;
+            structure::check(ctx, &mut findings);
+            frontmatter::check(ctx, &mut findings);
+            links::check(ctx, &evidence, &mut findings)?;
             Ok(findings)
         })
         .collect();

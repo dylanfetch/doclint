@@ -32,6 +32,9 @@ fn doclint_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_doclint"))
         .args(args)
         .current_dir(dir)
+        // Keep fixture Git discovery inside Cargo's temporary directory. The outer
+        // checkout may ignore the entire target directory.
+        .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
         .envs(env.iter().copied())
         .output()
         .expect("run doclint")
@@ -330,6 +333,116 @@ fn check_reports_text_and_json_with_verdict_exit_codes() {
     assert!(
         failure(&doclint(&dir, &["check", "--file", "nope.md"])).contains("does not name a file")
     );
+}
+
+#[test]
+fn published_and_malformed_links_keep_written_identities_across_reports_and_baselines() {
+    let dir = workdir("published-baseline");
+    fs::write(dir.join("doclint.toml"), "[settings]\nlink_extension_aliases = { '.html' = ['.md'] }\ngenerated_targets = ['future.md']").expect("config");
+    fs::write(dir.join("about.md"), "## Career\n").expect("source");
+    fs::write(
+        dir.join("a.md"),
+        "[bad](<(https://example.org)>)\n[html](/about.html?q=1#carer)\n[future](future.md#soon)\n",
+    )
+    .expect("links");
+    let text = report(&doclint(&dir, &["check"]), 1);
+    assert!(text.contains("link `(https://example.org)` contains a malformed URL"));
+    assert!(text.contains("remove stray delimiters around the URL"));
+    assert!(!text.contains("create"));
+    assert!(text.contains("anchor `#carer` does not exist in `about.md`"));
+    let json: Value =
+        serde_json::from_str(&report(&doclint(&dir, &["check", "--format", "json"]), 1))
+            .expect("JSON");
+    assert_eq!(json["errors"], 2);
+    assert_eq!(
+        json["findings"][0]["identity"],
+        "link:(https%3A//example.org)"
+    );
+    assert_eq!(
+        json["findings"][1]["identity"],
+        "link:/about.html?q=1#carer"
+    );
+    stdout(&doclint(
+        &dir,
+        &["check", "--write-baseline", "accepted.txt"],
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.join("accepted.txt")).expect("baseline"),
+        "LNK001|a.md|link:(https%3A//example.org)\nLNK002|a.md|link:/about.html?q=1#carer\n"
+    );
+    assert_eq!(
+        report(&doclint(&dir, &["check", "--baseline", "accepted.txt"]), 0),
+        "verdict: pass (0 errors, 0 warnings, 2 baselined)\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn link_ignore_evidence_is_optional_and_batched_once_across_targets() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = workdir("link-git-batch");
+    let git = dir.join("git");
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+echo "$*" >> calls
+case "$1" in
+  rev-parse) echo true ;;
+  ls-files) exit 0 ;;
+  check-ignore)
+    cat > queries
+    if [ "$FAIL" = yes ]; then exit 128; fi
+    printf './out/page.md\000./api/\000' ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .expect("git shim");
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).expect("executable");
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").expect("PATH"));
+    let check = |fail, exit| {
+        report(
+            &doclint_env(&dir, &["check"], &[("PATH", &path), ("FAIL", fail)]),
+            exit,
+        )
+    };
+    let config = dir.join("doclint.toml");
+    let a = dir.join("a.md");
+    let calls = dir.join("calls");
+    fs::write(&a, "[self](a.md) [web](https://example.org)").expect("clean");
+    check("no", 0);
+    fs::write(&config, "[settings]\ngenerated_targets = ['out/**']").expect("config");
+    fs::write(&a, "[generated](out/page.md)").expect("generated");
+    check("no", 0);
+    fs::write(
+        &config,
+        "[[kinds]]\nname = 'quiet'\nfiles = ['a.md']\nignore_rules = ['LNK001']",
+    )
+    .expect("disabled");
+    check("no", 0);
+    assert!(!calls.exists());
+
+    fs::write(&config, "[settings]\nfile_url_roots = { '/repo' = '.' }").expect("config");
+    fs::write(&a, "[a](out/page.md) [b](out/./page.md#x) [dir](api/)").expect("repeated");
+    fs::write(
+        dir.join("b.md"),
+        "![i](/out/page.md) [file](file:///repo/api/) [other](api)",
+    )
+    .expect("second");
+    let text = check("no", 1);
+    assert_eq!(text.matches("Git ignores this path").count(), 5, "{text}");
+    assert_eq!(text.matches("error[LNK001]").count(), 6);
+    assert_eq!(
+        fs::read_to_string(&calls).expect("calls"),
+        "rev-parse --is-inside-work-tree\nls-files --stage -z\ncheck-ignore --stdin -z\n"
+    );
+    assert_eq!(
+        fs::read(dir.join("queries")).expect("queries"),
+        b"./api\0./api/\0./out/page.md\0"
+    );
+    let unavailable = check("yes", 1);
+    assert!(!unavailable.contains("Git ignores"));
+    assert_eq!(unavailable.matches("error[LNK001]").count(), 6);
 }
 
 #[test]

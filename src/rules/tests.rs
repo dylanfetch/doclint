@@ -126,6 +126,137 @@ fn link_tree(name: &str) -> TempTree {
 const DOCS_ONLY: &str = "[settings]\ninclude = ['docs/**']\n";
 
 #[test]
+fn published_links_check_anchors_only_after_finding_a_source() {
+    let tree = TempTree::new("published-anchors");
+    tree.write("about.md", "## Career\n");
+    tree.write("guide/index.md", "## Start\n");
+    tree.write(
+        "index.md",
+        "\
+[clean](/about#career)
+[html](/about.html#career)
+[source](/about.md#career)
+[missing](/about.md#missing)
+",
+    );
+    let exact = "[settings]\nroot_link_base = '.'\nslugger = 'toc'\ninclude = ['index.md']\n";
+    let base = lint(&tree, exact);
+    assert_eq!(base.len(), 3);
+    assert!(base[0].starts_with("LNK001 index.md:1:1 link:/about#career "));
+    assert!(base[1].starts_with("LNK001 index.md:2:1 link:/about.html#career "));
+    assert!(base[2].starts_with("LNK002 index.md:4:1 link:/about.md#missing "));
+    let config = format!(
+        "{exact}link_fallback_extensions = ['.md', '.mdx']\n\
+        link_extension_aliases = {{ '.html' = ['.md', '.mdx'] }}\nlink_index_files = ['index.md']"
+    );
+    assert_eq!(lint(&tree, &config), base[2..]);
+    tree.write(
+        "index.md",
+        "\
+[clean](/about#caree)
+[html](/about.html?ref=1#caree)
+[index](/guide/#star)
+[ok](/guide#start)
+[typo](/aboout.html)
+[clean typo](/topics)
+![image](/about.html)
+",
+    );
+    tree.write("about.rs", "");
+    tree.write("topic.mdx", "");
+    tree.write("topics.toml", "");
+    assert_eq!(
+        lint(&tree, &config),
+        [
+            "LNK002 index.md:1:1 link:/about#caree => did you mean `#career`?",
+            "LNK002 index.md:2:1 link:/about.html?ref=1#caree => did you mean `#career`?",
+            "LNK002 index.md:3:1 link:/guide/#star => did you mean `#start`?",
+            "LNK001 index.md:5:1 link:/aboout.html => did you mean `about.md`?",
+            "LNK001 index.md:6:1 link:/topics => did you mean `topic.mdx`?",
+            "LNK001 index.md:7:1 link:/about.html => fix the link path, or create `about.html`",
+        ]
+    );
+}
+
+#[test]
+fn generated_outputs_only_exempt_absent_targets() {
+    let tree = TempTree::new("generated-targets");
+    let config = "[settings]\nextend_ignore = ['out/**']\ngenerated_targets = ['out/*.md', 'out/*.png']\nfile_url_roots = { '/repo' = '.' }";
+    tree.write(
+        "a.md",
+        "\
+[page](out/page.md#start)
+[missing](out/page.md#star)
+[mount](file:///repo/out/page.md#star)
+![image](out/image.png)
+[undeclared](manual.txt)
+",
+    );
+    let undeclared = "LNK001 a.md:5:1 link:manual.txt => fix the link path, or create `manual.txt`";
+    assert_eq!(lint(&tree, config), [undeclared]);
+    tree.write("out/page.md", "## Start\n");
+    tree.write("out/image.png", [0xff]);
+    assert_eq!(
+        lint(&tree, config),
+        [
+            "LNK002 a.md:2:1 link:out/page.md#star => did you mean `#start`?",
+            "LNK002 a.md:3:1 link:file%3A///repo/out/page.md#star => did you mean `#start`?",
+            undeclared,
+        ]
+    );
+}
+
+#[test]
+fn git_ignore_is_an_optional_link_hint_and_a_path_reference_exemption() {
+    let tree = TempTree::repo("link-hints");
+    tree.write(".gitignore", "docs/api/\noutput/\n");
+    tree.write("elsewhere/page.md", "");
+    tree.write(
+        "docs/a.md",
+        "\
+[dir](api/?v=1)
+[file](api)
+[missing](../output/page.md)
+[again](/output/page.md)
+![image](../output/image.png)
+[mount](file:///repo/docs/api%2F)
+`output/page.md` `docs/error.txt`
+",
+    );
+    let config = |respect| {
+        format!(
+            "[settings]\nrespect_gitignore = {respect}\nfile_url_roots = {{ '/repo' = '.' }}\n{PATH_REFS}"
+        )
+    };
+    let results = lint(&tree, &config(false));
+    assert_eq!(results, lint(&tree, &config(true)));
+    assert_eq!(results.len(), 7, "{results:?}");
+    for i in [0, 2, 3, 4, 5] {
+        assert!(results[i].contains("Git ignores this path. It may be generated at build time."));
+        assert!(results[i].contains("settings.generated_targets"));
+        assert!(!results[i].contains("elsewhere"));
+    }
+    assert!(!results[1].contains("Git ignores"));
+    assert!(results[6].contains("path_ref:docs/error.txt"));
+}
+
+#[test]
+fn missing_links_survive_non_repo_and_failed_git_discovery() {
+    let tree = TempTree::new("link-no-git");
+    tree.write(".gitignore", "out/\n");
+    tree.write("docs/a.md", "[gone](/out/page.md)\n`out/page.md`\n");
+    tree.write("other/page.md", "");
+    let expected = ["LNK001 docs/a.md:1:1 link:/out/page.md => did you mean `other/page.md`?"];
+    assert_eq!(lint(&tree, ""), expected);
+    tree.write(".git", "gitdir: ./no-such-git-dir\n");
+    assert_eq!(lint(&tree, ""), expected);
+    assert!(matches!(
+        try_lint(&tree, PATH_REFS, None),
+        Err(CheckError::Workspace(WorkspaceError::Git(_)))
+    ));
+}
+
+#[test]
 fn link_rules_flag_missing_targets_broken_anchors_and_absolute_paths() {
     let tree = link_tree("rules-links");
     tree.write(
@@ -150,7 +281,7 @@ fn link_rules_flag_missing_targets_broken_anchors_and_absolute_paths() {
         seeded,
         [
             "LNK001 docs/a.md:1:1 link:../ref/gudie.md => did you mean `ref/guide.md`?",
-            "LNK001 docs/a.md:2:1 link:logo.png => `logo.png` exists at `img/logo.png`; update the link to point there",
+            "LNK001 docs/a.md:2:1 link:logo.png => did you mean `img/logo.png`?",
             "LNK001 docs/a.md:3:1 link:zzz.md => fix the link path, or create `docs/zzz.md`",
             "LNK002 docs/a.md:4:1 link:#nope => this document declares no anchors; link to the file itself, or add the anchor",
             "LNK002 docs/a.md:5:1 link:../ref/guide.md#instal => did you mean `#install`?",
@@ -1038,12 +1169,8 @@ fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
         let finding = |at: &str, written: &str, remedy: &str| {
             format!("paths docs/guide.md:{at} path_ref:{written} => {remedy}")
         };
-        // A link never asks Git, so it still names the Git-ignored copy; neither rule
-        // suggests a file below `node_modules` or one the settings ignore.
-        let link = moved(
-            "`generated/control/tsconfig.json`, `packages/x/control/tsconfig.json`, `a/tsconfig.json`",
-            "link",
-        );
+        // Only path references ask Git about the candidate copies.
+        let link = "did you mean `generated/control/tsconfig.json`, `packages/x/control/tsconfig.json`, `a/tsconfig.json`?";
         [
             finding("1:7", "control/tsconfig.json", tsconfig),
             finding("1:37", "src/ap.rs", typo),
@@ -1282,6 +1409,51 @@ fn wikilink_remedies_share_moved_candidates_extension_filter_and_dir_exclusions(
         "[[guide]] ![[logo.png]] [[v1.2 notes]] [[spec notes]]\n",
     );
     assert_eq!(lint(&tree, config), NONE);
+}
+
+#[test]
+fn source_coverage_uses_real_fallbacks_and_rejects_virtual_registry_entries() {
+    let tree = TempTree::new("published-coverage");
+    let config = r#"[settings]
+include = ["index.md"]
+link_extension_aliases = { ".html" = [".md"] }
+generated_targets = ["virtual/*.md"]
+file_url_roots = { "/repo" = "." }
+[[rules.registry]]
+id = "index"
+index = "index.md"
+source_glob = "pages/*.md"
+match_by_stem = true
+[[rules.generated]]
+id = "toc"
+files = ["index.md"]
+start_marker = "<!-- start -->"
+end_marker = "<!-- end -->"
+source_glob = "pages/*.md"
+[[rules.facts]]
+id = "facts"
+require_links_to = ["pages/*.md"]
+forbid_links_to = ["virtual/**"]
+"#;
+    tree.write("pages/topic.md", "");
+    let write = |body| {
+        tree.write(
+            "index.md",
+            format!("<!-- start -->\n{body}\n<!-- end -->\n"),
+        );
+    };
+    write("[topic](pages/topic.html)");
+    assert_eq!(lint(&tree, config), NONE);
+    write(
+        "[virtual](virtual/topic.md)\n[mount](file:///repo/virtual/topic.md)\n[bad](<]https://example.org>)",
+    );
+    let findings = lint(&tree, config);
+    let matching = |text: &str| findings.iter().filter(|line| line.contains(text)).count();
+    assert_eq!(findings.len(), 7, "{findings:#?}");
+    assert_eq!(matching("point the entry at an existing file"), 3);
+    assert_eq!(matching("add a link to `pages/topic.md`"), 2);
+    assert_eq!(matching("require_links_to:pages/*.md"), 1);
+    assert_eq!(matching("remove stray delimiters around the URL"), 1);
 }
 
 #[test]

@@ -253,9 +253,9 @@ fn linked_pair_mode_pairs_each_distinct_indexed_document_target_once() {
     let tree = TempTree::new("sem-linked");
     tree.write(
         "guides/g.md",
-        "# Top\n\nSee [spec](../specs/api.md), [again](../specs/api.md#auth), [[plain]],\n\
+        "# Top\n\nSee [spec](../specs/api.html), [again](../specs/api.md#auth), [[plain]],\n\
          [self](#top), [img](../assets/pic.png), [vendored](../vendor/lib.md), and\n\
-         [other](../other/o.md).\n",
+         [other](../other/o), [future](../specs/future.md).\n",
     );
     tree.write("specs/api.md", "# Auth\n");
     tree.write("specs/plain.md", "Plain.\n");
@@ -266,7 +266,10 @@ fn linked_pair_mode_pairs_each_distinct_indexed_document_target_once() {
         "spec-drift",
         "mode = 'linked_pair'\nfiles = ['guides/**']\ntargets = ['specs/api.md']",
     );
-    let config = "[settings]\nextend_ignore = ['vendor/**']\n\n".to_owned()
+    let config = "[settings]\nextend_ignore = ['vendor/**']\n\
+        link_extension_aliases = { '.html' = ['.md'] }\nlink_fallback_extensions = ['.md']\n\
+        generated_targets = ['specs/future.md']\n"
+        .to_owned()
         + &rule("pairs", "mode = 'linked_pair'\nfiles = ['guides/**']")
         + &drift.replace("DEFECT", "DRIFT");
     let verdicts = [0.9, 0.1, 0.1, 0.9].map(|noul| answer(noul, None));
@@ -281,7 +284,7 @@ fn linked_pair_mode_pairs_each_distinct_indexed_document_target_once() {
         })
     };
     // Rule order, then first-link order. A repeated link, a link to the document itself,
-    // an asset, and an ignored file add nothing; `targets` narrows the second rule.
+    // an asset, an ignored file and an absent build output add nothing. `targets` narrows the second rule.
     assert_eq!(
         run.states(),
         [

@@ -27,6 +27,12 @@ ignore_rules = []
 # baseline = "doclint-baseline.txt"
 # Custom URL schemes to accept as external links beside http, https, mailto, tel, and ftp.
 # extend_external_schemes = ["app"]
+# Allow missing build outputs. Existing files are still checked.
+# generated_targets = ["docs/reference/*.md"]
+# Resolve published links against indexed sources, in order.
+# link_fallback_extensions = [".md", ".mdx"]
+# link_index_files = ["index.md", "README.md"]
+# link_extension_aliases = { ".html" = [".md", ".mdx"] }
 "#;
 
 /// Failure to create the starter config.

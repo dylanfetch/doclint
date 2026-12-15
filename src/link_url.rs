@@ -83,7 +83,8 @@ impl FileAddress {
     /// The authority is split off before the path is decoded, so an encoded `/` can never
     /// move the boundary between them. `.` and `..` are resolved before any prefix is
     /// matched, and a climb stops at the root.
-    pub(crate) fn from_link(location: &str) -> Result<Self, InvalidTarget> {
+    /// Returns the address and whether its decoded path ended in a separator.
+    pub(crate) fn from_link(location: &str) -> Result<(Self, bool), InvalidTarget> {
         let (authority, path) = split_authority(location);
         let decoded = percent_decode(path)?;
         let mut segments: Vec<&str> = Vec::new();
@@ -96,7 +97,10 @@ impl FileAddress {
                 normal => segments.push(normal),
             }
         }
-        Ok(Self::assemble(authority, &segments))
+        Ok((
+            Self::assemble(authority, &segments),
+            decoded.ends_with(['/', '\\']),
+        ))
     }
 
     /// Reads one `settings.file_url_roots` key or `settings.ignore_unmounted_file_urls`
@@ -335,6 +339,7 @@ mod tests {
     fn link(location: &str) -> String {
         FileAddress::from_link(location)
             .expect("decodable link")
+            .0
             .key()
     }
 
@@ -387,10 +392,10 @@ mod tests {
             FileAddress::from_link("//server/bad%FF.md"),
             Err(InvalidTarget::InvalidUtf8)
         );
-        let local = FileAddress::from_link("//c:/Docs").expect("drive host");
+        let (local, _) = FileAddress::from_link("//c:/Docs").expect("drive host");
         assert_eq!(local.authority, Authority::Local);
         assert!(!local.is_root());
-        let remote = FileAddress::from_link("//Server").expect("bare host");
+        let (remote, _) = FileAddress::from_link("//Server").expect("bare host");
         assert_eq!(remote.authority, Authority::Host("server".to_owned()));
         assert!(remote.is_root());
         assert_eq!(remote.path, "/");

@@ -97,6 +97,15 @@ impl PathIndex {
         named.iter().filter(|path| is_suggestable(path))
     }
 
+    /// First indexed spelling in declaration order. Speculative alternatives never
+    /// probe the filesystem, even for ignored paths.
+    pub(super) fn first_indexed(
+        &self,
+        candidates: impl Iterator<Item = Result<RepoPath, RepoPathError>>,
+    ) -> Option<RepoPath> {
+        candidates.flatten().find(|path| self.files.contains(path))
+    }
+
     /// What `path` names, consulting the disk for anything outside the indexed files.
     ///
     /// Ignored files and directories therefore still exist as link targets. Only a path

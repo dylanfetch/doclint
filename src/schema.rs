@@ -310,6 +310,10 @@ fn settings_section() -> Section {
             optional("extend_external_schemes", Type::Texts, "[]", "Appended to `external_schemes` or to its defaults, such as `[\"app\", \"ui\"]`."),
             optional("reserved_heading_ids", Type::Texts, "[]", "Heading IDs the rendering layout reserves; a heading that uses one is `STR001`."),
             optional("root_link_base", Type::RepoPath, "", "Directory that root-relative links (`/guide.md`) resolve against. Unset means the lint root."),
+            optional("generated_targets", Type::Globs, "[]", "Allow absent build outputs at these normalized paths for links, images and in-repo `file:` URLs. Existing files still receive normal checks. Git ignore rules alone never exempt a link."),
+            optional("link_fallback_extensions", Type::Texts, "[]", "For a missing extensionless Markdown link without a trailing slash, append these dotted alphanumeric extensions in order. All link fallbacks use indexed files only, match case exactly and exclude images, wikilinks and `file:` URLs."),
+            optional("link_index_files", Type::Texts, "[]", "Literal filenames to try in order for Markdown links to a directory or the root. Without an indexed match the link stays a directory link."),
+            optional("link_extension_aliases", Type::TextListMap, "{}", "Replace a missing Markdown link's final published extension with each source extension in order, once. Use dotted alphanumeric extensions and nonempty lists without duplicates or self-aliases."),
             optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL prefix to a directory, relative to the lint root or absolute, so links below it are checked. A key is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL, which may name a host (`file://host/share`). Hosts and drive letters match in any case, the rest of the path exactly; the longest prefix wins. A relative, root-only, `.`/`..`, or `//host/share` key is rejected."),
             optional("ignore_unmounted_file_urls", Type::Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
             optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`. The file must exist: create it with `doclint check --write-baseline PATH`."),
@@ -324,6 +328,10 @@ ignore_rules = ["STR003"]
 # baseline = "doclint-baseline.txt"
 # Links such as `app://open` are external, like `https://`.
 extend_external_schemes = ["app", "ui"]
+generated_targets = ["docs/reference/*.md"]
+link_fallback_extensions = [".md", ".mdx"]
+link_index_files = ["index.md", "README.md"]
+link_extension_aliases = { ".html" = [".md", ".mdx"] }
 # Not mounted on this machine: skipped instead of reported.
 ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 
@@ -829,7 +837,16 @@ mod tests {
             settings["file_url_roots"]["additionalProperties"]["type"],
             "string"
         );
-        for list in ["extend_external_schemes", "ignore_unmounted_file_urls"] {
+        let aliases = &settings["link_extension_aliases"]["additionalProperties"];
+        assert_eq!(aliases["type"], "array");
+        assert_eq!(aliases["items"]["type"], "string");
+        for list in [
+            "extend_external_schemes",
+            "ignore_unmounted_file_urls",
+            "generated_targets",
+            "link_fallback_extensions",
+            "link_index_files",
+        ] {
             assert_eq!(settings[list]["type"], "array", "{list}");
             assert_eq!(settings[list]["items"]["type"], "string", "{list}");
         }
