@@ -25,7 +25,7 @@ fn report(documents: &[(&str, &str)], config: &str) -> CheckReport {
 fn check(source: &str, config: &str) -> (Vec<String>, usize) {
     let report = report(&[("a.md", source)], config);
     let line = |finding: &crate::Finding| {
-        let at = finding.location_display().to_string();
+        let at = finding.location_display();
         let at = at.strip_prefix("a.md").unwrap_or(&at);
         format!("{} {}", finding.code(), at.trim_start_matches(':'))
     };
@@ -255,7 +255,7 @@ fn an_index_that_is_no_target_gets_its_exceptions_but_no_exc001() {
     let (used, unused) = (except("index"), except("LNK002"));
     tree.write(
         "README.md",
-        &format!("[A](adr/a.md) {used}\n[x](gone.md)\n\n{unused}\nFine.\n"),
+        format!("[A](adr/a.md) {used}\n[x](gone.md)\n\n{unused}\nFine.\n"),
     );
     tree.write("adr/a.md", "Fine.\n");
     tree.commit_all("base");
