@@ -117,14 +117,10 @@ Keep modules focused by domain (avoid multi-thousand-line catch-alls):
 - `crates/doclint-wasm/src/lib.rs` owns the standalone JSON interface and buffer lifetimes.
 - `build.rs` — build identity for `--version`: the package version plus the short commit when the CLI is enabled and the package directory is the top level of its own Git checkout (never a containing repository's), rebuilt when `HEAD`, its branch ref, or `packed-refs` changes. Nothing reads Git for the version at run time, and `doclint::VERSION` and the HTTP user agent stay the plain package version.
 
-## Distribution & Packaging Goal
+## Distribution & Packaging
 
-Single-command, pin-able distribution across ecosystems:
-- Prebuilt standalone release archives on GitHub Releases + `cargo-binstall` metadata:
-  - **Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`):** static musl ELF binaries.
-  - **macOS (`aarch64-apple-darwin`):** standalone arm64 Mach-O linked only against Apple system libraries.
-  - **Windows (`x86_64-pc-windows-msvc`):** standalone PE binary with static CRT (`+crt-static`).
-- Published packages for **crates.io**, **PyPI** (PEP 427 binary wheels / `uvx doclint`), and **npm** (platform `optionalDependencies` wrapper / `npx doclint`).
+- **Released:** a static `x86_64-unknown-linux-musl` archive with checksums on GitHub Releases, built and published by `.github/workflows/release.yml` when a `v*` tag is pushed. The asset name carries no version, so the `latest/download` URL is stable.
+- **Goal, on demand:** `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` linked only against Apple system libraries, and `x86_64-pc-windows-msvc` with a static CRT (#10); then crates.io, PyPI wheels (`uvx doclint`), and npm (`npx doclint`) (#35).
 
 ## Explicit Non-Goals
 

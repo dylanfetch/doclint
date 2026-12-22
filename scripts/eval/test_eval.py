@@ -169,15 +169,12 @@ class TraceShimTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            assert proc.stdout is not None and proc.stdin is not None
+            assert proc.stdout is not None
             # Must receive the flushed prompt BEFORE unblocking stdin.
             first_line = proc.stdout.readline()
             self.assertEqual(first_line.strip(), "OPEN_AUTH_URL:https://example.test/auth")
             self.assertIsNone(proc.poll())
-            proc.stdin.write("continue\n")
-            proc.stdin.flush()
-            proc.stdin.close()
-            rest, stderr = proc.communicate(timeout=10)
+            rest, stderr = proc.communicate("continue\n", timeout=10)
             self.assertEqual(proc.returncode, 0, stderr)
             self.assertIn("AUTH_DONE", rest)
             records = [json.loads(line) for line in trace_log.read_text().splitlines() if line.strip()]
