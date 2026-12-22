@@ -48,7 +48,7 @@ Run `python3 scripts/check.py` on a **committed or fully staged tree** before pu
 [pr-review.md](pr-review.md) owns reviewer model assignments, review scopes, verdict format, "What Is NOT a Finding", and spawn templates. The author loop around it:
 
 1. **Push the exact head you want reviewed** before starting reviewers.
-2. **Run Round 1** on the whole PR (2 fresh cross-family reviewers in parallel for product code; 1 for non-product code).
+2. **Run Round 1** on the whole PR with the reviewer count from [Reviewer Assignments](pr-review.md#reviewer-assignments).
 3. **Fix findings you agree with** in coherent commits, re-run `python3 scripts/check.py`, and push. Reviews are advisory: if you disagree — or [What Is NOT a Finding](pr-review.md#what-is-not-a-finding) permits it — leave the code unchanged and state why briefly (never appease or loop for sign-off; keep review history out of code comments). Answer the round in **one** PR comment under `Agent: author | Model: <slug-or-N/A> | Reasoning effort: <effort-or-N/A> | Head: <short-sha>`, listing each finding's fixing commit (or decline reason) and verifying check.
 4. **Run Round 2 (hard cap: 2 PR rounds total):** Spawn 1 fresh reviewer (fixing commits only) only if Round-1 fixes changed behavior or test evidence. Fix verified Round-2 findings locally, re-run the gate, resolve threads, and **stop** — never spawn Round 3+ chasing `Approve`.
 

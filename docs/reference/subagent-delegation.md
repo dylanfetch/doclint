@@ -8,10 +8,10 @@ Every spawn explicitly names both model and effort (effort follows the role, nev
 
 | Role | Provider / Model | Effort | Notes |
 | --- | --- | --- | --- |
-| **Planning** | Antigravity `gemini-4-neon` | `xhigh` | Non-trivial issue plans before coding; reviewed per [plan-review.md](plan-review.md) |
-| **Implementation** | Codex `gpt-6.3-astra` | `high` | Code-writing agents run in host-managed isolated worktrees |
-| **Research / exploration** | Claude `claude-sonnet-5-5` | `high` | Read-only codebase/docs exploration and retrieval |
-| **Routine non-code chores** | Claude `claude-haiku-5-5` | `high` | Fixed procedures requiring no code changes; never used for code work |
+| **Planning** | Claude `claude-opus-5-6` | `high` | Non-trivial issue plans before coding; reviewed per [plan-review.md](plan-review.md) |
+| **Implementation** | Claude `claude-opus-5-6` | `medium` | Code-writing agents run in host-managed isolated worktrees |
+| **Research / exploration** | Claude `claude-sonnet-5-6` | `high` | Read-only codebase/docs exploration and retrieval |
+| **Routine non-code chores** | Claude `claude-sonnet-5-6` | `high` | Fixed procedures requiring no code changes; never used for code work |
 
 ## Delegation Rules
 
