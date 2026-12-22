@@ -160,7 +160,7 @@ define_vocab_enum! {
         /// Historical documentation excluded from live rules.
         Archive => ("archive", "Archived documentation skipped by live rules"),
         /// Immutable documentation flagged by `FRZ001` if modified under `--diff-base`.
-        Frozen => ("frozen", "Immutable documentation protected against edits under --diff-base"),
+        Frozen => ("frozen", "Immutable documentation skipped by live rules like `archive`, and protected against edits (`FRZ001`) only under --diff-base"),
     }
 }
 

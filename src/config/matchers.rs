@@ -83,7 +83,7 @@ impl GlobList {
     }
 }
 
-/// Document matcher of a custom rule: an optional `files` allow-list minus `exclude`.
+/// Document matcher of a kind or custom rule: an optional `files` allow-list minus `exclude`.
 #[derive(Debug, Clone)]
 pub struct DocMatcher {
     files: Option<GlobList>,
@@ -104,7 +104,7 @@ impl DocMatcher {
         Ok(Self { files, exclude })
     }
 
-    /// Returns `true` when the rule checks the document at `path`.
+    /// Returns `true` when the document at `path` is matched and not excluded.
     pub fn is_match(&self, path: &RepoPath) -> bool {
         self.files.as_ref().is_none_or(|files| files.is_match(path)) && !self.exclude.is_match(path)
     }
