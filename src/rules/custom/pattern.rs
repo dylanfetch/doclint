@@ -80,10 +80,10 @@ impl<'a> Body<'a> {
         })
     }
 
-    /// `true` when something was taken out from inside `range` of `text`.
-    fn has_gap_in(&self, range: &Range<usize>) -> bool {
+    /// Where something was first taken out from inside `range` of `text`.
+    fn gap_in(&self, range: &Range<usize>) -> Option<usize> {
         let mut gaps = self.gaps.iter().map(|gap| self.offset(gap.start));
-        gaps.any(|at| range.start < at && at < range.end)
+        gaps.find(|&at| range.start < at && at < range.end)
     }
 }
 
@@ -157,8 +157,8 @@ impl<'a> SearchText<'a> {
     ///
     /// A match that starts inside or crosses into a skipped range is dropped and the
     /// search resumes where that range ends, so excluded code or URLs cannot trigger a
-    /// ban or satisfy a requirement. So is a match of only whitespace on both sides of an
-    /// inline exception, which are not next to each other in the document.
+    /// ban or satisfy a requirement. Whitespace on both sides of an inline exception is not
+    /// adjacent in the document, so each side is matched on its own.
     pub(super) fn matches<'s>(&'s self, regex: &'s Regex) -> impl Iterator<Item = Match<'s>> + 's {
         let body = self.body();
         let mut at = 0;
@@ -182,8 +182,16 @@ impl<'a> SearchText<'a> {
                 let rest = body.get(found.end()..).unwrap_or_default();
                 let step = rest.chars().next().map_or(1, char::len_utf8);
                 at = found.end() + if found.is_empty() { step } else { 0 };
-                if found.as_str().trim().is_empty() && self.body.has_gap_in(&found.range()) {
-                    continue;
+                if found.as_str().trim().is_empty()
+                    && let Some(gap) = self.body.gap_in(&found.range())
+                {
+                    let before = regex.find_at(body.get(..gap)?, found.start());
+                    let before = before.filter(|before| !before.is_empty());
+                    at = before.map_or(gap, |before| before.end());
+                    if before.is_none() {
+                        continue;
+                    }
+                    return before;
                 }
                 return Some(found);
             }

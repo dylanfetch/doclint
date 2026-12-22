@@ -187,10 +187,12 @@ pub(super) fn extract(
 /// Exceptions in cells beyond the header's last column, which the parser drops: without
 /// this they would do nothing and go unreported.
 fn after_table_rows(source: &str, parsed: &ParsedDoc) -> Vec<InlineException> {
-    let read = [&parsed.raw_html, &parsed.inline_code];
-    let is_read = |bytes: &Range<usize>| {
-        let mut spans = read.into_iter().flatten();
-        spans.any(|span| starts_in(bytes, &span.bytes))
+    // Directly after a `|` it is a comment, not escaped or quoted text of a cell.
+    let is_dropped = |bytes: &Range<usize>| {
+        let before = source.get(..bytes.start).unwrap_or_default();
+        let mut read = parsed.raw_html.iter();
+        before.trim_end_matches([' ', '\t']).ends_with('|')
+            && !read.any(|span| starts_in(bytes, &span.bytes))
     };
     let tables = parsed.tables.iter();
     tables
@@ -198,7 +200,7 @@ fn after_table_rows(source: &str, parsed: &ParsedDoc) -> Vec<InlineException> {
             let text = source.get(table.clone()).unwrap_or_default();
             comments(text).map(|found| table.start + found.start..table.start + found.end)
         })
-        .filter(|bytes| content(&source[bytes.clone()]).starts_with(PREFIX) && !is_read(bytes))
+        .filter(|bytes| content(&source[bytes.clone()]).starts_with(PREFIX) && is_dropped(bytes))
         .map(|bytes| InlineException {
             text: source[bytes.clone()].to_owned(),
             position: parsed.line_index.position(source, bytes.start),

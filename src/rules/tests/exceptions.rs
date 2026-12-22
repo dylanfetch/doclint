@@ -164,12 +164,32 @@ fn an_exception_at_the_end_of_a_line_leaves_pattern_matches_there_alone() {
     let missing = (vec!["line ".to_owned()], 1);
     assert_eq!(check(&source("Owner:"), &owner), missing);
 
-    // Blank lines around a stand-alone one are not adjacent; the ones after it are.
+    // Blank lines around one are not adjacent, and real ones on either side still count.
     let blanks = "[[rules.pattern]]\nid = 'blanks'\npattern = '\\n{3,}'\n";
-    let around = format!("Text.\n\n{link}\n\n[x](gone.md)\n");
-    assert_eq!(check(&around, blanks), clean(1));
-    let after = format!("Text. {link}\n\n\n[x](gone.md)\n");
-    assert_eq!(check(&after, blanks).0.len(), 1);
+    for (source, found) in [
+        (format!("Text.\n\n{link}\n\n[x](gone.md)\n"), &[][..]),
+        (format!("Text. {link}\n\n\n[x](gone.md)\n"), &["blanks 1:"]),
+        (
+            format!("Text.\n\n{link}\n\n\n[x](gone.md)\n"),
+            &["blanks 3:"],
+        ),
+        (
+            format!("Text.\n\n\n{link}\n\n[x](gone.md)\n"),
+            &["blanks 1:"],
+        ),
+        (
+            format!("Text.\n\n\n{link}\n\n\n[x](gone.md)\n"),
+            &["blanks 1:", "blanks 4:"],
+        ),
+    ] {
+        let (left, excused) = check(&source, blanks);
+        let same = left
+            .iter()
+            .zip(found)
+            .all(|(left, start)| left.starts_with(start));
+        assert!(same && left.len() == found.len(), "{source}: {left:?}");
+        assert_eq!(excused, 1, "{source}");
+    }
 }
 
 #[test]
@@ -323,6 +343,9 @@ fn comments_that_are_no_valid_exception_change_nothing_else() {
     let source = format!(
         "---\nnote: \"{terms}\"\n---\n\nWrite `{terms}`:\n\n```md\n{terms}\n```\n\n<!-- doclint-toc:start -->\n"
     );
+    assert_eq!(check(&source, VOCAB), clean(0));
+    let source =
+        format!("| a |\n| - |\n| \\{terms} |\n| [x](#y '{terms}') |\n\n<a id=\"y\"></a>\n");
     assert_eq!(check(&source, VOCAB), clean(0));
 }
 
