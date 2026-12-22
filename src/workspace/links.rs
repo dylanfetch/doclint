@@ -270,10 +270,10 @@ pub fn resolve_links(
             key: entry.key.clone(),
             provenance: entry.provenance,
         };
-        occurrences.push(resolver.wikilink(&entry.link, origin));
+        occurrences.push(resolver.wikilink(&entry.link, origin)?);
     }
     for link in &doc.wikilinks {
-        occurrences.push(resolver.wikilink(link, LinkOrigin::BodyWikilink));
+        occurrences.push(resolver.wikilink(link, LinkOrigin::BodyWikilink)?);
     }
     for link in &doc.links {
         occurrences.push(LinkOccurrence {
@@ -298,7 +298,11 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
-    fn wikilink(&self, link: &Wikilink, origin: LinkOrigin) -> LinkOccurrence {
+    fn wikilink(
+        &self,
+        link: &Wikilink,
+        origin: LinkOrigin,
+    ) -> Result<LinkOccurrence, WorkspaceError> {
         let is_body = origin == LinkOrigin::BodyWikilink;
         let fragment = link
             .fragment
@@ -311,7 +315,7 @@ impl Resolver<'_> {
             }
         } else {
             match decode_wikilink_text(&link.target, is_body).0 {
-                Ok(decoded) => match self.index.resolve_wikilink(self.source, &decoded) {
+                Ok(decoded) => match self.index.resolve_wikilink(self.source, &decoded)? {
                     WikiMatch::Candidates(candidates) => LinkOutcome::Wiki {
                         candidates,
                         fragment,
@@ -324,7 +328,7 @@ impl Resolver<'_> {
                 Err(invalid) => LinkOutcome::Invalid(invalid),
             }
         };
-        LinkOccurrence {
+        Ok(LinkOccurrence {
             origin,
             kind: if link.embed {
                 OccurrenceKind::Embed
@@ -334,7 +338,7 @@ impl Resolver<'_> {
             raw: link.target.clone(),
             span: link.span.clone(),
             outcome,
-        }
+        })
     }
 
     fn link(&self, link: &Link) -> Result<LinkOutcome, WorkspaceError> {
@@ -415,11 +419,14 @@ impl Resolver<'_> {
         Ok(match resolved {
             Ok(path) => Ok(match self.index.kind(&path)? {
                 PathKind::File => RepoTarget::File(path),
-                PathKind::Directory => self.directory(Some(path), fallbacks),
+                PathKind::Directory => self.directory(Some(path), fallbacks)?,
                 PathKind::Missing => {
-                    let source = fallbacks
-                        .filter(|_| !decoded.ends_with(['/', '\\']))
-                        .and_then(|policy| self.source_file(&path, policy));
+                    let source = match fallbacks {
+                        Some(policy) if !decoded.ends_with(['/', '\\']) => {
+                            self.source_file(&path, policy)?
+                        }
+                        _ => None,
+                    };
                     if let Some(source) = source {
                         RepoTarget::File(source)
                     } else if self.settings.generated_targets.is_match(&path) {
@@ -429,7 +436,7 @@ impl Resolver<'_> {
                     }
                 }
             }),
-            Err(RepoPathError::Empty) => Ok(self.directory(None, fallbacks)),
+            Err(RepoPathError::Empty) => Ok(self.directory(None, fallbacks)?),
             Err(RepoPathError::EscapesRoot(_)) => Err(LinkOutcome::EscapesRoot {
                 decoded: decoded.to_owned(),
             }),
@@ -443,20 +450,28 @@ impl Resolver<'_> {
         })
     }
 
-    fn directory(&self, dir: Option<RepoPath>, fallbacks: Option<&LinkFallbacks>) -> RepoTarget {
+    fn directory(
+        &self,
+        dir: Option<RepoPath>,
+        fallbacks: Option<&LinkFallbacks>,
+    ) -> Result<RepoTarget, WorkspaceError> {
         if let Some(policy) = fallbacks {
             let candidates = policy.index_files().iter().map(|name| match &dir {
                 Some(dir) => dir.join(name),
                 None => RepoPath::parse(name),
             });
-            if let Some(file) = self.index.first_indexed(candidates) {
-                return RepoTarget::File(file);
+            if let Some(file) = self.index.first_indexed(candidates)? {
+                return Ok(RepoTarget::File(file));
             }
         }
-        dir.map_or(RepoTarget::Root, RepoTarget::Directory)
+        Ok(dir.map_or(RepoTarget::Root, RepoTarget::Directory))
     }
 
-    fn source_file(&self, path: &RepoPath, policy: &LinkFallbacks) -> Option<RepoPath> {
+    fn source_file(
+        &self,
+        path: &RepoPath,
+        policy: &LinkFallbacks,
+    ) -> Result<Option<RepoPath>, WorkspaceError> {
         let name = path.file_name();
         let (stem, suffix) = split_name(name);
         let (base, exts) = match suffix.and_then(|ext| policy.alias_sources(ext)) {

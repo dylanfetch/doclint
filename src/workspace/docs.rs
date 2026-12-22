@@ -295,14 +295,15 @@ pub(crate) fn semantic_peers<'a>(
 }
 
 /// Indexed documents `rule` applies to: the candidates a `shared_entity_pair` rule
-/// pairs. Ignored files are not indexed, so they are never paired.
+/// pairs, unresolved links included. Ignored files are not indexed, so they are never
+/// paired.
 #[cfg(feature = "semantic")]
 pub(crate) fn entity_members<'a>(
     index: &'a PathIndex,
     policy: &'a CompiledPolicy,
     rule: &'a CustomRule,
 ) -> impl Iterator<Item = &'a RepoPath> + 'a {
-    let files = index.files().iter();
+    let files = index.files_and_unresolved();
     files.filter(move |path| {
         is_document(&policy.settings, path) && policy.for_doc(path).custom_applies(rule)
     })
@@ -366,14 +367,14 @@ fn linked_documents_matching<'a>(
         .cloned()
 }
 
-/// Unloaded indexed documents matching `globs`.
+/// Unloaded indexed documents and unresolved links matching `globs`.
 fn matching_documents<'a>(
     index: &'a PathIndex,
     policy: &'a CompiledPolicy,
     globs: &'a GlobList,
     loaded: &'a BTreeMap<RepoPath, LoadedDoc>,
 ) -> impl Iterator<Item = RepoPath> + 'a {
-    let files = index.files().iter();
+    let files = index.files_and_unresolved();
     files
         .filter(move |path| {
             !loaded.contains_key(*path)
