@@ -269,7 +269,9 @@ fn without_location<'a>(word: &'a str, rule: &PathRefsRule) -> &'a str {
     };
     let name = path.rsplit('/').next().unwrap_or(path);
     let extension = split_name(name).1;
-    if extension.is_some_and(|ext| ext.contains(char::is_alphabetic)) {
+    // As in `classify`, an explicit path may end in an extension without a letter.
+    let explicit = shorthand.is_some() || word.starts_with("./");
+    if extension.is_some_and(|ext| explicit || ext.contains(char::is_alphabetic)) {
         &word[..word.len() - rest.len() + path.len()]
     } else {
         word
@@ -858,8 +860,14 @@ mod tests {
             let word = format!("docs/a.md{location}");
             assert_eq!(without_location(&word, &rule), "docs/a.md", "`{word}`");
         }
-        // The `:` or `#` of a shorthand starts no suffix.
-        for (word, expected) in [("pkg:/a.rs:12", "pkg:/a.rs"), ("#app/a.js#L3", "#app/a.js")] {
+        // The `:` or `#` of a shorthand starts no suffix, and an explicit path may have an
+        // extension without a letter.
+        for (word, expected) in [
+            ("pkg:/a.rs:12", "pkg:/a.rs"),
+            ("#app/a.js#L3", "#app/a.js"),
+            ("pkg:/tool.1:12", "pkg:/tool.1"),
+            ("./man/tool.1:12", "./man/tool.1"),
+        ] {
             assert_eq!(without_location(word, &rule), expected, "`{word}`");
         }
         for word in [
