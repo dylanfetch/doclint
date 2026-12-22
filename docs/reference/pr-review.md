@@ -31,7 +31,7 @@ PR reviews always use a model from a **different provider family** than the PR a
 
 Always review against the merge base (`git diff origin/main...HEAD`), never against a moving local base. Never split a PR into size-based line groups.
 
-- **Product-code PRs:** 2 fresh cross-family reviewers in parallel on the **whole PR**:
+- **Product-code PRs:** Every reviewer reads the **whole PR**. Split the two scopes below across 2 reviewers, or give both to 1 unified reviewer where [Reviewer Assignments](#reviewer-assignments) allows it:
   - **Reviewer 1 — Correctness, Plan Adherence & Doc Sync:** Bugs, CommonMark/YAML/path edge cases within the issue's scope, contract-coupled siblings (`doclint schema`, `doclint rules`, `doclint init`, docs, and gate wiring in `scripts/check.py` / [testing-and-gates.md](testing-and-gates.md) for new Cargo features, build targets, or crate splits), OSS generality (no hardcoded private/repo logic), whether the implementation solves the issue, closing keywords (`Closes`/`Fixes` vs `Refs`), and whether affected docs/configs were updated or deleted — flagging copied implementation essays, inline changelogs, retired tombstones, or new standing rules that fail [Changing This Workflow](development-workflow.md#changing-this-workflow) as **Major**.
   - **Reviewer 2 — Rust Standards & Tests:** Adherence to [rust-standards.md](rust-standards.md) (clean typed data models, focused modules/functions, dependency lean-ness, fail-closed invariants), flagging monolithic functions, unjustified `#[expect(...)]` suppressions, kitchen-sink `roundN_regressions_*` test dumps, or duplicate unit+CLI re-testing of the same branch, and verifying tests actually fail on a regression.
 - **Non-product-code PRs** (docs, configs, fixtures, scripts/tooling-only): **Reviewer 1 only** — skip Reviewer 2.
@@ -71,7 +71,7 @@ Populate from [Reviewer Assignments](#reviewer-assignments) (never restate repo 
 ```text
 Read `git show origin/main:docs/reference/pr-review.md` and follow Round 1 strictly.
 PR: #<number> (<url>) | Head: <short-sha> | Issues: #<n>
-Role: Reviewer <1 or 2> (Round 1) | Model: <model> | Reasoning effort: <effort>
+Role: Reviewer <1, 2, or Unified> (Round 1) | Model: <model> | Reasoning effort: <effort>
 Post findings on PR #<number> with verdict: "comment" (never approve/request-changes). Return your verdict and finding count.
 ```
 
