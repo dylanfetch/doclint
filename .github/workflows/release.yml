@@ -56,11 +56,13 @@ jobs:
             echo "doclint is not statically linked" >&2
             exit 1
           fi
-          mkdir "$RUNNER_TEMP/docs"
-          git archive HEAD | tar -x -C "$RUNNER_TEMP/docs"
+          mkdir good bad
+          printf '# Title\n\n[ok](#title)\n' > good/a.md
+          printf '# Title\n\n[broken](gone.md)\n' > bad/a.md
           for image in ubuntu:22.04 ubuntu:24.04 alpine:3; do
-            docker run --rm -v "$PWD/unpacked:/bin/release:ro" -v "$RUNNER_TEMP/docs:/docs:ro" "$image" \
-              /bin/release/doclint check /docs --deny-warnings
+            run() { docker run --rm -v "$PWD:/w:ro" "$image" /w/unpacked/doclint check "/w/$1"; }
+            run good
+            (run bad || true) | grep LNK001
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
