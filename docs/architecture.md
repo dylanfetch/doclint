@@ -7,7 +7,7 @@
 1. **100% generic OSS core:** Zero repo-specific or vault-specific logic in Rust code. Universal Markdown/link/frontmatter/structure checks are built-in; domain conventions are declared in `doclint.toml` via small composable primitives.
 2. **Model data accurately first:** Every rule, config policy, workspace index, link occurrence, semantic outcome, and diagnostic is modeled as a typed value so the logic acting on it stays flat, simple, and free of stringly-typed glue.
 3. **Compiler-grade feedback for agents:** Every diagnostic carries `(code, severity, file, position, message, remedy, identity)` with exact 1-line fixes and candidate suggestions. Collect-all in one pass (broken frontmatter never suppresses body checks).
-4. **Self-describing & introspectable:** Agents configure `doclint` from `doclint schema [section]` (human/agent-readable keys with a concise TOML example per section + `--format json` JSON Schema), `doclint rules`, `doclint init`, and `--explain` / `--list-files`.
+4. **Self-describing & introspectable:** Agents configure `doclint` from `doclint schema` (keys as text with a concise TOML example, for one section or for every section with `--all`; JSON Schema with `--format json`), `doclint rules`, `doclint init`, and `--explain` / `--list-files`.
 5. **Content rules, never line-count caps:** Enforce structural, semantic, and scoping invariants (`live` / `archive` / `frozen`), never arbitrary line-count ceilings.
 6. **Zero-ceremony adoption on legacy repos:** Zero-config defaults work out of the box; `--diff-base <merge-base>` and item-identity baselines (`code|file|identity`, never line numbers) let existing repos enforce zero new regressions immediately.
 

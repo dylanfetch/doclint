@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 pub const STARTER_CONFIG: &str = r#"# doclint configuration — https://doclint.dev
 #
 # `doclint schema` lists every section, `doclint schema <section>` shows its keys with an
-# example, and `doclint rules` shows the effective state of every rule under this file.
+# example, `doclint schema --all` shows every section that way, and `doclint rules` shows the
+# effective state of every rule under this file.
 
 [settings]
 # Markdown files to lint, relative to the lint root (the directory `doclint check` runs on).
