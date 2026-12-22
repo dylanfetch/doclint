@@ -1255,7 +1255,8 @@ fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
 #[test]
 fn doc_relative_path_refs_also_accept_paths_beside_the_document() {
     let tree = TempTree::repo("rules-path-refs-beside");
-    tree.write(".gitignore", "out/\n");
+    // Only the package's own `out/` is ignored, not the one the path names from the root.
+    tree.write(".gitignore", "/pkg/out/\n");
     for file in [
         "src/root.rs",
         "pkg/src/app.py",
@@ -1294,7 +1295,12 @@ fn doc_relative_path_refs_also_accept_paths_beside_the_document() {
     assert_eq!(found("doc_relative = true"), wrong);
     // Off by default: each of them is looked up from the lint root alone.
     let by_default = [
-        &["src/app.py", "./src/app.py", "../shared/x.md"][..],
+        &[
+            "src/app.py",
+            "./src/app.py",
+            "../shared/x.md",
+            "out/run.json",
+        ][..],
         &wrong,
     ]
     .concat();
@@ -1310,33 +1316,42 @@ fn a_link_label_naming_its_own_missing_target_is_left_to_the_link_rule() {
         "docs/a.md",
         "[`src/gone.rs`](../src/gone.rs) [the `docs/gone.md` file](gone.md)\n\
          [`sub/gone.md`](sub/gone.md) [`../docs/real.md`](real.md)\n\
-         [`src/other.rs`](../src/gone.rs) [`src/lib.rs/`](../src/lib.rs)\n",
+         [`src/other.rs`](../src/gone.rs) [`src/lib.rs/`](../src/lib.rs)\n\
+         [`@s/x.md`](@s/x.md)\n",
     );
-    let config = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n";
-    let refs = |config: &str| -> Vec<String> {
+    // The label is a shorthand for the missing `src/x.md`, not for the linked file.
+    tree.write("docs/@s/x.md", "");
+    let config = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n\
+                  [rules.path_refs.prefix_roots]\n'@s' = 'src'\n";
+    let found = |config: &str| -> Vec<String> {
         let findings = lint(&tree, config).into_iter();
-        let refs = findings.filter(|line| line.starts_with("paths "));
-        refs.map(|line| line.split(" => ").next().unwrap_or_default().to_owned())
-            .collect()
+        let found = findings.map(|line| line.split(" => ").next().unwrap_or_default().to_owned());
+        found.collect()
     };
     // A label that names something else, or a file as a directory, is still checked.
     assert_eq!(
-        refs(config),
+        found(config),
         [
+            "LNK001 docs/a.md:1:1 link:../src/gone.rs",
+            "LNK001 docs/a.md:1:33 link:gone.md",
+            "LNK001 docs/a.md:2:1 link:sub/gone.md",
+            "LNK001 docs/a.md:3:1 link:../src/gone.rs",
             "paths docs/a.md:3:2 path_ref:src/other.rs",
             "paths docs/a.md:3:35 path_ref:src/lib.rs/",
+            "paths docs/a.md:4:2 path_ref:@s/x.md",
         ]
     );
     // With `LNK001` off nothing else would report the missing targets.
     let alone = format!("[settings]\nignore_rules = ['LNK001']\n{config}");
     assert_eq!(
-        refs(&alone),
+        found(&alone),
         [
             "paths docs/a.md:1:2 path_ref:src/gone.rs",
             "paths docs/a.md:1:38 path_ref:docs/gone.md",
             "paths docs/a.md:2:2 path_ref:sub/gone.md",
             "paths docs/a.md:3:2 path_ref:src/other.rs",
             "paths docs/a.md:3:35 path_ref:src/lib.rs/",
+            "paths docs/a.md:4:2 path_ref:@s/x.md",
         ]
     );
 }

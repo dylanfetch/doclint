@@ -132,7 +132,7 @@ pub(super) fn collect<'a>(
         let Some(reference) = classify(written, ctx.path, rule) else {
             continue;
         };
-        if labels.owns(offset, written, &reference) {
+        if labels.owns(offset, written, &reference, rule) {
             continue;
         }
         let position = parsed.line_index.position(source, offset);
@@ -196,7 +196,13 @@ impl<'a> LinkLabels<'a> {
     /// `true` when the code span at `offset` sits in a link to the very place it names,
     /// and checking the link settles the span too: the link's target exists beside the
     /// document, or is missing and reported by `LNK001`.
-    fn owns(&self, offset: usize, written: &str, reference: &Reference<'_>) -> bool {
+    fn owns(
+        &self,
+        offset: usize,
+        written: &str,
+        reference: &Reference<'_>,
+        rule: &PathRefsRule,
+    ) -> bool {
         let enclosing = self.links.iter().find(|(span, _)| span.contains(&offset));
         let Some((_, linked)) = enclosing else {
             return false;
@@ -204,10 +210,15 @@ impl<'a> LinkLabels<'a> {
         let from_root = match reference {
             Reference::Path { target, .. } => Some(target),
             // `../x.md` may still name a place from the document's directory.
-            Reference::Escapes(None) => None,
-            Reference::Escapes(Some(_)) => return false,
+            Reference::Escapes(_) => None,
         };
-        let beside = self.file.resolve_relative(written).ok();
+        // A shorthand names only the place it expands to.
+        let mut roots = rule.prefix_roots.iter();
+        let beside = if roots.any(|root| below(written, &root.prefix).is_some()) {
+            None
+        } else {
+            self.file.resolve_relative(written).ok()
+        };
         match linked {
             RepoTarget::Missing(path) => {
                 let named = from_root == Some(path) || beside.as_ref() == Some(path);
