@@ -703,6 +703,14 @@ fn an_unresolved_link_is_selected_and_fails_only_the_runs_that_read_it() {
     assert_eq!(row["files"], 1);
     assert_eq!(row["paths"], serde_json::json!(["loop.md"]));
     unreadable(&["check"]);
+    // A scope that does not select the rule leaves the index alone; a changed source does.
+    for scope in [["--file", "a.md"], ["--diff-base", "HEAD"]] {
+        let scoped = doclint(&dir, &["check", scope[0], scope[1]]);
+        assert_eq!(report(&scoped, 0), pass);
+    }
+    fs::create_dir(dir.join("docs")).expect("create directory");
+    fs::write(dir.join("docs/new.md"), "New.\n").expect("write source");
+    unreadable(&["check", "--diff-base", "HEAD"]);
 }
 
 #[test]

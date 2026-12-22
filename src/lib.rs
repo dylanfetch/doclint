@@ -224,7 +224,7 @@ fn deterministic(
     index: &PathIndex,
 ) -> Result<(LoadedDocs, Vec<Finding>), CheckError> {
     let mut docs = LoadedDocs::load(selection, index, policy)?;
-    let extras = docs.check_extras(index, policy);
+    let extras = docs.check_extras(&selection.registries, index, policy);
     docs.load_extras(extras, index, policy)?;
     let mut findings = rules::check_builtins(policy, selection, index, &docs)?;
     findings.extend(rules::custom::check(policy, selection, index, &docs)?);

@@ -15,7 +15,7 @@ use crate::diagnostic::RepoPath;
 #[cfg(feature = "semantic")]
 use crate::markdown::ClaimUnit;
 use crate::markdown::{MarkdownOptions, ParsedDoc};
-use crate::rules::BuiltinRule;
+use crate::rules::{BuiltinRule, CustomRuleId};
 
 /// One document from the source, parsed once, with its links resolved once.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,17 +124,25 @@ impl LoadedDocs {
     /// - Built-in rules: see [`LoadedDocs::builtin_extras`].
     /// - Registry rules: their index document, so a missing index fails the load even
     ///   when it is not a lint target, and so the rule can run on an index that did not
-    ///   change itself when `Selection::registries` selects it.
+    ///   change itself when `Selection::registries`, passed as `registries`, selects it.
+    ///   An unresolved index is left out while no selected rule needs it.
     /// - Vocabulary rules with a glossary: the glossary.
     /// - Facts rules, per check: every linked document for `forbid_target_frontmatter`,
     ///   the linked documents matching its `targets` for `date_within_linked`, and the
     ///   indexed documents matching its sources for `require_inbound_from`. The other
     ///   checks read stored links and the target's own frontmatter only.
-    pub fn check_extras(&self, index: &PathIndex, policy: &CompiledPolicy) -> BTreeSet<RepoPath> {
+    pub fn check_extras(
+        &self,
+        registries: &BTreeSet<CustomRuleId>,
+        index: &PathIndex,
+        policy: &CompiledPolicy,
+    ) -> BTreeSet<RepoPath> {
         let mut extras = self.builtin_extras(policy);
         for rule in &policy.custom_rules {
             if let CustomRule::Registry(registry) = rule
                 && policy.for_doc(&registry.index).custom_applies(rule)
+                && (registries.contains(&registry.header.id)
+                    || !index.is_unresolved(&registry.index))
             {
                 extras.insert(registry.index.clone());
             }

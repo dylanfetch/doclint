@@ -163,6 +163,11 @@ impl PathIndex {
         Ok(matching)
     }
 
+    /// `true` for a link whose target the walk could not examine.
+    pub(super) fn is_unresolved(&self, path: &RepoPath) -> bool {
+        self.unresolved.contains(path)
+    }
+
     /// `true` for an indexed file. Only an unresolved link is looked up on disk, and one
     /// that still cannot be examined is an error.
     fn is_indexed_file(&self, path: &RepoPath) -> Result<bool, WorkspaceError> {

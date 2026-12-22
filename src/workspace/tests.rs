@@ -1348,7 +1348,7 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
 
     // Fragment targets that are documents, configured paths, and fact neighbors: never
     // assets, directories, missing files, fragment-less links, or rule-disabled kinds.
-    let check = docs.check_extras(&index, &policy);
+    let check = docs.check_extras(&selection.registries, &index, &policy);
     assert_eq!(
         names(&check),
         [
@@ -1417,7 +1417,7 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
     // A configured document that is missing fails the load instead of being skipped.
     fs::remove_file(tree.path().join("glossary.md")).expect("remove glossary");
     let mut fresh = LoadedDocs::load(&selection, &index, &policy).expect("load");
-    let extras = fresh.check_extras(&index, &policy);
+    let extras = fresh.check_extras(&selection.registries, &index, &policy);
     let err = fresh
         .load_extras(extras, &index, &policy)
         .expect_err("missing glossary");
@@ -1450,7 +1450,7 @@ fn fact_extras_follow_each_check_instead_of_every_link() {
             "[settings]\ninclude = ['notes/**']\n\n[[rules.facts]]\nid = 'facts'\n{checks}"
         );
         let (index, policy, mut docs) = load(&tree, &config);
-        let extras = docs.check_extras(&index, &policy);
+        let extras = docs.check_extras(&BTreeSet::new(), &index, &policy);
         let requested: Vec<String> = extras.iter().map(ToString::to_string).collect();
         (requested, docs.load_extras(extras, &index, &policy))
     };
@@ -1660,7 +1660,10 @@ false = 'Consistent.'
     assert_eq!(names(&extra), ["guide.mdx"]);
     // Outside `settings.include`, `.mdx` files are loaded only for `#fragment` checks,
     // never for fact checks (frontmatter, date range, or inbound links) or Tier 3 peers.
-    assert_eq!(names(&docs.check_extras(&index, &policy)), ["guide.mdx"]);
+    assert_eq!(
+        names(&docs.check_extras(&BTreeSet::new(), &index, &policy)),
+        ["guide.mdx"]
+    );
     #[cfg(feature = "semantic")]
     {
         let semantic_rules: Vec<_> = policy.custom_rules.iter().collect();
