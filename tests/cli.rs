@@ -197,6 +197,16 @@ fn schema_prints_text_sections_and_json_schema() {
     .expect("section JSON Schema");
     assert_eq!(kinds["properties"]["name"]["type"], "string");
 
+    let all = stdout(&doclint(&dir, &["schema", "--all"]));
+    assert!(all.contains("\n[settings] — "));
+    assert!(all.contains("\n[[rules.pattern]] — "));
+    assert_eq!(
+        stdout(&doclint(&dir, &["schema", "--all", "--format", "json"])),
+        stdout(&doclint(&dir, &["schema", "--format", "json"]))
+    );
+    let err = failure(&doclint(&dir, &["schema", "--all", "settings"]));
+    assert!(err.contains("cannot be used with"), "{err}");
+
     let err = failure(&doclint(&dir, &["schema", "nope"]));
     assert!(err.contains("doclint: error: unknown schema section `nope`"));
 }
