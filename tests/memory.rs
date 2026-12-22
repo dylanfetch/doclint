@@ -1,8 +1,8 @@
 //! External consumers use only the crate root, including in portable builds.
 
 use doclint::{
-    CheckReport, Finding, MemoryCheckOptions, MemorySnapshot, OutputFormat, Position, Severity,
-    Verdict, check_memory, schema,
+    CheckReport, Finding, MemoryCheckOptions, MemorySnapshot, OutputFormat, Position, SchemaView,
+    Severity, Verdict, check_memory, schema,
 };
 
 fn snapshot(documents: &[(&str, &str)], assets: &[&str]) -> MemorySnapshot {
@@ -136,16 +136,16 @@ fn validates_the_entire_tree_before_filtering() {
 #[test]
 fn schema_is_available_without_native_features() {
     assert!(
-        schema(Some("settings"), OutputFormat::Text)
+        schema(SchemaView::Section("settings"), OutputFormat::Text)
             .expect("schema")
             .contains("baseline")
     );
     assert!(
-        schema(None, OutputFormat::Json)
+        schema(SchemaView::Overview, OutputFormat::Json)
             .expect("schema")
             .contains("properties")
     );
-    assert!(schema(Some("missing"), OutputFormat::Text).is_err());
+    assert!(schema(SchemaView::Section("missing"), OutputFormat::Text).is_err());
 }
 
 #[test]

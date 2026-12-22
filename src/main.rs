@@ -10,7 +10,9 @@ use doclint::CONFIG_FILE_NAME;
 mod unavailable;
 #[cfg(feature = "semantic")]
 use doclint::{AuthLoginOptions, AuthStatusOptions, ModelsOptions, RubricOptions};
-use doclint::{BaselineAction, CheckMode, CheckOptions, OutputFormat, Tier3Flags, init, schema};
+use doclint::{
+    BaselineAction, CheckMode, CheckOptions, OutputFormat, SchemaView, Tier3Flags, init, schema,
+};
 
 /// Fast, agent-first Markdown linter and typechecker.
 #[derive(Debug, Parser)]
@@ -26,10 +28,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Describe `doclint.toml`: every section, or one section's keys with an example.
+    /// Describe `doclint.toml`: an overview, one section, or every section with `--all`.
     Schema {
         /// Section to describe, such as `settings` or `rules.pattern`.
         section: Option<String>,
+        /// Print every section with its keys and example.
+        #[arg(long, conflicts_with = "section")]
+        all: bool,
         /// Output format; `json` prints JSON Schema.
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
@@ -402,8 +407,17 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
         Command::LintRubric(_) | Command::Models(_) | Command::Auth(_) => {
             Err(unavailable::SEMANTIC_UNAVAILABLE.to_owned())
         }
-        Command::Schema { section, format } => {
-            schema(section.as_deref(), format.into()).map_err(|err| err.to_string())
+        Command::Schema {
+            section,
+            all,
+            format,
+        } => {
+            let view = match section.as_deref() {
+                Some(name) => SchemaView::Section(name),
+                None if all => SchemaView::All,
+                None => SchemaView::Overview,
+            };
+            schema(view, format.into()).map_err(|err| err.to_string())
         }
         Command::Rules { config, format } => {
             let root = Path::new(".");
