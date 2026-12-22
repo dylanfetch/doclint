@@ -468,7 +468,7 @@ terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
         Section {
             name: "rules",
             header: "[rules]",
-            summary: "Custom rules by family. Rules are on unless a `select` or `ignore_rules` excludes their `id`, and check `live` documents only.",
+            summary: "Custom rules by family. Rules are on unless a `select` or `ignore_rules` excludes their `id`, and check `live` documents only. To excuse one finding, end the line above it with `<!-- doclint-disable-next-line RULE-ID -- reason -->`.",
             fields: vec![
                 optional("pattern", Type::Tables("rules.pattern"), "[]", "Regex bans and requirements."),
                 optional("vocabulary", Type::Tables("rules.vocabulary"), "[]", "Controlled vocabulary."),

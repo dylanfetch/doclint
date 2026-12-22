@@ -625,9 +625,9 @@ pub(crate) fn collect_findings(
 ) -> Result<Collected, CheckError> {
     let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
     #[cfg(feature = "semantic")]
-    let (mut docs, mut findings) = deterministic(policy, &selection, &index)?;
+    let (mut docs, mut findings, excused) = deterministic(policy, &selection, &index)?;
     #[cfg(not(feature = "semantic"))]
-    let (_, findings) = deterministic(policy, &selection, &index)?;
+    let (_, findings, excused) = deterministic(policy, &selection, &index)?;
 
     #[cfg(feature = "semantic")]
     let semantic = match tier3 {
@@ -653,6 +653,7 @@ pub(crate) fn collect_findings(
 
     Ok(Collected {
         findings,
+        excused,
         #[cfg(feature = "semantic")]
         semantic,
     }

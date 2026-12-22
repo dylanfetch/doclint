@@ -1,8 +1,10 @@
 //! Stage 3: parsed documents with their resolved links.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use super::WorkspaceError;
+use super::exceptions::{self, InlineException};
 use super::index::{PathIndex, is_markdown};
 #[cfg(feature = "semantic")]
 use super::links::LinkOrigin;
@@ -11,7 +13,7 @@ use super::selection::Selection;
 #[cfg(feature = "semantic")]
 use crate::config::SemanticContext;
 use crate::config::{CompiledPolicy, CustomRule, FactCheck, GlobList, Settings, VocabularySource};
-use crate::diagnostic::RepoPath;
+use crate::diagnostic::{Position, RepoPath};
 #[cfg(feature = "semantic")]
 use crate::markdown::ClaimUnit;
 use crate::markdown::{MarkdownOptions, ParsedDoc};
@@ -20,12 +22,26 @@ use crate::rules::BuiltinRule;
 /// One document from the source, parsed once, with its links resolved once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedDoc {
-    /// File contents.
+    /// File contents, with every valid inline exception replaced by spaces.
     pub source: String,
-    /// Parse of `source`.
+    /// Parse of the file, without its valid inline exceptions.
     pub parsed: ParsedDoc,
     /// Every link of the document, in source order.
     pub links: Vec<LinkOccurrence>,
+    /// Every inline exception, valid or malformed, in source order.
+    pub exceptions: Vec<InlineException>,
+}
+
+impl LoadedDoc {
+    /// `true` when an inline exception hides a finding of `rule` at `position`.
+    pub fn excuses(&self, rule: &str, position: Position) -> bool {
+        exceptions::excused(&self.exceptions, rule, position)
+    }
+
+    /// `true` when `bytes` overlaps a valid inline exception, now spaces in `source`.
+    pub fn overlaps_exception(&self, bytes: &Range<usize>) -> bool {
+        exceptions::overlaps(&self.exceptions, bytes)
+    }
 }
 
 /// Parsed lint targets plus the extra documents a command loaded on demand.
@@ -389,9 +405,9 @@ fn load_doc(
     index: &PathIndex,
     policy: &CompiledPolicy,
 ) -> Result<LoadedDoc, WorkspaceError> {
-    let source = index.read_text(path)?;
+    let mut source = index.read_text(path)?;
     let settings = &policy.settings;
-    let parsed = ParsedDoc::parse_with(
+    let mut parsed = ParsedDoc::parse_with(
         &source,
         MarkdownOptions {
             dialect: settings.slugger,
@@ -400,10 +416,12 @@ fn load_doc(
             jsx_components: settings.jsx_component_files.is_match(path),
         },
     );
+    let exceptions = exceptions::extract(&mut source, &mut parsed, policy);
     let links = resolve_links(path, &parsed, index, policy)?;
     Ok(LoadedDoc {
         source,
         parsed,
         links,
+        exceptions,
     })
 }

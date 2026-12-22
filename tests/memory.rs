@@ -181,6 +181,13 @@ ignore_unmounted_file_urls = ['file://skip']
 }
 
 #[test]
+fn inline_exceptions_are_applied_and_counted() {
+    let excuse = "<!-- doclint-disable-next-line LNK001 -- built later -->\n[a](gone.md)\n";
+    let report = check_memory(snapshot(&[("a.md", excuse)], &[]), &options("")).expect("check");
+    assert_eq!((report.excused(), report.verdict()), (1, Verdict::Pass));
+}
+
+#[test]
 fn explicit_baseline_wins_and_suppresses_only_accepted_occurrences() {
     let mut opts = options("[settings]\nbaseline='build/accepted'");
     let mut tree = snapshot(&[("a.md", "[one](gone.md) [two](gone.md)")], &[]);

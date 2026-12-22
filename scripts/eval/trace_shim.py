@@ -44,7 +44,7 @@ VALUE_FLAGS = frozenset(
 
 TEXT_VERDICT_RE = re.compile(
     r"verdict:\s+(\w+)\s+\((\d+)\s+errors?,\s+(\d+)\s+warnings?"
-    r"(?:,\s+(\d+)\s+baselined)?\)"
+    r"(?:,\s+(\d+)\s+excused)?(?:,\s+(\d+)\s+baselined)?\)"
 )
 
 
@@ -124,6 +124,7 @@ def classify_outcome(
         "verdict": None,
         "errors": None,
         "warnings": None,
+        "excused": None,
         "baselined": None,
     }
 
@@ -137,6 +138,8 @@ def classify_outcome(
                     out["verdict"] = parsed.get("verdict")
                     out["errors"] = parsed.get("errors")
                     out["warnings"] = parsed.get("warnings")
+                    # doclint leaves the count out when no exception hid anything.
+                    out["excused"] = parsed.get("excused", 0)
                     out["baselined"] = parsed.get("baselined")
                     return out
             except json.JSONDecodeError:
@@ -147,7 +150,8 @@ def classify_outcome(
             out["verdict"] = match.group(1)
             out["errors"] = int(match.group(2))
             out["warnings"] = int(match.group(3))
-            out["baselined"] = int(match.group(4)) if match.group(4) is not None else None
+            out["excused"] = int(match.group(4) or 0)
+            out["baselined"] = int(match.group(5)) if match.group(5) is not None else None
             return out
 
     if returncode != 0 and stderr_text.strip():

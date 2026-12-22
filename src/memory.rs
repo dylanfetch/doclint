@@ -54,9 +54,10 @@ pub fn check_memory(
         &BTreeSet::new(),
     );
     let index = PathIndex::memory(files, std::mem::take(&mut selection.inventory));
-    let (_, findings) = deterministic(&policy, &selection, &index)?;
+    let (_, findings, excused) = deterministic(&policy, &selection, &index)?;
     Ok(Collected {
         findings,
+        excused,
         #[cfg(feature = "semantic")]
         semantic: None,
     }

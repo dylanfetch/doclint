@@ -101,7 +101,8 @@ impl<'a> SearchText<'a> {
     ///
     /// A match that starts inside or crosses into a skipped range is dropped and the
     /// search resumes where that range ends, so excluded code or URLs cannot trigger a
-    /// ban or satisfy a requirement.
+    /// ban or satisfy a requirement. So is a match of only the spaces that replace an inline
+    /// exception.
     pub(super) fn matches<'s>(&'s self, regex: &'s Regex) -> impl Iterator<Item = Match<'a>> + 's {
         let mut at = 0;
         std::iter::from_fn(move || {
@@ -124,6 +125,12 @@ impl<'a> SearchText<'a> {
                 let rest = self.body.get(found.end()..).unwrap_or_default();
                 let step = rest.chars().next().map_or(1, char::len_utf8);
                 at = found.end() + if found.is_empty() { step } else { 0 };
+                // The spaces that replace an exception are not written in the document.
+                let body_start = self.doc.parsed.body.start;
+                let bytes = body_start + found.start()..body_start + found.end();
+                if found.as_str().trim().is_empty() && self.doc.overlaps_exception(&bytes) {
+                    continue;
+                }
                 return Some(found);
             }
             None

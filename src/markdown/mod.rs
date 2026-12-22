@@ -180,6 +180,13 @@ impl ParsedDoc {
         }
     }
 
+    /// Drops the raw HTML `is_gone` accepts, and the wikilinks written inside it: the only
+    /// facts the parser takes from the text of a comment.
+    pub(crate) fn forget_html(&mut self, is_gone: impl Fn(&Range<usize>) -> bool) {
+        self.raw_html.retain(|span| !is_gone(&span.bytes));
+        self.wikilinks.retain(|link| !is_gone(&link.span.bytes));
+    }
+
     /// Level-1 headings in the body (`STR004`).
     pub fn body_h1s(&self) -> impl Iterator<Item = &Heading> {
         self.headings.iter().filter(|heading| heading.level == 1)
