@@ -8,6 +8,8 @@ use crate::config::{CompiledPolicy, CustomRule, Severity};
 use crate::testutil::TempTree;
 use crate::workspace::{Selection, SelectionRequest, WorkspaceError};
 
+mod registry_scopes;
+
 fn try_lint(
     tree: &TempTree,
     config: &str,

@@ -10,7 +10,6 @@
 use std::fs;
 #[cfg(feature = "native")]
 use std::io;
-#[cfg(any(feature = "native", test))]
 use std::iter;
 use std::path::Path;
 
@@ -19,6 +18,8 @@ use serde::Serialize;
 
 #[cfg(any(feature = "native", test))]
 use super::Severity;
+#[cfg(any(feature = "native", test))]
+use super::custom::RegistryIndex;
 use super::custom::{CustomRule, compile_rules};
 use super::kinds::Kind;
 use super::raw::RawConfig;
@@ -155,12 +156,30 @@ impl CompiledPolicy {
         }
     }
 
+    /// Activity of `subject` for unclassified documents, then for every kind.
+    fn activities<'a>(
+        &'a self,
+        subject: Subject<'a>,
+    ) -> impl Iterator<Item = (Activity, Option<&'a Kind>)> {
+        let kinds = iter::once(None).chain(self.kinds.iter().map(Some));
+        kinds.map(move |kind| (self.activity(subject, kind), kind))
+    }
+
+    /// Returns `false` when custom `rule` is off for every kind and for unclassified
+    /// documents, so that it can run on no document whatever its path.
+    pub fn custom_can_run(&self, rule: &CustomRule) -> bool {
+        let mut activities = self.activities(Subject::Custom(rule));
+        activities.any(|(activity, _)| activity == Activity::Active)
+    }
+
     /// Folds per-kind activity and rule-specific `conditions` into one [`RuleSummary`].
     #[cfg(any(feature = "native", test))]
     fn summarize(&self, subject: Subject<'_>, mut conditions: Vec<String>) -> RuleSummary {
-        // A registry only runs on its index. Other kinds cannot enable it.
-        if let Subject::Custom(CustomRule::Registry(registry)) = subject {
-            let doc = self.for_doc(&registry.index);
+        // A registry with one index only runs there. Other kinds cannot enable it.
+        if let Subject::Custom(CustomRule::Registry(registry)) = subject
+            && let RegistryIndex::One(index) = &registry.index
+        {
+            let doc = self.for_doc(index);
             return match self.activity(subject, doc.kind()) {
                 Activity::OutOfScope | Activity::Unconfigured => RuleSummary::Off {
                     reason: format!("registry index has scope `{}`", doc.scope()),
@@ -179,8 +198,8 @@ impl CompiledPolicy {
         let mut off_kinds = Vec::new();
         let mut first_reason = None;
         let mut out_of_scope_configured = false;
-        for kind in iter::once(None).chain(self.kinds.iter().map(Some)) {
-            match (self.activity(subject, kind), kind) {
+        for (activity, kind) in self.activities(subject) {
+            match (activity, kind) {
                 (Activity::Active, None) => unclassified_active = true,
                 (Activity::Active, Some(kind)) => active_kinds.push(kind.name.as_str()),
                 (Activity::Off(reason), kind) => {
@@ -631,6 +650,21 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
                     .custom_applies(&policy.custom_rules[0])
             );
         }
+
+        // Many indexes may be of any kind, so their rule is summarized like any other.
+        let many = compile_for_test(
+            "[[kinds]]\nname = 'old'\nfiles = ['old/**']\nignore_rules = ['sections']\n\
+             [[rules.registry]]\nid = 'sections'\nindex_glob = '**/index.md'\nsource_dir_glob = '*/'",
+        )
+        .expect("compile");
+        assert_eq!(
+            state(&many, "sections"),
+            conditional("live docs except kinds: old; index_glob: **/index.md")
+        );
+        assert_eq!(
+            many.custom_rules[0].summary(),
+            "Registry parity between each `**/index.md` and directories `*` below its directory"
+        );
 
         // Source exclusions are a condition of the rule, whatever its summary says.
         let excluding = compile_for_test(

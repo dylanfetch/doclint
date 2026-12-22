@@ -144,7 +144,7 @@ impl PathIndex {
 
     /// Every indexed file and every unresolved link, sorted: for a caller that loads what
     /// it selects, so that an unresolved link fails there instead of going unnoticed.
-    pub(super) fn files_and_unresolved(&self) -> impl Iterator<Item = &RepoPath> {
+    pub(crate) fn files_and_unresolved(&self) -> impl Iterator<Item = &RepoPath> {
         self.files.union(&self.unresolved)
     }
 
@@ -161,6 +161,26 @@ impl PathIndex {
             }
         }
         Ok(matching)
+    }
+
+    /// Directories `wanted` accepts that hold an indexed file at any depth, sorted. They
+    /// are derived from the indexed files, so an empty, ignored, or symlinked directory is
+    /// none. A directory that may hold nothing but unresolved links has them examined
+    /// again, and the lookup fails when that is still impossible.
+    pub(crate) fn directories_matching(
+        &self,
+        wanted: impl Fn(&RepoPath) -> bool,
+    ) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
+        let mut dirs = directories_of(&self.files);
+        dirs.retain(|dir| wanted(dir));
+        for link in &self.unresolved {
+            let mut uncertain = directories_of([link]);
+            uncertain.retain(|dir| !dirs.contains(dir) && wanted(dir));
+            if !uncertain.is_empty() && self.is_indexed_file(link)? {
+                dirs.append(&mut uncertain);
+            }
+        }
+        Ok(dirs)
     }
 
     /// `true` for a link whose target the walk could not examine.
@@ -315,6 +335,21 @@ impl PathIndex {
             WikiMatch::Candidates(files)
         })
     }
+}
+
+/// Every directory below the lint root that holds one of `files` at any depth.
+pub(crate) fn directories_of<'a>(
+    files: impl IntoIterator<Item = &'a RepoPath>,
+) -> BTreeSet<RepoPath> {
+    let mut dirs = BTreeSet::new();
+    for file in files {
+        for dir in std::iter::successors(file.parent(), RepoPath::parent) {
+            if !dirs.insert(dir) {
+                break;
+            }
+        }
+    }
+    dirs
 }
 
 /// `false` for a file below a directory that holds Git internals or installed

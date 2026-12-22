@@ -2,8 +2,8 @@
 //!
 //! [`check`] prepares what active rules share across documents (compiled glossaries and
 //! the inbound-link map), runs every applicable document rule on every lint target in
-//! parallel, settles the batched path references, and runs each selected registry rule
-//! once on its index. A finding lands on a lint target, or on the index of a selected
+//! parallel, settles the batched path references, and runs each registry rule once on
+//! every selected index. A finding lands on a lint target, or on a selected index of a
 //! registry rule. `[[rules.semantic]]` rules are skipped: Tier 3 evaluates them in
 //! `crate::semantic`.
 
@@ -30,15 +30,15 @@ mod vocabulary;
 type DocResult<'a> = (Vec<Finding>, Vec<path_refs::Site<'a>>);
 
 /// Runs every applicable custom rule over the loaded targets, and every registry rule
-/// `selection` selected on its loaded index, returning the findings unsorted.
+/// on each loaded index `selection` selected for it, returning the findings unsorted.
 ///
-/// A registry rule is no document rule: the selection decides whether it runs, so its
+/// A registry rule is no document rule: the selection decides where it runs, so an
 /// index is checked once even when it is no lint target. An index that is no target
-/// receives the findings of its selected registry rules and of nothing else.
+/// receives the findings of the registry rules it is selected for and of nothing else.
 ///
-/// Fails when a glossary an active rule reads is invalid, when Git or the disk cannot
-/// say whether a referenced path or a source file exists, or when a selected index was
-/// not loaded.
+/// Fails when a glossary an active rule reads is invalid, when a registry glob matches
+/// nothing (see [`registry::require_matches`]), when Git or the disk cannot say whether
+/// a referenced path or a source exists, or when a selected index was not loaded.
 pub(crate) fn check(
     policy: &CompiledPolicy,
     selection: &Selection,
@@ -84,18 +84,21 @@ pub(crate) fn check(
     }
     path_refs::settle(index, &sites, &mut findings)?;
 
-    for rule in &policy.custom_rules {
-        let CustomRule::Registry(rule) = rule else {
+    for custom in &policy.custom_rules {
+        let CustomRule::Registry(rule) = custom else {
             continue;
         };
-        if !selection.registries.contains(&rule.header.id) {
-            continue;
+        if policy.custom_can_run(custom) {
+            registry::require_matches(rule, index)?;
         }
-        let Some(doc) = docs.get(&rule.index) else {
-            return Err(WorkspaceError::MissingText(rule.index.clone()).into());
-        };
-        let ctx = DocContext::new(policy, index, docs, (&rule.index, doc));
-        registry::check(&ctx, rule, &mut findings)?;
+        let selected = selection.registries.get(&rule.header.id);
+        for path in selected.into_iter().flatten() {
+            let Some(doc) = docs.get(path) else {
+                return Err(WorkspaceError::MissingText(path.clone()).into());
+            };
+            let ctx = DocContext::new(policy, index, docs, (path, doc));
+            registry::check(&ctx, rule, &mut findings)?;
+        }
     }
     Ok(findings)
 }
@@ -191,7 +194,7 @@ fn source_files<'a>(
     index.files_matching(|file| file != doc && is_source(file))
 }
 
-/// Relative link from the directory of `from` to the file `to`.
+/// Relative link from the directory of `from` to the file or directory `to`.
 fn relative_link(from: &RepoPath, to: &RepoPath) -> String {
     let dirs: Vec<&str> = from
         .parent_str()
@@ -200,7 +203,7 @@ fn relative_link(from: &RepoPath, to: &RepoPath) -> String {
         .collect();
     let target: Vec<&str> = to.as_str().split('/').collect();
     let shared = dirs.iter().zip(&target).take_while(|(a, b)| a == b);
-    // The file name of `to` is never a shared directory.
+    // The last segment of `to` is never a shared directory.
     let shared = shared.count().min(target.len().saturating_sub(1));
     let ups = std::iter::repeat_n("..", dirs.len() - shared);
     let parts: Vec<&str> = ups.chain(target.iter().skip(shared).copied()).collect();

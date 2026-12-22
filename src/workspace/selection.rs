@@ -1,6 +1,7 @@
 //! Stage 1: which files exist, which are lint targets, and what changed.
 
-use std::collections::BTreeSet;
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "native")]
 use std::fs;
 #[cfg(feature = "native")]
@@ -13,9 +14,10 @@ use ignore::WalkBuilder;
 
 #[cfg(feature = "native")]
 use super::WorkspaceError;
+use super::index::directories_of;
 #[cfg(feature = "native")]
 use crate::config::Settings;
-use crate::config::{CompiledPolicy, CustomRule, DocScope};
+use crate::config::{CompiledPolicy, CustomRule, DocScope, RegistrySource};
 use crate::diagnostic::RepoPath;
 #[cfg(feature = "native")]
 use crate::git::{GitContext, is_absent};
@@ -70,14 +72,17 @@ pub struct Selection {
     /// Changed paths of `frozen` scope inside the `--file` scope, sorted. Deleted and
     /// renamed-away paths stay listed, and whether `FRZ001` is enabled plays no part.
     pub frozen_changed: Vec<RepoPath>,
-    /// `[[rules.registry]]` rules this run evaluates, each once on its index.
+    /// Indexes each `[[rules.registry]]` rule is evaluated on, once each and in path
+    /// order. A rule without a selected index is absent.
     ///
-    /// The rule must apply to its index, and the index must be an included file of
-    /// `inventory`, or an `unresolved` link, inside the `--file` scope. Without a diff base that makes the index a target.
-    /// Under one, the rule also runs when the index did not change but a path the index
-    /// must list did: added, edited, deleted, or renamed, and whether or not it is a
-    /// document. The index then receives the findings of this rule and of no other.
-    pub registries: BTreeSet<CustomRuleId>,
+    /// The rule must apply to the index, and the index must be an included file of
+    /// `inventory`, or an `unresolved` link, inside the `--file` scope. Without a diff
+    /// base that makes the index a target. Under one, an index that did not change is
+    /// also selected when a path it must list did: added, edited, deleted, or renamed,
+    /// and whether or not it is a document. A directory it must list counts as changed
+    /// when a path below it changed and no unchanged indexed file is left there. Such an
+    /// index receives the findings of these rules and of no other.
+    pub registries: BTreeMap<CustomRuleId, Vec<RepoPath>>,
 }
 
 impl Selection {
@@ -167,31 +172,13 @@ impl Selection {
             })
             .map(|&path| path.clone())
             .collect();
-        let registries = policy
-            .custom_rules
-            .iter()
-            .filter_map(|custom| {
-                let CustomRule::Registry(rule) = custom else {
-                    return None;
-                };
-                let index = &rule.index;
-                let eligible = (inventory.contains(index) || unresolved.contains(index))
-                    && in_scope(index)
-                    && policy.for_doc(index).custom_applies(custom);
-                // Evidence is any changed path the settings and optional Git ignores do not
-                // exclude: `include` and whether the path still exists play no part.
-                let evidence = |path: &RepoPath| {
-                    path == index
-                        || (!settings.ignore_set.is_match(path)
-                            && !gitignored.contains(path)
-                            && rule.is_source(path))
-                };
-                let triggered = changed
-                    .as_ref()
-                    .is_none_or(|changed| changed.iter().any(|path| evidence(path)));
-                (eligible && triggered).then(|| rule.header.id.clone())
-            })
-            .collect();
+        let candidates = Candidates {
+            inventory: &inventory,
+            unresolved: &unresolved,
+            changed: changed.as_ref(),
+            gitignored,
+        };
+        let registries = candidates.registries(policy, in_scope);
         Self {
             inventory,
             unresolved,
@@ -200,6 +187,83 @@ impl Selection {
             frozen_changed,
             registries,
         }
+    }
+}
+
+/// Gathered paths that registry indexes are selected from.
+struct Candidates<'a> {
+    inventory: &'a BTreeSet<RepoPath>,
+    unresolved: &'a BTreeSet<RepoPath>,
+    /// `None` without a diff base.
+    changed: Option<&'a BTreeSet<&'a RepoPath>>,
+    gitignored: &'a BTreeSet<RepoPath>,
+}
+
+impl Candidates<'_> {
+    /// See [`Selection::registries`].
+    fn registries(
+        &self,
+        policy: &CompiledPolicy,
+        in_scope: impl Fn(&RepoPath) -> bool,
+    ) -> BTreeMap<CustomRuleId, Vec<RepoPath>> {
+        // Evidence is any changed path the settings and optional Git ignores do not
+        // exclude: `include` and whether the path still exists play no part.
+        let evidence: Option<Vec<&RepoPath>> = self.changed.map(|changed| {
+            let ignored =
+                |path| policy.settings.ignore_set.is_match(path) || self.gitignored.contains(path);
+            changed
+                .iter()
+                .copied()
+                .filter(|path| !ignored(path))
+                .collect()
+        });
+        // Only a rule that lists directories pays for walking the inventory.
+        let touched = LazyCell::new(|| evidence.as_ref().map(|paths| self.touched_dirs(paths)));
+
+        let mut registries = BTreeMap::new();
+        for custom in &policy.custom_rules {
+            let CustomRule::Registry(rule) = custom else {
+                continue;
+            };
+            let triggered = |index: &RepoPath| {
+                if self.changed.is_none_or(|changed| changed.contains(index)) {
+                    return true;
+                }
+                match rule.source {
+                    RegistrySource::File => {
+                        let mut paths = evidence.iter().flatten();
+                        paths.any(|path| rule.is_source(index, path))
+                    }
+                    RegistrySource::Directory => {
+                        let mut dirs = touched.iter().flatten();
+                        dirs.any(|dir| rule.is_source(index, dir))
+                    }
+                }
+            };
+            let indexes: Vec<RepoPath> = self
+                .inventory
+                .union(self.unresolved)
+                .filter(|path| rule.is_index(path) && in_scope(path))
+                .filter(|path| policy.for_doc(path).custom_applies(custom) && triggered(path))
+                .cloned()
+                .collect();
+            if !indexes.is_empty() {
+                registries.insert(rule.header.id.clone(), indexes);
+            }
+        }
+        registries
+    }
+
+    /// Directories with a path of `evidence` below them and no unchanged indexed file:
+    /// all that were added or removed, and those whose every file changed.
+    fn touched_dirs(&self, evidence: &[&RepoPath]) -> BTreeSet<RepoPath> {
+        let mut touched = directories_of(evidence.iter().copied());
+        if !touched.is_empty() {
+            let changed = |file: &RepoPath| self.changed.is_some_and(|set| set.contains(file));
+            let settled = directories_of(self.inventory.iter().filter(|file| !changed(file)));
+            touched.retain(|dir| !settled.contains(dir));
+        }
+        touched
     }
 }
 

@@ -10,7 +10,9 @@ use super::links::{LinkOccurrence, LinkOutcome, resolve_links};
 use super::selection::Selection;
 #[cfg(feature = "semantic")]
 use crate::config::SemanticContext;
-use crate::config::{CompiledPolicy, CustomRule, FactCheck, GlobList, Settings, VocabularySource};
+use crate::config::{
+    CompiledPolicy, CustomRule, FactCheck, GlobList, RegistryIndex, Settings, VocabularySource,
+};
 use crate::diagnostic::RepoPath;
 #[cfg(feature = "semantic")]
 use crate::markdown::ClaimUnit;
@@ -122,10 +124,10 @@ impl LoadedDocs {
     /// Documents not loaded yet that the Tier 1 and Tier 2 rules of `check` read.
     ///
     /// - Built-in rules: see [`LoadedDocs::builtin_extras`].
-    /// - Registry rules: their index document, so a missing index fails the load even
-    ///   when it is not a lint target, and so the rule can run on an index that did not
-    ///   change itself when `Selection::registries`, passed as `registries`, selects it.
-    ///   An unresolved index is left out while no selected rule needs it.
+    /// - Registry rules: the indexes `Selection::registries`, passed as `registries`,
+    ///   selects, so the rule can run on one that did not change itself. A literal `index`
+    ///   is read even when it is not selected, so a missing one fails the load, unless it
+    ///   is an unresolved link.
     /// - Vocabulary rules with a glossary: the glossary.
     /// - Facts rules, per check: every linked document for `forbid_target_frontmatter`,
     ///   the linked documents matching its `targets` for `date_within_linked`, and the
@@ -133,18 +135,27 @@ impl LoadedDocs {
     ///   checks read stored links and the target's own frontmatter only.
     pub fn check_extras(
         &self,
-        registries: &BTreeSet<CustomRuleId>,
+        registries: &BTreeMap<CustomRuleId, Vec<RepoPath>>,
         index: &PathIndex,
         policy: &CompiledPolicy,
     ) -> BTreeSet<RepoPath> {
         let mut extras = self.builtin_extras(policy);
         for rule in &policy.custom_rules {
-            if let CustomRule::Registry(registry) = rule
-                && policy.for_doc(&registry.index).custom_applies(rule)
-                && (registries.contains(&registry.header.id)
-                    || !index.is_unresolved(&registry.index))
+            let CustomRule::Registry(registry) = rule else {
+                continue;
+            };
+            extras.extend(
+                registries
+                    .get(&registry.header.id)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+            if let RegistryIndex::One(path) = &registry.index
+                && policy.for_doc(path).custom_applies(rule)
+                && !index.is_unresolved(path)
             {
-                extras.insert(registry.index.clone());
+                extras.insert(path.clone());
             }
         }
         let mut active_rules = vec![false; policy.custom_rules.len()];
