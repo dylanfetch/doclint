@@ -5,6 +5,7 @@
 //! when a referenced path is missing, mismatched, or unreadable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 
 use super::{Report, finding};
@@ -13,11 +14,11 @@ use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathEr
 #[cfg(feature = "native")]
 use crate::git::{GitContext, IgnoreChecker, IgnoreQuery, IgnoreStatus};
 use crate::markdown::CodeBlockKind;
-use crate::rules::DocContext;
 #[cfg(feature = "native")]
 use crate::rules::MAX_SUGGESTIONS;
 use crate::rules::links::{CandidateKind, MovedCandidates};
-use crate::workspace::{PathIndex, PathKind, WorkspaceError};
+use crate::rules::{BuiltinRule, DocContext};
+use crate::workspace::{LinkOrigin, PathIndex, PathKind, RepoTarget, WorkspaceError};
 
 /// Initial per-target candidate cap for the first `git check-ignore` batch.
 ///
@@ -35,6 +36,9 @@ pub(super) struct Site<'a> {
     written: &'a str,
     /// Repository path it names, after any `prefix_roots` shorthand is expanded.
     target: RepoPath,
+    /// The other place it may name under `doc_relative`: the same path from the
+    /// directory of its document.
+    beside: Option<RepoPath>,
     spelling: Spelling,
 }
 
@@ -48,10 +52,22 @@ enum Spelling {
     Either,
     /// No extension, and only a `/` suggests a path, as in `bin/tool` but also `N/A`,
     /// `origin/main`, and `text/html`: a file or a directory when its first component
-    /// is an existing directory, and otherwise no reference at all.
+    /// is an existing directory at a place it may start from, and otherwise no
+    /// reference at all.
     Unanchored,
     /// A trailing `/`, or a shorthand on its own: a directory.
     Directory,
+}
+
+impl Spelling {
+    /// `true` when something of `kind` satisfies a reference spelled this way.
+    const fn accepts(self, kind: PathKind) -> bool {
+        match kind {
+            PathKind::Missing => false,
+            PathKind::File => !matches!(self, Self::Directory),
+            PathKind::Directory => true,
+        }
+    }
 }
 
 /// What a code span or fence word refers to, when it is spelled like a repository path.
@@ -59,6 +75,8 @@ enum Reference<'a> {
     /// A path inside the lint root.
     Path {
         target: RepoPath,
+        /// See [`Site::beside`].
+        beside: Option<RepoPath>,
         spelling: Spelling,
     },
     /// A path that climbs out of the shorthand's directory, or out of the lint root.
@@ -77,6 +95,7 @@ pub(super) fn collect<'a>(
     findings: &mut Vec<Finding>,
 ) {
     let (source, parsed) = (ctx.doc.source.as_str(), &ctx.doc.parsed);
+    let labels = LinkLabels::new(ctx);
     let spans = parsed.inline_code.iter();
     let mut words: Vec<(usize, &str)> = spans
         .map(|span| {
@@ -111,17 +130,25 @@ pub(super) fn collect<'a>(
     }
 
     for (offset, written) in words {
-        let Some(reference) = classify(written, rule) else {
+        let Some(reference) = classify(written, ctx.path, rule) else {
             continue;
         };
+        if labels.owns(offset, written, &reference, rule) {
+            continue;
+        }
         let position = parsed.line_index.position(source, offset);
         match reference {
-            Reference::Path { target, spelling } => sites.push(Site {
+            Reference::Path {
+                target,
+                beside,
+                spelling,
+            } => sites.push(Site {
                 header: &rule.header,
                 file: ctx.path,
                 position,
                 written,
                 target,
+                beside,
                 spelling,
             }),
             Reference::Escapes(root) => {
@@ -144,6 +171,64 @@ pub(super) fn collect<'a>(
     }
 }
 
+/// The links of one document whose text may hold a code span that names their target.
+struct LinkLabels<'a> {
+    file: &'a RepoPath,
+    links: Vec<(&'a Range<usize>, &'a RepoTarget)>,
+    /// Whether `LNK001` reports the missing target of a link in this document.
+    missing_reported: bool,
+}
+
+impl<'a> LinkLabels<'a> {
+    fn new(ctx: &DocContext<'a>) -> Self {
+        let links = ctx.doc.links.iter();
+        let links = links.filter(|link| link.origin == LinkOrigin::BodyLink);
+        let links = links.filter_map(|link| Some((link.bytes(), link.outcome.repo_target()?.0)));
+        Self {
+            file: ctx.path,
+            links: links.collect(),
+            missing_reported: ctx.applies(BuiltinRule::Lnk001),
+        }
+    }
+
+    /// `true` when the code span at `offset` sits in a link to the very place it names,
+    /// and checking the link settles the span too: the link's target exists beside the
+    /// document, or is missing and reported by `LNK001`.
+    fn owns(
+        &self,
+        offset: usize,
+        written: &str,
+        reference: &Reference<'_>,
+        rule: &PathRefsRule,
+    ) -> bool {
+        let enclosing = self.links.iter().find(|(span, _)| span.contains(&offset));
+        let Some((_, linked)) = enclosing else {
+            return false;
+        };
+        let from_root = match reference {
+            Reference::Path { target, .. } => Some(target),
+            // `../x.md` may still name a place from the document's directory.
+            Reference::Escapes(_) => None,
+        };
+        // A shorthand names only the place it expands to.
+        let mut roots = rule.prefix_roots.iter();
+        let beside = if roots.any(|root| below(written, &root.prefix).is_some()) {
+            None
+        } else {
+            self.file.resolve_relative(written).ok()
+        };
+        match linked {
+            RepoTarget::Missing(path) => {
+                let named = from_root == Some(path) || beside.as_ref() == Some(path);
+                named && self.missing_reported
+            }
+            RepoTarget::File(path) => beside.as_ref() == Some(path) && !written.ends_with('/'),
+            RepoTarget::Directory(path) => beside.as_ref() == Some(path),
+            RepoTarget::Root | RepoTarget::Generated(_) => false,
+        }
+    }
+}
+
 /// Whitespace-separated words of `line` with their byte offsets.
 fn split_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
     let (mut rest, mut consumed) = (line, 0);
@@ -157,14 +242,19 @@ fn split_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// Decides whether `written` is a repository path reference the rule checks.
+/// Decides whether `written`, found in the document `file`, is a repository path
+/// reference the rule checks.
 ///
 /// The first matching `prefix_roots` shorthand wins; they are sorted longest first.
 /// Otherwise the text must be spelled as a path from the lint root. Placeholders, globs,
 /// URLs, and commands are never references. A path without a file extension may be a
 /// directory, so it is checked only under `check_dirs`, and unless it ends in `/`,
 /// starts with `./`, or uses a shorthand, only once [`settle`] finds its first directory.
-fn classify<'a>(written: &str, rule: &'a PathRefsRule) -> Option<Reference<'a>> {
+fn classify<'a>(written: &str, file: &RepoPath, rule: &'a PathRefsRule) -> Option<Reference<'a>> {
+    let bare = written.strip_prefix("./").unwrap_or(written);
+    if rule.ignore_paths.is_match_str(bare) {
+        return None;
+    }
     let mut roots = rule.prefix_roots.iter();
     let shorthand = roots.find_map(|root| Some((&root.root, below(written, &root.prefix)?)));
     let (root, path) = match shorthand {
@@ -179,16 +269,20 @@ fn classify<'a>(written: &str, rule: &'a PathRefsRule) -> Option<Reference<'a>> 
     if root.is_none() && !starts_at_lint_root(path) {
         return None;
     }
+    let explicit = root.is_some() || written.starts_with("./");
     // A real extension is plain letters and digits, unlike the tail of `text/vnd.x+json`.
+    // One without a letter is more likely a version, as in `org/model-1.2`, unless the
+    // text is explicit about being a path.
     let is_file = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| split_name(name).1.is_some());
+        .and_then(|name| split_name(name).1)
+        .is_some_and(|ext| explicit || ext.contains(char::is_alphabetic));
     let spelling = if path.is_empty() || path.ends_with('/') {
         Spelling::Directory
     } else if is_file {
         Spelling::File
-    } else if root.is_some() || written.starts_with("./") {
+    } else if explicit {
         Spelling::Either
     } else {
         Spelling::Unanchored
@@ -203,10 +297,29 @@ fn classify<'a>(written: &str, rule: &'a PathRefsRule) -> Option<Reference<'a>> 
         (Some(root), Ok(below)) => root.join(below.as_str()),
         (_, parsed) => parsed,
     };
-    match target {
-        Ok(target) => Some(Reference::Path { target, spelling }),
-        Err(RepoPathError::EscapesRoot(_)) => Some(Reference::Escapes(root)),
-        Err(_) => None,
+    let beside = if rule.doc_relative && root.is_none() {
+        match file.resolve_relative(path) {
+            // `../` in a top-level directory names the lint root, which always exists.
+            Err(RepoPathError::Empty) => return None,
+            beside => beside.ok(),
+        }
+    } else {
+        None
+    };
+    match (target, beside) {
+        (Ok(target), beside) => Some(Reference::Path {
+            beside: beside.filter(|beside| *beside != target),
+            target,
+            spelling,
+        }),
+        // `../x.md` leaves the lint root from there, but not from the document.
+        (Err(RepoPathError::EscapesRoot(_)), Some(target)) => Some(Reference::Path {
+            target,
+            beside: None,
+            spelling,
+        }),
+        (Err(RepoPathError::EscapesRoot(_)), None) => Some(Reference::Escapes(root)),
+        (Err(_), _) => None,
     }
 }
 
@@ -299,13 +412,25 @@ fn report_sites(
     let nowhere = MovedCandidates::default();
     for site in &survey.sites {
         let (written, target) = (site.written, &site.target);
-        if is_ignored(target, false) || (site.may_be_directory() && is_ignored(target, true)) {
+        let kind = survey.kinds.get(target).copied();
+        if kind.is_some_and(|kind| site.spelling.accepts(kind)) {
             continue;
         }
-        if let Some(unknown) = survey.unknown.remove(target) {
+        if site.places().any(|place| {
+            is_ignored(place, false) || (site.may_be_directory() && is_ignored(place, true))
+        }) {
+            continue;
+        }
+        if let Some(unknown) = site.places().find_map(|place| survey.unknown.remove(place)) {
             return Err(unknown);
         }
-        let kind = survey.kinds.get(target).copied();
+        // A file beside the document, spelled as a directory, is what the text means.
+        let beside = site.beside.as_ref();
+        let file_beside = beside.filter(|place| survey.kinds.get(place) == Some(&PathKind::File));
+        let (target, kind) = match (kind, file_beside) {
+            (Some(PathKind::Missing), Some(place)) => (place, Some(PathKind::File)),
+            _ => (target, kind),
+        };
         let (problem, remedy) = match (kind, site.spelling) {
             (Some(PathKind::Missing), Spelling::Directory) => (
                 "does not exist",
@@ -342,6 +467,19 @@ impl Site<'_> {
     const fn may_be_directory(&self) -> bool {
         !matches!(self.spelling, Spelling::File)
     }
+
+    /// The first directory of the path in each place it may name.
+    fn first_dirs(&self) -> impl Iterator<Item = RepoPath> {
+        let first = self.target.as_str().split('/').next().unwrap_or_default();
+        let beside = self.beside.as_ref();
+        let beside = beside.and_then(|_| self.file.resolve_relative(first).ok());
+        RepoPath::parse(first).ok().into_iter().chain(beside)
+    }
+
+    /// Every place the reference may name; one that fits is enough.
+    fn places(&self) -> impl Iterator<Item = &RepoPath> {
+        std::iter::once(&self.target).chain(&self.beside)
+    }
 }
 
 /// What the index and the disk say about the gathered sites: everything [`settle`]
@@ -363,24 +501,39 @@ impl<'a> Survey<'a> {
     /// Looks up each distinct first directory and each distinct target once, and gathers
     /// the candidates of every missing file.
     ///
-    /// Fails when the disk cannot say whether a first directory exists.
+    /// Fails when the disk cannot say whether a first directory exists, and no other place
+    /// the reference may start from has one.
     fn new(index: &'a PathIndex, gathered: &'a [Site<'a>]) -> Result<Self, WorkspaceError> {
-        let mut first_dirs: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut first_dirs: BTreeMap<RepoPath, bool> = BTreeMap::new();
         let mut sites = Vec::with_capacity(gathered.len());
         for site in gathered {
             if site.spelling == Spelling::Unanchored {
-                let first = site.target.as_str().split('/').next().unwrap_or_default();
-                let exists = if let Some(&known) = first_dirs.get(first) {
-                    known
-                } else {
-                    let exists = match RepoPath::parse(first) {
-                        Ok(dir) => index.kind(&dir)? == PathKind::Directory,
-                        Err(_) => false,
+                // One confirmed directory is enough, whatever the other lookup says.
+                let (mut anchored, mut failed) = (false, None);
+                for dir in site.first_dirs() {
+                    anchored = if let Some(&known) = first_dirs.get(&dir) {
+                        known
+                    } else {
+                        match index.kind(&dir) {
+                            Ok(kind) => {
+                                let exists = kind == PathKind::Directory;
+                                first_dirs.insert(dir, exists);
+                                exists
+                            }
+                            Err(err) => {
+                                failed.get_or_insert(err);
+                                false
+                            }
+                        }
                     };
-                    first_dirs.insert(first, exists);
-                    exists
-                };
-                if !exists {
+                    if anchored {
+                        break;
+                    }
+                }
+                if !anchored {
+                    if let Some(err) = failed {
+                        return Err(err);
+                    }
                     continue;
                 }
             }
@@ -390,17 +543,26 @@ impl<'a> Survey<'a> {
         let (mut kinds, mut unknown) = (BTreeMap::new(), BTreeMap::new());
         let mut missing_files: BTreeSet<&'a RepoPath> = BTreeSet::new();
         for site in &sites {
-            let target = &site.target;
-            if !kinds.contains_key(target) && !unknown.contains_key(target) {
-                match index.kind(target) {
-                    Ok(kind) => {
-                        kinds.insert(target, kind);
-                    }
-                    Err(err) => {
-                        unknown.insert(target, err);
+            for place in site.places() {
+                if !kinds.contains_key(place) && !unknown.contains_key(place) {
+                    match index.kind(place) {
+                        Ok(kind) => {
+                            kinds.insert(place, kind);
+                        }
+                        Err(err) => {
+                            unknown.insert(place, err);
+                        }
                     }
                 }
             }
+        }
+        // A reference that fits beside its document needs no finding, remedy, or Git query.
+        sites.retain(|site| {
+            let beside = site.beside.as_ref().and_then(|place| kinds.get(place));
+            !beside.is_some_and(|&kind| site.spelling.accepts(kind))
+        });
+        for site in &sites {
+            let target = &site.target;
             if kinds.get(target) == Some(&PathKind::Missing) && site.spelling != Spelling::Directory
             {
                 missing_files.insert(target);
@@ -428,11 +590,8 @@ impl<'a> Survey<'a> {
     /// `true` when Git ignore status can change whether `site` emits a finding or error.
     #[cfg(feature = "native")]
     fn site_needs_git(&self, site: &Site<'_>) -> bool {
-        self.unknown.contains_key(&site.target)
-            || matches!(
-                (self.kinds.get(&site.target).copied(), site.spelling),
-                (Some(PathKind::Missing), _) | (Some(PathKind::File), Spelling::Directory)
-            )
+        let kind = self.kinds.get(&site.target);
+        kind.is_none_or(|&kind| !site.spelling.accepts(kind))
     }
 
     /// The initial deduplicated ignore batch: every failing, mismatched, or unreadable
@@ -445,9 +604,11 @@ impl<'a> Survey<'a> {
             if !self.site_needs_git(site) {
                 continue;
             }
-            asked.insert(IgnoreQuery::path(site.target.clone()));
-            if site.may_be_directory() {
-                asked.insert(IgnoreQuery::dir(site.target.clone()));
+            for place in site.places() {
+                asked.insert(IgnoreQuery::path(place.clone()));
+                if site.may_be_directory() {
+                    asked.insert(IgnoreQuery::dir(place.clone()));
+                }
             }
         }
         for candidates in self.moved.values() {
@@ -481,8 +642,10 @@ impl<'a> Survey<'a> {
             {
                 continue;
             }
-            let ignored = checker.is_ignored(&site.target, false)
-                || (site.may_be_directory() && checker.is_ignored(&site.target, true));
+            let ignored = site.places().any(|place| {
+                checker.is_ignored(place, false)
+                    || (site.may_be_directory() && checker.is_ignored(place, true))
+            });
             if !ignored {
                 active_missing.insert(&site.target);
             }
@@ -574,10 +737,13 @@ mod tests {
     /// `file <path>`, `either <path>`, `unanchored <path>`, `dir <path>`, `escapes`, or
     /// `-` for text that is no reference.
     fn show(written: &str, rule: &PathRefsRule) -> String {
-        match classify(written, rule) {
+        let file = RepoPath::parse("pkg/docs/a.md").expect("valid repo path");
+        match classify(written, &file, rule) {
             None => "-".to_owned(),
             Some(Reference::Escapes(_)) => "escapes".to_owned(),
-            Some(Reference::Path { target, spelling }) => {
+            Some(Reference::Path {
+                target, spelling, ..
+            }) => {
                 let spelling = match spelling {
                     Spelling::File => "file",
                     Spelling::Either => "either",
@@ -616,6 +782,11 @@ mod tests {
             ("--config/a.toml", "-"),
             ("std::fs/a.rs", "-"),
             ("application/vnd.api+json", "-"),
+            // A suffix without a letter is a version, unless the text says "path".
+            ("org/model-1.14", "-"),
+            ("org/model-v1.2", "-"),
+            ("./man/tool.1", "file man/tool.1"),
+            ("data/train.h5", "file data/train.h5"),
             ("", "-"),
         ] {
             assert_eq!(show(written, &files_only), expected, "`{written}`");
@@ -634,12 +805,37 @@ mod tests {
             ("text/html", "unanchored text/html"),
             ("@org/pkg", "unanchored @org/pkg"),
             ("origin/main.rs", "file origin/main.rs"),
+            ("org/model-1.14", "unanchored org/model-1.14"),
             ("rules", "-"),
         ] {
             assert_eq!(show(written, &with_dirs), expected, "`{written}`");
         }
         for noise in ["N/A", "origin/main", "org/repo", "text/html", "@org/pkg"] {
             assert_eq!(show(noise, &files_only), "-", "`{noise}`");
+        }
+    }
+
+    #[test]
+    fn ignored_references_are_matched_as_written() {
+        let rule = rule(
+            "check_dirs = true\nignore_paths = ['tools/list', 'src/', 'ops/**', '@app/gen/**', '../up/**']\n\
+             [rules.path_refs.prefix_roots]\n'@app' = 'packages/app'",
+        );
+        for (written, expected) in [
+            ("tools/list", "-"),
+            ("tools/lists", "unanchored tools/lists"),
+            // Only the bare directory is exempt, not what lies below it.
+            ("src/", "-"),
+            ("./src/", "-"),
+            ("src/gone.rs", "file src/gone.rs"),
+            ("ops/a/run.json", "-"),
+            // The shorthand as written, not the directory it stands for.
+            ("@app/gen/x.rs", "-"),
+            ("packages/app/gen/x.rs", "file packages/app/gen/x.rs"),
+            ("../up/x.md", "-"),
+            ("../other/x.md", "escapes"),
+        ] {
+            assert_eq!(show(written, &rule), expected, "`{written}`");
         }
     }
 
@@ -657,13 +853,18 @@ mod tests {
         let file = RepoPath::parse("doc.md").expect("valid repo path");
         let sites: Vec<Site<'_>> = written
             .iter()
-            .filter_map(|&written| match classify(written, rule)? {
-                Reference::Path { target, spelling } => Some(Site {
+            .filter_map(|&written| match classify(written, &file, rule)? {
+                Reference::Path {
+                    target,
+                    beside,
+                    spelling,
+                } => Some(Site {
                     header: &rule.header,
                     file: &file,
                     position: Position::Document,
                     written,
                     target,
+                    beside,
                     spelling,
                 }),
                 Reference::Escapes(_) => None,

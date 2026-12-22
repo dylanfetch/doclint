@@ -211,6 +211,10 @@ rule_table!(RawPathRefs {
     #[serde(default)]
     check_dirs: bool,
     #[serde(default)]
+    doc_relative: bool,
+    #[serde(default)]
+    ignore_paths: Vec<String>,
+    #[serde(default)]
     fenced_flags: Vec<String>,
 });
 
