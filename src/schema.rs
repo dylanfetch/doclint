@@ -541,15 +541,19 @@ fn corpus_rule_sections() -> Vec<Section> {
         Section {
             name: "rules.path_refs",
             header: "[[rules.path_refs]]",
-            summary: "Backticked repository paths must exist. A path is written from the lint root with at least one `/`; placeholders, globs, URLs, commands, and paths Git ignores are skipped. A missing file's remedy names where it may have moved: files of the same name, those sharing the most trailing directories first, never one that Git ignores or that sits below `.git` or `node_modules`.",
+            summary: "Backticked repository paths must exist. A path is written from the lint root with at least one `/`; placeholders, globs, URLs, commands, and paths Git ignores are skipped. A link label that names its own link's missing target is left to `LNK001` when that rule is on. A missing file's remedy names where it may have moved: files of the same name, those sharing the most trailing directories first, never one that Git ignores or that sits below `.git` or `node_modules`.",
             fields: doc_rule_fields(vec![
                 optional("prefix_roots", Type::TextMap, "{}", "Shorthand prefix mapped to a repository directory. The longest matching prefix wins, and `..` may not leave the directory."),
-                optional("check_dirs", Type::Bool, "false", "Also check paths that may name directories. A trailing `/`, a leading `./`, or a `prefix_roots` shorthand always marks one. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not references."),
+                optional("check_dirs", Type::Bool, "false", "Also check paths that may name directories. A trailing `/`, a leading `./`, or a `prefix_roots` shorthand always marks one. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not references. An all-digit suffix, as in `org/model-1.2`, is no file extension."),
+                optional("doc_relative", Type::Bool, "false", "Also accept a path that exists relative to its document's directory, as in a package README that names its own `src/app.py`. `prefix_roots` shorthands never resolve this way."),
+                optional("ignore_paths", Type::Globs, "[]", "References that are not checked, matched as written in the document apart from a leading `./`. `src/` exempts only that spelling; `ops/**` exempts everything below it."),
                 optional("fenced_flags", Type::Texts, "[]", "Fence info-string words whose code blocks are scanned word by word for paths too."),
             ]),
             example: r#"[[rules.path_refs]]
 id = "paths-exist"
 check_dirs = true
+# Names of a remote bucket and a protocol method, not repository paths.
+ignore_paths = ["artifacts/**", "tools/list"]
 
 [rules.path_refs.prefix_roots]
 "@app/" = "packages/app/src""#,

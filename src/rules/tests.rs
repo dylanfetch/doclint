@@ -1253,6 +1253,95 @@ fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
 }
 
 #[test]
+fn doc_relative_path_refs_also_accept_paths_beside_the_document() {
+    let tree = TempTree::repo("rules-path-refs-beside");
+    tree.write(".gitignore", "out/\n");
+    for file in [
+        "src/root.rs",
+        "pkg/src/app.py",
+        "pkg/api/v1/a.md",
+        "shared/x.md",
+    ] {
+        tree.write(file, "");
+    }
+    tree.write(
+        "pkg/README.md",
+        "Beside: `src/app.py`, `./src/app.py`, `src/`, `../shared/x.md`; from the root: `src/root.rs`.\n\
+         Ignored only here: `out/run.json`.\n\
+         Wrong: `src/gone.py`, `src/app.py/`, `../shared/gone.md`, `../../x.md`, `@s/app.py`.\n",
+    );
+    let config = |key: &str| {
+        format!(
+            "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n{key}\n\
+             [rules.path_refs.prefix_roots]\n'@s' = 'src'\n"
+        )
+    };
+    let found = |key: &str| -> Vec<String> {
+        let findings = lint(&tree, &config(key));
+        let written = findings.iter().map(|line| {
+            let (_, rest) = line.split_once("path_ref:").expect("path_ref finding");
+            rest.split(" => ").next().unwrap_or(rest).to_owned()
+        });
+        written.collect()
+    };
+    let wrong = [
+        "src/gone.py",
+        "src/app.py/",
+        "../shared/gone.md",
+        "../../x.md",
+        "@s/app.py",
+    ];
+    assert_eq!(found("doc_relative = true"), wrong);
+    // Off by default: each of them is looked up from the lint root alone.
+    let by_default = [
+        &["src/app.py", "./src/app.py", "../shared/x.md"][..],
+        &wrong,
+    ]
+    .concat();
+    assert_eq!(found(""), by_default);
+}
+
+#[test]
+fn a_link_label_naming_its_own_missing_target_is_left_to_the_link_rule() {
+    let tree = TempTree::new("rules-path-refs-labels");
+    tree.write("src/lib.rs", "");
+    tree.write("docs/real.md", "");
+    tree.write(
+        "docs/a.md",
+        "[`src/gone.rs`](../src/gone.rs) [the `docs/gone.md` file](gone.md)\n\
+         [`sub/gone.md`](sub/gone.md) [`../docs/real.md`](real.md)\n\
+         [`src/other.rs`](../src/gone.rs) [`src/lib.rs/`](../src/lib.rs)\n",
+    );
+    let config = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n";
+    let refs = |config: &str| -> Vec<String> {
+        let findings = lint(&tree, config).into_iter();
+        let refs = findings.filter(|line| line.starts_with("paths "));
+        refs.map(|line| line.split(" => ").next().unwrap_or_default().to_owned())
+            .collect()
+    };
+    // A label that names something else, or a file as a directory, is still checked.
+    assert_eq!(
+        refs(config),
+        [
+            "paths docs/a.md:3:2 path_ref:src/other.rs",
+            "paths docs/a.md:3:35 path_ref:src/lib.rs/",
+        ]
+    );
+    // With `LNK001` off nothing else would report the missing targets.
+    let alone = format!("[settings]\nignore_rules = ['LNK001']\n{config}");
+    assert_eq!(
+        refs(&alone),
+        [
+            "paths docs/a.md:1:2 path_ref:src/gone.rs",
+            "paths docs/a.md:1:38 path_ref:docs/gone.md",
+            "paths docs/a.md:2:2 path_ref:sub/gone.md",
+            "paths docs/a.md:3:2 path_ref:src/other.rs",
+            "paths docs/a.md:3:35 path_ref:src/lib.rs/",
+        ]
+    );
+}
+
+#[test]
 fn path_refs_overflow_batches_handle_many_ignored_candidates_and_mixed_spellings() {
     let tree = TempTree::repo("rules-path-refs-overflow");
     // Ignore 18 same-name copies (`ignored_same_*`), 18 similar-stem copies (`ignored_sim_*`),

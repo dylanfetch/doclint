@@ -304,6 +304,10 @@ pub struct PathRefsRule {
     pub prefix_roots: Vec<PrefixRoot>,
     /// Also check paths that name directories.
     pub check_dirs: bool,
+    /// Also accept a path that exists relative to the directory of its document.
+    pub doc_relative: bool,
+    /// References that are not checked, matched as written.
+    pub ignore_paths: GlobList,
     /// Fence info-string flags whose code blocks are scanned for paths too.
     pub fenced_flags: BTreeSet<String>,
 }
@@ -340,6 +344,8 @@ impl PathRefsRule {
             docs: DocMatcher::compile(raw.files.as_deref(), &raw.exclude, context)?,
             prefix_roots,
             check_dirs: raw.check_dirs,
+            doc_relative: raw.doc_relative,
+            ignore_paths: GlobList::compile(&raw.ignore_paths, &format!("{context}.ignore_paths"))?,
             fenced_flags,
         })
     }
@@ -736,11 +742,13 @@ mod tests {
     fn path_refs_registry_and_generated_rules_compile_their_matchers() {
         let CustomRule::PathRefs(refs) = only_rule(
             "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\nfenced_flags = ['tree']\n\
+             doc_relative = true\nignore_paths = ['./ops/**']\n\
              [rules.path_refs.prefix_roots]\n'@app/' = 'packages/app/src'\n'@app/ui/' = './packages/ui/'",
         ) else {
             panic!("expected a path_refs rule");
         };
         assert!(refs.check_dirs && refs.fenced_flags.contains("tree"));
+        assert!(refs.doc_relative && refs.ignore_paths.is_match_str("ops/run.json"));
         let roots: Vec<(&str, &str)> = refs
             .prefix_roots
             .iter()
