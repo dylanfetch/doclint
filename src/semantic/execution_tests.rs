@@ -162,7 +162,7 @@ fn lint_with(
     let requests = server.map_or_default(MockServer::requests);
     let posted = requests.iter().filter_map(|request| {
         let (head, body) = request.split_once("\r\n\r\n")?;
-        let post = head.starts_with("POST /api/alpha/decisions ");
+        let post = head.starts_with("POST /api/v1/decisions ");
         post.then(|| serde_json::from_str(body).expect("JSON body"))
     });
     Lint {
