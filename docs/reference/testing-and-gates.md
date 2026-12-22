@@ -20,7 +20,8 @@ Full mode also runs these steps between hygiene and dogfood.
 ## GitHub Workflows
 
 - **`.github/workflows/ci.yml`** runs `python3 scripts/check.py --full` and `python3 scripts/check-wasm.py` on every pull request and push to `main`. It adds no check of its own and does not replace the local gate.
-- **`.github/workflows/release.yml`** builds the release archive and runs it in older and newer Linux containers. A pull request that changes packaging stops there. A `v*` tag also publishes the GitHub Release, after confirming that the tag matches the version in `Cargo.toml` and is on `main`.
+- **`.github/workflows/release.yml`** builds the release archive and runs it in older and newer Linux containers. A pull request that changes packaging stops there. A `v*` tag also publishes the GitHub Release, after confirming that the tag matches the version in `Cargo.toml` and is on `main`. The release notes are that version's section of [CHANGELOG.md](../../CHANGELOG.md) above GitHub's generated list, so the build fails without one, and on a tag also while its heading says `(unreleased)`: put the release date there first.
+- **Version after a release:** the first PR that changes what users see raises the version in both `Cargo.toml` files and `Cargo.lock` and opens its changelog section, so builds of `main` never pass for the released version.
 - Both pin one Rust toolchain in `RUSTUP_TOOLCHAIN`; raise the two together.
 
 ## `pre-push` Hook & WIP Checkpoint Override

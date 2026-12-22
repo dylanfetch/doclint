@@ -153,6 +153,7 @@ fn a_closed_output_pipe_keeps_the_exit_status_and_stays_quiet() {
         assert_eq!(output.status.code(), Some(code), "{args:?}");
         assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{args:?}");
     };
+    fs::write(dir.join("b.md"), "Fine.\n").expect("write document");
     quiet(&["check"], 0);
     quiet(&["schema", "--format", "json"], 0);
     quiet(&["--help"], 0);
@@ -302,9 +303,10 @@ fn init_creates_a_usable_config_and_never_overwrites() {
 #[test]
 fn check_reports_text_and_json_with_verdict_exit_codes() {
     let dir = workdir("check-report");
+    fs::write(dir.join("a.md"), "Fine.\n").expect("write document");
     assert_eq!(
         report(&doclint(&dir, &["check"]), 0),
-        "verdict: pass (0 errors, 0 warnings)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings)\n"
     );
     fs::write(dir.join("a.md"), BROKEN_LINK).expect("write document");
     fs::write(dir.join("b.md"), "##\n").expect("write document");
@@ -315,10 +317,10 @@ fn check_reports_text_and_json_with_verdict_exit_codes() {
          remedy: fix the link path, or create `gone.md`\n\n\
          warning[STR002] b.md:1:1: empty `##` heading renders no text\n  \
          remedy: add the heading text, or delete the empty heading line\n\n\
-         verdict: fail (1 error, 1 warning)\n"
+         verdict: fail (2 files, 1 error, 1 warning)\n"
     );
     // Warnings alone exit 2, or 1 under `--deny-warnings`, with the verdict unchanged.
-    let warn = "verdict: warn (0 errors, 1 warning)\n";
+    let warn = "verdict: warn (1 file, 0 errors, 1 warning)\n";
     let only_b = ["check", ".", "--file", "b.md", "--summary"];
     assert_eq!(report(&doclint(&dir, &only_b), 2), warn);
     let denied = [&only_b[..], &["--deny-warnings"]].concat();
@@ -343,7 +345,7 @@ fn check_reports_text_and_json_with_verdict_exit_codes() {
     .expect("summary JSON");
     assert_eq!(
         summary,
-        serde_json::json!({ "verdict": "fail", "errors": 1, "warnings": 1 })
+        serde_json::json!({ "verdict": "fail", "files": 2, "errors": 1, "warnings": 1 })
     );
 
     assert!(
@@ -391,7 +393,7 @@ fn published_and_malformed_links_keep_written_identities_across_reports_and_base
     );
     assert_eq!(
         report(&doclint(&dir, &["check", "--baseline", "accepted.txt"]), 0),
-        "verdict: pass (0 errors, 0 warnings, 2 baselined)\n"
+        "verdict: pass (2 files, 0 errors, 0 warnings, 2 baselined)\n"
     );
 }
 
@@ -483,7 +485,7 @@ fn undeclared_schemes_and_unmounted_file_urls_are_reported_as_written_until_decl
         format!(
             "error[LNK001] a.md:2:1: {scheme}\n  remedy: {extend}\n\n\
              error[LNK003] a.md:4:1: {host}\n  remedy: {mount}\n\n\
-             verdict: fail (2 errors, 0 warnings)\n"
+             verdict: fail (1 file, 2 errors, 0 warnings)\n"
         )
     );
     let json: Value =
@@ -515,7 +517,7 @@ fn undeclared_schemes_and_unmounted_file_urls_are_reported_as_written_until_decl
     .expect("write config");
     assert_eq!(
         report(&doclint(&dir, &["check"]), 0),
-        "verdict: pass (0 errors, 0 warnings)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings)\n"
     );
     // Replacing the schemes instead drops the defaults.
     fs::write(
@@ -558,6 +560,47 @@ fn a_file_given_as_root_names_the_flags_that_take_one() {
 }
 
 #[test]
+fn a_whole_tree_check_that_selects_no_file_fails() {
+    let dir = workdir("check-no-targets");
+    git(&dir, &["init", "--quiet"]);
+    fs::write(dir.join("a.md"), BROKEN_LINK).expect("write document");
+    let config = "[settings]\ninclude = ['dcs/**/*.md', 'guide/*.md']\n";
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+
+    let whole: [&[&str]; 4] = [
+        &[],
+        &["--summary"],
+        &["--format", "json"],
+        &["--write-baseline", "accepted.txt"],
+    ];
+    for extra in whole {
+        let refused = failure(&doclint(&dir, &[&["check"][..], extra].concat()));
+        assert_eq!(
+            refused,
+            "doclint: error: nothing to lint: no file that is not ignored matches \
+             `settings.include` (`dcs/**/*.md`, `guide/*.md`); correct the globs, or see whether \
+             `settings.ignore`, `settings.extend_ignore`, or `settings.respect_gitignore` leaves \
+             the files out\n",
+            "{extra:?}"
+        );
+    }
+    assert!(!dir.join("accepted.txt").exists());
+
+    // Inspection shows what the config selects, and a scoped run may have nothing to do.
+    assert_eq!(stdout(&doclint(&dir, &["check", "--list-files"])), "");
+    let explained = stdout(&doclint(&dir, &["check", "--explain"]));
+    assert!(explained.starts_with("targets: 0 file(s)\n"), "{explained}");
+    for scope in [["--file", "a.md"], ["--diff-base", "HEAD"]] {
+        assert_eq!(
+            report(&doclint(&dir, &["check", scope[0], scope[1]]), 0),
+            "verdict: pass (0 files, 0 errors, 0 warnings)\n"
+        );
+    }
+}
+
+#[test]
 fn check_scopes_repeated_files_by_a_real_diff() {
     let dir = workdir("check-diff");
     git(&dir, &["init", "--quiet"]);
@@ -584,7 +627,7 @@ fn check_scopes_repeated_files_by_a_real_diff() {
     assert_eq!(stdout(&targets), "a.md\n");
     let text = report(&doclint(&dir, &[&["check"][..], &scoped].concat()), 1);
     assert!(text.starts_with("error[LNK001] a.md:1:1"), "{text}");
-    assert!(text.ends_with("\n\nverdict: fail (1 error, 0 warnings)\n"));
+    assert!(text.ends_with("\n\nverdict: fail (1 file, 1 error, 0 warnings)\n"));
     assert_eq!(text.matches("error[").count(), 1, "{text}");
 
     let bad_base = failure(&doclint(&dir, &["check", "--diff-base", "no-such-rev"]));
@@ -615,10 +658,14 @@ fn a_changed_source_runs_its_registry_rule_on_an_unchanged_index() {
     // The index did not change and is no lint target, yet the new document it does not
     // list is reported on it; the excluded draft is owed no link.
     let diff = ["check", "--diff-base", "HEAD"];
-    let unlisted = "error[index] README.md: `docs/b.md` matches `docs/*.md` but this index does not link to it\n  \
-                    remedy: add a link to `docs/b.md`, or remove the file\n\n\
-                    verdict: fail (1 error, 0 warnings)\n";
-    assert_eq!(report(&doclint(&dir, &diff), 1), unlisted);
+    let unlisted = |files: &str| {
+        format!(
+            "error[index] README.md: `docs/b.md` matches `docs/*.md` but this index does not link to it\n  \
+             remedy: add a link to `docs/b.md`, or remove the file\n\n\
+             verdict: fail ({files}, 1 error, 0 warnings)\n"
+        )
+    };
+    assert_eq!(report(&doclint(&dir, &diff), 1), unlisted("2 files"));
     let listed = stdout(&doclint(&dir, &[&diff[..], &["--list-files"]].concat()));
     assert_eq!(listed, "docs/b.md\ndocs/draft.md\n");
 
@@ -651,14 +698,17 @@ fn a_changed_source_runs_its_registry_rule_on_an_unchanged_index() {
         (0.into(), serde_json::json!([]), detail.into())
     );
     let scoped = doclint(&dir, &[&diff[..], &source_only].concat());
-    assert_eq!(report(&scoped, 0), "verdict: pass (0 errors, 0 warnings)\n");
+    assert_eq!(
+        report(&scoped, 0),
+        "verdict: pass (1 file, 0 errors, 0 warnings)\n"
+    );
     let index_only = [&diff[..], &["--file", "README.md"]].concat();
-    assert_eq!(report(&doclint(&dir, &index_only), 1), unlisted);
+    assert_eq!(report(&doclint(&dir, &index_only), 1), unlisted("0 files"));
 
     fs::write(dir.join("README.md"), "[a](docs/a.md) [b](docs/b.md)\n").expect("repair index");
     assert_eq!(
         report(&doclint(&dir, &diff), 0),
-        "verdict: pass (0 errors, 0 warnings)\n"
+        "verdict: pass (3 files, 0 errors, 0 warnings)\n"
     );
 }
 
@@ -681,7 +731,7 @@ fn an_unresolved_link_is_selected_and_fails_only_the_runs_that_read_it() {
     git(&dir, &["commit", "--quiet", "-m", "base"]);
     fs::write(dir.join("a.md"), "Still fine.\n").expect("edit document");
 
-    let pass = "verdict: pass (0 errors, 0 warnings)\n";
+    let pass = "verdict: pass (1 file, 0 errors, 0 warnings)\n";
     let unreadable = |args: &[&str]| {
         let err = failure(&doclint(&dir, args));
         assert!(
@@ -790,7 +840,7 @@ fn duplicate_heading_and_container_findings_round_trip_through_baselines() {
     );
     assert_eq!(
         report(&doclint(&dir, &["check", "--baseline", "accepted.txt"]), 0),
-        "verdict: pass (0 errors, 0 warnings, 3 baselined)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings, 3 baselined)\n"
     );
 }
 
@@ -812,7 +862,7 @@ fn check_writes_and_reads_occurrence_counted_baselines() {
     let accepted = ["check", "--baseline", "accepted.txt"];
     assert_eq!(
         report(&doclint(&dir, &accepted), 0),
-        "verdict: pass (0 errors, 0 warnings, 1 baselined)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings, 1 baselined)\n"
     );
     // The record moves with its line, and hides only one of two occurrences.
     fs::write(
@@ -825,7 +875,7 @@ fn check_writes_and_reads_occurrence_counted_baselines() {
         regressed.starts_with("error[LNK001] a.md:4:1"),
         "{regressed}"
     );
-    assert!(regressed.ends_with("verdict: fail (1 error, 0 warnings, 1 baselined)\n"));
+    assert!(regressed.ends_with("verdict: fail (1 file, 1 error, 0 warnings, 1 baselined)\n"));
 
     // A malformed baseline is rejected before any document is read: the unreadable
     // document below would otherwise be the reported error.
@@ -868,12 +918,12 @@ fn inline_exceptions_are_counted_and_apply_before_the_baseline() {
     let exception = "<!-- doclint-disable-next-line LNK001 -- published by the release job -->\n";
     let excused = format!("{exception}[Changelog](CHANGELOG.md)\n");
     fs::write(dir.join("a.md"), &excused).expect("write document");
-    let pass = "verdict: pass (0 errors, 0 warnings, 1 excused)\n";
+    let pass = "verdict: pass (1 file, 0 errors, 0 warnings, 1 excused)\n";
     assert_eq!(report(&check(&[]), 0), pass);
     assert_eq!(report(&check(&["--summary", "--deny-warnings"]), 0), pass);
     assert_eq!(
         json(&["--summary"], 0),
-        serde_json::json!({ "verdict": "pass", "errors": 0, "warnings": 0, "excused": 1 })
+        serde_json::json!({ "verdict": "pass", "files": 1, "errors": 0, "warnings": 0, "excused": 1 })
     );
 
     // An exception that excuses nothing is a warning, and nothing is counted.
@@ -882,7 +932,7 @@ fn inline_exceptions_are_counted_and_apply_before_the_baseline() {
         report(&check(&[]), 2),
         "warning[EXC001] a.md:1:1: exception for `LNK001` excuses nothing on line 2\n  \
          remedy: delete it, or move it to the line above the finding\n\n\
-         verdict: warn (0 errors, 1 warning)\n"
+         verdict: warn (1 file, 0 errors, 1 warning)\n"
     );
     report(&check(&["--deny-warnings"]), 1);
     assert_eq!(json(&["--summary"], 2).get("excused"), None);
@@ -898,13 +948,13 @@ fn inline_exceptions_are_counted_and_apply_before_the_baseline() {
     let baseline = ["--baseline", "accepted.txt"];
     assert_eq!(
         report(&check(&baseline), 0),
-        "verdict: pass (0 errors, 0 warnings, 1 excused, 1 baselined)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings, 1 excused, 1 baselined)\n"
     );
     assert_eq!(
         json(&baseline, 0),
         serde_json::json!({
-            "verdict": "pass", "errors": 0, "warnings": 0, "excused": 1, "baselined": 1,
-            "findings": [],
+            "verdict": "pass", "files": 1, "errors": 0, "warnings": 0, "excused": 1,
+            "baselined": 1, "findings": [],
         })
     );
 }
@@ -937,13 +987,14 @@ fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     );
 
     // Everything is accepted: the count appears in full, summary, and JSON output.
-    let hidden = "verdict: pass (0 errors, 0 warnings, 2 baselined)\n";
+    let hidden = "verdict: pass (2 files, 0 errors, 0 warnings, 2 baselined)\n";
     assert_eq!(report(&check(&[]), 0), hidden);
     assert_eq!(report(&check(&["--summary", "--deny-warnings"]), 0), hidden);
     assert_eq!(
         json(&check(&["--format", "json"]), 0),
         serde_json::json!({
-            "verdict": "pass", "errors": 0, "warnings": 0, "baselined": 2, "findings": [],
+            "verdict": "pass", "files": 2, "errors": 0, "warnings": 0, "baselined": 2,
+            "findings": [],
         })
     );
 
@@ -960,12 +1011,15 @@ fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     let regressed = report(&check(&[]), 1);
     assert!(
         regressed.starts_with("error[LNK001] a.md:4:1")
-            && regressed.ends_with("\n\nverdict: fail (1 error, 0 warnings, 2 baselined)\n"),
+            && regressed
+                .ends_with("\n\nverdict: fail (2 files, 1 error, 0 warnings, 2 baselined)\n"),
         "{regressed}"
     );
     assert_eq!(
         json(&check(&["--format", "json", "--summary"]), 1),
-        serde_json::json!({ "verdict": "fail", "errors": 1, "warnings": 0, "baselined": 2 })
+        serde_json::json!({
+            "verdict": "fail", "files": 2, "errors": 1, "warnings": 0, "baselined": 2,
+        })
     );
 
     // `--baseline` replaces the configured file, here with one that matches nothing, and
@@ -974,17 +1028,17 @@ fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     let unmatched = ["--baseline", "empty.txt", "--summary"];
     assert_eq!(
         report(&check(&unmatched), 1),
-        "verdict: fail (2 errors, 1 warning, 0 baselined)\n"
+        "verdict: fail (2 files, 2 errors, 1 warning, 0 baselined)\n"
     );
     let only_b = ["--file", "b.md", "--summary", "--deny-warnings"];
     assert_eq!(
         report(&check(&only_b), 0),
-        "verdict: pass (0 errors, 0 warnings, 1 baselined)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings, 1 baselined)\n"
     );
     let denied = [&only_b[..], &unmatched[..2]].concat();
     assert_eq!(
         report(&check(&denied), 1),
-        "verdict: warn (0 errors, 1 warning, 0 baselined)\n"
+        "verdict: warn (1 file, 0 errors, 1 warning, 0 baselined)\n"
     );
 
     // A malformed configured baseline is rejected before any document is read: the
@@ -1009,7 +1063,7 @@ fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     let nested = dir.join("lint");
     assert_eq!(
         report(&doclint(&nested, &["check", "..", "--summary"]), 0),
-        "verdict: pass (0 errors, 0 warnings, 3 baselined)\n"
+        "verdict: pass (2 files, 0 errors, 0 warnings, 3 baselined)\n"
     );
     fs::write(
         dir.join("doclint.toml"),
@@ -1045,7 +1099,7 @@ fn config_flag_reads_an_alternate_config_without_moving_the_lint_root() {
     let linted = report(&check(&alt), 1);
     assert!(
         linted.starts_with("error[no-todo] a.md:1:1: ")
-            && linted.ends_with("verdict: fail (1 error, 0 warnings)\n"),
+            && linted.ends_with("verdict: fail (1 file, 1 error, 0 warnings)\n"),
         "{linted}"
     );
     assert_eq!(
@@ -1060,7 +1114,7 @@ fn config_flag_reads_an_alternate_config_without_moving_the_lint_root() {
     fs::write(dir.join("configs/broken.toml"), "[settings\n").expect("write config");
     assert_eq!(
         report(&check(&[]), 0),
-        "verdict: pass (0 errors, 0 warnings)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings)\n"
     );
     let broken = failure(&check(&["--config", "../configs/broken.toml"]));
     assert!(broken.contains("TOML parse error at line 1"), "{broken}");
@@ -1275,7 +1329,7 @@ fn check_runs_custom_rules_beside_built_ins() {
          remedy: Move the TODO to an issue\n\n\
          error[LNK001] docs/a.md:2:1: link `gone.md` points at `docs/gone.md`, which does not exist\n  \
          remedy: fix the link path, or create `docs/gone.md`\n\n\
-         verdict: fail (2 errors, 2 warnings)\n"
+         verdict: fail (4 files, 2 errors, 2 warnings)\n"
     );
     let json: Value =
         serde_json::from_str(&report(&doclint(&dir, &["check", "--format", "json"]), 1))
@@ -1300,7 +1354,7 @@ fn check_runs_custom_rules_beside_built_ins() {
     let narrowed = report(&doclint(&dir, &[&["check"][..], &scoped].concat()), 1);
     assert!(!narrowed.contains("[index]"), "{narrowed}");
     assert!(
-        narrowed.ends_with("verdict: fail (1 error, 2 warnings)\n"),
+        narrowed.ends_with("verdict: fail (2 files, 1 error, 2 warnings)\n"),
         "{narrowed}"
     );
     let explained = stdout(&doclint(
@@ -1347,7 +1401,7 @@ fn check_runs_custom_rules_beside_built_ins() {
     let accepted = ["check", "--baseline", "accepted.txt"];
     assert_eq!(
         report(&doclint(&dir, &accepted), 0),
-        "verdict: pass (0 errors, 0 warnings, 4 baselined)\n"
+        "verdict: pass (4 files, 0 errors, 0 warnings, 4 baselined)\n"
     );
     fs::write(
         dir.join("docs/a.md"),
@@ -1360,7 +1414,7 @@ fn check_runs_custom_rules_beside_built_ins() {
         "{regressed}"
     );
     assert!(
-        regressed.ends_with("verdict: warn (0 errors, 1 warning, 4 baselined)\n"),
+        regressed.ends_with("verdict: warn (4 files, 0 errors, 1 warning, 4 baselined)\n"),
         "{regressed}"
     );
     let denied = [&accepted[..], &["--deny-warnings"]].concat();
@@ -1429,7 +1483,7 @@ fn a_field_severity_decides_the_verdict_and_filename_dates_baseline_on_their_own
     write("log/2024-03-01-x/2024-03-01-b.md", "status: open\n");
     let warned = report(&doclint(&dir, &["check"]), 2);
     assert!(
-        warned.ends_with("verdict: warn (0 errors, 4 warnings)\n"),
+        warned.ends_with("verdict: warn (2 files, 0 errors, 4 warnings)\n"),
         "{warned}"
     );
     assert_eq!(
@@ -1451,7 +1505,7 @@ fn a_field_severity_decides_the_verdict_and_filename_dates_baseline_on_their_own
     let accepted = ["check", "--baseline", "accepted.txt"];
     assert_eq!(
         report(&doclint(&dir, &accepted), 0),
-        "verdict: pass (0 errors, 0 warnings, 4 baselined)\n"
+        "verdict: pass (2 files, 0 errors, 0 warnings, 4 baselined)\n"
     );
     write(dated, "status: done\nwhen: 2024-03-03\n");
     assert_eq!(
@@ -1459,7 +1513,7 @@ fn a_field_severity_decides_the_verdict_and_filename_dates_baseline_on_their_own
         format!(
             "warning[FMT005] {dated}:3:1: frontmatter `when` does not match the date `2024-03-02` of file name `2024-03-02-a.md`\n  \
              remedy: set `when: 2024-03-02`\n\n\
-             verdict: warn (0 errors, 1 warning, 4 baselined)\n"
+             verdict: warn (2 files, 0 errors, 1 warning, 4 baselined)\n"
         )
     );
 
@@ -1471,7 +1525,7 @@ fn a_field_severity_decides_the_verdict_and_filename_dates_baseline_on_their_own
     );
     assert_eq!(
         report(&doclint(&dir, &["check"]), 0),
-        "verdict: pass (0 errors, 0 warnings)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings)\n"
     );
 }
 
@@ -1529,12 +1583,12 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
          remedy: add a link to `docs/a.md`, or remove the file\n\n\
          error[no-todo] README.md:1:1: Unfinished work belongs in an issue\n  \
          remedy: Move the TODO to an issue\n\n\
-         verdict: fail (2 errors, 0 warnings)\n"
+         verdict: fail (2 files, 2 errors, 0 warnings)\n"
     );
     fs::write(dir.join("README.md"), "[a](docs/a.md)\n").expect("repair document");
     assert_eq!(
         report(&doclint(&dir, &["check"]), 0),
-        "verdict: pass (0 errors, 0 warnings)\n"
+        "verdict: pass (2 files, 0 errors, 0 warnings)\n"
     );
 
     // A generated summary describes the rule; its findings name the offending link.
@@ -1547,7 +1601,7 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
         report(&doclint(&dir, &["check"]), 1),
         "error[hub] README.md:1:16: links to `doclint.toml`, which is outside the allowed `docs/*.md`\n  \
          remedy: remove the link, or link to a file matching `docs/*.md`\n\n\
-         verdict: fail (1 error, 0 warnings)\n"
+         verdict: fail (2 files, 1 error, 0 warnings)\n"
     );
 }
 
@@ -1631,9 +1685,10 @@ fn unavailable_commands_and_flags_are_hidden_and_rejected_before_io() {
 
     let path = dir.join("--semantic");
     fs::create_dir(&path).expect("create root named like a flag");
+    fs::write(path.join("a.md"), "Fine.\n").expect("write document");
     assert_eq!(
         stdout(&doclint(&dir, &["check", "--", "--semantic"])),
-        "verdict: pass (0 errors, 0 warnings)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings)\n"
     );
 }
 
@@ -1908,7 +1963,7 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
         format!(
             "{finding}semantic: complete\nsemantic cost: 2 fresh, 0 replayed; {FREE_COST}\
              reported 0 USD, 2 response(s) reported no cost)\n\
-             verdict: warn (0 errors, 1 warning)\n"
+             verdict: warn (2 files, 0 errors, 1 warning)\n"
         )
     );
     assert_eq!(server.requests().len(), 3);
@@ -1927,6 +1982,7 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
     });
     let expected = serde_json::json!({
         "verdict": "warn",
+        "files": 2,
         "errors": 0,
         "warnings": 1,
         "semantic": { "status": "complete", "cost": cost },
@@ -1945,7 +2001,7 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
     assert_eq!(records, "tone|bad.md|semantic:doc:document\n");
     assert_eq!(
         report(&run(&["--baseline", "accepted.txt"]), 0),
-        format!("{replayed}verdict: pass (0 errors, 0 warnings, 1 baselined)\n")
+        format!("{replayed}verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined)\n")
     );
 
     // A new document would need a request, but a malformed baseline fails first.
@@ -2088,7 +2144,7 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
          semantic cost: 1 fresh, 0 replayed; settled 0.000112 USD of --max-cost 1 USD (catalog \
          0.000112 USD; reported 0 USD, 1 response(s) reported no cost); 0.0031 USD stays \
          reserved for a request that may have been billed\n\
-         verdict: incomplete (1 error, 0 warnings)\n"
+         verdict: incomplete (2 files, 1 error, 0 warnings)\n"
     );
     assert!(!dir.join("accepted.txt").exists());
     assert_eq!(server.requests().len(), 3);
@@ -2139,7 +2195,8 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     assert!(
         text.starts_with("semantic: incomplete (budget_exhausted): ")
             && text.contains("\nsemantic stopped: rule `tone` on good.md (1 item(s) remaining)\n")
-            && text.ends_with("\nverdict: incomplete (0 errors, 0 warnings, 1 baselined)\n"),
+            && text
+                .ends_with("\nverdict: incomplete (2 files, 0 errors, 0 warnings, 1 baselined)\n"),
         "{text}"
     );
     assert_eq!(server.requests().len(), 5);
@@ -2648,12 +2705,12 @@ fn respect_gitignore_cli_honors_info_exclude_global_excludes_and_relative_links(
 
     let checked = report(&doclint_env(&dir, &["check"], &env), 0);
     assert!(
-        checked.contains("verdict: pass (0 errors, 0 warnings)"),
+        checked.contains("verdict: pass (3 files, 0 errors, 0 warnings)"),
         "{checked}"
     );
     let sub_checked = report(&doclint_env(&dir, &["check", "docs"], &env), 0);
     assert!(
-        sub_checked.contains("verdict: pass (0 errors, 0 warnings)"),
+        sub_checked.contains("verdict: pass (2 files, 0 errors, 0 warnings)"),
         "{sub_checked}"
     );
 }

@@ -28,7 +28,7 @@ curl -fsSL --fail-early -O "$base/doclint-x86_64-unknown-linux-musl.tar.gz" -O "
   tar -xzf doclint-x86_64-unknown-linux-musl.tar.gz -C ~/.local/bin doclint
 ```
 
-To pin a version, as CI should, use `releases/download/<tag>` instead of `releases/latest/download`. On other platforms, or for unreleased changes, build from source with `cargo install --locked --git https://github.com/dylanfetch/doclint.git`, adding `--tag <tag>` to pin.
+To pin a version, as CI should, use `releases/download/<tag>` instead of `releases/latest/download`. Before upgrading, read the [changelog](CHANGELOG.md): it lists new config keys, changed behavior, and config you can simplify. On other platforms, or for unreleased changes, build from source with `cargo install --locked --git https://github.com/dylanfetch/doclint.git`, adding `--tag <tag>` to pin.
 
 ## Checking a draft in memory
 
@@ -46,7 +46,7 @@ assert_eq!(report.findings()[0].code(), "LNK002");
 
 - Supply UTF-8 text for lint targets and required extras such as glossaries and Markdown fragment targets. Use `assets` for existence-only paths. All paths must normalize to distinct files below the root. Direct links can reach ignored files.
 - Set `config_toml` explicitly or leave it empty for defaults. Explicit `baseline` text (including an empty string) overrides `settings.baseline`, which reads only from the text map.
-- The check runs Tiers 1 and 2 without disk, Git, writes or network access. There is no diff evidence, and `respect_gitignore` has no effect. Mount targets must be `.` or repository-relative directories. Absolute or escaping targets fail even if unused.
+- The check runs Tiers 1 and 2 without disk, Git, writes or network access. There is no diff evidence, and `respect_gitignore` has no effect. A tree in which `settings.include` selects no document is an error. Mount targets must be `.` or repository-relative directories. Absolute or escaping targets fail even if unused.
 
 ### Standalone WebAssembly
 
@@ -130,13 +130,15 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **In CI**, name the config: `doclint check . --config doclint.toml --deny-warnings`. A missing or misnamed config is then an error, where a bare `doclint check .` would fall back to zero-config defaults and could pass without your rules.
 
+**Nothing to lint:** a check without `--file` or `--diff-base` that selects no file is a command failure, so a typo in `settings.include` cannot pass. The verdict and the JSON report count the linted files, the same ones `--list-files` prints: `verdict: pass (17 files, 0 errors, 0 warnings)` and `"files": 17`.
+
 **Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`) and command failures, `2` warnings only, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
 
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
 
 - **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files` and `--explain` never open a baseline.
 - **After adding an [inline exception](#inline-exceptions)** for a finding the baseline already records, write the baseline again. The spare record would otherwise hide the next identical finding.
-- **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. A record that matches nothing is not counted. Without a baseline the count is absent.
+- **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (17 files, 0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. A record that matches nothing is not counted. Without a baseline the count is absent.
 
 ### Inline exceptions
 
@@ -151,7 +153,7 @@ See the [changelog](CHANGELOG.md).
 ```
 
 - **One rule ID and a reason** are required. Stack several comments to excuse several rules; blank lines between a comment and its line are skipped. In a table, write the comment inside the last cell of the row above, before the closing `|`.
-- **Counted, never silent:** the report counts the hidden findings, as in `verdict: pass (0 errors, 0 warnings, 2 excused)` and `"excused": 2` in JSON, also under `--summary`. The count is absent when nothing was hidden.
+- **Counted, never silent:** the report counts the hidden findings, as in `verdict: pass (17 files, 0 errors, 0 warnings, 2 excused)` and `"excused": 2` in JSON, also under `--summary`. The count is absent when nothing was hidden.
 - **`EXC001` warns** about an exception that is malformed or excuses nothing. It cannot be excused itself.
 - **Not document content:** no rule reads a valid exception, so its reason may contain any text and `STR003` does not report it. The one exception is a `[[rules.semantic]]` rule with `mode = "diff"`, which sends the Git hunks as they are.
 - **IDs stay last:** a heading's `{#id}` and a block's `^id` count only at the end of their line, for renderers too. Put the comment on its own line there.
@@ -193,6 +195,7 @@ source_dir_glob = "packages/*"
 - **Missing-file remedies:** `LNK001`, `LNK004`, and `[[rules.path_refs]]` share one candidate pool to name where a missing target may have moved: files of the same name first (ranked by shared trailing directories), then similar stems whose file extension matches the target (or extensionless and `.md` files for extensionless Markdown links and wikilinks). For ordinary links, `LNK001` also considers the configured source extensions and phrases possible moves as suggestions. A file below `.git` or `node_modules` at any depth is never suggested, and a path reference also leaves out files Git ignores.
 - **Directory references:** with `check_dirs = true`, a backticked path with a trailing `/`, a leading `./`, or a `prefix_roots` shorthand is always checked. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not findings.
 - **Other names spelled like paths:** a suffix without a letter is no file extension, so a versioned ID such as `org/model-1.2` is treated like `origin/main`. A leading `./` or a `prefix_roots` shorthand still makes it a file. `ignore_paths = ["artifacts/**", "tools/list"]` exempts references by their written text, such as names in a remote bucket. Prefer it to turning `check_dirs` off.
+- **Line numbers and anchors:** `src/main.rs:12`, `src/main.rs:12-20`, `src/main.rs:12:5`, and `docs/architecture.md#module-map` are checked as the file alone, and a finding, a baseline record, and `ignore_paths` name the path without the suffix. This needs a file name with an extension, so `org/image:12` is no reference, and neither is an issue number such as `org/project.js#123`.
 - **Paths beside a document:** `doc_relative = true` also accepts a path that exists relative to its document's directory, for package READMEs that name their own files. A path that exists in neither place is still a finding.
 - **Link labels:** a backticked link label that names its own link's target is not reported a second time when `LNK001` already reports it.
 - **Frontmatter dates and severity:** `filename_date_matches = "date"` requires the `YYYY-MM-DD` prefix of the file name to equal that field, as `dir_date_matches` does for the parent directory; the two baseline separately. `severity = "warning"` on `[kinds.frontmatter.fields.<name>]` applies to every `FMT002`, `FMT004`, and `FMT005` date finding about that field, so a schema can be adopted one field at a time.

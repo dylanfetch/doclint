@@ -62,13 +62,13 @@ allow_links_to = ["docs/**/*.md"]
 id = "docs-links"
 description = "Docs under docs/ link only within docs/ and top-level guides"
 files = ["docs/**/*.md"]
-allow_links_to = ["docs/**/*.md", "AGENTS.md", "README.md"]
+allow_links_to = ["docs/**/*.md", "AGENTS.md", "CHANGELOG.md", "README.md"]
 
 [[rules.facts]]
 id = "readme-links"
-description = "README.md links only to LICENSE, AGENTS.md, and docs/"
+description = "README.md links only to LICENSE, AGENTS.md, CHANGELOG.md, and docs/"
 files = ["README.md"]
-allow_links_to = ["LICENSE", "AGENTS.md", "docs/**/*.md"]
+allow_links_to = ["LICENSE", "AGENTS.md", "CHANGELOG.md", "docs/**/*.md"]
 
 # Opt-in Tier 3 semantic rules (run only when `--semantic --model <ID>` is passed).
 [[rules.semantic]]

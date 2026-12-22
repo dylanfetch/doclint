@@ -32,7 +32,7 @@ pub(super) struct Site<'a> {
     header: &'a RuleHeader,
     file: &'a RepoPath,
     position: Position,
-    /// The reference as written in the document.
+    /// The reference as written in the document, apart from a line number or an anchor.
     written: &'a str,
     /// Repository path it names, after any `prefix_roots` shorthand is expanded.
     target: RepoPath,
@@ -130,6 +130,7 @@ pub(super) fn collect<'a>(
     }
 
     for (offset, written) in words {
+        let written = without_location(written, rule);
         let Some(reference) = classify(written, ctx.path, rule) else {
             continue;
         };
@@ -240,6 +241,41 @@ fn split_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
         (rest, consumed) = (after, start + len);
         (!word.is_empty()).then_some((start, word))
     })
+}
+
+/// `word` without the place it names inside a file: `:12`, `:12-20`, `:12:5`, or
+/// `#anchor`.
+///
+/// Only a file name with an extension can carry one, so an image tag such as
+/// `org/image:12` and a route such as `app/#/users` stay whole. So does a `#123`, which
+/// is an issue number as in `org/project.js#123`. A `prefix_roots` shorthand may itself
+/// hold a `:` or `#`, so only the text after it is searched.
+fn without_location<'a>(word: &'a str, rule: &PathRefsRule) -> &'a str {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let is_lines = |text: &str| {
+        let (first, last) = text.split_once(['-', ':']).unwrap_or((text, "0"));
+        digits(first) && digits(last)
+    };
+    let mut roots = rule.prefix_roots.iter();
+    let shorthand = roots.find(|root| below(word, &root.prefix).is_some());
+    let (_, rest) = word.split_at(shorthand.map_or(0, |root| root.prefix.len()));
+    let path = match rest.split_once('#') {
+        Some((path, anchor)) if !anchor.is_empty() && !digits(anchor) => path,
+        Some(_) => return word,
+        None => match rest.split_once(':') {
+            Some((path, lines)) if is_lines(lines) => path,
+            _ => return word,
+        },
+    };
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let extension = split_name(name).1;
+    // As in `classify`, an explicit path may end in an extension without a letter.
+    let explicit = shorthand.is_some() || word.starts_with("./");
+    if extension.is_some_and(|ext| explicit || ext.contains(char::is_alphabetic)) {
+        &word[..word.len() - rest.len() + path.len()]
+    } else {
+        word
+    }
 }
 
 /// Decides whether `written`, found in the document `file`, is a repository path
@@ -812,6 +848,50 @@ mod tests {
         }
         for noise in ["N/A", "origin/main", "org/repo", "text/html", "@org/pkg"] {
             assert_eq!(show(noise, &files_only), "-", "`{noise}`");
+        }
+    }
+
+    #[test]
+    fn a_line_number_or_an_anchor_after_a_file_name_is_dropped() {
+        let rule = rule("[rules.path_refs.prefix_roots]\n'pkg:' = 'src'\n'#app' = 'app'");
+        for location in [
+            ":12", ":12-20", ":12:5", "#setup", "#L12-L20", "#a.b", "#1-intro",
+        ] {
+            let word = format!("docs/a.md{location}");
+            assert_eq!(without_location(&word, &rule), "docs/a.md", "`{word}`");
+        }
+        // The `:` or `#` of a shorthand starts no suffix, and an explicit path may have an
+        // extension without a letter.
+        for (word, expected) in [
+            ("pkg:/a.rs:12", "pkg:/a.rs"),
+            ("#app/a.js#L3", "#app/a.js"),
+            ("pkg:/tool.1:12", "pkg:/tool.1"),
+            ("./man/tool.1:12", "./man/tool.1"),
+        ] {
+            assert_eq!(without_location(word, &rule), expected, "`{word}`");
+        }
+        for word in [
+            "pkg:/a.rs",
+            "#app/a.js",
+            "docs/a.md",
+            "docs/a.md:",
+            "docs/a.md:x",
+            "docs/a.md:12-",
+            "docs/a.md:12-x",
+            "docs/a.md:1:2:3",
+            "docs/a.md#",
+            // An issue number, not a place in a file.
+            "org/project.js#123",
+            // No file extension: an image tag, a branch, a version, a route, a name with `#`.
+            "org/image:12",
+            "origin/main:3",
+            "org/model-1.2:7",
+            "app/#/users",
+            "docs/#setup",
+            "notes/c#.md",
+            "https://example.com/a.md:80",
+        ] {
+            assert_eq!(without_location(word, &rule), word, "`{word}`");
         }
     }
 

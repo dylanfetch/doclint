@@ -43,7 +43,8 @@ VALUE_FLAGS = frozenset(
 )
 
 TEXT_VERDICT_RE = re.compile(
-    r"verdict:\s+(\w+)\s+\((\d+)\s+errors?,\s+(\d+)\s+warnings?"
+    # Builds before 0.3.0 print no file count.
+    r"verdict:\s+(\w+)\s+\((?:\d+\s+files?,\s+)?(\d+)\s+errors?,\s+(\d+)\s+warnings?"
     r"(?:,\s+(\d+)\s+excused)?(?:,\s+(\d+)\s+baselined)?\)"
 )
 

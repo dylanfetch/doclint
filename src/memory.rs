@@ -29,7 +29,8 @@ pub struct MemoryCheckOptions {
 /// Check one complete snapshot without disk, Git, or Tier 3 access.
 ///
 /// All paths must normalize to distinct files within the tree. External mount targets
-/// are rejected even when unused. Findings, including failures, are successful reports.
+/// are rejected even when unused. A tree in which `settings.include` selects no document
+/// is an error. Findings, including failures, are successful reports.
 pub fn check_memory(
     snapshot: MemorySnapshot,
     options: &MemoryCheckOptions,
@@ -54,9 +55,11 @@ pub fn check_memory(
         DiffScope::NotRequested,
         &BTreeSet::new(),
     );
+    selection.require_targets(&policy)?;
     let index = PathIndex::memory(files, std::mem::take(&mut selection.inventory));
     let (_, findings, excused) = deterministic(&policy, &selection, &index)?;
     Ok(Collected {
+        files: selection.targets.len(),
         findings,
         excused,
         #[cfg(feature = "semantic")]

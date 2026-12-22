@@ -81,12 +81,14 @@ class TraceShimTests(unittest.TestCase):
             (", 12 baselined", 0, 12),
             (", 2 excused, 12 baselined", 2, 12),
         ]:
-            text = f"verdict: warn (0 errors, 1 warning{counts})\n"
-            out = trace_shim.classify_outcome(["check"], 2, text, "")
-            self.assertEqual(
-                (out["verdict"], out["warnings"], out["excused"], out["baselined"]),
-                ("warn", 1, excused, baselined),
-            )
+            # An evaluated build may predate the file count.
+            for files in ("", "1 file, ", "17 files, "):
+                text = f"verdict: warn ({files}0 errors, 1 warning{counts})\n"
+                out = trace_shim.classify_outcome(["check"], 2, text, "")
+                self.assertEqual(
+                    (out["verdict"], out["warnings"], out["excused"], out["baselined"]),
+                    ("warn", 1, excused, baselined),
+                )
         out = trace_shim.classify_outcome(["check"], 0, '{"verdict": "pass", "excused": 3}', "")
         self.assertEqual(out["excused"], 3)
 

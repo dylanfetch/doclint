@@ -984,6 +984,7 @@ fn format_semantic_stop(
 /// the verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
+    files: usize,
     findings: Vec<Finding>,
     errors: usize,
     warnings: usize,
@@ -999,6 +1000,7 @@ pub struct CheckReport {
 #[derive(Serialize)]
 struct CheckReportWire<'a> {
     verdict: Verdict,
+    files: usize,
     errors: usize,
     warnings: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1013,6 +1015,10 @@ struct CheckReportWire<'a> {
 }
 
 impl CheckReport {
+    /// Number of linted documents, the same ones `--list-files` prints.
+    pub const fn files(&self) -> usize {
+        self.files
+    }
     /// Number of reported errors.
     pub const fn errors(&self) -> usize {
         self.errors
@@ -1034,9 +1040,10 @@ impl CheckReport {
         &self.findings
     }
 
-    /// Builds the report for the `findings` left to report. `excused` is how many more
+    /// Builds the report on `files` documents for the `findings` left to report. `excused` is how many more
     /// inline exceptions hid, and `baselined` how many a baseline hid, or `None` when the run read no baseline.
     pub(crate) fn build(
+        files: usize,
         findings: Vec<Finding>,
         #[cfg(feature = "semantic")] semantic: Option<SemanticReport>,
         excused: usize,
@@ -1057,6 +1064,7 @@ impl CheckReport {
                 #[cfg(feature = "semantic")]
                 outcome,
             ),
+            files,
             findings,
             errors,
             warnings,
@@ -1075,7 +1083,7 @@ impl CheckReport {
     /// Renders every finding, the Tier 3 lines of a semantic run, and the verdict line;
     /// `summary` leaves the findings out. Findings hidden by inline exceptions are
     /// counted when there are any, and those hidden by a baseline whenever one was read,
-    /// as in `verdict: pass (0 errors, 0 warnings, 2 excused, 12 baselined)`.
+    /// as in `verdict: pass (17 files, 0 errors, 0 warnings, 2 excused, 12 baselined)`.
     pub fn to_text(&self, summary: bool) -> String {
         let mut out = String::new();
         if !summary {
@@ -1097,8 +1105,10 @@ impl CheckReport {
         // Writing to a `String` cannot fail.
         let _ = writeln!(
             out,
-            "verdict: {} ({} error{}, {} warning{}{excused}{baselined})",
+            "verdict: {} ({} file{}, {} error{}, {} warning{}{excused}{baselined})",
             self.verdict,
+            self.files,
+            plural(self.files),
             self.errors,
             plural(self.errors),
             self.warnings,
@@ -1111,6 +1121,7 @@ impl CheckReport {
     pub fn to_json(&self, summary: bool) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(&CheckReportWire {
             verdict: self.verdict,
+            files: self.files,
             errors: self.errors,
             warnings: self.warnings,
             excused: NonZeroUsize::new(self.excused),
