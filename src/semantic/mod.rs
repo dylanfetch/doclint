@@ -440,7 +440,7 @@ impl<'a> DecisionRequest<'a> {
         ]))
     }
 
-    /// JSON body of `POST /api/alpha/decisions`; [`Self::inference_key`] hashes the same fields.
+    /// JSON body of `POST /api/v1/decisions`; [`Self::inference_key`] hashes the same fields.
     fn body(&self) -> String {
         let mut body = json!({
             "model": self.model.as_str(),

@@ -21,7 +21,7 @@ use crate::diagnostic::IncompleteReason;
 
 /// Environment variable holding the OpenRouter API key.
 pub const API_KEY_ENV: &str = "OPENROUTER_API_KEY";
-pub(super) const DECISIONS_ROUTE: &str = "/api/alpha/decisions";
+pub(super) const DECISIONS_ROUTE: &str = "/api/v1/decisions";
 const CATALOG_ROUTE: &str = "/api/v1/models?output_modalities=decisions";
 /// End-to-end budget of one request, from name lookup to the last body byte.
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -519,7 +519,7 @@ mod tests {
         assert_eq!(requests.len(), 4);
         let (head, body) = requests[0].split_once("\r\n\r\n").expect("header end");
         assert!(
-            head.starts_with("POST /api/alpha/decisions HTTP/1.1\r\n"),
+            head.starts_with("POST /api/v1/decisions HTTP/1.1\r\n"),
             "{head}"
         );
         let head = head.to_ascii_lowercase();
@@ -558,7 +558,7 @@ mod tests {
         let deny = json!({ "data_collection": "deny" });
 
         let (url, bearer, body) = outbound(&client(), "https://openrouter.ai").expect("openrouter");
-        assert_eq!(url, "https://openrouter.ai/api/alpha/decisions");
+        assert_eq!(url, "https://openrouter.ai/api/v1/decisions");
         assert_eq!((bearer, &body["provider"]), (ApiKey::new(KEY), &deny));
         // Any other origin, however similar, never sees the key and still must not retain.
         for origin in [
@@ -566,7 +566,7 @@ mod tests {
             "https://openrouter.ai.example.com",
         ] {
             let (url, bearer, body) = outbound(&client(), origin).expect("remote");
-            assert_eq!(url, format!("{origin}/api/alpha/decisions"));
+            assert_eq!(url, format!("{origin}/api/v1/decisions"));
             assert_eq!((bearer, &body["provider"]), (None, &deny));
         }
         let (_, bearer, body) = outbound(&client(), "http://localhost:8080").expect("loopback");
@@ -664,7 +664,7 @@ mod tests {
         );
         fails(Reply::status(401, &echo), Failure::Status(401));
         let elsewhere = MockServer::start(vec![]);
-        let location = format!("location: {}/api/alpha/decisions\r\n", elsewhere.origin());
+        let location = format!("location: {}/api/v1/decisions\r\n", elsewhere.origin());
         for status in [301, 302, 307, 308] {
             fails(
                 Reply::with_headers(status, &location, ""),
