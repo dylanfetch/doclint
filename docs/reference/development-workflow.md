@@ -57,20 +57,20 @@ Run `python3 scripts/check.py` on a **committed or fully staged tree** before pu
 - **Pre-handback live checks:** When a PR changes live OpenRouter HTTP, catalog/pricing parsing, or auth-exchange code, run the applicable agent-runnable live checks on the final gated head (after Round 2) before handback ([testing-and-gates.md](testing-and-gates.md#out-of-gate-checks)). Fix anything broken, re-run `python3 scripts/check.py`, and re-verify before handback.
 - **Merge-ready:** Capped review rounds done (≤2), threads resolved, local gate green on final head, and any applicable agent-runnable live checks passed on that final head (re-run after late fixes or `origin/main` merges).
 - **Stop before merging:** Hand back the PR link, final head SHA, gate/review/live-check state, and — if owner-only checks remain — short manual test steps. Do not merge unless the owner pre-authorized it (*"merge when green"*) or approved the PR; upfront authorization never covers newly uncovered one-way doors, decision reversals, or cost increases.
-- **Before merging:** Retire this PR's finished review worktrees per [Worktree and Branch Cleanup](#worktree-and-branch-cleanup), so their branches are not stranded by the squash merge.
+- **Before merging:** Retire this PR's finished review worktrees and their separate review branches (never the PR's own branch) per [Worktree and Branch Cleanup](#worktree-and-branch-cleanup), so their branches are not stranded by the squash merge.
 - **Merge mechanics:** Fetch `origin`; if `origin/main` advanced, merge it in, re-run `python3 scripts/check.py` (and applicable live checks if affected code changed), push, and re-check before merging. Squash-merge pinned to the verified head: `gh pr merge <N> --squash --match-head-commit <gated-sha>`.
 - **After the merge:**
   1. Confirm every finished issue closed, and close manually any whose closing keyword was missed.
-  2. Run `git fetch origin --prune` and fast-forward local `main`.
+  2. Run `git fetch origin --prune` and, if the local `main` checkout is idle and clean, fast-forward it with `git merge --ff-only --no-overwrite-ignore origin/main`.
   3. Retire the PR's remaining worktrees and its local and remote branches per [Worktree and Branch Cleanup](#worktree-and-branch-cleanup).
 
 ### Worktree and Branch Cleanup
 
 Never remove the worktree you are running in; report whether it is clean and ready to retire. Retire only worktrees and branches that belong to your PR, unless the owner asks for a wider sweep. Keep anything that fails a check or cannot be checked, and report it.
 
-1. **Worktree is idle and clean:** No agent is still assigned to it, no process has its working directory there (`/proc/*/cwd`), and no symlink in another checkout points into it. `git -C <worktree> status --short --ignored` shows only rebuildable output such as `target/`, because `git worktree remove` deletes ignored files without warning.
-2. **Commits are preserved:** The branch head is an ancestor of `origin/main`, equals the `headRefOid` of its merged PR (`gh pr view <N> --json state,headRefOid`), or, for a review worktree before the merge, is contained in `origin/<pr-branch>`. After a squash merge, `git branch -d` refusing is expected, so rely on the `headRefOid` match. A failed or truncated PR query proves nothing.
-3. **Remove:** Re-check status and head immediately before running `git worktree remove <path>` (never `--force`). Then delete the local branch, and delete a surviving remote branch pinned to the verified head: `git push --force-with-lease=<branch>:<sha> origin :<branch>`.
+1. **Worktree is idle and clean:** No agent is still assigned to it, no process has its working directory there (`/proc/*/cwd`), and no symlink in another checkout points into it. `git -C <worktree> status --short --ignored --untracked-files=normal` shows only rebuildable output such as `target/`, because `git worktree remove` deletes ignored files without warning.
+2. **Commits are preserved:** The branch head is an ancestor of `origin/main`, equals the `headRefOid` of its merged PR (`gh pr view <N> --json state,headRefOid`), or, for a review worktree before the merge, is contained in `origin/<pr-branch>`. After a squash merge, `git branch -d` refusing is expected, so rely on the `headRefOid` match. No open PR uses the branch as head or base (`gh pr list --state open --head <branch>`, then `--base <branch>`). A failed or truncated PR query proves nothing.
+3. **Remove:** Re-check status and head immediately before running `git -c status.showUntrackedFiles=normal worktree remove <path>` (never `--force`). Then delete the local branch, and delete a surviving remote branch pinned to the verified head: `git push --force-with-lease=<branch>:<sha> origin :<branch>`.
 
 ## Changing This Workflow
 
