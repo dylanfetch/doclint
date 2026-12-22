@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - CHANGELOG.md
       - "**/Cargo.toml"
       - Cargo.lock
       - build.rs

@@ -9,7 +9,7 @@ A config that works on 0.2.0 stays valid. Two changes can turn a passing check i
 ### Changed behavior
 
 - **A check that selects no files fails.** A typo in `settings.include` used to pass without checking anything. Runs with `--file` or `--diff-base` may still select nothing.
-- **`[[rules.path_refs]]` checks paths with a line number or an anchor**, such as `src/main.rs:12`, `src/main.rs:12-20`, and `README.md#install`. Only the file is checked, not the line or the anchor. To accept a finding, add the path without its suffix to `ignore_paths`.
+- **`[[rules.path_refs]]` checks paths with a line number or an anchor**, such as `src/main.rs:12`, `src/main.rs:12-20`, and `docs/architecture.md#module-map`. Only the file is checked, not the line or the anchor. To accept a finding, add the path without its suffix to `ignore_paths`.
 - **`[[rules.path_refs]]` reports fewer false positives.** A versioned ID such as `org/model-1.2` is no longer read as a file, and a link label that names its own missing target is reported once, by `LNK001`.
 - **The verdict starts with the number of files**, as in `verdict: pass (17 files, 0 errors, 0 warnings)`, and JSON reports have `"files": 17`. Update scripts that parse the verdict line.
 - **An unreadable symbolic link** fails a run only when a checked file, link, or rule depends on it.

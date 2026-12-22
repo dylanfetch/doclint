@@ -145,11 +145,16 @@ impl fmt::Display for WorkspaceError {
             Self::Config(source) => source.fmt(f),
             Self::MissingText(path) => write!(f, "missing required text for `{path}`"),
             Self::NoTargets { include } if include.is_empty() => {
-                write!(f, "nothing to lint: `settings.include` lists no glob")
+                write!(
+                    f,
+                    "nothing to lint: `settings.include` lists no glob; add one, such as `**/*.md`"
+                )
             }
             Self::NoTargets { include } => write!(
                 f,
-                "nothing to lint: no file that is not ignored matches `settings.include` (`{}`)",
+                "nothing to lint: no file that is not ignored matches `settings.include` (`{}`); correct \
+                 the globs, or see whether `settings.ignore`, `settings.extend_ignore`, or \
+                 `settings.respect_gitignore` leaves the files out",
                 include.join("`, `")
             ),
             #[cfg(feature = "native")]

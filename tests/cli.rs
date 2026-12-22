@@ -580,7 +580,9 @@ fn a_whole_tree_check_that_selects_no_file_fails() {
         assert_eq!(
             refused,
             "doclint: error: nothing to lint: no file that is not ignored matches \
-             `settings.include` (`dcs/**/*.md`, `guide/*.md`)\n",
+             `settings.include` (`dcs/**/*.md`, `guide/*.md`); correct the globs, or see whether \
+             `settings.ignore`, `settings.extend_ignore`, or `settings.respect_gitignore` leaves \
+             the files out\n",
             "{extra:?}"
         );
     }

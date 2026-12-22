@@ -130,7 +130,7 @@ pub(super) fn collect<'a>(
     }
 
     for (offset, written) in words {
-        let written = without_location(written);
+        let written = without_location(written, rule);
         let Some(reference) = classify(written, ctx.path, rule) else {
             continue;
         };
@@ -248,17 +248,21 @@ fn split_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
 ///
 /// Only a file name with an extension can carry one, so an image tag such as
 /// `org/image:12` and a route such as `app/#/users` stay whole. So does a `#123`, which
-/// is an issue number as in `org/project.js#123`.
-fn without_location(word: &str) -> &str {
+/// is an issue number as in `org/project.js#123`. A `prefix_roots` shorthand may itself
+/// hold a `:` or `#`, so only the text after it is searched.
+fn without_location<'a>(word: &'a str, rule: &PathRefsRule) -> &'a str {
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let is_lines = |text: &str| {
         let (first, last) = text.split_once(['-', ':']).unwrap_or((text, "0"));
         digits(first) && digits(last)
     };
-    let path = match word.split_once('#') {
+    let mut roots = rule.prefix_roots.iter();
+    let shorthand = roots.find(|root| below(word, &root.prefix).is_some());
+    let (_, rest) = word.split_at(shorthand.map_or(0, |root| root.prefix.len()));
+    let path = match rest.split_once('#') {
         Some((path, anchor)) if !anchor.is_empty() && !digits(anchor) => path,
         Some(_) => return word,
-        None => match word.split_once(':') {
+        None => match rest.split_once(':') {
             Some((path, lines)) if is_lines(lines) => path,
             _ => return word,
         },
@@ -266,7 +270,7 @@ fn without_location(word: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     let extension = split_name(name).1;
     if extension.is_some_and(|ext| ext.contains(char::is_alphabetic)) {
-        path
+        &word[..word.len() - rest.len() + path.len()]
     } else {
         word
     }
@@ -847,13 +851,20 @@ mod tests {
 
     #[test]
     fn a_line_number_or_an_anchor_after_a_file_name_is_dropped() {
+        let rule = rule("[rules.path_refs.prefix_roots]\n'pkg:' = 'src'\n'#app' = 'app'");
         for location in [
             ":12", ":12-20", ":12:5", "#setup", "#L12-L20", "#a.b", "#1-intro",
         ] {
             let word = format!("docs/a.md{location}");
-            assert_eq!(without_location(&word), "docs/a.md", "`{word}`");
+            assert_eq!(without_location(&word, &rule), "docs/a.md", "`{word}`");
+        }
+        // The `:` or `#` of a shorthand starts no suffix.
+        for (word, expected) in [("pkg:/a.rs:12", "pkg:/a.rs"), ("#app/a.js#L3", "#app/a.js")] {
+            assert_eq!(without_location(word, &rule), expected, "`{word}`");
         }
         for word in [
+            "pkg:/a.rs",
+            "#app/a.js",
             "docs/a.md",
             "docs/a.md:",
             "docs/a.md:x",
@@ -872,7 +883,7 @@ mod tests {
             "notes/c#.md",
             "https://example.com/a.md:80",
         ] {
-            assert_eq!(without_location(word), word, "`{word}`");
+            assert_eq!(without_location(word, &rule), word, "`{word}`");
         }
     }
 
