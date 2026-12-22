@@ -483,14 +483,41 @@ impl RegistryRule {
     /// Returns `true` when the source glob, read from where `index` anchors it, matches
     /// `path`. `path` names a directory when the rule lists directories.
     pub fn matches_source(&self, index: &RepoPath, path: &RepoPath) -> bool {
-        let below = match (&self.index, index.parent_str()) {
-            (RegistryIndex::Each(_), Some(section)) => path
-                .as_str()
-                .strip_prefix(section)
-                .and_then(|rest| rest.strip_prefix('/')),
+        self.below_anchor(index, path)
+            .is_some_and(|below| self.sources.is_match_str(below))
+    }
+
+    /// `path` relative to where `index` anchors the source glob; `None` outside it.
+    fn below_anchor<'a>(&self, index: &RepoPath, path: &'a RepoPath) -> Option<&'a str> {
+        match (&self.index, index.parent_str()) {
+            (RegistryIndex::Each(_), Some(section)) => {
+                path.as_str().strip_prefix(section)?.strip_prefix('/')
+            }
             _ => Some(path.as_str()),
+        }
+    }
+
+    /// Returns `false` when the source glob of `index` can match nothing below the
+    /// directory `dir`, whose contents are not known. A segment with any glob syntax is
+    /// taken to match.
+    pub fn may_match_below(&self, index: &RepoPath, dir: &RepoPath) -> bool {
+        let Some(dir) = self.below_anchor(index, dir) else {
+            return false;
         };
-        below.is_some_and(|below| self.sources.is_match_str(below))
+        let reaches = |glob: &String| {
+            let mut segments = glob.split('/');
+            for name in dir.split('/') {
+                match segments.next() {
+                    // Either may span several directories.
+                    Some(segment) if segment == "**" || segment.contains('{') => return true,
+                    Some(segment) if segment.contains(['*', '?', '[', '\\']) => {}
+                    Some(segment) if segment == name => {}
+                    _ => return false,
+                }
+            }
+            segments.next().is_some()
+        };
+        self.sources.patterns().iter().any(reaches)
     }
 
     /// Returns `true` when `index` must list `path`: the source glob matches, `exclude`

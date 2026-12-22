@@ -259,6 +259,42 @@ fn an_added_or_removed_submodule_checks_the_index_that_owes_it() {
 }
 
 #[test]
+fn a_changed_submodule_checks_indexes_that_may_owe_directories_inside_it() {
+    let rule = |glob: &str| {
+        format!(
+            "[settings]\nignore_rules = ['LNK']\n\n[[rules.registry]]\nid = 'modules'\n\
+             index = 'README.md'\nsource_dir_glob = '{glob}'\n"
+        )
+    };
+    let tree = TempTree::repo("registry-inside-submodules");
+    tree.write("README.md", "[gone](gone)\n");
+    tree.write("pkg/kept.txt", "");
+    tree.git(&["add", "README.md", "pkg/kept.txt"]);
+    tree.git(&["commit", "--quiet", "-m", "base"]);
+    let head = tree.git(&["rev-parse", "HEAD"]);
+    let link = format!("160000,{head},pkg/vendor");
+    tree.git(&["update-index", "--add", "--cacheinfo", &link]);
+
+    // Its files are unknown to Git here, as they are for every removed submodule.
+    let runs = |glob: &str| {
+        let found = try_lint(&tree, &rule(glob), Some("HEAD")).expect("lint");
+        !found.is_empty()
+    };
+    for glob in [
+        "pkg/*",
+        "pkg/*/modules/*",
+        "pkg/vendor/a/b",
+        "**/modules",
+        "{pkg,lib}/*/x",
+    ] {
+        assert!(runs(glob), "{glob}");
+    }
+    for glob in ["*", "lib/*/modules/*", "pkg/other/*"] {
+        assert!(!runs(glob), "{glob}");
+    }
+}
+
+#[test]
 fn an_unresolved_link_fails_only_the_sections_that_depend_on_it() {
     let link = |tree: &TempTree, at: &str| {
         let link = tree.path().join(at);

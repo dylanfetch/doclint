@@ -90,7 +90,7 @@ pub struct Selection {
     /// also selected when a path it must list did: added, edited, deleted, or renamed,
     /// and whether or not it is a document. A directory it must list counts as changed
     /// when a path below it changed and no unchanged indexed file is left there, or when
-    /// it is a submodule that was added or removed. Such an index receives the findings of these rules and of no other.
+    /// it is, or may be inside, a submodule that was added or removed. Such an index receives the findings of these rules and of no other.
     pub registries: BTreeMap<CustomRuleId, Vec<RepoPath>>,
 }
 
@@ -229,6 +229,10 @@ impl Candidates<'_> {
                 .collect()
         });
         // Only a rule that lists directories pays for walking the inventory.
+        let submodules = || {
+            let kept = |path: &&RepoPath| evidence.iter().flatten().any(|found| found == path);
+            self.submodules.iter().filter(kept)
+        };
         let touched = LazyCell::new(|| evidence.as_ref().map(|paths| self.touched_dirs(paths)));
 
         let mut registries = BTreeMap::new();
@@ -248,6 +252,9 @@ impl Candidates<'_> {
                     RegistrySource::Directory => {
                         let mut dirs = touched.iter().flatten();
                         dirs.any(|dir| rule.is_source(index, dir))
+                            || submodules().any(|dir| {
+                                rule.is_source(index, dir) || rule.may_match_below(index, dir)
+                            })
                     }
                 }
             };
@@ -266,8 +273,8 @@ impl Candidates<'_> {
     }
 
     /// Directories with a path of `evidence` below them and no unchanged indexed file:
-    /// all that were added or removed, and those whose every file changed. Git names
-    /// an added or removed submodule by its directory alone, so that counts itself.
+    /// all that were added or removed, and those whose every file changed. Git names an
+    /// added or removed submodule by its directory alone, so those are judged apart.
     fn touched_dirs(&self, evidence: &[&RepoPath]) -> BTreeSet<RepoPath> {
         let mut touched = directories_of(evidence.iter().copied());
         if !touched.is_empty() {
@@ -275,8 +282,6 @@ impl Candidates<'_> {
             let settled = directories_of(self.inventory.iter().filter(|file| !changed(file)));
             touched.retain(|dir| !settled.contains(dir));
         }
-        let is_evidence = |path: &&RepoPath| evidence.contains(path);
-        touched.extend(self.submodules.iter().filter(is_evidence).cloned());
         touched
     }
 }
