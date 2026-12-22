@@ -89,6 +89,8 @@ pub enum OutputFormat {
 
 struct Collected {
     findings: Vec<Finding>,
+    /// How many more findings inline exceptions hid.
+    excused: usize,
     #[cfg(feature = "semantic")]
     semantic: Option<SemanticReport>,
 }
@@ -111,6 +113,7 @@ impl Collected {
             remaining,
             #[cfg(feature = "semantic")]
             self.semantic,
+            self.excused,
             baselined,
         )
     }
@@ -218,16 +221,18 @@ impl From<serde_json::Error> for CheckError {
 }
 
 /// Load all required text and finish deterministic checks before any semantic request.
+/// Returns the findings left after inline exceptions beside how many those hid.
 fn deterministic(
     policy: &CompiledPolicy,
     selection: &Selection,
     index: &PathIndex,
-) -> Result<(LoadedDocs, Vec<Finding>), CheckError> {
+) -> Result<(LoadedDocs, Vec<Finding>, usize), CheckError> {
     let mut docs = LoadedDocs::load(selection, index, policy)?;
     let extras = docs.check_extras(&selection.registries, index, policy);
     docs.load_extras(extras, index, policy)?;
     let mut findings = rules::check_builtins(policy, selection, index, &docs)?;
     findings.extend(rules::custom::check(policy, selection, index, &docs)?);
+    let excused = rules::exceptions::apply(policy, &docs, &mut findings);
 
-    Ok((docs, findings))
+    Ok((docs, findings, excused))
 }

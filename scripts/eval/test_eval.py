@@ -74,6 +74,22 @@ class TraceShimTests(unittest.TestCase):
             Path("/etc/custom.toml"),
         )
 
+    def test_shim_reads_every_verdict_count(self) -> None:
+        for counts, excused, baselined in [
+            ("", 0, None),
+            (", 2 excused", 2, None),
+            (", 12 baselined", 0, 12),
+            (", 2 excused, 12 baselined", 2, 12),
+        ]:
+            text = f"verdict: warn (0 errors, 1 warning{counts})\n"
+            out = trace_shim.classify_outcome(["check"], 2, text, "")
+            self.assertEqual(
+                (out["verdict"], out["warnings"], out["excused"], out["baselined"]),
+                ("warn", 1, excused, baselined),
+            )
+        out = trace_shim.classify_outcome(["check"], 0, '{"verdict": "pass", "excused": 3}', "")
+        self.assertEqual(out["excused"], 3)
+
     def test_shim_records_null_uncertainty_and_preserves_closed_pipe_exit(self) -> None:
         doclint_bin = locate_doclint_bin()
         with tempfile.TemporaryDirectory(prefix="doclint-shim-test-") as td:
@@ -397,7 +413,7 @@ class EvalWorkflowTests(unittest.TestCase):
                     "models": [
                         {
                             "slug": "m1",
-                            "final_check": {"verdict": "pass", "baselined": 59},
+                            "final_check": {"verdict": "pass", "excused": 2, "baselined": 59},
                             "mutations": {"status": "ok", "defect_caught": 3, "defect_total": 3},
                             "telemetry": {"config_errors": 0, "schema_calls": 1, "total_ms": 40.0},
                         }
@@ -414,6 +430,7 @@ class EvalWorkflowTests(unittest.TestCase):
         )
         cmp_data = json.loads(proc.stdout)
         row = cmp_data["models"][0]
+        self.assertEqual(row["excused"], "n/a -> 2")
         self.assertEqual(row["baselined"], "n/a -> 59")
         self.assertEqual(row["config_errors"], "2 -> 0 (-2)")
         self.assertEqual(row["schema_calls"], "10 -> 1 (-9)")

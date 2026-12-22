@@ -125,6 +125,8 @@ pub struct ParsedDoc {
     pub anchors: Vec<Anchor>,
     /// Raw HTML: one span per HTML block and per inline tag or comment.
     pub raw_html: Vec<SourceSpan>,
+    /// Extent of every table, in document order.
+    pub tables: Vec<Range<usize>>,
     /// Markdown links and images.
     pub links: Vec<Link>,
     /// Where link destinations are written, sorted: inline link and image destinations,
@@ -171,6 +173,7 @@ impl ParsedDoc {
             headings: parts.headings,
             anchors: parts.anchors,
             raw_html: parts.raw_html,
+            tables: parts.tables,
             links: parts.links,
             link_destinations: parts.link_destinations,
             code_blocks: parts.code_blocks,
@@ -178,6 +181,13 @@ impl ParsedDoc {
             #[cfg(any(feature = "semantic", test))]
             claim_units: parts.claim_units,
         }
+    }
+
+    /// Drops the raw HTML `is_gone` accepts, and the wikilinks written inside it: the only
+    /// facts the parser takes from the text of a comment.
+    pub(crate) fn forget_html(&mut self, is_gone: impl Fn(&Range<usize>) -> bool) {
+        self.raw_html.retain(|span| !is_gone(&span.bytes));
+        self.wikilinks.retain(|link| !is_gone(&link.span.bytes));
     }
 
     /// Level-1 headings in the body (`STR004`).

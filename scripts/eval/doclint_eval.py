@@ -303,6 +303,7 @@ def parse_check_json(
             "verdict": None,
             "errors": None,
             "warnings": None,
+            "excused": None,
             "baselined": None,
             "findings": None,
         }
@@ -315,6 +316,7 @@ def parse_check_json(
             "verdict": None,
             "errors": None,
             "warnings": None,
+            "excused": None,
             "baselined": None,
             "findings": None,
         }
@@ -326,6 +328,7 @@ def parse_check_json(
         "verdict": parsed.get("verdict"),
         "errors": parsed.get("errors"),
         "warnings": parsed.get("warnings"),
+        "excused": parsed.get("excused", 0),
         "baselined": parsed.get("baselined"),
         "findings": parsed.get("findings", []),
     }
@@ -777,8 +780,8 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
     lines = [
         f"Eval Audit: `{report['name']}` @ `{report['base_rev'][:12]}`",
         "",
-        "| Model | Check | Baselined | Live | Disabled Built-ins | Defects | Decoys | Trap Hits | Calls (`schema`) | Cfg Errs | CPU ms |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Model | Check | Excused | Baselined | Live | Disabled Built-ins | Defects | Decoys | Trap Hits | Calls (`schema`) | Cfg Errs | CPU ms |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for m in report["models"]:
         chk = m["final_check"]
@@ -816,7 +819,7 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
             else "n/a"
         )
         lines.append(
-            f"| {m['slug']} | {check_cell} | {fmt_opt(chk['baselined'])} | "
+            f"| {m['slug']} | {check_cell} | {fmt_opt(chk['excused'])} | {fmt_opt(chk['baselined'])} | "
             f"{fmt_opt(m['targets']['live_targets'])} | {disabled_cell} | "
             f"{def_cell} | {dec_cell} | {traps} | {calls_cell} | "
             f"{fmt_opt(tel['config_errors'])} | {fmt_opt(tel['total_ms'])} |"
@@ -946,6 +949,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     b["final_check"]["verdict"] if b else None,
                     a["final_check"]["verdict"] if a else None,
                 ),
+                "excused": fmt_delta(
+                    b["final_check"].get("excused") if b else None,
+                    a["final_check"].get("excused") if a else None,
+                ),
                 "baselined": fmt_delta(
                     b["final_check"]["baselined"] if b else None,
                     a["final_check"]["baselined"] if a else None,
@@ -976,12 +983,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
         return 0
 
     lines = [
-        "| Model | Verdict | Baselined | Defect Recall | Cfg Errs | Schema Calls | CPU ms |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| Model | Verdict | Excused | Baselined | Defect Recall | Cfg Errs | Schema Calls | CPU ms |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         lines.append(
-            f"| {r['slug']} | {r['verdict']} | {r['baselined']} | {r['defect_recall']} | "
+            f"| {r['slug']} | {r['verdict']} | {r['excused']} | {r['baselined']} | {r['defect_recall']} | "
             f"{r['config_errors']} | {r['schema_calls']} | {r['total_ms']} |"
         )
     print("\n".join(lines))

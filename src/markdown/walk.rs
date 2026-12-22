@@ -24,6 +24,7 @@ pub(super) struct BodyParts {
     pub headings: Vec<Heading>,
     pub anchors: Vec<Anchor>,
     pub raw_html: Vec<SourceSpan>,
+    pub tables: Vec<Range<usize>>,
     pub links: Vec<Link>,
     pub link_destinations: Vec<Range<usize>>,
     pub code_blocks: Vec<CodeBlock>,
@@ -165,6 +166,7 @@ impl Walk<'_> {
                 });
             }
             Tag::HtmlBlock => self.raw_html(range, true),
+            Tag::Table(_) => self.parts.tables.push(range),
             Tag::Link {
                 link_type,
                 dest_url,

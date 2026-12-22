@@ -109,7 +109,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 ## `doclint check`
 
-`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules run only with `--semantic`; see [Tier 3 semantic checks](#tier-3-semantic-checks).
+`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`, `EXC001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules run only with `--semantic`; see [Tier 3 semantic checks](#tier-3-semantic-checks).
 
 | Flag | Effect |
 | --- | --- |
@@ -135,9 +135,31 @@ The result is the full check report even for warnings or failures. Errors have t
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
 
 - **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files` and `--explain` never open a baseline.
+- **After adding an [inline exception](#inline-exceptions)** for a finding the baseline already records, write the baseline again. The spare record would otherwise hide the next identical finding.
 - **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. A record that matches nothing is not counted. Without a baseline the count is absent.
 
-**Custom rule text:** every `[[rules.*]]` table takes three optional texts. `description` is the rule's one-line summary in `doclint rules` and `--explain` and never appears in a finding. `message` and `remedy` replace the text of every finding of the rule with a fixed string, so leave them out to keep the per-finding wording, which names the offending path, text, or check. Without a `description`, the summary is the `message`, or else generated from the rule's keys.
+### Inline exceptions
+
+An HTML comment excuses one rule on the next line, for the one place where the rule is wrong. It stands alone on the line above or ends that line, so it never splits a list item or a table:
+
+```markdown
+<!-- doclint-disable-next-line LNK001 -- published by the release job -->
+See the [changelog](CHANGELOG.md).
+
+- `cache clean` removes all entries. <!-- doclint-disable-next-line terms -- names the OS lock file -->
+  The directory and its lock file remain.
+```
+
+- **One rule ID and a reason** are required. Stack several comments to excuse several rules; blank lines between a comment and its line are skipped. In a table, write the comment inside the last cell of the row above, before the closing `|`.
+- **Counted, never silent:** the report counts the hidden findings, as in `verdict: pass (0 errors, 0 warnings, 2 excused)` and `"excused": 2` in JSON, also under `--summary`. The count is absent when nothing was hidden.
+- **`EXC001` warns** about an exception that is malformed or excuses nothing. It cannot be excused itself.
+- **Not document content:** no rule reads a valid exception, so its reason may contain any text and `STR003` does not report it. The one exception is a `[[rules.semantic]]` rule with `mode = "diff"`, which sends the Git hunks as they are.
+- **IDs stay last:** a heading's `{#id}` and a block's `^id` count only at the end of their line, for renderers too. Put the comment on its own line there.
+- **Limits:** findings without a line and findings in frontmatter cannot be excused, nor can `[[rules.semantic]]` rules or the first body row of a table. Use `exclude`, `ignore_rules`, or a baseline there.
+
+### Custom rule text
+
+Every `[[rules.*]]` table takes three optional texts. `description` is the rule's one-line summary in `doclint rules` and `--explain` and never appears in a finding. `message` and `remedy` replace the text of every finding of the rule with a fixed string, so leave them out to keep the per-finding wording, which names the offending path, text, or check. Without a `description`, the summary is the `message`, or else generated from the rule's keys.
 
 ```toml
 [[rules.registry]]

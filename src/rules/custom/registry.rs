@@ -21,7 +21,7 @@ use crate::workspace::{LinkOrigin, LinkOutcome, RepoTarget, WorkspaceError};
 /// External links, links to this document, and existing files outside the glob are not
 /// entries and are left alone, and so is a link to an excluded file: an exclusion lifts
 /// the duty to list a file, not the duty of an entry to lead somewhere. A repeated
-/// broken entry is reported once.
+/// broken entry is reported once, not counting the ones an inline exception excuses.
 ///
 /// Fails when a link the glob matches cannot be examined.
 pub(super) fn check(
@@ -44,7 +44,9 @@ pub(super) fn check(
             }
         } else if leads_nowhere(&link.outcome) {
             let entry = written(link);
-            if broken.insert(entry.clone()) {
+            // An excused entry is hidden later, so it must not stand for its repeats.
+            let excused = ctx.doc.excuses(rule.header.id.as_str(), link.position());
+            if excused || broken.insert(entry.clone()) {
                 let report = Report {
                     position: link.position(),
                     message: format!("index entry `{entry}` leads to no existing file"),

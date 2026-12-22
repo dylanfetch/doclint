@@ -17,6 +17,7 @@ use crate::diagnostic::{Finding, FindingBuilder, RepoPath};
 use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
 
 pub(crate) mod custom;
+pub(crate) mod exceptions;
 mod frontmatter;
 mod links;
 mod structure;
@@ -402,6 +403,16 @@ define_builtin_rules! {
         default_enabled: true,
         severity: Severity::Error,
         summary: "Modified, deleted, or renamed document inside a frozen scope",
+    },
+    /// Inline exception that is malformed or excuses nothing.
+    Exc001 => {
+        code: "EXC001",
+        tier: RuleTier::Tier1,
+        scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
+        default_enabled: true,
+        severity: Severity::Warning,
+        summary: "Malformed or unused inline exception; the form is <!-- doclint-disable-next-line RULE-ID -- reason -->",
     },
 }
 
@@ -925,6 +936,15 @@ mod registry_tests {
             KindRequirement::None,
             true,
             Severity::Error,
+        ),
+        (
+            BuiltinRule::Exc001,
+            "EXC001",
+            RuleTier::Tier1,
+            DocScope::Live,
+            KindRequirement::None,
+            true,
+            Severity::Warning,
         ),
     ];
 

@@ -3,6 +3,8 @@
 //! Each test lints a throwaway tree through the same pipeline as `doclint check` and
 //! compares every finding as one line: `CODE location identity => remedy`.
 
+mod exceptions;
+
 use crate::CheckError;
 use crate::config::{CompiledPolicy, CustomRule, Severity};
 use crate::testutil::TempTree;
