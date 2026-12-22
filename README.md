@@ -94,7 +94,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 | Command | What it does |
 | --- | --- |
-| `doclint schema [section] [--format json]` | Describes `doclint.toml`: all sections, or one section's keys with an example; `--format json` prints JSON Schema |
+| `doclint schema [section \| --all] [--format json]` | Describes `doclint.toml`: an overview, one section's keys with an example, or every section that way with `--all`; `--format json` prints JSON Schema |
 | `doclint rules [--config PATH] [--format json]` | Lists built-in and custom rules with their effective state (`on`, `conditional`, `off`) and a one-line summary under `./doclint.toml` |
 | `doclint init [--path PATH]` | Writes a starter `doclint.toml`; never overwrites an existing file |
 | `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `<ROOT>/doclint.toml` |

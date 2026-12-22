@@ -37,26 +37,51 @@ impl fmt::Display for UnknownSection {
 
 impl Error for UnknownSection {}
 
-/// Renders the section overview, or one section's keys and example, as plain text.
-pub fn render_text(section: Option<&str>) -> Result<String, UnknownSection> {
+/// Part of the configuration schema to render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaView<'a> {
+    /// Table of contents as text; the whole file as JSON Schema.
+    Overview,
+    /// Every section with its keys and example as text; the whole file as JSON Schema.
+    All,
+    /// One section by name, such as `settings` or `rules.pattern`.
+    Section(&'a str),
+}
+
+/// Renders one view of the schema as plain text.
+pub fn render_text(view: SchemaView<'_>) -> Result<String, UnknownSection> {
     let sections = sections();
-    let Some(name) = section else {
-        return Ok(overview(&sections));
-    };
-    Ok(find(&sections, name)?.text())
+    match view {
+        SchemaView::Overview => Ok(overview(&sections)),
+        SchemaView::All => Ok(all(&sections)),
+        SchemaView::Section(name) => {
+            let section = find(&sections, name)?;
+            Ok(format!(
+                "{}\n{}",
+                section.keys_text(),
+                section.example_text()
+            ))
+        }
+    }
 }
 
 /// Renders JSON Schema for the whole file, or for one section's table.
-pub fn render_json(section: Option<&str>) -> Result<String, UnknownSection> {
+pub fn render_json(view: SchemaView<'_>) -> Result<String, UnknownSection> {
     let sections = sections();
-    let mut schema = find(&sections, section.unwrap_or(ROOT))?.json(&sections);
-    if let (None, Some(root)) = (section, schema.as_object_mut()) {
-        root.insert(
-            "$schema".to_owned(),
-            json!("https://json-schema.org/draft/2020-12/schema"),
-        );
-        root.insert("title".to_owned(), json!(ROOT));
-    }
+    let schema = match view {
+        SchemaView::Section(name) => find(&sections, name)?.json(&sections),
+        SchemaView::Overview | SchemaView::All => {
+            let mut schema = find(&sections, ROOT)?.json(&sections);
+            if let Some(root) = schema.as_object_mut() {
+                root.insert(
+                    "$schema".to_owned(),
+                    json!("https://json-schema.org/draft/2020-12/schema"),
+                );
+                root.insert("title".to_owned(), json!(ROOT));
+            }
+            schema
+        }
+    };
     Ok(format!("{schema:#}\n"))
 }
 
@@ -78,8 +103,32 @@ fn overview(sections: &[Section]) -> String {
     }
     out.push_str(
         "\nRun `doclint schema <section>` for a section's keys and an example,\n\
+         `doclint schema --all` for every section's keys and examples,\n\
          or `doclint schema --format json` for the JSON Schema of every section at once.\n",
     );
+    out
+}
+
+/// Every section's keys and example. Sections of one family share an example, which is
+/// printed after the first of them; the others name that section.
+fn all(sections: &[Section]) -> String {
+    let mut out = String::new();
+    for section in sections {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&section.keys_text());
+        out.push('\n');
+        match sections
+            .iter()
+            .find(|other| other.example == section.example)
+        {
+            Some(first) if first.name != section.name => {
+                let _ = writeln!(out, "Example: see `{}`.", first.name);
+            }
+            _ => out.push_str(&section.example_text()),
+        }
+    }
     out
 }
 
@@ -206,7 +255,8 @@ struct Section {
 }
 
 impl Section {
-    fn text(&self) -> String {
+    /// Header, summary, and every key with its type, default, and enum values.
+    fn keys_text(&self) -> String {
         let mut out = format!("{} — {}\n", self.header, self.summary);
         for field in &self.fields {
             let presence = match (field.required, field.default.as_str()) {
@@ -227,7 +277,11 @@ impl Section {
                 }
             }
         }
-        out.push_str("\nExample:\n\n");
+        out
+    }
+
+    fn example_text(&self) -> String {
+        let mut out = String::from("Example:\n\n");
         for line in self.example.lines() {
             let indent = if line.is_empty() { "" } else { "  " };
             let _ = writeln!(out, "{indent}{line}");
@@ -750,7 +804,7 @@ mod tests {
 
     #[test]
     fn text_view_shows_keys_defaults_enum_variants_and_the_example() {
-        let overview = render_text(None).expect("overview");
+        let overview = render_text(SchemaView::Overview).expect("overview");
         for section in sections() {
             assert!(
                 overview.contains(section.name),
@@ -759,7 +813,7 @@ mod tests {
             );
         }
 
-        let settings = render_text(Some("settings")).expect("settings");
+        let settings = render_text(SchemaView::Section("settings")).expect("settings");
         assert!(settings.starts_with("[settings] — "));
         assert!(settings.contains("  slugger  (gfm | toc; default \"gfm\")"));
         assert!(settings.contains("        toc: Table-of-contents compatible heading slugger"));
@@ -794,7 +848,8 @@ mod tests {
             "facts",
             "semantic",
         ] {
-            let text = render_text(Some(&format!("rules.{family}"))).expect("rule family");
+            let text =
+                render_text(SchemaView::Section(&format!("rules.{family}"))).expect("rule family");
             assert!(
                 text.contains("  description  (string; optional)"),
                 "{family}"
@@ -818,15 +873,15 @@ mod tests {
                 "  severity  (error | warning; optional)",
             ),
         ] {
-            let text = render_text(Some(section)).expect("section");
+            let text = render_text(SchemaView::Section(section)).expect("section");
             assert!(text.contains(line), "`{line}` in:\n{text}");
         }
 
-        let kinds = render_text(Some("kinds")).expect("kinds");
+        let kinds = render_text(SchemaView::Section("kinds")).expect("kinds");
         assert!(kinds.contains("  name  (string; required)"));
         assert!(kinds.contains("  frontmatter  (table, see `kinds.frontmatter`; optional)"));
 
-        let err = render_text(Some("rules.regex")).expect_err("unknown section");
+        let err = render_text(SchemaView::Section("rules.regex")).expect_err("unknown section");
         assert!(
             err.to_string()
                 .contains("unknown schema section `rules.regex`")
@@ -835,9 +890,41 @@ mod tests {
     }
 
     #[test]
+    fn all_view_lists_every_section_and_prints_each_example_once() {
+        let all = render_text(SchemaView::All).expect("all");
+        let sections = sections();
+        let mut rest = all.as_str();
+        let mut examples: Vec<&str> = Vec::new();
+        for section in &sections {
+            // Consuming the text in table order proves the order as well as the content.
+            rest = rest
+                .strip_prefix(&section.keys_text())
+                .unwrap_or_else(|| panic!("`{}` is missing or misplaced", section.name));
+            let example = if examples.contains(&section.example) {
+                let first = sections
+                    .iter()
+                    .find(|other| other.example == section.example)
+                    .expect("first section with the example");
+                format!("\nExample: see `{}`.\n", first.name)
+            } else {
+                examples.push(section.example);
+                format!("\n{}", section.example_text())
+            };
+            rest = rest
+                .strip_prefix(&example)
+                .unwrap_or_else(|| panic!("example of `{}`", section.name));
+            rest = rest.strip_prefix('\n').unwrap_or(rest);
+        }
+        assert_eq!(rest, "");
+        assert!(examples.len() < sections.len(), "no example is shared");
+        assert!(all.contains("\nExample: see `rules.facts`.\n"));
+    }
+
+    #[test]
     fn json_schema_derives_vocabularies_and_requirements_from_the_tables() {
         let root: JsonValue =
-            serde_json::from_str(&render_json(None).expect("root schema")).expect("valid JSON");
+            serde_json::from_str(&render_json(SchemaView::Overview).expect("root schema"))
+                .expect("valid JSON");
         assert_eq!(
             root["$schema"],
             "https://json-schema.org/draft/2020-12/schema"
@@ -910,11 +997,12 @@ mod tests {
             json!(["true", "false"])
         );
 
-        let section: JsonValue =
-            serde_json::from_str(&render_json(Some("rules.facts")).expect("section schema"))
-                .expect("valid JSON");
+        let section: JsonValue = serde_json::from_str(
+            &render_json(SchemaView::Section("rules.facts")).expect("section schema"),
+        )
+        .expect("valid JSON");
         assert_eq!(section, rules["facts"]["items"]);
         assert!(section.get("$schema").is_none());
-        assert!(render_json(Some("nope")).is_err());
+        assert!(render_json(SchemaView::Section("nope")).is_err());
     }
 }

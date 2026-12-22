@@ -60,15 +60,15 @@ pub use native::{
     BaselineAction, CheckMode, CheckOptions, CheckOutput, RulesError, Tier3Flags, rules_json,
     rules_text, run,
 };
-pub use schema::UnknownSection;
+pub use schema::{SchemaView, UnknownSection};
 #[cfg(feature = "semantic")]
 pub use semantic::{AuthLoginOptions, AuthStatusOptions};
 
-/// Render the full configuration schema or one named section.
-pub fn schema(section: Option<&str>, format: OutputFormat) -> Result<String, UnknownSection> {
+/// Render one view of the configuration schema.
+pub fn schema(view: SchemaView<'_>, format: OutputFormat) -> Result<String, UnknownSection> {
     match format {
-        OutputFormat::Text => schema::render_text(section),
-        OutputFormat::Json => schema::render_json(section),
+        OutputFormat::Text => schema::render_text(view),
+        OutputFormat::Json => schema::render_json(view),
     }
 }
 
