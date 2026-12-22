@@ -1317,6 +1317,24 @@ fn doc_relative_path_refs_also_accept_paths_beside_the_document() {
     assert_eq!(found(""), by_default);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unreadable_place_matters_only_when_the_other_does_not_settle_a_path_ref() {
+    let tree = TempTree::repo("rules-path-refs-unreadable");
+    tree.write(".gitignore", "/pkg/scripts\n");
+    tree.write("scripts/preflight", "");
+    // A link to itself cannot be resolved, like one into a mount this user cannot read.
+    std::fs::create_dir(tree.path().join("pkg")).expect("create directory");
+    std::os::unix::fs::symlink("scripts", tree.path().join("pkg/scripts")).expect("symlink");
+    let config = "[settings]\nrespect_gitignore = true\n\
+                  [[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\ndoc_relative = true\n";
+    tree.write("pkg/README.md", "Run `scripts/preflight`.\n");
+    assert_eq!(lint(&tree, config), NONE);
+
+    std::fs::remove_dir_all(tree.path().join("scripts")).expect("remove directory");
+    assert!(try_lint(&tree, config, None).is_err());
+}
+
 #[test]
 fn a_link_label_naming_its_own_missing_target_is_left_to_the_link_rule() {
     let tree = TempTree::new("rules-path-refs-labels");

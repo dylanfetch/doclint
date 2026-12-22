@@ -501,24 +501,39 @@ impl<'a> Survey<'a> {
     /// Looks up each distinct first directory and each distinct target once, and gathers
     /// the candidates of every missing file.
     ///
-    /// Fails when the disk cannot say whether a first directory exists.
+    /// Fails when the disk cannot say whether a first directory exists, and no other place
+    /// the reference may start from has one.
     fn new(index: &'a PathIndex, gathered: &'a [Site<'a>]) -> Result<Self, WorkspaceError> {
         let mut first_dirs: BTreeMap<RepoPath, bool> = BTreeMap::new();
         let mut sites = Vec::with_capacity(gathered.len());
         for site in gathered {
             if site.spelling == Spelling::Unanchored {
-                let mut anchored = false;
+                // One confirmed directory is enough, whatever the other lookup says.
+                let (mut anchored, mut failed) = (false, None);
                 for dir in site.first_dirs() {
-                    let exists = if let Some(&known) = first_dirs.get(&dir) {
+                    anchored = if let Some(&known) = first_dirs.get(&dir) {
                         known
                     } else {
-                        let exists = index.kind(&dir)? == PathKind::Directory;
-                        first_dirs.insert(dir, exists);
-                        exists
+                        match index.kind(&dir) {
+                            Ok(kind) => {
+                                let exists = kind == PathKind::Directory;
+                                first_dirs.insert(dir, exists);
+                                exists
+                            }
+                            Err(err) => {
+                                failed.get_or_insert(err);
+                                false
+                            }
+                        }
                     };
-                    anchored |= exists;
+                    if anchored {
+                        break;
+                    }
                 }
                 if !anchored {
+                    if let Some(err) = failed {
+                        return Err(err);
+                    }
                     continue;
                 }
             }
