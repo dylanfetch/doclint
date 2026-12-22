@@ -17,6 +17,12 @@ Full mode also runs these steps between hygiene and dogfood.
 - **Reader-based diff scoping:** Docs-only diffs (`AGENTS.md`, `LICENSE`, `docs/**`) run fast `docs-only` mode; any Rust, script, config, `README.md`, packaging, workflow, or test change — or any failed/unavailable Git diff or merge-base lookup — fails closed to `full` mode. Pass `--full` to force all suites regardless of diff.
 - **Committed or fully staged tree required for stamp:** When `python3 scripts/check.py` passes with no unstaged tracked changes (`git diff --quiet`) and no untracked non-ignored files, it writes a pass stamp to `<git-dir>/doclint-check-stamp.json` keyed to `(git write-tree, merge-base, mode)`.
 
+## GitHub Workflows
+
+- **`.github/workflows/ci.yml`** runs `python3 scripts/check.py --full` and `python3 scripts/check-wasm.py` on every pull request and push to `main`. It adds no check of its own and does not replace the local gate.
+- **`.github/workflows/release.yml`** builds the release archive and runs it in older and newer Linux containers. A pull request that changes packaging stops there. A `v*` tag also publishes the GitHub Release, after confirming that the tag matches the version in `Cargo.toml` and is on `main`.
+- Both pin one Rust toolchain in `RUSTUP_TOOLCHAIN`; raise the two together.
+
 ## `pre-push` Hook & WIP Checkpoint Override
 
 `scripts/hooks/pre-push` (installed per-worktree via `bash scripts/install-hooks.sh`) enforces the local gate on every push:
@@ -49,7 +55,7 @@ Checks that genuinely require the owner's browser, credentials, or external acco
 
 - **Interactive OpenRouter OAuth PKCE (`doclint auth login`):** Real browser redirect to OpenRouter's OAuth consent screen and callback exchange against the owner's OpenRouter account.
 - **Paid OpenRouter inference smoke checks when unauthenticated:** Live `--semantic` or `lint-rubric` checks with `--max-cost 0.01` when `doclint auth status` reports no configured credentials in the agent environment.
-- **External release/registry publishing:** Tagging GitHub Releases or publishing to crates.io, PyPI, or npm.
+- **External release/registry publishing:** Pushing a `v*` tag, which publishes a GitHub Release, or publishing to crates.io, PyPI, or npm. An agent may push the tag once the owner has authorized that release.
 
 State plainly in the PR body what ran (at what head, plus exact model and spend for live inference) and what remains owner-only; never report an unrun check as passed. Whenever owner-only checks remain at handback, give the owner **short, concrete manual test steps**.
 

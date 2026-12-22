@@ -1,6 +1,6 @@
 [package]
 name = "doclint"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Fast, agent-first Markdown linter and typechecker for code repositories and Obsidian vaults"
 license = "MIT"
