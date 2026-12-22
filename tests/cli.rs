@@ -662,6 +662,67 @@ fn a_changed_source_runs_its_registry_rule_on_an_unchanged_index() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unresolved_link_is_selected_and_fails_only_the_runs_that_read_it() {
+    use std::os::unix::fs::symlink;
+
+    let dir = workdir("check-unresolved-link");
+    git(&dir, &["init", "--quiet"]);
+    fs::write(
+        dir.join("doclint.toml"),
+        "[[kinds]]\nname = 'doc'\nfiles = ['*.md']\n",
+    )
+    .expect("write config");
+    fs::write(dir.join("a.md"), "Fine.\n").expect("write document");
+    // A link to itself cannot be examined, even by root.
+    symlink("loop.md", dir.join("loop.md")).expect("symlink");
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    fs::write(dir.join("a.md"), "Still fine.\n").expect("edit document");
+
+    let pass = "verdict: pass (0 errors, 0 warnings)\n";
+    let unreadable = |args: &[&str]| {
+        let err = failure(&doclint(&dir, args));
+        assert!(
+            err.contains("cannot read") && err.contains("loop.md"),
+            "{err}"
+        );
+    };
+    // The link is a target like any other: a scope that leaves it out does not read it.
+    let listed = doclint(&dir, &["check", "--list-files"]);
+    assert_eq!(stdout(&listed), "a.md\nloop.md\n");
+    unreadable(&["check"]);
+    for scope in [["--file", "a.md"], ["--diff-base", "HEAD"]] {
+        let scoped = doclint(&dir, &["check", scope[0], scope[1]]);
+        assert_eq!(report(&scoped, 0), pass);
+    }
+    unreadable(&["check", "--file", "loop.md"]);
+    unreadable(&["check", "--file", "loop.md", "--list-files"]);
+
+    // As a registry index it still counts as the file the rule runs on.
+    fs::write(
+        dir.join("doclint.toml"),
+        "[[rules.registry]]\nid = 'index'\nindex = 'loop.md'\nsource_glob = 'docs/*.md'\n",
+    )
+    .expect("write config");
+    let args = ["check", "--explain", "--list-files", "--format", "json"];
+    let explained: Value = serde_json::from_str(&stdout(&doclint(&dir, &args))).expect("JSON");
+    let rows = explained["rules"].as_array().expect("rules");
+    let row = rows.iter().find(|row| row["id"] == "index").expect("row");
+    assert_eq!(row["files"], 1);
+    assert_eq!(row["paths"], serde_json::json!(["loop.md"]));
+    unreadable(&["check"]);
+    // A scope that does not select the rule leaves the index alone; a changed source does.
+    for scope in [["--file", "a.md"], ["--diff-base", "HEAD"]] {
+        let scoped = doclint(&dir, &["check", scope[0], scope[1]]);
+        assert_eq!(report(&scoped, 0), pass);
+    }
+    fs::create_dir(dir.join("docs")).expect("create directory");
+    fs::write(dir.join("docs/new.md"), "New.\n").expect("write source");
+    unreadable(&["check", "--diff-base", "HEAD"]);
+}
+
 #[test]
 fn duplicate_heading_and_container_findings_round_trip_through_baselines() {
     let dir = workdir("heading-baseline");

@@ -8,7 +8,7 @@ use crate::config::RegistryRule;
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
 use crate::rules::DocContext;
 use crate::rules::links::written;
-use crate::workspace::{LinkOrigin, LinkOutcome, RepoTarget};
+use crate::workspace::{LinkOrigin, LinkOutcome, RepoTarget, WorkspaceError};
 
 /// Checks the index document in both directions.
 ///
@@ -22,7 +22,13 @@ use crate::workspace::{LinkOrigin, LinkOutcome, RepoTarget};
 /// entries and are left alone, and so is a link to an excluded file: an exclusion lifts
 /// the duty to list a file, not the duty of an entry to lead somewhere. A repeated
 /// broken entry is reported once.
-pub(super) fn check(ctx: &DocContext<'_>, rule: &RegistryRule, findings: &mut Vec<Finding>) {
+///
+/// Fails when a link the glob matches cannot be examined.
+pub(super) fn check(
+    ctx: &DocContext<'_>,
+    rule: &RegistryRule,
+    findings: &mut Vec<Finding>,
+) -> Result<(), WorkspaceError> {
     let key = |path: &RepoPath| {
         let stem = path.file_stem().filter(|_| rule.match_by_stem);
         stem.unwrap_or(path.as_str()).to_owned()
@@ -51,7 +57,7 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &RegistryRule, findings: &mut Ve
     }
 
     let globs = rule.sources.patterns().join(", ");
-    for source in source_files(ctx.index, |file| rule.is_source(file), ctx.path) {
+    for source in source_files(ctx.index, |file| rule.is_source(file), ctx.path)? {
         let key = key(source);
         if listed.contains(&key) {
             continue;
@@ -65,6 +71,7 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &RegistryRule, findings: &mut Ve
         };
         findings.push(finding(&rule.header, ctx.path, report));
     }
+    Ok(())
 }
 
 /// `true` for a link that names a file inside the lint root and resolves to none, or a

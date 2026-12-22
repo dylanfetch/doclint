@@ -37,7 +37,11 @@ fn select(tree: &TempTree, config: &str, files: &[&str]) -> Result<Selection, Wo
 fn load(tree: &TempTree, config: &str) -> (PathIndex, CompiledPolicy, LoadedDocs) {
     let policy = policy(tree, config);
     let selection = select(tree, config, &[]).expect("selection");
-    let index = PathIndex::new(tree.path(), selection.inventory.clone());
+    let index = PathIndex::new(
+        tree.path(),
+        selection.inventory.clone(),
+        selection.unresolved.clone(),
+    );
     let docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
     (index, policy, docs)
 }
@@ -615,7 +619,11 @@ fn listing_never_reads_documents_but_loading_fails_closed() {
         ["docs/a.md", "docs/b.md", "docs/c.md"]
     );
 
-    let index = PathIndex::new(tree.path(), selection.inventory.clone());
+    let index = PathIndex::new(
+        tree.path(),
+        selection.inventory.clone(),
+        selection.unresolved.clone(),
+    );
     let err = LoadedDocs::load(&selection, &index, &policy).expect_err("undecodable target");
     // The first failure in path order is reported, whichever thread hit one first.
     assert!(
@@ -633,7 +641,7 @@ fn path_index_reports_disk_state_beyond_the_inventory() {
     tree.write("docs/guide.md", "");
     tree.write("node_modules/pkg/README.md", "");
     let selection = select(&tree, "", &[]).expect("selection");
-    let index = PathIndex::new(tree.path(), selection.inventory);
+    let index = PathIndex::new(tree.path(), selection.inventory, selection.unresolved);
     assert_eq!(names(index.files()), ["docs/guide.md"]);
 
     for (raw, kind) in [
@@ -669,6 +677,7 @@ fn remedy_files_leave_out_git_and_dependency_directories_at_any_depth() {
     let index = PathIndex::new(
         std::path::Path::new("."),
         inventory.iter().map(|raw| path(raw)).collect(),
+        BTreeSet::new(),
     );
     assert_eq!(
         names(index.remedy_files()),
@@ -705,8 +714,11 @@ fn wikilinks_resolve_deterministically_to_markdown_first() {
         tree.write(file, "");
     }
     let selection = select(&tree, "", &[]).expect("selection");
-    let index = PathIndex::new(tree.path(), selection.inventory);
-    let resolve = |source: &str, target: &str| match index.resolve_wikilink(&path(source), target) {
+    let index = PathIndex::new(tree.path(), selection.inventory, selection.unresolved);
+    let resolve = |source: &str, target: &str| match index
+        .resolve_wikilink(&path(source), target)
+        .expect("readable tree")
+    {
         WikiMatch::Candidates(candidates) => candidates
             .iter()
             .map(ToString::to_string)
@@ -1326,13 +1338,17 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
         diff_base: None,
     };
     let selection = Selection::select(tree.path(), &policy, request).expect("selection");
-    let index = PathIndex::new(tree.path(), selection.inventory.clone());
+    let index = PathIndex::new(
+        tree.path(),
+        selection.inventory.clone(),
+        selection.unresolved.clone(),
+    );
     let mut docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
     assert_eq!(docs.iter().count(), 3);
 
     // Fragment targets that are documents, configured paths, and fact neighbors: never
     // assets, directories, missing files, fragment-less links, or rule-disabled kinds.
-    let check = docs.check_extras(&index, &policy);
+    let check = docs.check_extras(&selection.registries, &index, &policy);
     assert_eq!(
         names(&check),
         [
@@ -1401,7 +1417,7 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
     // A configured document that is missing fails the load instead of being skipped.
     fs::remove_file(tree.path().join("glossary.md")).expect("remove glossary");
     let mut fresh = LoadedDocs::load(&selection, &index, &policy).expect("load");
-    let extras = fresh.check_extras(&index, &policy);
+    let extras = fresh.check_extras(&selection.registries, &index, &policy);
     let err = fresh
         .load_extras(extras, &index, &policy)
         .expect_err("missing glossary");
@@ -1434,7 +1450,7 @@ fn fact_extras_follow_each_check_instead_of_every_link() {
             "[settings]\ninclude = ['notes/**']\n\n[[rules.facts]]\nid = 'facts'\n{checks}"
         );
         let (index, policy, mut docs) = load(&tree, &config);
-        let extras = docs.check_extras(&index, &policy);
+        let extras = docs.check_extras(&BTreeSet::new(), &index, &policy);
         let requested: Vec<String> = extras.iter().map(ToString::to_string).collect();
         (requested, docs.load_extras(extras, &index, &policy))
     };
@@ -1644,7 +1660,10 @@ false = 'Consistent.'
     assert_eq!(names(&extra), ["guide.mdx"]);
     // Outside `settings.include`, `.mdx` files are loaded only for `#fragment` checks,
     // never for fact checks (frontmatter, date range, or inbound links) or Tier 3 peers.
-    assert_eq!(names(&docs.check_extras(&index, &policy)), ["guide.mdx"]);
+    assert_eq!(
+        names(&docs.check_extras(&BTreeSet::new(), &index, &policy)),
+        ["guide.mdx"]
+    );
     #[cfg(feature = "semantic")]
     {
         let semantic_rules: Vec<_> = policy.custom_rules.iter().collect();
@@ -1678,4 +1697,27 @@ false = 'Consistent.'
         source.links[3].outcome,
         LinkOutcome::WikiUnresolved { .. }
     ));
+}
+
+#[cfg(all(unix, feature = "semantic"))]
+#[test]
+fn an_unresolved_link_is_a_shared_entity_member_that_fails_to_load() {
+    let tree = extras_tree("ws-extras-unresolved");
+    std::os::unix::fs::symlink("loop.md", tree.path().join("teams/loop.md")).expect("symlink");
+    let policy = policy(&tree, EXTRAS_CONFIG);
+    let selection = select(&tree, EXTRAS_CONFIG, &["teams/core.md"]).expect("selection");
+    assert_eq!(names(&selection.unresolved), ["teams/loop.md"]);
+    let index = PathIndex::new(
+        tree.path(),
+        selection.inventory.clone(),
+        selection.unresolved.clone(),
+    );
+    let mut docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
+    let rules: Vec<&CustomRule> = policy.custom_rules.iter().collect();
+    let extras = docs.rubric_extras(&index, &policy, &rules);
+    assert!(extras.contains(&path("teams/loop.md")), "{extras:?}");
+    let err = docs
+        .load_extras(extras, &index, &policy)
+        .expect_err("unreadable member");
+    assert!(err.to_string().contains("teams/loop.md"), "{err}");
 }

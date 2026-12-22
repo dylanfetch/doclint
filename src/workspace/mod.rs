@@ -9,7 +9,8 @@
 //!    into [`LinkOccurrence`]s, and loads the extra documents a command asks for.
 //!
 //! Every stage fails closed: an unreadable directory, file, or Git query is a
-//! [`WorkspaceError`], never a smaller result.
+//! [`WorkspaceError`], never a smaller result. A symbolic link whose target cannot be
+//! examined is kept apart as unresolved, and is that error for whatever depends on it.
 
 use std::error::Error;
 use std::fmt;

@@ -849,7 +849,8 @@ mod tests {
     ) -> (Vec<String>, Vec<String>) {
         let policy = compile_for_test("").expect("compile");
         let selection = Selection::select(tree.path(), &policy, SelectionRequest::default());
-        let index = PathIndex::new(tree.path(), selection.expect("selection").inventory);
+        let selection = selection.expect("selection");
+        let index = PathIndex::new(tree.path(), selection.inventory, selection.unresolved);
         let file = RepoPath::parse("doc.md").expect("valid repo path");
         let sites: Vec<Site<'_>> = written
             .iter()

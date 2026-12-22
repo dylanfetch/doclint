@@ -49,6 +49,7 @@ pub fn check_memory(
     let mut selection = Selection::from_inventory(
         &policy,
         files.inventory(&policy.settings),
+        BTreeSet::new(),
         None,
         DiffScope::NotRequested,
         &BTreeSet::new(),
