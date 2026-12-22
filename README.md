@@ -25,10 +25,10 @@ base=https://github.com/dylanfetch/doclint/releases/latest/download
 curl -fsSLO "$base/doclint-x86_64-unknown-linux-musl.tar.gz" -O "$base/SHA256SUMS"
 sha256sum --check SHA256SUMS
 mkdir -p ~/.local/bin
-tar -xzf doclint-x86_64-unknown-linux-musl.tar.gz -C ~/.local/bin ./doclint
+tar -xzf doclint-x86_64-unknown-linux-musl.tar.gz -C ~/.local/bin doclint
 ```
 
-To pin a version, as CI should, replace `latest/download` with `download/vX.Y.Z`. On other platforms, or for unreleased changes, build from source with `cargo install --locked --git https://github.com/dylanfetch/doclint.git`, adding `--tag vX.Y.Z` to pin.
+To pin a version, as CI should, use `releases/download/<tag>` instead of `releases/latest/download`. On other platforms, or for unreleased changes, build from source with `cargo install --locked --git https://github.com/dylanfetch/doclint.git`, adding `--tag <tag>` to pin.
 
 ## Checking a draft in memory
 
