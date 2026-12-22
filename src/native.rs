@@ -618,7 +618,7 @@ pub(crate) struct Tier3<'a> {
 ///
 /// One index and one parse of the targets serve both. Only the documents a rule reads
 /// are loaded beside the targets, and only the targets receive findings, except that a
-/// registry rule `selection` selected reports on its index either way. The semantic
+/// registry rule reports on every index `selection` selected for it either way. The semantic
 /// rules run last, so nothing is sent when a deterministic rule cannot be evaluated; a
 /// run that stops incomplete keeps the findings of the items it finished.
 pub(crate) fn collect_findings(
@@ -712,7 +712,7 @@ struct RuleRow<'a> {
     info: RuleInfo,
     execution: Execution,
     /// Selected files the rule applies to, which are the files it runs on; for `FRZ001`,
-    /// changed frozen paths; for a registry rule, its index when this run evaluates it.
+    /// changed frozen paths; for a registry rule, the indexes this run evaluates it on.
     files: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     paths: Option<Vec<&'a RepoPath>>,
@@ -781,12 +781,12 @@ impl<'a> Explanation<'a> {
             } else {
                 targets
             };
-            // A registry rule runs once on its index when the selection selected it,
-            // which under `--diff-base` does not need the index to be a target.
+            // A registry rule runs once on each index the selection selected, which
+            // under `--diff-base` need not be a target.
             let (files, paths) = match custom {
                 Some(CustomRule::Registry(rule)) => {
-                    let selected = selection.registries.contains(&rule.header.id);
-                    counted(selected.then_some(&rule.index).into_iter().collect())
+                    let selected = selection.registries.get(&rule.header.id);
+                    counted(selected.into_iter().flatten().collect())
                 }
                 _ => matching(&applies, subjects),
             };
@@ -809,7 +809,7 @@ impl<'a> Explanation<'a> {
             targets: targets.len(),
             changed: match &selection.diff {
                 DiffScope::NotRequested => None,
-                DiffScope::Changed(paths) => Some(paths.len()),
+                DiffScope::Changed(changed) => Some(changed.paths.len()),
             },
             kinds: kinds.collect(),
             rules: rules.collect(),

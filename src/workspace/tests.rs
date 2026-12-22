@@ -1,6 +1,6 @@
 //! Staged loader tests over throwaway trees.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use super::index::WikiMatch;
@@ -8,6 +8,7 @@ use super::*;
 use crate::config::CompiledPolicy;
 #[cfg(feature = "semantic")]
 use crate::config::CustomRule;
+use crate::git::ChangedPaths;
 use crate::git::GitError;
 use crate::markdown::{FrontmatterState, SpanProvenance, WikilinkFragment};
 use crate::testutil::TempTree;
@@ -31,6 +32,13 @@ fn select(tree: &TempTree, config: &str, files: &[&str]) -> Result<Selection, Wo
         diff_base: None,
     };
     Selection::select(tree.path(), &policy(tree, config), request)
+}
+
+fn changed_scope(changed: &[&str]) -> DiffScope {
+    DiffScope::Changed(ChangedPaths {
+        paths: changed.iter().map(|raw| path(raw)).collect(),
+        submodules: Vec::new(),
+    })
 }
 
 /// Runs all three stages and returns the loaded documents.
@@ -451,7 +459,7 @@ fn diff_scope_intersects_targets_and_keeps_frozen_deletions() {
     let DiffScope::Changed(changed) = &all.diff else {
         panic!("diff was requested");
     };
-    assert!(changed.contains(&path("legal/notes.txt")));
+    assert!(changed.paths.contains(&path("legal/notes.txt")));
     assert_eq!(
         names(&all.inventory),
         [
@@ -479,7 +487,7 @@ fn diff_scope_intersects_targets_and_keeps_frozen_deletions() {
     assert!(matches!(undiffed, Err(WorkspaceError::MissingFile { .. })));
 
     // An empty diff selects nothing; no diff request selects everything.
-    let unchanged = DiffScope::Changed(Vec::new());
+    let unchanged = DiffScope::Changed(ChangedPaths::default());
     let empty = Selection::with_diff(tree.path(), &policy, &[], unchanged).expect("empty diff");
     assert_eq!((empty.targets.len(), empty.frozen_changed.len()), (0, 0));
     let full = Selection::with_diff(tree.path(), &policy, &[], DiffScope::NotRequested);
@@ -554,12 +562,10 @@ fn registry_rules_are_selected_by_their_index_or_by_a_changed_source() {
     }
     let selected = |config: &str, files: &[&str], changed: Option<&[&str]>| {
         let files: Vec<String> = files.iter().map(|&file| file.to_owned()).collect();
-        let diff = changed.map_or(DiffScope::NotRequested, |changed| {
-            DiffScope::Changed(changed.iter().map(|raw| path(raw)).collect())
-        });
+        let diff = changed.map_or(DiffScope::NotRequested, changed_scope);
         let selection = Selection::with_diff(tree.path(), &policy(&tree, config), &files, diff)
             .expect("selection");
-        let registries = selection.registries.iter().map(ToString::to_string);
+        let registries = selection.registries.keys().map(ToString::to_string);
         (registries.collect::<Vec<String>>(), selection.targets)
     };
     let both = ["adrs", "assets"];
@@ -1244,6 +1250,85 @@ fn wikilinks_embeds_and_frontmatter_links_share_one_occurrence_list() {
     ));
 }
 
+#[test]
+fn registry_rules_select_only_the_indexes_a_change_concerns() {
+    let config = "\
+[settings]
+extend_ignore = ['docs/a/wip/**']
+
+[[kinds]]
+name = 'old'
+files = ['docs/old/**']
+scope = 'archive'
+
+[[rules.registry]]
+id = 'sections'
+index_glob = 'docs/**/index.md'
+source_glob = '{*.md,*/index.md}'
+exclude = ['docs/a/draft.md']
+
+[[rules.registry]]
+id = 'packages'
+index_glob = '**/PACKAGES.md'
+source_dir_glob = '*'
+";
+    let tree = TempTree::new("ws-registry-indexes");
+    for file in [
+        "docs/a/index.md",
+        "docs/a/one.md",
+        "docs/a/deep/index.md",
+        "docs/b/index.md",
+        "docs/old/index.md",
+        "pkg/PACKAGES.md",
+        "pkg/many/a.rs",
+        "pkg/many/b.rs",
+        "pkg/single/src/a.rs",
+        "pkg/new/a.rs",
+        "pkg/new/b.rs",
+    ] {
+        tree.write(file, "");
+    }
+    let selected = |files: &[&str], changed: Option<&[&str]>| {
+        let files: Vec<String> = files.iter().map(|&file| file.to_owned()).collect();
+        let diff = changed.map_or(DiffScope::NotRequested, changed_scope);
+        let selection = Selection::with_diff(tree.path(), &policy(&tree, config), &files, diff)
+            .expect("selection");
+        let indexes = selection.registries.values().flatten();
+        indexes.map(ToString::to_string).collect::<Vec<String>>()
+    };
+    let packages = "pkg/PACKAGES.md";
+    let sections = ["docs/a/deep/index.md", "docs/a/index.md", "docs/b/index.md"];
+    assert_eq!(
+        selected(&[], None),
+        [&[packages][..], &sections].concat(),
+        "an archived index is never selected"
+    );
+    assert_eq!(selected(&["docs/a/index.md"], None), ["docs/a/index.md"]);
+
+    for (changed, expected) in [
+        (&["docs/a/one.md"][..], &["docs/a/index.md"][..]),
+        // Moved between sections.
+        (&["docs/a/gone.md", "docs/b/gone.md"], &sections[1..]),
+        // A nested index is also a source of the index above it, a nested page is not.
+        (&["docs/a/deep/index.md"], &sections[..2]),
+        (&["docs/a/deep/page.md"], &sections[..1]),
+        (&["docs/a/draft.md", "docs/a/wip/x.md", "docs/top.md"], &[]),
+        // An edit beside unchanged files is no evidence, an edit to the only file is.
+        (&["pkg/many/a.rs", "pkg/file.rs"], &[]),
+        (&["pkg/single/src/a.rs"], &[packages]),
+        // Every file added, removed, or renamed away.
+        (&["pkg/new/a.rs", "pkg/new/b.rs"], &[packages]),
+        (&["pkg/gone/src/a.rs"], &[packages]),
+        // Files left the directory, but it is still there.
+        (&["pkg/many/gone.rs"], &[]),
+        (&["pkg/PACKAGES.md"], &[packages]),
+    ] {
+        assert_eq!(selected(&[], Some(changed)), expected, "{changed:?}");
+    }
+    let moved = Some(&["docs/a/gone.md", "docs/b/gone.md"][..]);
+    assert_eq!(selected(&["docs/b/index.md"], moved), ["docs/b/index.md"]);
+}
+
 const EXTRAS_CONFIG: &str = "\
 [settings]
 extend_ignore = ['vendor/**']
@@ -1450,7 +1535,7 @@ fn fact_extras_follow_each_check_instead_of_every_link() {
             "[settings]\ninclude = ['notes/**']\n\n[[rules.facts]]\nid = 'facts'\n{checks}"
         );
         let (index, policy, mut docs) = load(&tree, &config);
-        let extras = docs.check_extras(&BTreeSet::new(), &index, &policy);
+        let extras = docs.check_extras(&BTreeMap::new(), &index, &policy);
         let requested: Vec<String> = extras.iter().map(ToString::to_string).collect();
         (requested, docs.load_extras(extras, &index, &policy))
     };
@@ -1606,10 +1691,10 @@ id = 'adrs'
 index = 'adr/README.md'
 source_glob = 'adr/**'
 ";
-    let changed = DiffScope::Changed(vec![
-        path("legal/ignored/old.md"),
-        path("adr/ignored/wip.md"),
-        path("pruned/bad.md"),
+    let changed = changed_scope(&[
+        "legal/ignored/old.md",
+        "adr/ignored/wip.md",
+        "pruned/bad.md",
     ]);
     let sel = Selection::with_diff(repo.path(), &policy(&repo, diff_cfg), &[], changed)
         .expect("diff selection");
@@ -1661,7 +1746,7 @@ false = 'Consistent.'
     // Outside `settings.include`, `.mdx` files are loaded only for `#fragment` checks,
     // never for fact checks (frontmatter, date range, or inbound links) or Tier 3 peers.
     assert_eq!(
-        names(&docs.check_extras(&BTreeSet::new(), &index, &policy)),
+        names(&docs.check_extras(&BTreeMap::new(), &index, &policy)),
         ["guide.mdx"]
     );
     #[cfg(feature = "semantic")]

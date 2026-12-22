@@ -40,6 +40,7 @@ pub use docs::{LoadedDoc, LoadedDocs};
 pub(crate) use docs::{entity_members, semantic_peers};
 pub(crate) use docs::{is_document, links_elsewhere};
 pub use exceptions::InlineException;
+pub(crate) use index::directories_of;
 pub use index::{PathIndex, PathKind};
 pub use links::{
     FileLocation, FileUrl, InvalidTarget, LinkOccurrence, LinkOrigin, LinkOutcome, OccurrenceKind,

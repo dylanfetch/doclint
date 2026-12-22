@@ -351,40 +351,212 @@ impl PathRefsRule {
     }
 }
 
-/// `[[rules.registry]]`: parity between files on disk and the links of one index document.
+/// Index documents of a registry rule.
+#[derive(Debug, Clone)]
+pub enum RegistryIndex {
+    /// `index`: one document, whose source globs are relative to the lint root.
+    One(RepoPath),
+    /// `index_glob`: every matching document, each with source globs relative to its own
+    /// directory.
+    Each(GlobList),
+}
+
+/// What the source glob of a registry rule matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrySource {
+    /// `source_glob`: files.
+    File {
+        /// Compare file stems instead of link targets.
+        match_by_stem: bool,
+    },
+    /// `source_dir_glob`: directories that hold at least one indexed file at any depth.
+    Directory,
+}
+
+impl RegistrySource {
+    /// Word for one source in messages.
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::File { .. } => "file",
+            Self::Directory => "directory",
+        }
+    }
+
+    /// Key that declares the glob.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::File { .. } => "source_glob",
+            Self::Directory => "source_dir_glob",
+        }
+    }
+}
+
+/// `[[rules.registry]]`: parity between files or directories and the links of the index
+/// document that must list them.
 #[derive(Debug, Clone)]
 pub struct RegistryRule {
     /// Shared rule header.
     pub header: RuleHeader,
-    /// Markdown index document that must list every source file.
-    pub index: RepoPath,
-    /// Files the index must list, unless `exclude` matches them.
+    /// Markdown index documents that must each list every source of their own.
+    pub index: RegistryIndex,
+    /// Whether `sources` matches files or directories.
+    pub source: RegistrySource,
+    /// Sources an index must list, unless `exclude` matches them.
     pub sources: GlobList,
-    /// Files matching `sources` that the index need not list.
+    /// Sources matching `sources` that no index need list, relative to the lint root.
     pub exclude: GlobList,
-    /// Compare file stems instead of link targets.
-    pub match_by_stem: bool,
 }
 
 impl RegistryRule {
     fn compile(raw: &RawRegistry, header: RuleHeader, context: &str) -> Result<Self, ConfigError> {
+        let index = match (&raw.index, &raw.index_glob) {
+            (Some(index), None) => {
+                RegistryIndex::One(repo_path(index, &format!("{context}.index"))?)
+            }
+            (None, Some(glob)) => RegistryIndex::Each(GlobList::compile(
+                std::slice::from_ref(glob),
+                &format!("{context}.index_glob"),
+            )?),
+            _ => {
+                return Err(ConfigError::invalid(
+                    context,
+                    "set exactly one of `index` and `index_glob`",
+                ));
+            }
+        };
+        let (source, glob) = match (&raw.source_glob, &raw.source_dir_glob) {
+            (Some(glob), None) => {
+                let match_by_stem = raw.match_by_stem;
+                (RegistrySource::File { match_by_stem }, glob.as_str())
+            }
+            // A directory path never ends in `/`, so the slash would match nothing.
+            (None, Some(glob)) => (RegistrySource::Directory, glob.trim_end_matches('/')),
+            _ => {
+                return Err(ConfigError::invalid(
+                    context,
+                    "set exactly one of `source_glob` and `source_dir_glob`",
+                ));
+            }
+        };
+        let glob_key = format!("{context}.{}", source.key());
+        if matches!(index, RegistryIndex::Each(_))
+            && (glob.starts_with('/') || glob.split(['/', '{', ',', '}']).any(|part| part == ".."))
+        {
+            return Err(ConfigError::invalid(
+                glob_key,
+                format!(
+                    "glob `{glob}` must stay below the directory of each index, \
+                     which it is relative to under `index_glob`"
+                ),
+            ));
+        }
+        if source == RegistrySource::Directory && raw.match_by_stem {
+            return Err(ConfigError::invalid(
+                format!("{context}.match_by_stem"),
+                "compares file stems, so it cannot be used with `source_dir_glob`",
+            ));
+        }
+        let exclude = raw.exclude.iter().map(|glob| match source {
+            RegistrySource::File { .. } => glob.as_str(),
+            RegistrySource::Directory => glob.trim_end_matches('/'),
+        });
         Ok(Self {
             header,
-            index: repo_path(&raw.index, &format!("{context}.index"))?,
-            sources: GlobList::compile(
-                std::slice::from_ref(&raw.source_glob),
-                &format!("{context}.source_glob"),
+            index,
+            source,
+            sources: GlobList::compile(&[glob], &glob_key)?,
+            exclude: GlobList::compile(
+                &exclude.collect::<Vec<_>>(),
+                &format!("{context}.exclude"),
             )?,
-            exclude: GlobList::compile(&raw.exclude, &format!("{context}.exclude"))?,
-            match_by_stem: raw.match_by_stem,
         })
     }
 
-    /// Returns `true` when `path` is a file the index must list: one `source_glob`
-    /// matches and `exclude` does not. The one predicate of what the index owes a link
-    /// and of which changed path makes the rule run under `--diff-base`.
-    pub fn is_source(&self, path: &RepoPath) -> bool {
-        self.sources.is_match(path) && !self.exclude.is_match(path)
+    /// Returns `true` when `path` is an index document of the rule.
+    pub fn is_index(&self, path: &RepoPath) -> bool {
+        match &self.index {
+            RegistryIndex::One(index) => index == path,
+            RegistryIndex::Each(globs) => globs.is_match(path),
+        }
+    }
+
+    /// Returns `true` when the source glob, read from where `index` anchors it, matches
+    /// `path`. `path` names a directory when the rule lists directories.
+    pub fn matches_source(&self, index: &RepoPath, path: &RepoPath) -> bool {
+        self.below_anchor(index, path)
+            .is_some_and(|below| self.sources.is_match_str(below))
+    }
+
+    /// `path` relative to where `index` anchors the source glob; `None` outside it.
+    fn below_anchor<'a>(&self, index: &RepoPath, path: &'a RepoPath) -> Option<&'a str> {
+        match (&self.index, index.parent_str()) {
+            (RegistryIndex::Each(_), Some(section)) => {
+                path.as_str().strip_prefix(section)?.strip_prefix('/')
+            }
+            _ => Some(path.as_str()),
+        }
+    }
+
+    /// Returns `false` when the source glob of `index` can match nothing below the
+    /// directory `dir`, whose contents are not known. A segment with any glob syntax is
+    /// taken to match.
+    pub fn may_match_below(&self, index: &RepoPath, dir: &RepoPath) -> bool {
+        let Some(dir) = self.below_anchor(index, dir) else {
+            return false;
+        };
+        let reaches = |glob: &String| {
+            let mut segments = glob.split('/');
+            for name in dir.split('/') {
+                match segments.next() {
+                    // Either may span several directories.
+                    Some(segment) if segment == "**" || segment.contains('{') => return true,
+                    Some(segment) if segment.contains(['*', '?', '[', '\\']) => {}
+                    Some(segment) if segment == name => {}
+                    _ => return false,
+                }
+            }
+            segments.next().is_some()
+        };
+        self.sources.patterns().iter().any(reaches)
+    }
+
+    /// Returns `true` when `index` must list `path`: the source glob matches, `exclude`
+    /// does not, and `path` is neither the index nor a directory that contains it. The
+    /// one predicate of what an index owes a link and of which changed path makes the
+    /// rule check that index under `--diff-base`.
+    pub fn is_source(&self, index: &RepoPath, path: &RepoPath) -> bool {
+        let holds_index = index
+            .as_str()
+            .strip_prefix(path.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        !holds_index && self.matches_source(index, path) && !self.exclude.is_match(path)
+    }
+
+    /// Source globs of `index` as messages show them: relative to the lint root.
+    pub fn sources_from_root(&self, index: &RepoPath) -> String {
+        let globs = self.sources.patterns().join(", ");
+        match (&self.index, index.parent_str()) {
+            (RegistryIndex::Each(_), Some(section)) => format!("{section}/{globs}"),
+            _ => globs,
+        }
+    }
+
+    #[cfg(any(feature = "native", test))]
+    fn summary(&self) -> String {
+        let sources = self.sources.patterns().join(", ");
+        let sources = match self.source {
+            RegistrySource::File { .. } => format!("`{sources}`"),
+            RegistrySource::Directory => format!("directories `{sources}`"),
+        };
+        match &self.index {
+            RegistryIndex::One(index) => {
+                format!("Registry parity between `{index}` and {sources}")
+            }
+            RegistryIndex::Each(globs) => format!(
+                "Registry parity between each `{}` and {sources} below its directory",
+                globs.patterns().join(", ")
+            ),
+        }
     }
 }
 
@@ -480,7 +652,7 @@ impl CustomRule {
     /// Returns `true` when the rule checks the document at `path`.
     pub fn applies_to(&self, path: &RepoPath) -> bool {
         match self {
-            Self::Registry(rule) => rule.index == *path,
+            Self::Registry(rule) => rule.is_index(path),
             other => other.docs().is_none_or(|docs| docs.is_match(path)),
         }
     }
@@ -512,11 +684,7 @@ impl CustomRule {
             },
             Self::Vocabulary(_) => "Controlled vocabulary".to_owned(),
             Self::PathRefs(_) => "Backticked repository paths must exist".to_owned(),
-            Self::Registry(rule) => format!(
-                "Registry parity between `{}` and `{}`",
-                rule.index,
-                rule.sources.patterns().join(", ")
-            ),
+            Self::Registry(rule) => rule.summary(),
             Self::Generated(_) => {
                 "Generated section is present, non-empty, and complete".to_owned()
             }
@@ -535,7 +703,12 @@ impl CustomRule {
             }
             Self::Semantic(_) => conditions.push("requires --semantic".to_owned()),
             Self::Registry(rule) => {
-                conditions.push(format!("index: {}", rule.index));
+                conditions.push(match &rule.index {
+                    RegistryIndex::One(index) => format!("index: {index}"),
+                    RegistryIndex::Each(globs) => {
+                        format!("index_glob: {}", globs.patterns().join(", "))
+                    }
+                });
                 if !rule.exclude.is_empty() {
                     let excluded = rule.exclude.patterns().join(", ");
                     conditions.push(format!("exclude: {excluded}"));
@@ -769,11 +942,18 @@ mod tests {
         let CustomRule::Registry(rule) = registry else {
             panic!("expected a registry rule");
         };
-        assert!(rule.match_by_stem && rule.sources.is_match(&path("docs/adr/0001.md")));
+        assert!(
+            rule.source
+                == (RegistrySource::File {
+                    match_by_stem: true
+                })
+                && rule.sources.is_match(&path("docs/adr/0001.md"))
+        );
         // A source is what the glob matches minus the exclusions.
-        assert!(rule.is_source(&path("docs/adr/0001.md")));
-        assert!(!rule.is_source(&path("docs/adr/0000-template.md")));
-        assert!(!rule.is_source(&path("docs/guide.md")));
+        let index = path("docs/adr/README.md");
+        assert!(rule.is_source(&index, &path("docs/adr/0001.md")));
+        assert!(!rule.is_source(&index, &path("docs/adr/0000-template.md")));
+        assert!(!rule.is_source(&index, &path("docs/guide.md")));
 
         let CustomRule::Generated(generated) = only_rule(
             "[[rules.generated]]\nid = 'toc'\nfiles = ['README.md']\nstart_marker = '<!-- toc:start -->'\n\
@@ -868,6 +1048,34 @@ mod tests {
             (
                 "[[rules.registry]]\nid = 'r'\nindex = 'i.md'\nsource_glob = '*.md'\nexclude = ['a/[b.md']",
                 "(`r`).exclude: invalid glob",
+            ),
+            (
+                "[[rules.registry]]\nid = 'r'\nsource_glob = '*.md'",
+                "set exactly one of `index` and `index_glob`",
+            ),
+            (
+                "[[rules.registry]]\nid = 'r'\nindex = 'i.md'\nindex_glob = '*.md'\nsource_glob = '*.md'",
+                "set exactly one of `index` and `index_glob`",
+            ),
+            (
+                "[[rules.registry]]\nid = 'r'\nindex = 'i.md'",
+                "set exactly one of `source_glob` and `source_dir_glob`",
+            ),
+            (
+                "[[rules.registry]]\nid = 'r'\nindex = 'i.md'\nsource_glob = '*.md'\nsource_dir_glob = '*'",
+                "set exactly one of `source_glob` and `source_dir_glob`",
+            ),
+            (
+                "[[rules.registry]]\nid = 'r'\nindex_glob = '**/i.md'\nsource_glob = '{*.md,../*.md}'",
+                "(`r`).source_glob: glob `{*.md,../*.md}` must stay below the directory",
+            ),
+            (
+                "[[rules.registry]]\nid = 'r'\nindex_glob = '**/i.md'\nsource_dir_glob = 'a/../*'",
+                "(`r`).source_dir_glob: glob `a/../*` must stay below the directory",
+            ),
+            (
+                "[[rules.registry]]\nid = 'r'\nindex = 'i.md'\nsource_dir_glob = '*'\nmatch_by_stem = true",
+                "(`r`).match_by_stem: compares file stems",
             ),
             (
                 "[[rules.generated]]\nid = 'g'\nfiles = ['a.md']\nstart_marker = '<!-- g -->'\nend_marker = '<!-- g -->'",

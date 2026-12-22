@@ -23,8 +23,9 @@ mod semantic;
 mod settings;
 
 pub use custom::{
-    CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, RegistryRule,
-    RuleHeader, VocabEntry, VocabSet, VocabularyRule, VocabularySource,
+    CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, RegistryIndex,
+    RegistryRule, RegistrySource, RuleHeader, VocabEntry, VocabSet, VocabularyRule,
+    VocabularySource,
 };
 pub use enums::{
     DocScope, DuplicateHeadingSlugs, EnumVariant, FrontmatterType, SemanticMode, Severity,

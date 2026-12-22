@@ -219,8 +219,14 @@ rule_table!(RawPathRefs {
 });
 
 rule_table!(RawRegistry {
-    index: String,
-    source_glob: String,
+    #[serde(default)]
+    index: Option<String>,
+    #[serde(default)]
+    index_glob: Option<String>,
+    #[serde(default)]
+    source_glob: Option<String>,
+    #[serde(default)]
+    source_dir_glob: Option<String>,
     #[serde(default)]
     exclude: Vec<String>,
     #[serde(default)]

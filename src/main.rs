@@ -134,7 +134,7 @@ struct CheckArgs {
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
     /// Lint only files changed since the merge base with this revision. A registry rule
-    /// also checks its unchanged index when a file that index must list changed.
+    /// also checks an unchanged index when a file or directory it must list changed.
     #[arg(long, value_name = "REV")]
     diff_base: Option<String>,
     /// Lint only this file, relative to ROOT; repeatable.

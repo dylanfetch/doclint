@@ -724,6 +724,41 @@ fn an_unresolved_link_is_selected_and_fails_only_the_runs_that_read_it() {
 }
 
 #[test]
+fn explain_lists_every_index_a_registry_rule_runs_on() {
+    let dir = workdir("explain-registry-indexes");
+    let config = "[[rules.registry]]\nid = 'sections'\nindex_glob = 'docs/*/index.md'\nsource_glob = '*.md'\n";
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    for section in ["docs/a", "docs/b"] {
+        fs::create_dir_all(dir.join(section)).expect("create directory");
+        fs::write(dir.join(section).join("index.md"), "").expect("write index");
+    }
+    let args = ["check", "--explain", "--list-files", "--format", "json"];
+    let row = || {
+        let explained: Value = serde_json::from_str(&stdout(&doclint(&dir, &args))).expect("JSON");
+        let rows = explained["rules"].as_array().expect("rules");
+        let row = rows.iter().find(|row| row["id"] == "sections");
+        row.expect("row").clone()
+    };
+    assert_eq!(row()["files"], 2);
+    assert_eq!(
+        row()["paths"],
+        serde_json::json!(["docs/a/index.md", "docs/b/index.md"])
+    );
+    // A glob that matches nothing fails the lint, but not a description of the run.
+    fs::write(
+        dir.join("doclint.toml"),
+        config.replace("docs/*", "guides/*"),
+    )
+    .expect("write config");
+    assert_eq!(row()["files"], 0);
+    stdout(&doclint(&dir, &["check", "--list-files"]));
+    let failed = doclint(&dir, &["check"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert!(err.contains("(`sections`).index_glob"), "{err}");
+}
+
+#[test]
 fn duplicate_heading_and_container_findings_round_trip_through_baselines() {
     let dir = workdir("heading-baseline");
     fs::write(

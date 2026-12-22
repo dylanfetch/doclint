@@ -38,6 +38,7 @@ pub(crate) enum Comparison {
 #[cfg(test)]
 mod tests;
 
+pub use changes::ChangedPaths;
 #[cfg(feature = "semantic")]
 pub use diff::Hunk;
 

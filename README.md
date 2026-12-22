@@ -118,7 +118,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | `--summary` | Print only the counts and the verdict |
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
-| `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on its unchanged index when a file that index must list changed |
+| `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on an unchanged index when a file or directory that index must list changed |
 | `--write-baseline PATH` | Record every current finding in `PATH` and exit `0`; no baseline is read |
 | `--baseline PATH` | Hide the findings recorded in `PATH`, instead of the configured `[settings] baseline`; only new findings are reported and decide the verdict |
 | `--list-files` | Print the files that would be linted, without parsing them; an index that only a registry rule checks is shown by `--explain` instead |
@@ -173,7 +173,23 @@ exclude = ["docs/adr/0000-template.md"]
 
 **What the rule families check** beyond their one-line summaries; `doclint schema <section>` has every key.
 
-- **Registry scope:** a `[[rules.registry]]` rule checks its index once per run. Under `--diff-base` it also runs when the index did not change but a file matching `source_glob` was added, edited, deleted, or renamed, so a pull request that adds a document without listing it fails. The index then receives that rule's findings and no others, and `--file` still bounds where findings land: a changed document alone cannot report on an index outside the scope. `exclude` lists files the index need not link.
+- **Registry scope:** a `[[rules.registry]]` rule checks each of its indexes once per run. Under `--diff-base` it also checks an index that did not change when a file that index must list was added, edited, deleted, or renamed, so a pull request that adds a document without listing it fails. The index then receives that rule's findings and no others, and `--file` still bounds where findings land: a changed document alone cannot report on an index outside the scope. `exclude` lists files the index need not link, always relative to `ROOT`.
+- **Many registry indexes:** `index_glob` instead of `index` checks every matching index with one rule, and `source_glob` is then relative to the directory of each index. `*.md` means the pages beside it, and `{*.md,*/index.md}` adds the indexes one level down. The run fails when `index_glob` matches no file, or when the source glob matches nothing for any index. A directory without an index is no section, so deleting an index drops its section; only a parent index that links it reports that.
+- **Registry directories:** `source_dir_glob = "packages/*"` instead of `source_glob` requires a link to each matching directory that holds a file which is not ignored. A link to the directory lists it, and so does one to a file directly inside it that `settings.link_index_files` names. Under `--diff-base` an index is also checked when such a directory was added or removed, or when all its files changed, but not for an edit beside unchanged files.
+
+```toml
+# One rule for every section index, and one for an index that lists directories.
+[[rules.registry]]
+id = "section-index"
+index_glob = "docs/**/index.md"
+source_glob = "{*.md,*/index.md}"
+
+[[rules.registry]]
+id = "package-index"
+index = "packages/README.md"
+source_dir_glob = "packages/*"
+```
+
 - **Missing-file remedies:** `LNK001`, `LNK004`, and `[[rules.path_refs]]` share one candidate pool to name where a missing target may have moved: files of the same name first (ranked by shared trailing directories), then similar stems whose file extension matches the target (or extensionless and `.md` files for extensionless Markdown links and wikilinks). For ordinary links, `LNK001` also considers the configured source extensions and phrases possible moves as suggestions. A file below `.git` or `node_modules` at any depth is never suggested, and a path reference also leaves out files Git ignores.
 - **Directory references:** with `check_dirs = true`, a backticked path with a trailing `/`, a leading `./`, or a `prefix_roots` shorthand is always checked. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not findings.
 - **Other names spelled like paths:** a suffix without a letter is no file extension, so a versioned ID such as `org/model-1.2` is treated like `origin/main`. A leading `./` or a `prefix_roots` shorthand still makes it a file. `ignore_paths = ["artifacts/**", "tools/list"]` exempts references by their written text, such as names in a remote bucket. Prefer it to turning `check_dirs` off.

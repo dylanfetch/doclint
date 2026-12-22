@@ -580,10 +580,12 @@ remedy = "Resolve the TODO or move it to an issue.""#,
 fn corpus_rule_sections() -> Vec<Section> {
     let mut registry = header_fields();
     registry.extend([
-        required("index", Type::RepoPath, "Markdown index document."),
-        required("source_glob", Type::Glob, "Files the index must link, other than the index itself."),
-        optional("exclude", Type::Globs, "[]", "Files matching `source_glob` that the index need not link. A change to one does not run the rule under `--diff-base`."),
-        optional("match_by_stem", Type::Bool, "false", "Compare file stems instead of paths, so a link to a file of the same stem elsewhere lists a source."),
+        optional("index", Type::RepoPath, "", "The one Markdown index document. Set exactly one of `index` and `index_glob`."),
+        optional("index_glob", Type::Glob, "", "Markdown index documents, each checked on its own. The run fails when no file matches."),
+        optional("source_glob", Type::Glob, "", "Files the index must link, other than the index itself. Relative to the lint root under `index`, and to the directory of each index under `index_glob`, where a glob that matches nothing for any index fails the run. Set exactly one of `source_glob` and `source_dir_glob`."),
+        optional("source_dir_glob", Type::Glob, "", "Directories the index must link, scoped like `source_glob`. Only a directory that holds a file which is not ignored, at any depth, and not the index itself counts. A link to the directory lists it, and so does one to a file directly inside it that `settings.link_index_files` names."),
+        optional("exclude", Type::Globs, "[]", "Files or directories the source glob matches that no index need link, always relative to the lint root. A change to one does not run the rule under `--diff-base`."),
+        optional("match_by_stem", Type::Bool, "false", "Compare file stems instead of paths, so a link to a file of the same stem elsewhere lists a source. Not with `source_dir_glob`."),
     ]);
     let mut generated = header_fields();
     generated.extend([
@@ -617,14 +619,27 @@ ignore_paths = ["artifacts/**", "tools/list"]
         Section {
             name: "rules.registry",
             header: "[[rules.registry]]",
-            summary: "Every file matching `source_glob` is linked from the body of `index`, and every file link there leads to an existing file. Runs once on `index` when it is a lint target and, under `--diff-base`, also when it did not change but a file matching `source_glob` was added, edited, deleted, or renamed.",
+            summary: "Every file matching `source_glob`, or every directory matching `source_dir_glob`, is linked from the body of its index, and every file link there leads to an existing file. Runs once on each index that is a lint target and, under `--diff-base`, also on one that did not change when a file it must list was added, edited, deleted, or renamed, or when a directory it must list was added or removed or had its every file changed.",
             fields: registry,
             example: r#"[[rules.registry]]
 id = "adr-index"
 description = "Every ADR is listed in the ADR index"
 index = "docs/adr/README.md"
 source_glob = "docs/adr/*.md"
-exclude = ["docs/adr/0000-template.md"]"#,
+exclude = ["docs/adr/0000-template.md"]
+
+# Every section index lists the pages beside it and the indexes one level down.
+[[rules.registry]]
+id = "section-index"
+index_glob = "docs/**/index.md"
+source_glob = "{*.md,*/index.md}"
+exclude = ["docs/guides/preview.md"]
+
+# An index that lists directories.
+[[rules.registry]]
+id = "package-index"
+index = "packages/README.md"
+source_dir_glob = "packages/*""#,
         },
         Section {
             name: "rules.generated",

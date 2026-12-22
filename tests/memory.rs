@@ -306,6 +306,67 @@ fn registry_loading_and_emission_have_different_scopes() {
     assert_eq!(report.verdict(), Verdict::Pass);
 }
 
+#[test]
+fn many_index_rules_report_per_index_and_fail_when_a_glob_matches_nothing() {
+    let rules = "[settings]\nignore_rules = ['LNK']\n\
+                 [[rules.registry]]\nid = 'sections'\nindex_glob = 'docs/**/index.md'\nsource_glob = '*.md'\n\
+                 [[rules.registry]]\nid = 'packages'\nindex = 'pkg/README.md'\nsource_dir_glob = 'pkg/*'\n";
+    let tree = snapshot(
+        &[
+            ("docs/a/index.md", "[gone](gone.md)"),
+            ("docs/b/index.md", "[gone](gone.md)"),
+            ("docs/b/page.md", ""),
+            ("pkg/README.md", "[a](a)"),
+        ],
+        &["pkg/a/x.rs", "pkg/b/src/x.rs"],
+    );
+    let mut opts = options(rules);
+    let report = check_memory(tree.clone(), &opts).expect("check");
+    let records: Vec<String> = report
+        .findings()
+        .iter()
+        .map(|finding| {
+            format!(
+                "{}|{}|{}",
+                finding.code(),
+                finding.file(),
+                finding.identity()
+            )
+        })
+        .collect();
+    // The same entry on two indexes is two records.
+    assert_eq!(
+        records,
+        [
+            "sections|docs/a/index.md|registry:gone.md",
+            "sections|docs/b/index.md|registry:docs/b/page.md",
+            "sections|docs/b/index.md|registry:gone.md",
+            "packages|pkg/README.md|registry:pkg/b",
+        ]
+    );
+    let messages: Vec<&str> = report.findings().iter().map(Finding::message).collect();
+    assert_eq!(
+        messages[1],
+        "`docs/b/page.md` matches `docs/b/*.md` but this index does not link to it"
+    );
+    opts.baseline = Some(records[1..].join("\n") + "\n");
+    let report = check_memory(tree.clone(), &opts).expect("baseline");
+    assert_eq!(report.findings()[0].file(), "docs/a/index.md");
+    assert_eq!((report.errors(), report.baselined()), (1, Some(3)));
+
+    for (from, to, key) in [
+        ("docs/**/index.md", "guides/**/index.md", "index_glob"),
+        ("'*.md'", "'docs/**/*.md'", "source_glob"),
+    ] {
+        let err = check_memory(tree.clone(), &options(&rules.replace(from, to)))
+            .expect_err("nothing matches");
+        assert!(
+            err.to_string().contains(&format!("(`sections`).{key}")),
+            "{err}"
+        );
+    }
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn native_non_git_and_memory_reports_are_identical() {
@@ -314,7 +375,11 @@ fn native_non_git_and_memory_reports_are_identical() {
     let root = std::env::temp_dir().join(format!("doclint-parity-{}", std::process::id()));
     fs::create_dir(&root).expect("new tree");
     let tree = custom_tree();
-    fs::write(root.join(doclint::CONFIG_FILE_NAME), CUSTOM).expect("config");
+    let config = format!(
+        "{CUSTOM}[[rules.registry]]\nid = 'dirs'\nindex = 'terms.md'\nsource_dir_glob = '*'\n\
+         [[rules.registry]]\nid = 'hubs'\nindex_glob = 'h*/*.md'\nsource_glob = '*.md'\n"
+    );
+    fs::write(root.join(doclint::CONFIG_FILE_NAME), &config).expect("config");
     for (path, bytes) in tree
         .documents
         .iter()
@@ -339,7 +404,7 @@ fn native_non_git_and_memory_reports_are_identical() {
         tier3: Tier3Flags::default(),
     })
     .expect("disk");
-    let memory = check_memory(tree, &options(CUSTOM)).expect("memory");
+    let memory = check_memory(tree, &options(&config)).expect("memory");
     assert_eq!(native.stdout, memory.to_json(false).expect("JSON") + "\n");
     assert!(
         doclint::rules_text(&root, None)
