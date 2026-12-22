@@ -37,7 +37,7 @@ pub(super) fn require_matches(rule: &RegistryRule, index: &PathIndex) -> Result<
     };
     let owed = |path: &RepoPath| indexes.iter().any(|index| rule.matches_source(index, path));
     let matched = match rule.source {
-        RegistrySource::File => files().any(owed),
+        RegistrySource::File { .. } => files().any(owed),
         RegistrySource::Directory => directories_of(files()).iter().any(owed),
     };
     if matched {
@@ -68,7 +68,7 @@ pub(super) fn require_matches(rule: &RegistryRule, index: &PathIndex) -> Result<
 /// External links, links to this document, and existing files outside the glob are not
 /// entries and are left alone, and so is a link to an excluded file: an exclusion lifts
 /// the duty to list a file, not the duty of an entry to lead somewhere. A repeated
-/// broken entry is reported once.
+/// broken entry is reported once, not counting the ones an inline exception excuses.
 ///
 /// Fails when a link the answer depends on cannot be examined.
 pub(super) fn check(
@@ -76,8 +76,12 @@ pub(super) fn check(
     rule: &RegistryRule,
     findings: &mut Vec<Finding>,
 ) -> Result<(), WorkspaceError> {
+    let by_stem = rule.source
+        == RegistrySource::File {
+            match_by_stem: true,
+        };
     let key = |path: &RepoPath| {
-        let stem = path.file_stem().filter(|_| rule.match_by_stem);
+        let stem = path.file_stem().filter(|_| by_stem);
         stem.unwrap_or(path.as_str()).to_owned()
     };
     let noun = rule.source.noun();
@@ -96,7 +100,9 @@ pub(super) fn check(
             }
         } else if leads_nowhere(&link.outcome) {
             let entry = written(link);
-            if broken.insert(entry.clone()) {
+            // An excused entry is hidden later, so it must not stand for its repeats.
+            let excused = ctx.doc.excuses(rule.header.id.as_str(), link.position());
+            if excused || broken.insert(entry.clone()) {
                 let report = Report {
                     position: link.position(),
                     message: format!("index entry `{entry}` leads to no existing {noun}"),
@@ -111,7 +117,7 @@ pub(super) fn check(
     let globs = rule.sources_from_root(ctx.path);
     let is_source = |path: &RepoPath| rule.is_source(ctx.path, path);
     let sources: BTreeSet<RepoPath> = match rule.source {
-        RegistrySource::File => {
+        RegistrySource::File { .. } => {
             let files = source_files(ctx.index, is_source, ctx.path)?;
             files.into_iter().cloned().collect()
         }

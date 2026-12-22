@@ -26,6 +26,7 @@ use crate::diagnostic::{RepoPath, RepoPathError};
 use crate::git::GitError;
 
 mod docs;
+mod exceptions;
 mod index;
 mod links;
 mod selection;
@@ -38,6 +39,7 @@ pub use docs::{LoadedDoc, LoadedDocs};
 #[cfg(feature = "semantic")]
 pub(crate) use docs::{entity_members, semantic_peers};
 pub(crate) use docs::{is_document, links_elsewhere};
+pub use exceptions::InlineException;
 pub(crate) use index::directories_of;
 pub use index::{PathIndex, PathKind};
 pub use links::{

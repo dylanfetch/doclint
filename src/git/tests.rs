@@ -373,7 +373,7 @@ fn changed_files_union_all_four_sources_with_deletions_and_renames() {
         repo.git(&["status", "--short", "docs/reverted.md"]),
         "MM docs/reverted.md"
     );
-    let changed = git.changed_files_since("base").expect("changed");
+    let changed = git.changed_files_since("base").expect("changed").paths;
     assert_eq!(
         names(&changed),
         [
@@ -397,7 +397,7 @@ fn changed_files_union_all_four_sources_with_deletions_and_renames() {
         .filter_map(|name| name.strip_prefix("docs/"))
         .collect();
     assert_eq!(
-        names(&nested.changed_files_since("base").expect("changed")),
+        names(&nested.changed_files_since("base").expect("changed").paths),
         below_docs
     );
 
@@ -406,7 +406,8 @@ fn changed_files_union_all_four_sources_with_deletions_and_renames() {
     assert_eq!(
         context(&clean)
             .changed_files_since("HEAD")
-            .expect("empty diff"),
+            .expect("empty diff")
+            .paths,
         []
     );
 }

@@ -365,7 +365,10 @@ pub enum RegistryIndex {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrySource {
     /// `source_glob`: files.
-    File,
+    File {
+        /// Compare file stems instead of link targets.
+        match_by_stem: bool,
+    },
     /// `source_dir_glob`: directories that hold at least one indexed file at any depth.
     Directory,
 }
@@ -374,7 +377,7 @@ impl RegistrySource {
     /// Word for one source in messages.
     pub const fn noun(self) -> &'static str {
         match self {
-            Self::File => "file",
+            Self::File { .. } => "file",
             Self::Directory => "directory",
         }
     }
@@ -382,7 +385,7 @@ impl RegistrySource {
     /// Key that declares the glob.
     pub const fn key(self) -> &'static str {
         match self {
-            Self::File => "source_glob",
+            Self::File { .. } => "source_glob",
             Self::Directory => "source_dir_glob",
         }
     }
@@ -402,8 +405,6 @@ pub struct RegistryRule {
     pub sources: GlobList,
     /// Sources matching `sources` that no index need list, relative to the lint root.
     pub exclude: GlobList,
-    /// Compare file stems instead of link targets.
-    pub match_by_stem: bool,
 }
 
 impl RegistryRule {
@@ -424,7 +425,10 @@ impl RegistryRule {
             }
         };
         let (source, glob) = match (&raw.source_glob, &raw.source_dir_glob) {
-            (Some(glob), None) => (RegistrySource::File, glob.as_str()),
+            (Some(glob), None) => {
+                let match_by_stem = raw.match_by_stem;
+                (RegistrySource::File { match_by_stem }, glob.as_str())
+            }
             // A directory path never ends in `/`, so the slash would match nothing.
             (None, Some(glob)) => (RegistrySource::Directory, glob.trim_end_matches('/')),
             _ => {
@@ -453,7 +457,7 @@ impl RegistryRule {
             ));
         }
         let exclude = raw.exclude.iter().map(|glob| match source {
-            RegistrySource::File => glob.as_str(),
+            RegistrySource::File { .. } => glob.as_str(),
             RegistrySource::Directory => glob.trim_end_matches('/'),
         });
         Ok(Self {
@@ -465,7 +469,6 @@ impl RegistryRule {
                 &exclude.collect::<Vec<_>>(),
                 &format!("{context}.exclude"),
             )?,
-            match_by_stem: raw.match_by_stem,
         })
     }
 
@@ -515,7 +518,7 @@ impl RegistryRule {
     fn summary(&self) -> String {
         let sources = self.sources.patterns().join(", ");
         let sources = match self.source {
-            RegistrySource::File => format!("`{sources}`"),
+            RegistrySource::File { .. } => format!("`{sources}`"),
             RegistrySource::Directory => format!("directories `{sources}`"),
         };
         match &self.index {
@@ -912,7 +915,13 @@ mod tests {
         let CustomRule::Registry(rule) = registry else {
             panic!("expected a registry rule");
         };
-        assert!(rule.match_by_stem && rule.sources.is_match(&path("docs/adr/0001.md")));
+        assert!(
+            rule.source
+                == (RegistrySource::File {
+                    match_by_stem: true
+                })
+                && rule.sources.is_match(&path("docs/adr/0001.md"))
+        );
         // A source is what the glob matches minus the exclusions.
         let index = path("docs/adr/README.md");
         assert!(rule.is_source(&index, &path("docs/adr/0001.md")));

@@ -8,6 +8,7 @@ use super::*;
 use crate::config::CompiledPolicy;
 #[cfg(feature = "semantic")]
 use crate::config::CustomRule;
+use crate::git::ChangedPaths;
 use crate::git::GitError;
 use crate::markdown::{FrontmatterState, SpanProvenance, WikilinkFragment};
 use crate::testutil::TempTree;
@@ -31,6 +32,13 @@ fn select(tree: &TempTree, config: &str, files: &[&str]) -> Result<Selection, Wo
         diff_base: None,
     };
     Selection::select(tree.path(), &policy(tree, config), request)
+}
+
+fn changed_scope(changed: &[&str]) -> DiffScope {
+    DiffScope::Changed(ChangedPaths {
+        paths: changed.iter().map(|raw| path(raw)).collect(),
+        submodules: Vec::new(),
+    })
 }
 
 /// Runs all three stages and returns the loaded documents.
@@ -451,7 +459,7 @@ fn diff_scope_intersects_targets_and_keeps_frozen_deletions() {
     let DiffScope::Changed(changed) = &all.diff else {
         panic!("diff was requested");
     };
-    assert!(changed.contains(&path("legal/notes.txt")));
+    assert!(changed.paths.contains(&path("legal/notes.txt")));
     assert_eq!(
         names(&all.inventory),
         [
@@ -479,7 +487,7 @@ fn diff_scope_intersects_targets_and_keeps_frozen_deletions() {
     assert!(matches!(undiffed, Err(WorkspaceError::MissingFile { .. })));
 
     // An empty diff selects nothing; no diff request selects everything.
-    let unchanged = DiffScope::Changed(Vec::new());
+    let unchanged = DiffScope::Changed(ChangedPaths::default());
     let empty = Selection::with_diff(tree.path(), &policy, &[], unchanged).expect("empty diff");
     assert_eq!((empty.targets.len(), empty.frozen_changed.len()), (0, 0));
     let full = Selection::with_diff(tree.path(), &policy, &[], DiffScope::NotRequested);
@@ -554,9 +562,7 @@ fn registry_rules_are_selected_by_their_index_or_by_a_changed_source() {
     }
     let selected = |config: &str, files: &[&str], changed: Option<&[&str]>| {
         let files: Vec<String> = files.iter().map(|&file| file.to_owned()).collect();
-        let diff = changed.map_or(DiffScope::NotRequested, |changed| {
-            DiffScope::Changed(changed.iter().map(|raw| path(raw)).collect())
-        });
+        let diff = changed.map_or(DiffScope::NotRequested, changed_scope);
         let selection = Selection::with_diff(tree.path(), &policy(&tree, config), &files, diff)
             .expect("selection");
         let registries = selection.registries.keys().map(ToString::to_string);
@@ -1284,9 +1290,7 @@ source_dir_glob = '*'
     }
     let selected = |files: &[&str], changed: Option<&[&str]>| {
         let files: Vec<String> = files.iter().map(|&file| file.to_owned()).collect();
-        let diff = changed.map_or(DiffScope::NotRequested, |changed| {
-            DiffScope::Changed(changed.iter().map(|raw| path(raw)).collect())
-        });
+        let diff = changed.map_or(DiffScope::NotRequested, changed_scope);
         let selection = Selection::with_diff(tree.path(), &policy(&tree, config), &files, diff)
             .expect("selection");
         let indexes = selection.registries.values().flatten();
@@ -1687,10 +1691,10 @@ id = 'adrs'
 index = 'adr/README.md'
 source_glob = 'adr/**'
 ";
-    let changed = DiffScope::Changed(vec![
-        path("legal/ignored/old.md"),
-        path("adr/ignored/wip.md"),
-        path("pruned/bad.md"),
+    let changed = changed_scope(&[
+        "legal/ignored/old.md",
+        "adr/ignored/wip.md",
+        "pruned/bad.md",
     ]);
     let sel = Selection::with_diff(repo.path(), &policy(&repo, diff_cfg), &[], changed)
         .expect("diff selection");

@@ -209,6 +209,56 @@ fn a_moved_page_or_directory_checks_every_index_that_owes_it() {
 
 #[cfg(unix)]
 #[test]
+fn an_added_or_removed_submodule_checks_the_index_that_owes_it() {
+    let tree = TempTree::repo("registry-submodules");
+    write_all(
+        &tree,
+        &[
+            ("pkg/README.md", "[a](a) [sub](sub)\n"),
+            ("pkg/a/lib.rs", ""),
+            ("pkg/sub/lib.rs", ""),
+            ("notes.md", ""),
+        ],
+    );
+    // Git records a submodule as one entry at its directory, never the files below it.
+    let head = tree.git(&["rev-parse", "HEAD"]);
+    let link = |dir: &str| format!("160000,{head},{dir}");
+    tree.git(&["update-index", "--add", "--cacheinfo", &link("pkg/sub")]);
+    tree.git(&["add", "pkg/README.md", "pkg/a", "notes.md"]);
+    tree.git(&["commit", "--quiet", "-m", "base"]);
+    let changed = |tree: &TempTree| try_lint(tree, PACKAGES, Some("HEAD")).expect("lint");
+    let full = |tree: &TempTree| lint(tree, PACKAGES);
+    assert_eq!(full(&tree), NONE);
+
+    tree.write("pkg/new/lib.rs", "");
+    tree.git(&["update-index", "--add", "--cacheinfo", &link("pkg/new")]);
+    let added = [unlisted(
+        "packages",
+        "pkg/README.md",
+        "pkg/new",
+        "new",
+        "directory",
+    )];
+    assert_eq!(full(&tree), added);
+    assert_eq!(changed(&tree), added);
+
+    // One that only moves to another commit is no evidence.
+    tree.git(&["commit", "--quiet", "-m", "add"]);
+    let next = tree.git(&["rev-parse", "HEAD"]);
+    let moved = format!("160000,{next},pkg/new");
+    tree.git(&["update-index", "--cacheinfo", &moved]);
+    assert_eq!(changed(&tree), NONE);
+
+    std::fs::remove_dir_all(tree.path().join("pkg/new")).expect("remove directory");
+    tree.git(&["update-index", "--force-remove", "pkg/new"]);
+    std::fs::remove_dir_all(tree.path().join("pkg/sub")).expect("remove directory");
+    tree.git(&["update-index", "--force-remove", "pkg/sub"]);
+    let removed = full(&tree);
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(changed(&tree), removed);
+}
+
+#[test]
 fn an_unresolved_link_fails_only_the_sections_that_depend_on_it() {
     let link = |tree: &TempTree, at: &str| {
         let link = tree.path().join(at);

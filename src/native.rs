@@ -633,9 +633,9 @@ pub(crate) fn collect_findings(
         std::mem::take(&mut selection.unresolved),
     );
     #[cfg(feature = "semantic")]
-    let (mut docs, mut findings) = deterministic(policy, &selection, &index)?;
+    let (mut docs, mut findings, excused) = deterministic(policy, &selection, &index)?;
     #[cfg(not(feature = "semantic"))]
-    let (_, findings) = deterministic(policy, &selection, &index)?;
+    let (_, findings, excused) = deterministic(policy, &selection, &index)?;
 
     #[cfg(feature = "semantic")]
     let semantic = match tier3 {
@@ -661,6 +661,7 @@ pub(crate) fn collect_findings(
 
     Ok(Collected {
         findings,
+        excused,
         #[cfg(feature = "semantic")]
         semantic,
     }
@@ -808,7 +809,7 @@ impl<'a> Explanation<'a> {
             targets: targets.len(),
             changed: match &selection.diff {
                 DiffScope::NotRequested => None,
-                DiffScope::Changed(paths) => Some(paths.len()),
+                DiffScope::Changed(changed) => Some(changed.paths.len()),
             },
             kinds: kinds.collect(),
             rules: rules.collect(),

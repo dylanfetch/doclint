@@ -20,7 +20,7 @@ use crate::config::Settings;
 use crate::config::{CompiledPolicy, CustomRule, DocScope, RegistrySource};
 use crate::diagnostic::RepoPath;
 #[cfg(feature = "native")]
-use crate::git::{GitContext, is_absent};
+use crate::git::{ChangedPaths, GitContext, is_absent};
 use crate::rules::CustomRuleId;
 
 /// Command-line scoping of a run.
@@ -38,9 +38,9 @@ pub struct SelectionRequest<'a> {
 pub enum DiffScope {
     /// No `--diff-base` was given, so change state does not narrow the targets.
     NotRequested,
-    /// Every path changed since the diff base, sorted; empty when nothing changed.
+    /// What changed since the diff base; empty when nothing did.
     #[cfg(feature = "native")]
-    Changed(Vec<RepoPath>),
+    Changed(ChangedPaths),
 }
 
 impl DiffScope {
@@ -48,7 +48,16 @@ impl DiffScope {
         match self {
             Self::NotRequested => None,
             #[cfg(feature = "native")]
-            Self::Changed(paths) => Some(paths),
+            Self::Changed(changed) => Some(&changed.paths),
+        }
+    }
+
+    /// Changed paths where a submodule was added or removed.
+    fn submodules(&self) -> &[RepoPath] {
+        match self {
+            Self::NotRequested => &[],
+            #[cfg(feature = "native")]
+            Self::Changed(changed) => &changed.submodules,
         }
     }
 }
@@ -80,8 +89,8 @@ pub struct Selection {
     /// base that makes the index a target. Under one, an index that did not change is
     /// also selected when a path it must list did: added, edited, deleted, or renamed,
     /// and whether or not it is a document. A directory it must list counts as changed
-    /// when a path below it changed and no unchanged indexed file is left there. Such an
-    /// index receives the findings of these rules and of no other.
+    /// when a path below it changed and no unchanged indexed file is left there, or when
+    /// it is a submodule that was added or removed. Such an index receives the findings of these rules and of no other.
     pub registries: BTreeMap<CustomRuleId, Vec<RepoPath>>,
 }
 
@@ -176,6 +185,7 @@ impl Selection {
             inventory: &inventory,
             unresolved: &unresolved,
             changed: changed.as_ref(),
+            submodules: diff.submodules(),
             gitignored,
         };
         let registries = candidates.registries(policy, in_scope);
@@ -196,6 +206,7 @@ struct Candidates<'a> {
     unresolved: &'a BTreeSet<RepoPath>,
     /// `None` without a diff base.
     changed: Option<&'a BTreeSet<&'a RepoPath>>,
+    submodules: &'a [RepoPath],
     gitignored: &'a BTreeSet<RepoPath>,
 }
 
@@ -230,7 +241,7 @@ impl Candidates<'_> {
                     return true;
                 }
                 match rule.source {
-                    RegistrySource::File => {
+                    RegistrySource::File { .. } => {
                         let mut paths = evidence.iter().flatten();
                         paths.any(|path| rule.is_source(index, path))
                     }
@@ -255,7 +266,8 @@ impl Candidates<'_> {
     }
 
     /// Directories with a path of `evidence` below them and no unchanged indexed file:
-    /// all that were added or removed, and those whose every file changed.
+    /// all that were added or removed, and those whose every file changed. Git names
+    /// an added or removed submodule by its directory alone, so that counts itself.
     fn touched_dirs(&self, evidence: &[&RepoPath]) -> BTreeSet<RepoPath> {
         let mut touched = directories_of(evidence.iter().copied());
         if !touched.is_empty() {
@@ -263,6 +275,8 @@ impl Candidates<'_> {
             let settled = directories_of(self.inventory.iter().filter(|file| !changed(file)));
             touched.retain(|dir| !settled.contains(dir));
         }
+        let is_evidence = |path: &&RepoPath| evidence.contains(path);
+        touched.extend(self.submodules.iter().filter(is_evidence).cloned());
         touched
     }
 }

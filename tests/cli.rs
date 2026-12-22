@@ -858,6 +858,58 @@ fn check_writes_and_reads_occurrence_counted_baselines() {
 }
 
 #[test]
+fn inline_exceptions_are_counted_and_apply_before_the_baseline() {
+    let dir = workdir("check-inline-exceptions");
+    let check = |extra: &[&str]| doclint(&dir, &[&["check"][..], extra].concat());
+    let json = |extra: &[&str], code: i32| -> Value {
+        let output = check(&[&["--format", "json"][..], extra].concat());
+        serde_json::from_str(&report(&output, code)).expect("report JSON")
+    };
+    let exception = "<!-- doclint-disable-next-line LNK001 -- published by the release job -->\n";
+    let excused = format!("{exception}[Changelog](CHANGELOG.md)\n");
+    fs::write(dir.join("a.md"), &excused).expect("write document");
+    let pass = "verdict: pass (0 errors, 0 warnings, 1 excused)\n";
+    assert_eq!(report(&check(&[]), 0), pass);
+    assert_eq!(report(&check(&["--summary", "--deny-warnings"]), 0), pass);
+    assert_eq!(
+        json(&["--summary"], 0),
+        serde_json::json!({ "verdict": "pass", "errors": 0, "warnings": 0, "excused": 1 })
+    );
+
+    // An exception that excuses nothing is a warning, and nothing is counted.
+    fs::write(dir.join("a.md"), format!("{exception}Text.\n")).expect("edit document");
+    assert_eq!(
+        report(&check(&[]), 2),
+        "warning[EXC001] a.md:1:1: exception for `LNK001` excuses nothing on line 2\n  \
+         remedy: delete it, or move it to the line above the finding\n\n\
+         verdict: warn (0 errors, 1 warning)\n"
+    );
+    report(&check(&["--deny-warnings"]), 1);
+    assert_eq!(json(&["--summary"], 2).get("excused"), None);
+
+    // Only the finding that is not excused is recorded, and the excused one uses up no
+    // record of its duplicate.
+    let both = format!("{excused}\n[Changelog](CHANGELOG.md)\n");
+    fs::write(dir.join("a.md"), &both).expect("edit document");
+    assert_eq!(
+        stdout(&check(&["--write-baseline", "accepted.txt"])),
+        "Wrote baseline `accepted.txt` accepting 1 finding(s).\n"
+    );
+    let baseline = ["--baseline", "accepted.txt"];
+    assert_eq!(
+        report(&check(&baseline), 0),
+        "verdict: pass (0 errors, 0 warnings, 1 excused, 1 baselined)\n"
+    );
+    assert_eq!(
+        json(&baseline, 0),
+        serde_json::json!({
+            "verdict": "pass", "errors": 0, "warnings": 0, "excused": 1, "baselined": 1,
+            "findings": [],
+        })
+    );
+}
+
+#[test]
 fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     let dir = workdir("check-settings-baseline");
     let config = "[settings]\nbaseline = 'lint/accepted.txt'\n";

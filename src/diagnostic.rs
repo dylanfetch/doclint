@@ -979,26 +979,30 @@ fn format_semantic_stop(
 /// Result of one `doclint check` run.
 ///
 /// The counts and the verdict are derived from the findings and the Tier 3 outcome at
-/// construction, so a report can never disagree with what it lists. Findings a baseline
-/// hid are only counted: they are not listed and never change the verdict.
+/// construction, so a report can never disagree with what it lists. Findings an inline
+/// exception or a baseline hid are only counted: they are not listed and never change
+/// the verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
     findings: Vec<Finding>,
     errors: usize,
     warnings: usize,
+    excused: usize,
     baselined: Option<usize>,
     #[cfg(feature = "semantic")]
     semantic: Option<SemanticReport>,
     verdict: Verdict,
 }
 
-/// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, `baselined` is
-/// present only when a baseline was read, and `semantic` only when Tier 3 was requested.
+/// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, `excused` is
+/// present only when an inline exception hid something, `baselined` only when a baseline was read, and `semantic` only when Tier 3 was requested.
 #[derive(Serialize)]
 struct CheckReportWire<'a> {
     verdict: Verdict,
     errors: usize,
     warnings: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excused: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     baselined: Option<usize>,
     #[cfg(feature = "semantic")]
@@ -1017,7 +1021,11 @@ impl CheckReport {
     pub const fn warnings(&self) -> usize {
         self.warnings
     }
-    /// Hidden occurrences, or `None` when the check read no baseline.
+    /// Findings hidden by inline exceptions. These never reach a baseline.
+    pub const fn excused(&self) -> usize {
+        self.excused
+    }
+    /// Occurrences hidden by a baseline, or `None` when the check read no baseline.
     pub const fn baselined(&self) -> Option<usize> {
         self.baselined
     }
@@ -1026,11 +1034,12 @@ impl CheckReport {
         &self.findings
     }
 
-    /// Builds the report for the `findings` left to report. `baselined` is how many more
-    /// a baseline hid, or `None` when the run read no baseline.
+    /// Builds the report for the `findings` left to report. `excused` is how many more
+    /// inline exceptions hid, and `baselined` how many a baseline hid, or `None` when the run read no baseline.
     pub(crate) fn build(
         findings: Vec<Finding>,
         #[cfg(feature = "semantic")] semantic: Option<SemanticReport>,
+        excused: usize,
         baselined: Option<usize>,
     ) -> Self {
         let errors = findings
@@ -1051,6 +1060,7 @@ impl CheckReport {
             findings,
             errors,
             warnings,
+            excused,
             baselined,
             #[cfg(feature = "semantic")]
             semantic,
@@ -1063,8 +1073,9 @@ impl CheckReport {
     }
 
     /// Renders every finding, the Tier 3 lines of a semantic run, and the verdict line;
-    /// `summary` leaves the findings out. A run that read a baseline also counts the
-    /// findings it hid, as in `verdict: pass (0 errors, 0 warnings, 12 baselined)`.
+    /// `summary` leaves the findings out. Findings hidden by inline exceptions are
+    /// counted when there are any, and those hidden by a baseline whenever one was read,
+    /// as in `verdict: pass (0 errors, 0 warnings, 2 excused, 12 baselined)`.
     pub fn to_text(&self, summary: bool) -> String {
         let mut out = String::new();
         if !summary {
@@ -1078,13 +1089,15 @@ impl CheckReport {
             out.push_str(&semantic.to_text());
         }
         let plural = |count: usize| if count == 1 { "" } else { "s" };
+        let excused = NonZeroUsize::new(self.excused)
+            .map_or_else(String::new, |hidden| format!(", {hidden} excused"));
         let baselined = self
             .baselined
             .map_or_else(String::new, |hidden| format!(", {hidden} baselined"));
         // Writing to a `String` cannot fail.
         let _ = writeln!(
             out,
-            "verdict: {} ({} error{}, {} warning{}{baselined})",
+            "verdict: {} ({} error{}, {} warning{}{excused}{baselined})",
             self.verdict,
             self.errors,
             plural(self.errors),
@@ -1100,6 +1113,7 @@ impl CheckReport {
             verdict: self.verdict,
             errors: self.errors,
             warnings: self.warnings,
+            excused: NonZeroUsize::new(self.excused),
             baselined: self.baselined,
             #[cfg(feature = "semantic")]
             semantic: self.semantic.as_ref(),

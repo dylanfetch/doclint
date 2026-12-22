@@ -178,5 +178,11 @@ mod tests {
         let clean = check(br#"{"documents":{"a.md":"![b](b.png)"},"assets":["b.png"],"config_toml":"[settings]\nbaseline='missing'","baseline":""}"#);
         assert_eq!(clean["verdict"], "pass");
         assert_eq!(clean["baselined"], 0);
+        assert!(clean.get("excused").is_none());
+        let excused = check(br#"{"documents":{"a.md":"<!-- doclint-disable-next-line LNK001 -- built later -->\n[b](b.md)"}}"#);
+        assert_eq!(
+            (&excused["verdict"], &excused["excused"]),
+            (&"pass".into(), &1.into())
+        );
     }
 }
