@@ -16,6 +16,20 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 
 The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config, reads mixed baselines, and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `1` in this build.
 
+## Install
+
+The Linux `x86_64` release is one static binary that needs no particular distribution or glibc version. These commands need `v0.2.0` or later:
+
+```sh
+base=https://github.com/dylanfetch/doclint/releases/latest/download
+curl -fsSLO "$base/doclint-x86_64-unknown-linux-musl.tar.gz" -O "$base/SHA256SUMS"
+sha256sum --check SHA256SUMS
+mkdir -p ~/.local/bin
+tar -xzf doclint-x86_64-unknown-linux-musl.tar.gz -C ~/.local/bin ./doclint
+```
+
+To pin a version, as CI should, replace `latest/download` with `download/vX.Y.Z`. On other platforms, or for unreleased changes, build from source with `cargo install --locked --git https://github.com/dylanfetch/doclint.git`, adding `--tag vX.Y.Z` to pin.
+
 ## Checking a draft in memory
 
 Use `doclint` with `default-features = false` for the portable Rust library. Pass the **entire current tree** on each call. Omission deletes a file. Editing only the destination heading here reports `LNK002` in the unchanged source.
@@ -86,7 +100,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `<ROOT>/doclint.toml` |
 | `doclint lint-rubric [ROOT] --rule ID --pass PATH --fail PATH --model ID [flags]` | Calibrates one `[[rules.semantic]]` rule: checks that its criteria decide labeled documents as labeled |
 | `doclint models [--config PATH] [--format json]` | Lists the pay-as-you-go decision models Tier 3 can use, with context length and prices |
-| `doclint --version` | Prints the package version, followed by the short commit when the binary was built from a Git checkout of this repository, such as `doclint 0.1.0 (9c6d5d1e)` |
+| `doclint --version` | Prints the package version, followed by the short commit when the binary was built from a Git checkout of this repository, such as `doclint 0.2.0 (9c6d5d1e)` |
 | `doclint auth <login\|status\|logout>` | Authenticates with OpenRouter via OAuth PKCE, shows credential source, or removes stored credentials |
 
 **Config file:** `check` and `lint-rubric` read `<ROOT>/doclint.toml`; `rules` and `models` read `./doclint.toml`. Without that file, a command uses zero-config defaults. `--config PATH` on any of the four reads another file instead and moves nothing else: globs, `--file`, the configured baseline, and the Tier 3 cache still belong to `ROOT`. A relative `PATH` starts at the working directory, and a named file that is missing or invalid is an error.
@@ -244,4 +258,4 @@ Authenticate once with OpenRouter via browser OAuth PKCE instead of exporting `O
 
 ## Status
 
-The `v0.1` engine (Tiers 1–3) is implemented and usable from source; multi-channel distribution packaging and release automation are tracked in #10. See [docs/architecture.md](docs/architecture.md) for the data model, rule contracts, and distribution design, and [AGENTS.md](AGENTS.md) for contributor and agent workflow rules.
+All three tiers are implemented and released for Linux `x86_64`. Archives for other platforms are tracked in #10 and package registries in #35. See [docs/architecture.md](docs/architecture.md) for the data model, rule contracts, and distribution design, and [AGENTS.md](AGENTS.md) for contributor and agent workflow rules.
