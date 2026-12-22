@@ -2239,3 +2239,86 @@ fn container_text_rules_use_original_prose_labels_and_exclusions() {
         ]
     );
 }
+
+/// Tree with a link to itself at `at`, which cannot be examined even by root, like one
+/// into a mount this user cannot read.
+#[cfg(unix)]
+fn tree_with_unresolved(name: &str, at: &str) -> TempTree {
+    let tree = TempTree::new(name);
+    tree.write(at, "");
+    let link = tree.path().join(at);
+    std::fs::remove_file(&link).expect("make room for the link");
+    std::os::unix::fs::symlink(link.file_name().expect("name"), &link).expect("symlink");
+    tree
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unresolved_link_nothing_depends_on_does_not_stop_a_lint() {
+    let tree = tree_with_unresolved("rules-unresolved-unrelated", "data/loop.txt");
+    tree.write("near/note.md", "");
+    // A nearer readable note wins over the link, which is not even offered as a remedy.
+    tree.write("near/a.md", "[[note]] [b](b.md)\n");
+    tree.write("near/b.md", "[gone](loop.txt)\n");
+    let far = tree.path().join("far.d");
+    std::fs::create_dir(&far).expect("create directory");
+    std::os::unix::fs::symlink("note.md", far.join("note.md")).expect("symlink");
+    let config = "[settings]\ninclude = ['near/**']\n\
+                  [[rules.registry]]\nid = 'index'\nindex = 'near/a.md'\nsource_glob = 'near/*.md'\n";
+    let found = lint(&tree, config);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("LNK001 near/b.md:1:1 link:loop.txt"),
+        "{found:?}"
+    );
+    assert!(!found[0].contains("data/loop.txt"), "{found:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unresolved_link_fails_whatever_depends_on_it() {
+    let scoped = "[settings]\ninclude = ['a.md']\n";
+    let fallbacks = "link_index_files = ['index.md', 'README.md']\n\
+                     link_fallback_extensions = ['.md']\n";
+    let registry = "[[rules.registry]]\nid = 'r'\nindex = 'a.md'\nsource_glob = 'ref/*.md'\n";
+    let generated = "[[rules.generated]]\nid = 'g'\nfiles = ['a.md']\nstart_marker = '<!-- s -->'\n\
+                     end_marker = '<!-- e -->'\nsource_glob = 'ref/*.md'\n";
+    let path_refs = "[[rules.path_refs]]\nid = 'p'\n";
+    let inbound = "[[rules.facts]]\nid = 'f'\nfiles = ['a.md']\nrequire_inbound_from = ['ref/*']\n";
+    let cases = [
+        ("target", "ref/x.md", "", "Text.\n"),
+        ("link", "ref/x.md", scoped, "[x](ref/x.md)\n"),
+        ("wikilink path", "ref/x.md", scoped, "[[ref/x]]\n"),
+        ("wikilink name", "ref/x.md", scoped, "[[x]]\n"),
+        ("path_refs", "ref/x.md", path_refs, "See `ref/x.md`.\n"),
+        ("extension fallback", "ref/x.md", fallbacks, "[x](ref/x)\n"),
+        // `ref/README.md` is readable, but `ref/index.md` is preferred.
+        ("index fallback", "ref/index.md", fallbacks, "[x](ref/)\n"),
+        ("registry", "ref/x.md", registry, "Text.\n"),
+        ("registry index", "a.md", registry, ""),
+        (
+            "generated",
+            "ref/x.md",
+            generated,
+            "<!-- s -->\ntext\n<!-- e -->\n",
+        ),
+        ("inbound", "ref/x.md", inbound, "Text.\n"),
+    ];
+    for (name, at, rest, text) in cases {
+        // Only the document under test is a lint target, except where the link itself is.
+        let config = match name {
+            "target" | "link" | "wikilink path" | "wikilink name" => rest.to_owned(),
+            _ => format!("{scoped}{rest}"),
+        };
+        let tree = tree_with_unresolved("rules-unresolved", at);
+        tree.write("ref/README.md", "");
+        if at != "a.md" {
+            tree.write("a.md", text);
+        }
+        let err = try_lint(&tree, &config, None).expect_err(name).to_string();
+        assert!(
+            err.contains("cannot read") && err.contains(at),
+            "{name}: {err}"
+        );
+    }
+}

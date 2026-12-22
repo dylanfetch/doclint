@@ -57,8 +57,13 @@ pub struct Selection {
     /// Every file below the lint root that `settings.ignore` does not exclude, including
     /// assets outside `settings.include`. This is what links may point at.
     pub inventory: BTreeSet<RepoPath>,
+    /// Symbolic links below the lint root, not ignored, whose target could not be
+    /// examined, so whether they lead to a file is unknown. Never in `inventory`.
+    ///
+    /// Such a link fails the run only where something depends on it.
+    pub unresolved: BTreeSet<RepoPath>,
     /// Files to lint, sorted: included, inside the `--file` scope, and changed when a
-    /// diff base was given.
+    /// diff base was given. An unresolved link counts as a file, so loading it fails.
     pub targets: Vec<RepoPath>,
     /// Change evidence the targets were narrowed with.
     pub diff: DiffScope,
@@ -67,8 +72,8 @@ pub struct Selection {
     pub frozen_changed: Vec<RepoPath>,
     /// `[[rules.registry]]` rules this run evaluates, each once on its index.
     ///
-    /// The rule must apply to its index, and the index must be an indexed, included file
-    /// inside the `--file` scope. Without a diff base that makes the index a target.
+    /// The rule must apply to its index, and the index must be an included file of
+    /// `inventory`, or an `unresolved` link, inside the `--file` scope. Without a diff base that makes the index a target.
     /// Under one, the rule also runs when the index did not change but a path the index
     /// must list did: added, edited, deleted, or renamed, and whether or not it is a
     /// document. The index then receives the findings of this rule and of no other.
@@ -106,7 +111,7 @@ impl Selection {
     ) -> Result<Self, WorkspaceError> {
         let settings = &policy.settings;
         let walk_roots = WalkRoots::resolve(root, settings)?;
-        let inventory = walk(&walk_roots, settings)?;
+        let (inventory, unresolved) = walk(&walk_roots, settings)?;
         let gitignored = match diff.paths() {
             Some(paths) if walk_roots.git_root.is_some() => {
                 gitignored_changed(&walk_roots, settings, paths)?
@@ -117,6 +122,7 @@ impl Selection {
         Ok(Self::from_inventory(
             policy,
             inventory,
+            unresolved,
             files.as_ref(),
             diff,
             &gitignored,
@@ -127,6 +133,7 @@ impl Selection {
     pub(crate) fn from_inventory(
         policy: &CompiledPolicy,
         inventory: BTreeSet<RepoPath>,
+        unresolved: BTreeSet<RepoPath>,
         files: Option<&BTreeSet<RepoPath>>,
         diff: DiffScope,
         gitignored: &BTreeSet<RepoPath>,
@@ -140,7 +147,7 @@ impl Selection {
         };
 
         let targets = inventory
-            .iter()
+            .union(&unresolved)
             .filter(|path| in_scope(path))
             .filter(|path| {
                 changed
@@ -168,7 +175,7 @@ impl Selection {
                     return None;
                 };
                 let index = &rule.index;
-                let eligible = inventory.contains(index)
+                let eligible = (inventory.contains(index) || unresolved.contains(index))
                     && in_scope(index)
                     && policy.for_doc(index).custom_applies(custom);
                 // Evidence is any changed path the settings and optional Git ignores do not
@@ -187,6 +194,7 @@ impl Selection {
             .collect();
         Self {
             inventory,
+            unresolved,
             targets,
             diff,
             frozen_changed,
@@ -344,9 +352,12 @@ fn gitignored_changed(
 }
 
 /// Lists every file below `roots.walk_root` that `settings.ignore` (and optional Git
-/// ignores) do not exclude.
+/// ignores) do not exclude, beside the symbolic links whose target cannot be examined.
 #[cfg(feature = "native")]
-fn walk(roots: &WalkRoots, settings: &Settings) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
+fn walk(
+    roots: &WalkRoots,
+    settings: &Settings,
+) -> Result<(BTreeSet<RepoPath>, BTreeSet<RepoPath>), WorkspaceError> {
     let prune = settings.dir_prune_set.clone();
     let base = roots.walk_root.clone();
     let mut builder = roots.builder();
@@ -368,6 +379,7 @@ fn walk(roots: &WalkRoots, settings: &Settings) -> Result<BTreeSet<RepoPath>, Wo
     let walker = builder.build();
 
     let mut inventory = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
     for entry in walker {
         let entry = entry.map_err(WorkspaceError::Walk)?;
         if let Some(err) = entry.error() {
@@ -395,16 +407,14 @@ fn walk(roots: &WalkRoots, settings: &Settings) -> Result<BTreeSet<RepoPath>, Wo
             || match fs::metadata(entry.path()) {
                 Ok(metadata) => metadata.is_file(),
                 Err(err) if is_absent(&err) => false,
-                Err(source) => {
-                    return Err(WorkspaceError::Io {
-                        path: entry.path().to_path_buf(),
-                        source,
-                    });
+                Err(_) => {
+                    unresolved.insert(path);
+                    continue;
                 }
             };
         if is_file {
             inventory.insert(path);
         }
     }
-    Ok(inventory)
+    Ok((inventory, unresolved))
 }

@@ -153,7 +153,8 @@ See the [changelog](CHANGELOG.md).
 - **One rule ID and a reason** are required. Stack several comments to excuse several rules; blank lines between a comment and its line are skipped. In a table, write the comment inside the last cell of the row above, before the closing `|`.
 - **Counted, never silent:** the report counts the hidden findings, as in `verdict: pass (0 errors, 0 warnings, 2 excused)` and `"excused": 2` in JSON, also under `--summary`. The count is absent when nothing was hidden.
 - **`EXC001` warns** about an exception that is malformed or excuses nothing. It cannot be excused itself.
-- **Not document content:** no rule reads a valid exception, so its reason may contain any text and `STR003` does not report it.
+- **Not document content:** no rule reads a valid exception, so its reason may contain any text and `STR003` does not report it. The one exception is a `[[rules.semantic]]` rule with `mode = "diff"`, which sends the Git hunks as they are.
+- **IDs stay last:** a heading's `{#id}` and a block's `^id` count only at the end of their line, for renderers too. Put the comment on its own line there.
 - **Limits:** findings without a line and findings in frontmatter cannot be excused, nor can `[[rules.semantic]]` rules or the first body row of a table. Use `exclude`, `ignore_rules`, or a baseline there.
 
 ### Custom rule text

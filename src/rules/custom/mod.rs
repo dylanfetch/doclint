@@ -26,6 +26,9 @@ mod pattern;
 mod registry;
 mod vocabulary;
 
+/// Findings of one document, and its path references, which are settled in one batch.
+type DocResult<'a> = (Vec<Finding>, Vec<path_refs::Site<'a>>);
+
 /// Runs every applicable custom rule over the loaded targets, and every registry rule
 /// `selection` selected on its loaded index, returning the findings unsorted.
 ///
@@ -34,7 +37,8 @@ mod vocabulary;
 /// receives the findings of its selected registry rules and of nothing else.
 ///
 /// Fails when a glossary an active rule reads is invalid, when Git or the disk cannot
-/// say whether a referenced path exists, or when a selected index was not loaded.
+/// say whether a referenced path or a source file exists, or when a selected index was
+/// not loaded.
 pub(crate) fn check(
     policy: &CompiledPolicy,
     selection: &Selection,
@@ -46,7 +50,7 @@ pub(crate) fn check(
     }
     let targets: Vec<(&RepoPath, &LoadedDoc)> = docs.targets().collect();
     let shared = Shared::prepare(policy, docs, &targets)?;
-    let per_doc: Vec<(Vec<Finding>, Vec<path_refs::Site<'_>>)> =
+    let per_doc: Vec<Result<DocResult<'_>, WorkspaceError>> =
         index.map_ordered(&targets, |&target| {
             let ctx = DocContext::new(policy, index, docs, target);
             let (mut findings, mut sites) = (Vec::new(), Vec::new());
@@ -62,18 +66,19 @@ pub(crate) fn check(
                     CustomRule::PathRefs(rule) => {
                         path_refs::collect(&ctx, rule, &mut sites, &mut findings);
                     }
-                    CustomRule::Generated(rule) => generated::check(&ctx, rule, &mut findings),
+                    CustomRule::Generated(rule) => generated::check(&ctx, rule, &mut findings)?,
                     CustomRule::Facts(rule) => {
                         facts::check(&ctx, rule, &shared.inbound, &mut findings);
                     }
                     CustomRule::Registry(_) | CustomRule::Semantic(_) => {}
                 }
             }
-            (findings, sites)
+            Ok((findings, sites))
         });
 
     let (mut findings, mut sites) = (Vec::new(), Vec::new());
-    for (doc_findings, doc_sites) in per_doc {
+    for checked in per_doc {
+        let (doc_findings, doc_sites) = checked?;
         findings.extend(doc_findings);
         sites.extend(doc_sites);
     }
@@ -90,7 +95,7 @@ pub(crate) fn check(
             return Err(WorkspaceError::MissingText(rule.index.clone()).into());
         };
         let ctx = DocContext::new(policy, index, docs, (&rule.index, doc));
-        registry::check(&ctx, rule, &mut findings);
+        registry::check(&ctx, rule, &mut findings)?;
     }
     Ok(findings)
 }
@@ -176,14 +181,14 @@ pub(crate) fn finding(header: &RuleHeader, file: &RepoPath, report: Report) -> F
 }
 
 /// Indexed files `is_source` accepts other than `doc` itself, in path order: what a
-/// registry index or a generated section in `doc` must link.
+/// registry index or a generated section in `doc` must link. Fails when a link
+/// `is_source` accepts cannot be examined.
 fn source_files<'a>(
     index: &'a PathIndex,
-    is_source: impl Fn(&RepoPath) -> bool + 'a,
-    doc: &'a RepoPath,
-) -> impl Iterator<Item = &'a RepoPath> + 'a {
-    let files = index.files().iter();
-    files.filter(move |&file| file != doc && is_source(file))
+    is_source: impl Fn(&RepoPath) -> bool,
+    doc: &RepoPath,
+) -> Result<Vec<&'a RepoPath>, WorkspaceError> {
+    index.files_matching(|file| file != doc && is_source(file))
 }
 
 /// Relative link from the directory of `from` to the file `to`.

@@ -125,6 +125,8 @@ pub struct ParsedDoc {
     pub anchors: Vec<Anchor>,
     /// Raw HTML: one span per HTML block and per inline tag or comment.
     pub raw_html: Vec<SourceSpan>,
+    /// Extent of every table, in document order.
+    pub tables: Vec<Range<usize>>,
     /// Markdown links and images.
     pub links: Vec<Link>,
     /// Where link destinations are written, sorted: inline link and image destinations,
@@ -171,6 +173,7 @@ impl ParsedDoc {
             headings: parts.headings,
             anchors: parts.anchors,
             raw_html: parts.raw_html,
+            tables: parts.tables,
             links: parts.links,
             link_destinations: parts.link_destinations,
             code_blocks: parts.code_blocks,

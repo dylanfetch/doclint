@@ -17,7 +17,7 @@ use crate::diagnostic::{Position, RepoPath};
 #[cfg(feature = "semantic")]
 use crate::markdown::ClaimUnit;
 use crate::markdown::{MarkdownOptions, ParsedDoc};
-use crate::rules::BuiltinRule;
+use crate::rules::{BuiltinRule, CustomRuleId};
 
 /// One document from the source, parsed once, with its links resolved once.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,9 +38,9 @@ impl LoadedDoc {
         exceptions::excused(&self.exceptions, rule, position)
     }
 
-    /// `true` when `bytes` overlaps a valid inline exception, now spaces in `source`.
-    pub fn overlaps_exception(&self, bytes: &Range<usize>) -> bool {
-        exceptions::overlaps(&self.exceptions, bytes)
+    /// Bytes of the valid inline exceptions, now spaces in `source`, in source order.
+    pub fn blanked(&self) -> impl Iterator<Item = &Range<usize>> {
+        exceptions::valid_bytes(&self.exceptions)
     }
 }
 
@@ -140,17 +140,25 @@ impl LoadedDocs {
     /// - Built-in rules: see [`LoadedDocs::builtin_extras`].
     /// - Registry rules: their index document, so a missing index fails the load even
     ///   when it is not a lint target, and so the rule can run on an index that did not
-    ///   change itself when `Selection::registries` selects it.
+    ///   change itself when `Selection::registries`, passed as `registries`, selects it.
+    ///   An unresolved index is left out while no selected rule needs it.
     /// - Vocabulary rules with a glossary: the glossary.
     /// - Facts rules, per check: every linked document for `forbid_target_frontmatter`,
     ///   the linked documents matching its `targets` for `date_within_linked`, and the
     ///   indexed documents matching its sources for `require_inbound_from`. The other
     ///   checks read stored links and the target's own frontmatter only.
-    pub fn check_extras(&self, index: &PathIndex, policy: &CompiledPolicy) -> BTreeSet<RepoPath> {
+    pub fn check_extras(
+        &self,
+        registries: &BTreeSet<CustomRuleId>,
+        index: &PathIndex,
+        policy: &CompiledPolicy,
+    ) -> BTreeSet<RepoPath> {
         let mut extras = self.builtin_extras(policy);
         for rule in &policy.custom_rules {
             if let CustomRule::Registry(registry) = rule
                 && policy.for_doc(&registry.index).custom_applies(rule)
+                && (registries.contains(&registry.header.id)
+                    || !index.is_unresolved(&registry.index))
             {
                 extras.insert(registry.index.clone());
             }
@@ -311,14 +319,15 @@ pub(crate) fn semantic_peers<'a>(
 }
 
 /// Indexed documents `rule` applies to: the candidates a `shared_entity_pair` rule
-/// pairs. Ignored files are not indexed, so they are never paired.
+/// pairs, unresolved links included. Ignored files are not indexed, so they are never
+/// paired.
 #[cfg(feature = "semantic")]
 pub(crate) fn entity_members<'a>(
     index: &'a PathIndex,
     policy: &'a CompiledPolicy,
     rule: &'a CustomRule,
 ) -> impl Iterator<Item = &'a RepoPath> + 'a {
-    let files = index.files().iter();
+    let files = index.files_and_unresolved();
     files.filter(move |path| {
         is_document(&policy.settings, path) && policy.for_doc(path).custom_applies(rule)
     })
@@ -382,14 +391,14 @@ fn linked_documents_matching<'a>(
         .cloned()
 }
 
-/// Unloaded indexed documents matching `globs`.
+/// Unloaded indexed documents and unresolved links matching `globs`.
 fn matching_documents<'a>(
     index: &'a PathIndex,
     policy: &'a CompiledPolicy,
     globs: &'a GlobList,
     loaded: &'a BTreeMap<RepoPath, LoadedDoc>,
 ) -> impl Iterator<Item = RepoPath> + 'a {
-    let files = index.files().iter();
+    let files = index.files_and_unresolved();
     files
         .filter(move |path| {
             !loaded.contains_key(*path)

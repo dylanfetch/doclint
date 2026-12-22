@@ -122,6 +122,57 @@ fn exceptions_are_no_document_content() {
 }
 
 #[test]
+fn an_exception_at_the_end_of_a_line_leaves_pattern_matches_there_alone() {
+    let link = except("LNK001");
+    let forbid = "[[rules.pattern]]\nid = 'old'\npattern = '(?m)^.*deprecated.*$'\n";
+    let baselined = |source: &str, baseline: Option<&str>| {
+        let tree = MemorySnapshot {
+            documents: [("a.md".to_owned(), source.to_owned())].into(),
+            assets: Vec::new(),
+        };
+        let options = MemoryCheckOptions {
+            config_toml: forbid.to_owned(),
+            baseline: baseline.map(str::to_owned),
+        };
+        check_memory(tree, &options).expect("check")
+    };
+    // The match, and so its baseline record, is the same with and without the exception.
+    let source = format!("Über. {link}\n[x](gone.md)\nA deprecated flag. {link}\n[x](gone.md)\n");
+    let report = baselined(&source, None);
+    let found: Vec<_> = report
+        .findings()
+        .iter()
+        .map(crate::Finding::message)
+        .collect();
+    assert_eq!(
+        found,
+        ["`A deprecated flag.` matches the forbidden pattern `(?m)^.*deprecated.*$`"]
+    );
+    assert_eq!(report.findings()[0].location_display(), "a.md:3:1");
+    let record = "old|a.md|match:A deprecated flag.\n";
+    let report = baselined(&source, Some(record));
+    assert!(report.findings().is_empty(), "{:?}", report.findings());
+
+    // An anchored requirement is neither met nor missed because of one.
+    let require = |pattern: &str| {
+        format!("[[rules.pattern]]\nid = 'line'\npattern = '{pattern}'\nrequire = true\n")
+    };
+    let source = |line: &str| format!("{line} {link}\n[x](gone.md)\n");
+    let approved = require("(?m)^Status: Approved$");
+    assert_eq!(check(&source("Status: Approved"), &approved), clean(1));
+    let owner = require("(?m)^Owner: .+$");
+    let missing = (vec!["line ".to_owned()], 1);
+    assert_eq!(check(&source("Owner:"), &owner), missing);
+
+    // Blank lines around a stand-alone one are not adjacent; the ones after it are.
+    let blanks = "[[rules.pattern]]\nid = 'blanks'\npattern = '\\n{3,}'\n";
+    let around = format!("Text.\n\n{link}\n\n[x](gone.md)\n");
+    assert_eq!(check(&around, blanks), clean(1));
+    let after = format!("Text. {link}\n\n\n[x](gone.md)\n");
+    assert_eq!(check(&after, blanks).0.len(), 1);
+}
+
+#[test]
 fn exceptions_keep_the_block_structure_renderers_see() {
     // The comment ends the list, so the indented line after it is code. Reading the
     // comment as a blank line would turn the code into a paragraph of the item.
@@ -207,21 +258,6 @@ fn exc001_reports_unused_and_malformed_exceptions() {
             "malformed exception: `EXC001` cannot be excused",
             form,
         ),
-        (
-            "<!-- doclint-disable-next-line\nterms -- why -->\nFine.\n".to_owned(),
-            "malformed exception: the comment must end on the line it starts on",
-            form,
-        ),
-        (
-            format!("{terms} Fine.\n"),
-            "malformed exception: text follows the comment on its line",
-            form,
-        ),
-        (
-            format!("<div>\n{terms}\n</div>\n"),
-            "malformed exception: the comment is inside a larger HTML block",
-            form,
-        ),
     ] {
         let report = report(&[("a.md", &source)], &config);
         let found: Vec<_> = report
@@ -232,7 +268,50 @@ fn exc001_reports_unused_and_malformed_exceptions() {
         assert_eq!(found, [("EXC001", message, remedy)], "{source}");
         assert_eq!(report.excused(), 0, "{source}");
     }
+}
 
+#[test]
+fn exc001_reports_exceptions_written_in_the_wrong_place() {
+    let terms = except("terms");
+    for (source, message) in [
+        (
+            "<!-- doclint-disable-next-line\nterms -- why -->\nFine.\n".to_owned(),
+            "malformed exception: the comment must end on the line it starts on",
+        ),
+        (
+            "<!-- doclint-disable-next-line terms -- why\nFine.\n".to_owned(),
+            "malformed exception: no `-->` closes the comment, so it hides the text after it",
+        ),
+        // A lone `|` closes a table row only inside a table, and only before the comment
+        // is that row's last cell.
+        (
+            format!("Fine. {terms} |\nFine.\n"),
+            "malformed exception: text follows the comment on its line",
+        ),
+        (
+            format!("| a |\n| - |\n| `{terms}` | {terms}\n| b |\n"),
+            "malformed exception: it follows its table row; write it inside the last cell",
+        ),
+        (
+            format!("{terms} Fine.\n"),
+            "malformed exception: text follows the comment on its line",
+        ),
+        (
+            format!("<div>\n{terms}\n</div>\n"),
+            "malformed exception: the comment is inside a larger HTML block",
+        ),
+    ] {
+        let report = report(&[("a.md", &source)], VOCAB);
+        let found = report.findings().iter();
+        let found: Vec<_> = found.map(|found| (found.code(), found.message())).collect();
+        assert_eq!(found, [("EXC001", message)], "{source}");
+        assert_eq!(report.excused(), 0, "{source}");
+    }
+}
+
+#[test]
+fn comments_that_are_no_valid_exception_change_nothing_else() {
+    let terms = except("terms");
     // A malformed exception hides nothing and stays raw HTML.
     let source = "<!-- doclint-disable-next-line terms -->\nA lock file.\n";
     let select = format!("[settings]\nselect = ['ALL']\n{VOCAB}");

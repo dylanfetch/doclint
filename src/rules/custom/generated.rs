@@ -8,7 +8,7 @@ use super::{Report, finding, prose_lines, relative_link, source_files};
 use crate::config::GeneratedRule;
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
 use crate::rules::DocContext;
-use crate::workspace::LoadedDoc;
+use crate::workspace::{LoadedDoc, WorkspaceError};
 
 /// Where the generated section of a document is, or why it has none.
 enum Section {
@@ -53,7 +53,13 @@ fn locate(doc: &LoadedDoc, rule: &GeneratedRule) -> Section {
 /// A link belongs to the section when its whole stored byte span lies between the
 /// markers, so the document is not parsed again and a reference definition may sit
 /// anywhere.
-pub(super) fn check(ctx: &DocContext<'_>, rule: &GeneratedRule, findings: &mut Vec<Finding>) {
+///
+/// Fails when a link `source_glob` matches cannot be examined.
+pub(super) fn check(
+    ctx: &DocContext<'_>,
+    rule: &GeneratedRule,
+    findings: &mut Vec<Finding>,
+) -> Result<(), WorkspaceError> {
     let (doc, start, end) = (ctx.doc, rule.start_marker.trim(), rule.end_marker.trim());
     let at = |offset: usize| doc.parsed.line_index.position(&doc.source, offset);
     let mut report =
@@ -78,7 +84,8 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &GeneratedRule, findings: &mut V
             let remedy = format!(
                 "add a `{start}` line and a `{end}` line, and generate the section between them"
             );
-            return report(Position::Document, None, message, remedy);
+            report(Position::Document, None, message, remedy);
+            return Ok(());
         }
         Section::Unclosed {
             marker,
@@ -87,23 +94,26 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &GeneratedRule, findings: &mut V
             let message =
                 format!("generated section is never closed: `{end}` comes before `{start}`");
             let remedy = format!("put the `{end}` line after the `{start}` line");
-            return report(at(marker), None, message, remedy);
+            report(at(marker), None, message, remedy);
+            return Ok(());
         }
         Section::Unclosed { marker, .. } => {
             let message =
                 format!("generated section is never closed: no `{end}` line follows `{start}`");
             let remedy = format!("add a `{end}` line where the generated section ends");
-            return report(at(marker), None, message, remedy);
+            report(at(marker), None, message, remedy);
+            return Ok(());
         }
     };
     let text = doc.source.get(inner.clone()).unwrap_or_default();
     if text.trim().is_empty() {
         let message = format!("generated section between `{start}` and `{end}` is empty");
         let remedy = "regenerate the section".to_owned();
-        return report(at(marker), None, message, remedy);
+        report(at(marker), None, message, remedy);
+        return Ok(());
     }
     let Some(sources) = &rule.sources else {
-        return;
+        return Ok(());
     };
     let inside = ctx.doc.links.iter().filter(|link| {
         let bytes = link.bytes();
@@ -112,7 +122,7 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &GeneratedRule, findings: &mut V
     let linked: BTreeSet<&RepoPath> = inside
         .filter_map(|link| link.outcome.target_file())
         .collect();
-    for source in source_files(ctx.index, |file| sources.is_match(file), ctx.path) {
+    for source in source_files(ctx.index, |file| sources.is_match(file), ctx.path)? {
         if !linked.contains(source) {
             let message = format!("generated section does not link `{source}`");
             let link = relative_link(ctx.path, source);
@@ -120,4 +130,5 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &GeneratedRule, findings: &mut V
             report(at(marker), Some(source), message, remedy);
         }
     }
+    Ok(())
 }

@@ -441,7 +441,11 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
         selection => selection?,
     };
     rubric::check_targets(&policy, &selection, custom, &cases)?;
-    let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
+    let index = PathIndex::new(
+        root,
+        std::mem::take(&mut selection.inventory),
+        std::mem::take(&mut selection.unresolved),
+    );
     let mut docs = LoadedDocs::load(&selection, &index, &policy)?;
     let rules = [custom];
     let context = Context::load(root, &policy, &index, &mut docs, &rules, diff_base)?;
@@ -623,7 +627,11 @@ pub(crate) fn collect_findings(
     mut selection: Selection,
     #[cfg(feature = "semantic")] tier3: Option<&Tier3<'_>>,
 ) -> Result<Collected, CheckError> {
-    let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
+    let index = PathIndex::new(
+        root,
+        std::mem::take(&mut selection.inventory),
+        std::mem::take(&mut selection.unresolved),
+    );
     #[cfg(feature = "semantic")]
     let (mut docs, mut findings, excused) = deterministic(policy, &selection, &index)?;
     #[cfg(not(feature = "semantic"))]

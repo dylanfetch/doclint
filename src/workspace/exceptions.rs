@@ -60,8 +60,12 @@ pub enum Defect {
     OwnRule,
     /// The comment does not end on the line it starts on.
     SeveralLines,
+    /// No `-->` closes the comment.
+    Unclosed,
     /// Text follows the comment on its line.
     TrailingText,
+    /// The comment follows the last cell of a table row, where renderers drop it.
+    AfterTableRow,
     /// The comment is one part of a larger HTML block.
     InsideHtml,
 }
@@ -83,6 +87,12 @@ impl fmt::Display for Defect {
             }
             Self::OwnRule => write!(f, "`{}` cannot be excused", BuiltinRule::Exc001),
             Self::SeveralLines => f.write_str("the comment must end on the line it starts on"),
+            Self::Unclosed => {
+                f.write_str("no `-->` closes the comment, so it hides the text after it")
+            }
+            Self::AfterTableRow => {
+                f.write_str("it follows its table row; write it inside the last cell")
+            }
             Self::TrailingText => f.write_str("text follows the comment on its line"),
             Self::InsideHtml => f.write_str("the comment is inside a larger HTML block"),
         }
@@ -110,10 +120,15 @@ pub(super) fn excused(exceptions: &[InlineException], rule: &str, position: Posi
     all.any(|exception| exception.excuses(rule, position))
 }
 
-/// `true` when `range` overlaps the bytes of a valid exception.
-pub(super) fn overlaps(exceptions: &[InlineException], range: &Range<usize>) -> bool {
-    let mut valid = exceptions.iter().filter(|found| found.excuse.is_ok());
-    valid.any(|found| found.bytes.start < range.end && range.start < found.bytes.end)
+/// Bytes of the valid exceptions, in order.
+pub(super) fn valid_bytes(exceptions: &[InlineException]) -> impl Iterator<Item = &Range<usize>> {
+    let valid = exceptions.iter().filter(|found| found.excuse.is_ok());
+    valid.map(|found| &found.bytes)
+}
+
+/// `true` when `inner` starts inside `outer`.
+fn starts_in(inner: &Range<usize>, outer: &Range<usize>) -> bool {
+    outer.contains(&inner.start)
 }
 
 /// Finds the exceptions of a parsed document and blanks the valid ones in `source` and
@@ -135,21 +150,30 @@ pub(super) fn extract(
             if !content(text).starts_with(PREFIX) {
                 continue;
             }
+            let in_table = parsed.tables.iter().any(|table| starts_in(&bytes, table));
+            let place = Place {
+                alone,
+                in_table,
+                after: &source[bytes.end..],
+            };
             found.push(InlineException {
                 text: text.to_owned(),
                 position: parsed.line_index.position(source, bytes.start),
-                excuse: parse(text, alone, &source[bytes.end..], policy)
-                    .map(|rule| Excuse { rule, line: None }),
+                excuse: parse(text, &place, policy).map(|rule| Excuse { rule, line: None }),
                 bytes,
             });
         }
     }
+    found.extend(after_table_rows(source, parsed));
+    found.sort_by_key(|exception| exception.bytes.start);
     let valid = |found: &&mut InlineException| found.excuse.is_ok();
     for exception in found.iter_mut().filter(valid) {
         let blank = " ".repeat(exception.bytes.len());
         source.replace_range(exception.bytes.clone(), &blank);
     }
-    parsed.forget_html(|bytes| overlaps(&found, bytes));
+    parsed.forget_html(|html| {
+        valid_bytes(&found).any(|bytes| bytes.start < html.end && html.start < bytes.end)
+    });
     // Once every exception is blank, stacked ones are skipped like empty lines.
     for exception in &mut found {
         if let Ok(excuse) = &mut exception.excuse {
@@ -158,6 +182,30 @@ pub(super) fn extract(
         }
     }
     found
+}
+
+/// Exceptions in cells beyond the header's last column, which the parser drops: without
+/// this they would do nothing and go unreported.
+fn after_table_rows(source: &str, parsed: &ParsedDoc) -> Vec<InlineException> {
+    let read = [&parsed.raw_html, &parsed.inline_code];
+    let is_read = |bytes: &Range<usize>| {
+        let mut spans = read.into_iter().flatten();
+        spans.any(|span| starts_in(bytes, &span.bytes))
+    };
+    let tables = parsed.tables.iter();
+    tables
+        .flat_map(|table| {
+            let text = source.get(table.clone()).unwrap_or_default();
+            comments(text).map(|found| table.start + found.start..table.start + found.end)
+        })
+        .filter(|bytes| content(&source[bytes.clone()]).starts_with(PREFIX) && !is_read(bytes))
+        .map(|bytes| InlineException {
+            text: source[bytes.clone()].to_owned(),
+            position: parsed.line_index.position(source, bytes.start),
+            excuse: Err(Defect::AfterTableRow),
+            bytes,
+        })
+        .collect()
 }
 
 /// Byte ranges of the comments in `html`; an unclosed one reaches its end.
@@ -178,23 +226,31 @@ fn content(comment: &str) -> &str {
     inner.strip_suffix(CLOSE).unwrap_or(inner).trim()
 }
 
-/// The rule a `comment` excuses. `alone` is `false` when other HTML comes before it in
-/// its raw HTML span, and `after` is the document after it.
-fn parse(
-    comment: &str,
+/// Where a comment is written.
+struct Place<'a> {
+    /// `false` when other HTML comes before the comment in its raw HTML span.
     alone: bool,
-    after: &str,
-    policy: &CompiledPolicy,
-) -> Result<RuleId, Defect> {
-    if comment.contains(['\n', '\r']) || !comment.ends_with(CLOSE) {
+    /// Whether the comment is in a table.
+    in_table: bool,
+    /// The document after the comment.
+    after: &'a str,
+}
+
+/// The rule a `comment` excuses.
+fn parse(comment: &str, place: &Place<'_>, policy: &CompiledPolicy) -> Result<RuleId, Defect> {
+    if !comment.ends_with(CLOSE) {
+        return Err(Defect::Unclosed);
+    }
+    if comment.contains(['\n', '\r']) {
         return Err(Defect::SeveralLines);
     }
-    if !alone {
+    if !place.alone {
         return Err(Defect::InsideHtml);
     }
     // The `|` that closes a table row belongs to the table, not to the text.
-    let tail = after.split(['\n', '\r']).next().unwrap_or_default().trim();
-    if !matches!(tail, "" | "|") {
+    let tail = place.after.split(['\n', '\r']).next().unwrap_or_default();
+    let tail = tail.trim();
+    if !(tail.is_empty() || place.in_table && tail == "|") {
         return Err(Defect::TrailingText);
     }
     let (directive, rest) = word(content(comment));
