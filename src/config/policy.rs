@@ -110,7 +110,7 @@ impl CompiledPolicy {
         DocPolicy {
             policy: self,
             path,
-            kind: self.kinds.iter().find(|kind| kind.files.is_match(path)),
+            kind: self.kinds.iter().find(|kind| kind.docs.is_match(path)),
         }
     }
 
@@ -469,6 +469,28 @@ criteria = { true = 'The change contradicts the doc.', false = 'The change is co
         assert!(compile_error("[settings\n").contains("line 1"));
         assert!(compile_error("[setting]\n").contains("unknown field `setting`"));
         assert!(compile_error("[rules.regex]\n").contains("unknown field `regex`"));
+    }
+
+    #[test]
+    fn a_document_a_kind_excludes_goes_on_to_the_next_match() {
+        let policy = compile_for_test(
+            "[[kinds]]\nname = 'adr'\nfiles = ['docs/adr/**']\n\
+             exclude = ['./docs/adr/README.md', 'docs/adr/drafts/**']\n\
+             [[kinds]]\nname = 'draft'\nfiles = ['docs/adr/drafts/**']\nscope = 'archive'\n",
+        )
+        .expect("compile");
+        let kind = |file: &str| {
+            let file = path(file);
+            let doc = policy.for_doc(&file);
+            (doc.kind().map(|kind| kind.name.clone()), doc.scope())
+        };
+        let named = |name: &str, scope| (Some(name.to_owned()), scope);
+        assert_eq!(kind("docs/adr/0001.md"), named("adr", DocScope::Live));
+        assert_eq!(
+            kind("docs/adr/drafts/a.md"),
+            named("draft", DocScope::Archive)
+        );
+        assert_eq!(kind("docs/adr/README.md"), (None, DocScope::Live));
     }
 
     #[test]

@@ -252,6 +252,18 @@ fn tier3_setup(flags: &Tier3Flags) -> Result<(), CheckError> {
     Ok(())
 }
 
+/// Rejects a file given as `ROOT`, naming the flags of the command that take one.
+fn require_directory(root: &Path, flags: &str) -> Result<(), CheckError> {
+    if root.is_file() {
+        return Err(CheckError(CheckFailure::Usage(format!(
+            "ROOT `{}` is a file; pass the directory to lint as ROOT and the file with \
+             {flags}, relative to it",
+            root.display()
+        ))));
+    }
+    Ok(())
+}
+
 /// The baseline a run reads or writes once the policy is known.
 ///
 /// A flag wins with its path as given; without one, a lint reads the `[settings] baseline`
@@ -279,6 +291,7 @@ fn effective_baseline(mode: &CheckMode, policy: &CompiledPolicy, root: &Path) ->
 /// could not start or finish.
 pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
+    require_directory(root, "`--file PATH`")?;
     #[cfg(feature = "semantic")]
     let setup = tier3_setup(&options.mode, &options.tier3)?;
     #[cfg(not(feature = "semantic"))]
@@ -406,6 +419,7 @@ struct BaselineWritten<'a> {
 /// is reported. A calibration that finishes is `Ok` whether or not the labels match.
 pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
+    require_directory(root, "`--pass PATH` or `--fail PATH`")?;
     let (max_cost, endpoint) = (options.max_cost.as_deref(), options.endpoint.as_deref());
     let setup = SemanticSetup::from_flags(&options.model, max_cost, endpoint)?;
     let policy = CompiledPolicy::load(root, options.config.as_deref())?;

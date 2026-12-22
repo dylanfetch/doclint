@@ -114,11 +114,13 @@ The result is the full check report even for warnings or failures. Errors have t
 | `--max-cost USD` | Hard spending cap of the run (default `0`) |
 | `--endpoint ORIGIN` | Loopback decision server to use instead of OpenRouter, such as `http://127.0.0.1:8080` |
 
+**In CI**, name the config: `doclint check . --config doclint.toml --deny-warnings`. A missing or misnamed config is then an error, where a bare `doclint check .` would fall back to zero-config defaults and could pass without your rules.
+
 **Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`) and command failures, `2` warnings only, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
 
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
 
-- **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. `--list-files` and `--explain` never open a baseline.
+- **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files` and `--explain` never open a baseline.
 - **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. A record that matches nothing is not counted. Without a baseline the count is absent.
 
 **Custom rule text:** every `[[rules.*]]` table takes three optional texts. `description` is the rule's one-line summary in `doclint rules` and `--explain` and never appears in a finding. `message` and `remedy` replace the text of every finding of the rule with a fixed string, so leave them out to keep the per-finding wording, which names the offending path, text, or check. Without a `description`, the summary is the `message`, or else generated from the rule's keys.
