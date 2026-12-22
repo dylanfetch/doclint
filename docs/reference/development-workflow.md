@@ -61,7 +61,7 @@ Run `python3 scripts/check.py` on a **committed or fully staged tree** before pu
 - **Merge mechanics:** Fetch `origin`; if `origin/main` advanced, merge it in, re-run `python3 scripts/check.py` (and applicable live checks if affected code changed), push, and re-check before merging. Squash-merge pinned to the verified head: `gh pr merge <N> --squash --match-head-commit <gated-sha>`.
 - **After the merge:**
   1. Confirm every finished issue closed, and close manually any whose closing keyword was missed.
-  2. Run `git fetch origin --prune` and, if the local `main` checkout is idle and clean, fast-forward it with `git merge --ff-only --no-overwrite-ignore origin/main`.
+  2. Run `git fetch origin --prune`. Update a local `main` checkout only if it is your assigned checkout or the owner asked, and only when it is idle and clean: `git merge --ff-only --no-overwrite-ignore origin/main`. Otherwise report that it is behind.
   3. Retire the PR's remaining worktrees and its local and remote branches per [Worktree and Branch Cleanup](#worktree-and-branch-cleanup).
 
 ### Worktree and Branch Cleanup
