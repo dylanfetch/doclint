@@ -32,7 +32,7 @@ Default end-to-end path for a non-trivial change in `dylanfetch/doclint`, from i
 - **One branch per issue** (or tightly related group of issues), cut from a freshly fetched `origin/main` in a host-managed isolated worktree. Assign concurrent work to disjoint code/file areas.
 - **Do not stack on an unmerged PR** unless the owner explicitly asks to stack.
 - **Worktree bootstrap:** Run `bash scripts/install-hooks.sh` in a fresh worktree so `pre-push` enforces the local gate.
-- **Commit and push as you go:** Commit coherent chunks locally and update or delete affected docs in the same PR. Push at passing milestones, or push a WIP checkpoint to a draft/feature branch using `CHECKPOINT_REASON="..."` before long operations or usage limits.
+- **Commit and push as you go:** Commit coherent chunks locally and update or delete affected docs in the same PR. A PR that changes what users see (config keys, flags, output, findings) also updates the unreleased section of [CHANGELOG.md](../../CHANGELOG.md), written for someone upgrading; internal changes stay out. Push at passing milestones, or push a WIP checkpoint to a draft/feature branch using `CHECKPOINT_REASON="..."` before long operations or usage limits.
 - **The PR body carries:**
   - A GitHub closing keyword repeated for **every** issue the PR finishes (`Closes #10, Closes #11`; `Fixes #<n>` for a bug). Reserve `Refs #<n>` strictly for partial PRs that leave work open on the issue.
   - Every departure from a reviewed plan, with its live-code reason.
@@ -74,4 +74,4 @@ Never remove the worktree you are running in; report whether it is clean and rea
 
 ## Changing This Workflow
 
-When fixing a recurring failure, work in order: **(1) delete** any existing rule causing or enabling it, **(2) fix a tool, default, or test** (or add a `doclint.toml` rule), **(3) replace** an existing line, and **(4) add** a standing rule only after verifying the failure recurred across multiple PRs, 1–3 cannot solve it, and it passes the removal test (keep a line only if an agent would act wrongly without it and no tool catches it). Keep current contracts and commands in reference docs, history and changelogs in GitHub Issues/PRs, and implementation mechanics in code docstrings.
+When fixing a recurring failure, work in order: **(1) delete** any existing rule causing or enabling it, **(2) fix a tool, default, or test** (or add a `doclint.toml` rule), **(3) replace** an existing line, and **(4) add** a standing rule only after verifying the failure recurred across multiple PRs, 1–3 cannot solve it, and it passes the removal test (keep a line only if an agent would act wrongly without it and no tool catches it). Keep current contracts and commands in reference docs, history in GitHub Issues/PRs, user-facing changes in [CHANGELOG.md](../../CHANGELOG.md), and implementation mechanics in code docstrings.

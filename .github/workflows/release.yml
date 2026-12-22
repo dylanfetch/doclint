@@ -39,11 +39,24 @@ jobs:
           git archive HEAD | tar -x -C "$RUNNER_TEMP/src"
           cd "$RUNNER_TEMP/src"
           cargo build --locked --release --target "$TARGET" --bin doclint
+      # The changelog section of this version. A tag also needs its release date.
+      - name: Release notes
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "doclint").version')"
+          awk -v heading="## $version (" '/^## /{on = index($0, heading) == 1; next} on' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "CHANGELOG.md has no notes for $version" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && ! grep -qE "^## ${version//./\\.} \([0-9]{4}-[0-9]{2}-[0-9]{2}\)\$" CHANGELOG.md; then
+            echo "CHANGELOG.md has no release date for $version" >&2
+            exit 1
+          fi
       - name: Package
         run: |
           mkdir package dist
-          cp "$RUNNER_TEMP/src/target/$TARGET/release/doclint" LICENSE README.md package/
-          tar -czf "dist/$ASSET" --owner=0 --group=0 --numeric-owner -C package doclint LICENSE README.md
+          cp "$RUNNER_TEMP/src/target/$TARGET/release/doclint" LICENSE README.md CHANGELOG.md package/
+          tar -czf "dist/$ASSET" --owner=0 --group=0 --numeric-owner -C package doclint LICENSE README.md CHANGELOG.md
           (cd dist && sha256sum "$ASSET" > SHA256SUMS)
       - name: Test the archive
         run: |
@@ -67,7 +80,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
-          path: dist/
+          path: |
+            dist/
+            notes.md
           if-no-files-found: error
 
   publish:
@@ -90,7 +105,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
-          path: dist
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+          path: release
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file release/notes.md --generate-notes release/dist/*
         env:
           GH_TOKEN: ${{ github.token }}

@@ -181,6 +181,21 @@ ignore_unmounted_file_urls = ['file://skip']
 }
 
 #[test]
+fn a_tree_without_lint_targets_is_an_error() {
+    let tree = snapshot(&[("a.md", "# A"), ("b.md", "# B")], &["c.md.png"]);
+    let report = check_memory(tree.clone(), &options("")).expect("check");
+    assert_eq!((report.files(), report.verdict()), (2, Verdict::Pass));
+    for (include, expected) in [
+        ("['dcs/*.md']", "matches `settings.include` (`dcs/*.md`)"),
+        ("[]", "`settings.include` lists no glob"),
+    ] {
+        let config = options(&format!("[settings]\ninclude = {include}"));
+        let err = check_memory(tree.clone(), &config).expect_err("nothing to lint");
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
+#[test]
 fn inline_exceptions_are_applied_and_counted() {
     let excuse = "<!-- doclint-disable-next-line LNK001 -- built later -->\n[a](gone.md)\n";
     let report = check_memory(snapshot(&[("a.md", excuse)], &[]), &options("")).expect("check");

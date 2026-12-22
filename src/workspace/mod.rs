@@ -74,6 +74,11 @@ pub enum WorkspaceError {
     Config(ConfigError),
     /// A selected document or required extra has no text.
     MissingText(RepoPath),
+    /// A check of the whole tree selected no document, so it would pass unchecked.
+    NoTargets {
+        /// The `settings.include` globs.
+        include: Vec<String>,
+    },
     /// The lint root is not a readable directory.
     #[cfg(feature = "native")]
     Root {
@@ -139,6 +144,14 @@ impl fmt::Display for WorkspaceError {
             #[cfg(not(feature = "native"))]
             Self::Config(source) => source.fmt(f),
             Self::MissingText(path) => write!(f, "missing required text for `{path}`"),
+            Self::NoTargets { include } if include.is_empty() => {
+                write!(f, "nothing to lint: `settings.include` lists no glob")
+            }
+            Self::NoTargets { include } => write!(
+                f,
+                "nothing to lint: no file that is not ignored matches `settings.include` (`{}`)",
+                include.join("`, `")
+            ),
             #[cfg(feature = "native")]
             Self::Root { root, source } => {
                 write!(f, "cannot lint `{}`: {source}", root.display())
@@ -180,7 +193,8 @@ impl Error for WorkspaceError {
             Self::SnapshotNotAFile { .. }
             | Self::DuplicateFile(_)
             | Self::FileAndDirectory(_)
-            | Self::MissingText(_) => None,
+            | Self::MissingText(_)
+            | Self::NoTargets { .. } => None,
         }
     }
 }

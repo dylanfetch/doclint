@@ -1257,6 +1257,32 @@ fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
 }
 
 #[test]
+fn path_refs_with_a_line_number_or_an_anchor_are_checked_as_the_file() {
+    let tree = TempTree::new("rules-path-refs-locations");
+    tree.write("src/app.rs", "");
+    tree.write("docs/b.md", "# B\n");
+    tree.write(
+        "docs/a.md",
+        "Fine `src/app.rs:12`, `@s/app.rs:1-9`, `docs/b.md#nowhere`, `gen/x.rs:3`.\n\
+         Gone `src/apq.rs:12`, `@s/gone.rs:3:4`, `docs/gone.md#top`, `@s/../x.rs:1`.\n\
+         Labels [`docs/b.md:1`](b.md) [`docs/no.md#x`](no.md#x).\n",
+    );
+    let config = "[[rules.path_refs]]\nid = 'paths'\nignore_paths = ['gen/*.rs']\n\
+                  [rules.path_refs.prefix_roots]\n'@s' = 'src'\n";
+    // The identity holds no line number, so a baseline survives an edit of it.
+    assert_eq!(
+        lint(&tree, config),
+        [
+            "paths docs/a.md:2:6 path_ref:src/apq.rs => did you mean `src/app.rs`?",
+            "paths docs/a.md:2:23 path_ref:@s/gone.rs => fix the reference path, or create `src/gone.rs`",
+            "paths docs/a.md:2:41 path_ref:docs/gone.md => fix the reference path, or create `docs/gone.md`",
+            "paths docs/a.md:2:61 path_ref:@s/../x.rs => write a path that stays inside `src`",
+            "LNK001 docs/a.md:3:30 link:no.md#x => fix the link path, or create `docs/no.md`",
+        ]
+    );
+}
+
+#[test]
 fn doc_relative_path_refs_also_accept_paths_beside_the_document() {
     let tree = TempTree::repo("rules-path-refs-beside");
     // Only the package's own `out/` is ignored, not the one the path names from the root.

@@ -88,6 +88,8 @@ pub enum OutputFormat {
 }
 
 struct Collected {
+    /// How many documents were linted.
+    files: usize,
     findings: Vec<Finding>,
     /// How many more findings inline exceptions hid.
     excused: usize,
@@ -110,6 +112,7 @@ impl Collected {
             None => (self.findings, None),
         };
         CheckReport::build(
+            self.files,
             remaining,
             #[cfg(feature = "semantic")]
             self.semantic,

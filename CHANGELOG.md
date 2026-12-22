@@ -1,0 +1,32 @@
+# Changelog
+
+What each version changes for users of `doclint`. For versions before 0.3.0, see the [GitHub releases](https://github.com/dylanfetch/doclint/releases).
+
+## 0.3.0 (unreleased)
+
+A config that works on 0.2.0 stays valid. Two changes can turn a passing check into a failing one: a check that selects no files, and paths written with a line number or an anchor.
+
+### Changed behavior
+
+- **A check that selects no files fails.** A typo in `settings.include` used to pass without checking anything. Runs with `--file` or `--diff-base` may still select nothing.
+- **`[[rules.path_refs]]` checks paths with a line number or an anchor**, such as `src/main.rs:12`, `src/main.rs:12-20`, and `README.md#install`. Only the file is checked, not the line or the anchor. To accept a finding, add the path without its suffix to `ignore_paths`.
+- **`[[rules.path_refs]]` reports fewer false positives.** A versioned ID such as `org/model-1.2` is no longer read as a file, and a link label that names its own missing target is reported once, by `LNK001`.
+- **The verdict starts with the number of files**, as in `verdict: pass (17 files, 0 errors, 0 warnings)`, and JSON reports have `"files": 17`. Update scripts that parse the verdict line.
+- **An unreadable symbolic link** fails a run only when a checked file, link, or rule depends on it.
+- **Rust API:** `schema` takes a `SchemaView`, and `check_memory`, like the WebAssembly module, returns an error for a tree without a file to lint.
+
+### New
+
+- **Inline exceptions:** `<!-- doclint-disable-next-line RULE-ID -- reason -->` excuses one rule on the next line. The verdict counts them, and the new warning `EXC001` reports one that is malformed or excuses nothing.
+- **`[[rules.path_refs]]`:** `ignore_paths` exempts names that only look like paths, and `doc_relative` also accepts paths beside the document.
+- **`[[rules.registry]]`:** `index_glob` checks every matching index with one rule, and `source_dir_glob` lists directories instead of files.
+- **`[[kinds]]`:** `exclude` leaves files out of a kind.
+- **`doclint schema --all`** prints every config section with its example in one call.
+
+### Config you can simplify
+
+- **`check_dirs = false`** that is there only because of remote names or API methods: turn it on and list those names in `ignore_paths`.
+- **One `[[rules.registry]]` table per section index:** use a single rule with `index_glob`. The rule ID changes, so write the baseline again.
+- **One `[[rules.path_refs]]` table per package** for paths relative to that package: use `doc_relative = true`.
+- **A `[[kinds]]` table that only keeps files out of a later kind:** use `exclude` on that kind.
+- **A whole file exempted for one legitimate use:** use an inline exception.

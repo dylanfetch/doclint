@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "native")]
 use ignore::WalkBuilder;
 
-#[cfg(feature = "native")]
 use super::WorkspaceError;
 use super::index::directories_of;
 #[cfg(feature = "native")]
@@ -197,6 +196,19 @@ impl Selection {
             frozen_changed,
             registries,
         }
+    }
+
+    /// Fails when no document was selected.
+    ///
+    /// For a run nothing narrowed, where a mistyped `settings.include` would otherwise
+    /// pass without checking anything.
+    pub(crate) fn require_targets(&self, policy: &CompiledPolicy) -> Result<(), WorkspaceError> {
+        if self.targets.is_empty() {
+            return Err(WorkspaceError::NoTargets {
+                include: policy.settings.include_set.patterns().to_vec(),
+            });
+        }
+        Ok(())
     }
 }
 

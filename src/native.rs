@@ -288,7 +288,8 @@ fn effective_baseline(mode: &CheckMode, policy: &CompiledPolicy, root: &Path) ->
 ///
 /// A lint that finds defects is still `Ok`: the report and the verdict's exit status
 /// are the result, and so is a Tier 3 run that stopped incomplete. `Err` means the run
-/// could not start or finish.
+/// could not start or finish, or that neither `--file` nor `--diff-base` was given and no
+/// document was selected.
 pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
     #[cfg(feature = "semantic")]
@@ -340,6 +341,11 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
             ..
         } => (*summary, *deny_warnings),
     };
+
+    // A scoped run may have nothing to do; a run of the whole tree never should.
+    if options.files.is_empty() && diff_base.is_none() {
+        selection.require_targets(&policy)?;
+    }
 
     // OpenRouter credentials are read only by a Tier 3 run targeting OpenRouter.
     #[cfg(feature = "semantic")]
@@ -660,6 +666,7 @@ pub(crate) fn collect_findings(
     };
 
     Ok(Collected {
+        files: selection.targets.len(),
         findings,
         excused,
         #[cfg(feature = "semantic")]
