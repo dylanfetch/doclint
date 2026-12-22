@@ -1482,7 +1482,7 @@ fn assert_untouched(listener: &TcpListener) {
 #[cfg(feature = "semantic")]
 const CATALOG: &str = r#"{"data":[
     {"id":"typesafe/jev-1.13","context_length":32768,
-     "architecture":{"output_modalities":["decisions"]},"endpoints":["/api/alpha/decisions"],
+     "architecture":{"output_modalities":["decisions"]},"endpoints":["/api/v1/decisions"],
      "pricing":{"prompt":"0.000000042","completion":"0.000000002","request":"0.0001"}},
     {"id":"nace-ai/drex-max","context_length":0,
      "architecture":{"output_modalities":["decisions"]},

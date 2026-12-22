@@ -219,7 +219,7 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 
 `models` prints one row per decision model, sorted by ID. It validates `./doclint.toml`, or the `--config PATH` file, before any request, reads no documents, and writes nothing.
 
-- **Source:** one public `GET https://openrouter.ai/api/v1/models?output_modalities=decisions`, sent without an API key. Only models that answer on `/api/alpha/decisions` are listed, and subscription or agent-only model IDs are left out.
+- **Source:** one public `GET https://openrouter.ai/api/v1/models?output_modalities=decisions`, sent without an API key. Only models that answer on `/api/v1/decisions` are listed, and subscription or agent-only model IDs are left out.
 - **Units:** `prompt` and `completion` are exact decimal USD per token and `request` is USD per request; `--format json` prints them as the strings `prompt_usd_per_token`, `completion_usd_per_token`, and `request_usd`. A context length the catalog does not state is `unknown` (`null` in JSON). A model whose prices cannot bound the cost of a request is listed as `pricing=unavailable` with the reason.
 - **Local catalogs:** `DOCLINT_MODELS_ORIGIN=http://127.0.0.1:8080` reads the catalog from a loopback server instead (`127.0.0.1`, `localhost`, or `[::1]` only) and bypasses any configured proxy.
 
