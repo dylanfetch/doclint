@@ -1267,9 +1267,9 @@ fn doc_relative_path_refs_also_accept_paths_beside_the_document() {
     }
     tree.write(
         "pkg/README.md",
-        "Beside: `src/app.py`, `./src/app.py`, `src/`, `../shared/x.md`; from the root: `src/root.rs`.\n\
+        "Beside: `src/app.py`, `./src/app.py`, `src/`, `../shared/x.md`, `../`, `api/v1`; from the root: `src/root.rs`.\n\
          Ignored only here: `out/run.json`.\n\
-         Wrong: `src/gone.py`, `src/app.py/`, `../shared/gone.md`, `../../x.md`, `@s/app.py`.\n",
+         Wrong: `src/gone.py`, `src/app.py/`, `../shared/gone.md`, `../../x.md`, `@s/app.py`, `api/v2`.\n",
     );
     let config = |key: &str| {
         format!(
@@ -1292,13 +1292,23 @@ fn doc_relative_path_refs_also_accept_paths_beside_the_document() {
         "../../x.md",
         "@s/app.py",
     ];
-    assert_eq!(found("doc_relative = true"), wrong);
+    // `api/` exists only beside the document, which is enough to make `api/v2` a path.
+    assert_eq!(
+        found("doc_relative = true"),
+        [&wrong[..], &["api/v2"]].concat()
+    );
+    let mismatch = lint(&tree, &config("doc_relative = true")).swap_remove(1);
+    assert!(
+        mismatch.ends_with("drop the trailing `/`, or name the directory"),
+        "{mismatch}"
+    );
     // Off by default: each of them is looked up from the lint root alone.
     let by_default = [
         &[
             "src/app.py",
             "./src/app.py",
             "../shared/x.md",
+            "../",
             "out/run.json",
         ][..],
         &wrong,
@@ -1317,10 +1327,11 @@ fn a_link_label_naming_its_own_missing_target_is_left_to_the_link_rule() {
         "[`src/gone.rs`](../src/gone.rs) [the `docs/gone.md` file](gone.md)\n\
          [`sub/gone.md`](sub/gone.md) [`../docs/real.md`](real.md)\n\
          [`src/other.rs`](../src/gone.rs) [`src/lib.rs/`](../src/lib.rs)\n\
-         [`@s/x.md`](@s/x.md)\n",
+         [`@s/x.md`](@s/x.md) [`src/gone.rs`](file:///repo/src/gone.rs)\n",
     );
     // The label is a shorthand for the missing `src/x.md`, not for the linked file.
     tree.write("docs/@s/x.md", "");
+    let mount = "file_url_roots = { '/repo' = '.' }";
     let config = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n\
                   [rules.path_refs.prefix_roots]\n'@s' = 'src'\n";
     let found = |config: &str| -> Vec<String> {
@@ -1330,7 +1341,7 @@ fn a_link_label_naming_its_own_missing_target_is_left_to_the_link_rule() {
     };
     // A label that names something else, or a file as a directory, is still checked.
     assert_eq!(
-        found(config),
+        found(&format!("[settings]\n{mount}\n{config}")),
         [
             "LNK001 docs/a.md:1:1 link:../src/gone.rs",
             "LNK001 docs/a.md:1:33 link:gone.md",
@@ -1339,10 +1350,11 @@ fn a_link_label_naming_its_own_missing_target_is_left_to_the_link_rule() {
             "paths docs/a.md:3:2 path_ref:src/other.rs",
             "paths docs/a.md:3:35 path_ref:src/lib.rs/",
             "paths docs/a.md:4:2 path_ref:@s/x.md",
+            "LNK001 docs/a.md:4:22 link:file%3A///repo/src/gone.rs",
         ]
     );
     // With `LNK001` off nothing else would report the missing targets.
-    let alone = format!("[settings]\nignore_rules = ['LNK001']\n{config}");
+    let alone = format!("[settings]\n{mount}\nignore_rules = ['LNK001']\n{config}");
     assert_eq!(
         found(&alone),
         [
@@ -1352,6 +1364,7 @@ fn a_link_label_naming_its_own_missing_target_is_left_to_the_link_rule() {
             "paths docs/a.md:3:2 path_ref:src/other.rs",
             "paths docs/a.md:3:35 path_ref:src/lib.rs/",
             "paths docs/a.md:4:2 path_ref:@s/x.md",
+            "paths docs/a.md:4:23 path_ref:src/gone.rs",
         ]
     );
 }

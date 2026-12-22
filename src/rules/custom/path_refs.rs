@@ -18,7 +18,7 @@ use crate::markdown::CodeBlockKind;
 use crate::rules::MAX_SUGGESTIONS;
 use crate::rules::links::{CandidateKind, MovedCandidates};
 use crate::rules::{BuiltinRule, DocContext};
-use crate::workspace::{LinkOrigin, LinkOutcome, PathIndex, PathKind, RepoTarget, WorkspaceError};
+use crate::workspace::{LinkOrigin, PathIndex, PathKind, RepoTarget, WorkspaceError};
 
 /// Initial per-target candidate cap for the first `git check-ignore` batch.
 ///
@@ -52,7 +52,8 @@ enum Spelling {
     Either,
     /// No extension, and only a `/` suggests a path, as in `bin/tool` but also `N/A`,
     /// `origin/main`, and `text/html`: a file or a directory when its first component
-    /// is an existing directory, and otherwise no reference at all.
+    /// is an existing directory at a place it may start from, and otherwise no
+    /// reference at all.
     Unanchored,
     /// A trailing `/`, or a shorthand on its own: a directory.
     Directory,
@@ -180,12 +181,9 @@ struct LinkLabels<'a> {
 
 impl<'a> LinkLabels<'a> {
     fn new(ctx: &DocContext<'a>) -> Self {
-        let links = ctx.doc.links.iter().filter_map(|link| match &link.outcome {
-            LinkOutcome::Repo { target, .. } if link.origin == LinkOrigin::BodyLink => {
-                Some((link.bytes(), target))
-            }
-            _ => None,
-        });
+        let links = ctx.doc.links.iter();
+        let links = links.filter(|link| link.origin == LinkOrigin::BodyLink);
+        let links = links.filter_map(|link| Some((link.bytes(), link.outcome.repo_target()?.0)));
         Self {
             file: ctx.path,
             links: links.collect(),
@@ -299,9 +297,15 @@ fn classify<'a>(written: &str, file: &RepoPath, rule: &'a PathRefsRule) -> Optio
         (Some(root), Ok(below)) => root.join(below.as_str()),
         (_, parsed) => parsed,
     };
-    let beside = (rule.doc_relative && root.is_none())
-        .then(|| file.resolve_relative(path).ok())
-        .flatten();
+    let beside = if rule.doc_relative && root.is_none() {
+        match file.resolve_relative(path) {
+            // `../` in a top-level directory names the lint root, which always exists.
+            Err(RepoPathError::Empty) => return None,
+            beside => beside.ok(),
+        }
+    } else {
+        None
+    };
     match (target, beside) {
         (Ok(target), beside) => Some(Reference::Path {
             beside: beside.filter(|beside| *beside != target),
@@ -420,6 +424,13 @@ fn report_sites(
         if let Some(unknown) = site.places().find_map(|place| survey.unknown.remove(place)) {
             return Err(unknown);
         }
+        // A file beside the document, spelled as a directory, is what the text means.
+        let beside = site.beside.as_ref();
+        let file_beside = beside.filter(|place| survey.kinds.get(place) == Some(&PathKind::File));
+        let (target, kind) = match (kind, file_beside) {
+            (Some(PathKind::Missing), Some(place)) => (place, Some(PathKind::File)),
+            _ => (target, kind),
+        };
         let (problem, remedy) = match (kind, site.spelling) {
             (Some(PathKind::Missing), Spelling::Directory) => (
                 "does not exist",
@@ -457,6 +468,14 @@ impl Site<'_> {
         !matches!(self.spelling, Spelling::File)
     }
 
+    /// The first directory of the path in each place it may name.
+    fn first_dirs(&self) -> impl Iterator<Item = RepoPath> {
+        let first = self.target.as_str().split('/').next().unwrap_or_default();
+        let beside = self.beside.as_ref();
+        let beside = beside.and_then(|_| self.file.resolve_relative(first).ok());
+        RepoPath::parse(first).ok().into_iter().chain(beside)
+    }
+
     /// Every place the reference may name; one that fits is enough.
     fn places(&self) -> impl Iterator<Item = &RepoPath> {
         std::iter::once(&self.target).chain(&self.beside)
@@ -484,22 +503,22 @@ impl<'a> Survey<'a> {
     ///
     /// Fails when the disk cannot say whether a first directory exists.
     fn new(index: &'a PathIndex, gathered: &'a [Site<'a>]) -> Result<Self, WorkspaceError> {
-        let mut first_dirs: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut first_dirs: BTreeMap<RepoPath, bool> = BTreeMap::new();
         let mut sites = Vec::with_capacity(gathered.len());
         for site in gathered {
             if site.spelling == Spelling::Unanchored {
-                let first = site.target.as_str().split('/').next().unwrap_or_default();
-                let exists = if let Some(&known) = first_dirs.get(first) {
-                    known
-                } else {
-                    let exists = match RepoPath::parse(first) {
-                        Ok(dir) => index.kind(&dir)? == PathKind::Directory,
-                        Err(_) => false,
+                let mut anchored = false;
+                for dir in site.first_dirs() {
+                    let exists = if let Some(&known) = first_dirs.get(&dir) {
+                        known
+                    } else {
+                        let exists = index.kind(&dir)? == PathKind::Directory;
+                        first_dirs.insert(dir, exists);
+                        exists
                     };
-                    first_dirs.insert(first, exists);
-                    exists
-                };
-                if !exists {
+                    anchored |= exists;
+                }
+                if !anchored {
                     continue;
                 }
             }
