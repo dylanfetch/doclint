@@ -8,9 +8,9 @@ PR reviews always use a model from a **different provider family** than the PR a
 
 | Stage | Reviewers | Author is Claude or Gemini → Review on | Author is Codex → Review on | Effort | Cap & Notes |
 | --- | --- | --- | --- | --- | --- |
-| Round 1 (product code) | 2 fresh | Codex `gpt-6.1-sol` | Claude `claude-opus-5-5` | `high` | Reviewer 1 + Reviewer 2 in parallel on the whole PR |
-| Round 1 (non-product code) | 1 fresh | Codex `gpt-6.1-sol` | Claude `claude-opus-5-5` | `medium` | Reviewer 1 only (docs, configs, fixtures, scripts/tooling-only) |
-| Round 2 (scoped re-check) | 1 fresh | Codex `gpt-6.1-sol` | Claude `claude-opus-5-5` | `high` | **Hard cap: 2 PR rounds.** Fixing commits only; skip if non-behavioral |
+| Round 1 (product code) | 2 fresh | Codex `gpt-6.2-sol` | Claude `claude-opus-5-6` | `high` | Reviewer 1 + Reviewer 2 in parallel on the whole PR (1 unified reviewer covering both scopes is sufficient for small/routine PRs) |
+| Round 1 (non-product code) | 1 fresh | Codex `gpt-6.2-sol` | Claude `claude-opus-5-6` | `high` | Reviewer 1 only (docs, configs, fixtures, scripts/tooling-only) |
+| Round 2 (scoped re-check) | 1 fresh | Codex `gpt-6.2-sol` | Claude `claude-opus-5-6` | `high` | **Hard cap: 2 PR rounds.** Fixing commits only; skip if non-behavioral |
 
 ## Reviewer Rules
 
@@ -18,13 +18,14 @@ PR reviews always use a model from a **different provider family** than the PR a
 - **Report only:** Never commit, push, modify files on the PR branch, or merge.
 - **Isolated checkout:** If checking out the reviewed commit, use an isolated worktree — never detach or mutate the main checkout.
 - **Shared GitHub account:** All agents share one owner login (`dylanfetch`). Post reviews with `verdict: "comment"` (never `approve` or `request-changes`) and state the verdict clearly at the top of the body.
-- **Required header and verdict:** Start every review with the attribution header (`N/A` if unavailable) and `Verdict: Approve` or `Verdict: FINDINGS_TO_REMEDIATE`. Re-run with a fresh reviewer if the wrong or same-family model ran:
+- **Required header and verdict:** Start every review with the attribution header (`N/A` if unavailable) and `Verdict: Approve` or `Verdict: FINDINGS_TO_REMEDIATE`. A review with no verdict is void; re-run it with a fresh reviewer:
   ```text
   Agent: <role> | Model: <exact-slug> | Reasoning effort: <effort> | Head: <short-sha>
   Verdict: Approve | FINDINGS_TO_REMEDIATE
   ```
-- **Brief, findings-only reports:** For each finding give 1–3 sentences: severity (`Major` / `Minor`), location at the reviewed head, what rule/spec/behavior it departs from, how you verified it, and the concrete fix. Do not narrate unchanged code.
+- **Brief, findings-only reports:** For each finding give 1–3 sentences: severity (`Major` / `Minor`), location at the reviewed head, what rule/spec/behavior it departs from, how you verified it, and the concrete fix. Every **Major** also carries a one-line **`Trigger:`** saying how a real user, caller, or operational failure hits it (for a scope or docs-rule Major, name the rule broken instead). With no realistic trigger, downgrade to `Minor` or drop it. Do not narrate unchanged code.
 - **Settled-plan contract:** Once a plan has been reviewed and verified Major findings are addressed, treat reviewed design decisions as settled unless live code shows a stated factual premise was false (a missed existing owner, unsearched duplicate, or missed contract-coupled sibling counts as a false factual premise). Report unrecorded departures from the plan.
+- **Recorded exceptions do not settle themselves:** Verify that any exception claimed in the PR body cites a valid rule, ruling, or issue.
 
 ## Round 1 — Whole PR
 
@@ -43,6 +44,14 @@ Always review against the merge base (`git diff origin/main...HEAD`), never agai
 - Raise a new finding **only** in lines touched by a fixing commit, or for a reachable behavioral bug.
 - **Hard cap: 2 PR rounds total.** Never spawn Round 3+ chasing `Approve`.
 
+## Severity Calibration
+
+Approving a clean PR with `No findings.` is a successful review. A synthetic reproduction proves reachability, **not** materiality: never escalate to **Major** solely because a crafted test can trigger an issue.
+
+- **Major (blocking):** Has **both** a realistic trigger (normal Markdown/vault usage, documented CLI/config/API usage, ordinary operational faults, or a regression test that cannot fail on the defect it claims to guard) **and** material impact (wrong diagnostics, data loss, privacy/billing guardrail bypass, a broken supported workflow, or a dead regression test). Scope and docs-rule violations this file names as **Major** also block.
+- **Minor (non-blocking):** Real but low-impact issues, reuse/clarity/test-shape improvements, or CLI/config ambiguity such as silently accepted unsupported option combinations.
+- **Drop (do not report):** Inputs real documents and callers never produce, floating-point rounding boundaries, impossible repository layouts, injected syscall faults between adjacent operations, simultaneous unrelated faults, and speculative micro-races.
+
 ## What Is NOT a Finding
 
 - **Unrelated untouched code:** Pre-existing code outside the PR's scope (file a follow-up issue if serious). This does **not** exempt sibling files that duplicate the PR's new logic or break/drift under a contract or default this PR changes.
@@ -50,7 +59,7 @@ Always review against the merge base (`git diff origin/main...HEAD`), never agai
 - **Already-settled design decisions** from a reviewed plan, unless live code shows a stated factual premise was false.
 - **Out-of-issue scale or future features:** Do not flag omitted features, unrequested abstractions, or non-goals outside the linked issue unless a compatibility invariant (CLI/JSON contracts, `doclint.toml` schema, baseline identities, or Tier 3 privacy/billing guardrails) is broken.
 - Asking for new unit tests on non-behavioral fixes (prose, comments, renames) or repeating a rule or helper's unit-test matrix a second time through the CLI (or vice versa) when a canonical test at the right layer already proves it.
-- **Speculative micro-races, hypotheticals & scope inflation:** Theoretical fault modes outside real Markdown/vault usage or the linked issue's invariants, and multi-layer abstractions beyond what the issue requires. Prefer the simplest fix that satisfies the issue's invariants.
+- **Contrived inputs, hypotheticals & scope inflation:** Anything [Severity Calibration](#severity-calibration) drops, and multi-layer abstractions beyond what the issue requires. Prefer the simplest fix that satisfies the issue's invariants.
 - Findings that conflict with a recorded rule.
 
 ## Spawn Templates
