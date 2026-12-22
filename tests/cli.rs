@@ -523,6 +523,31 @@ fn undeclared_schemes_and_unmounted_file_urls_are_reported_as_written_until_decl
 }
 
 #[test]
+fn a_file_given_as_root_names_the_flags_that_take_one() {
+    let dir = workdir("file-as-root");
+    fs::write(dir.join("a.md"), "Fine.\n").expect("write document");
+    fs::write(dir.join("doclint.toml"), "").expect("write config");
+    // An explicit config must not hide the mistake behind an empty, passing run.
+    for args in [
+        &["check", "a.md"][..],
+        &["check", "a.md", "--config", "doclint.toml"],
+    ] {
+        assert_eq!(
+            failure(&doclint(&dir, args)),
+            "doclint: error: ROOT `a.md` is a file; pass the directory to lint as ROOT and the \
+             file with `--file PATH`, relative to it\n"
+        );
+    }
+    #[cfg(feature = "semantic")]
+    {
+        let rubric = "lint-rubric a.md --rule r --pass a.md --fail b.md --model local/free";
+        let args: Vec<&str> = rubric.split(' ').collect();
+        let err = failure(&doclint(&dir, &args));
+        assert!(err.contains("`--pass PATH` or `--fail PATH`"), "{err}");
+    }
+}
+
+#[test]
 fn check_scopes_repeated_files_by_a_real_diff() {
     let dir = workdir("check-diff");
     git(&dir, &["init", "--quiet"]);

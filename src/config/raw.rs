@@ -52,6 +52,8 @@ pub(super) struct RawKind {
     pub name: String,
     pub files: Vec<String>,
     #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
     pub scope: DocScope,
     #[serde(default)]
     pub required_headings: Vec<String>,

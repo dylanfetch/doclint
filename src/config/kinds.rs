@@ -2,18 +2,18 @@
 
 use std::collections::BTreeMap;
 
-use super::matchers::{FullMatchRegex, GlobList, require_non_blank};
+use super::matchers::{DocMatcher, FullMatchRegex, require_non_blank};
 use super::raw::{RawConditional, RawField, RawFrontmatter, RawKind};
 use super::selector::{RuleSelection, SelectorResolver};
 use super::{ConfigError, DocScope, FrontmatterType, Severity};
 
-/// One compiled `[[kinds]]` entry. The first kind whose `files` match a document wins.
+/// One compiled `[[kinds]]` entry. The first kind that matches a document wins.
 #[derive(Debug, Clone)]
 pub struct Kind {
     /// Unique kind name shown in summaries and `--explain`.
     pub name: String,
     /// Documents that belong to this kind.
-    pub files: GlobList,
+    pub docs: DocMatcher,
     /// Lifecycle scope of matching documents.
     pub scope: DocScope,
     /// Heading texts every matching document must contain (`KND001`).
@@ -44,7 +44,7 @@ impl Kind {
         )?;
         Ok(Self {
             name: raw.name.clone(),
-            files: GlobList::compile_non_empty(&raw.files, &format!("{context}.files"))?,
+            docs: DocMatcher::compile(Some(&raw.files), &raw.exclude, &context)?,
             scope: raw.scope,
             required_headings: raw.required_headings.clone(),
             required_phrases: raw.required_phrases.clone(),

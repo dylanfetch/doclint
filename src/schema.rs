@@ -78,7 +78,7 @@ fn overview(sections: &[Section]) -> String {
     }
     out.push_str(
         "\nRun `doclint schema <section>` for a section's keys and an example,\n\
-         or add `--format json` for JSON Schema.\n",
+         or `doclint schema --format json` for the JSON Schema of every section at once.\n",
     );
     out
 }
@@ -280,7 +280,7 @@ fn root_section() -> Section {
         summary: "Whole file. A missing file means zero-config defaults.",
         fields: vec![
             optional("settings", Type::Table("settings"), "", "Global file selection, rule selection, link settings, and the default baseline."),
-            optional("kinds", Type::Tables("kinds"), "", "Document kinds; the first kind whose `files` match a document classifies it."),
+            optional("kinds", Type::Tables("kinds"), "", "Document kinds; the first kind that matches a document classifies it."),
             optional("rules", Type::Table("rules"), "", "Custom rules by family."),
         ],
         example: r#"[settings]
@@ -319,7 +319,7 @@ fn settings_section() -> Section {
             optional("link_extension_aliases", Type::TextListMap, "{}", "Replace a missing Markdown link's final published extension with each source extension in order, once. Use dotted alphanumeric extensions and nonempty lists without duplicates or self-aliases."),
             optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL prefix to a directory, relative to the lint root or absolute, so links below it are checked. A key is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL, which may name a host (`file://host/share`). Hosts and drive letters match in any case, the rest of the path exactly; the longest prefix wins. A relative, root-only, `.`/`..`, or `//host/share` key is rejected."),
             optional("ignore_unmounted_file_urls", Type::Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
-            optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`. The file must exist: create it with `doclint check --write-baseline PATH`."),
+            optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`. The file must exist: create it with `doclint check --write-baseline PATH`. It holds one `code|file|identity` line per accepted finding. `--baseline` with an empty file bypasses it for one run."),
         ],
         example: r#"[settings]
 include = ["**/*.md", "**/*.mdx"]
@@ -356,6 +356,7 @@ fn kind_sections() -> Vec<Section> {
     const EXAMPLE: &str = r#"[[kinds]]
 name = "adr"
 files = ["docs/adr/*.md"]
+exclude = ["docs/adr/README.md", "docs/adr/template.md"]
 required_headings = ["Decision"]
 
 [kinds.frontmatter]
@@ -377,10 +378,11 @@ severity = "warning""#;
         Section {
             name: "kinds",
             header: "[[kinds]]",
-            summary: "Document kinds. The first kind whose `files` match a document sets its scope, schema, and rule selection; unmatched documents are `live`.",
+            summary: "Document kinds. The first kind that matches a document sets its scope, schema, and rule selection; unmatched documents are `live`.",
             fields: vec![
                 required("name", Type::Text, "Unique kind name."),
                 required("files", Type::Globs, "Documents that belong to the kind."),
+                optional("exclude", Type::Globs, "[]", "Documents matching `files` that do not belong to the kind, such as an index or a template. A later kind may still match them."),
                 optional("scope", vocabulary(DocScope::VARIANTS, DocScope::json_schema()), "\"live\"", "Lifecycle scope of matching documents."),
                 optional("required_headings", Type::Texts, "[]", "Heading texts every document must contain (`KND001`)."),
                 optional("required_phrases", Type::Texts, "[]", "Phrases every document must contain (`KND002`)."),
@@ -399,7 +401,7 @@ severity = "warning""#;
                 optional("allow_unknown", Type::Bool, "true", "Accept keys without a field spec; `false` reports them as `FMT003`."),
                 optional("filename_pattern", Type::Regex, "", "Pattern the whole file name must match (`FMT005`)."),
                 optional("dir_date_matches", Type::Text, "", "Date field that must equal the parent directory's `YYYY-MM-DD` prefix (`FMT005`)."),
-                optional("filename_date_matches", Type::Text, "", "Date field that must equal the file name's `YYYY-MM-DD` prefix (`FMT005`). A document without the field is not compared."),
+                optional("filename_date_matches", Type::Text, "", "Date field that must equal the file name's `YYYY-MM-DD` prefix (`FMT005`). A document without the field is not compared; one that has the field under an undated file name is a finding."),
                 optional("conditionals", Type::Tables("kinds.frontmatter.conditionals"), "[]", "Requirements that depend on another field's value."),
                 optional("fields", Type::TableMap("kinds.frontmatter.fields"), "{}", "Per-field constraints keyed by field name."),
             ],
@@ -486,7 +488,7 @@ terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
                 required("pattern", Type::Regex, "Regex searched in the document body; frontmatter is not searched."),
                 optional("require", Type::Bool, "false", "`true` demands at least one match per document instead of banning matches."),
                 optional("exclude_code_blocks", Type::Bool, "true", "Skip fenced and indented code blocks."),
-                optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans."),
+                optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans. Set `false` to catch names usually written in backticks, such as a retired flag or environment variable."),
                 optional("exclude_urls", Type::Bool, "true", "Skip link destinations, wikilink targets, and bare URLs. Link text is still searched."),
             ]),
             example: r#"[[rules.pattern]]
@@ -503,7 +505,7 @@ remedy = "Resolve the TODO or move it to an issue.""#,
                 optional("from_markdown", Type::RepoPath, "", "Glossary document read when the rule runs. Each `**Term**:` line followed by `_Avoid_: spelling, spelling` adds a term. The glossary itself is not checked."),
                 optional("skip", Type::Texts, "[]", "Preferred or avoided terms that are not enforced (case-insensitive)."),
                 optional("exclude_code_blocks", Type::Bool, "true", "Skip fenced and indented code blocks."),
-                optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans."),
+                optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans. Set `false` to catch names usually written in backticks, such as a retired flag or environment variable."),
             ]),
             example: VOCABULARY,
         },
