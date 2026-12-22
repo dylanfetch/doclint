@@ -38,8 +38,8 @@ pub(crate) enum Comparison {
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "semantic")]
 pub use changes::ChangedPaths;
+#[cfg(feature = "semantic")]
 pub use diff::Hunk;
 
 /// Failure of a Git query.
