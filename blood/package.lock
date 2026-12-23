@@ -1,0 +1,31 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.20"
+      commit: "aca318dd3399d2e5fd63f1c4ac201eb34419c615"
+      hash: "blake3:414ca27c1349d9c1661d3c61d97cf043714687144f7b5edb557e6b83f70ed44d"
+      path: "pkg/regex"
+    }
+    LockedDep {
+      name: "toml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.20"
+      commit: "aca318dd3399d2e5fd63f1c4ac201eb34419c615"
+      hash: "blake3:f0aad1925d648c788bafea66f2ae4b56634b457c288f2f325191b99ee2632921"
+      path: "pkg/toml"
+    }
+    LockedDep {
+      name: "yaml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.20"
+      commit: "aca318dd3399d2e5fd63f1c4ac201eb34419c615"
+      hash: "blake3:ab67565ad53a565fe8a8e731da5907cb167eb551fdfb13c0570845a2d261bae4"
+      path: "pkg/yaml"
+    }
+  ]
+}

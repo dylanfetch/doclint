@@ -1,0 +1,10 @@
+/// STUB interface of `doclint.rules`; the owner replaces every self-recursive body.
+namespace doclint.rules
+
+/// A run cannot evaluate a rule: a workspace failure or a config (glossary) failure.
+pub enum RulesError { Workspace(doclint.workspace.WorkspaceError), Config(doclint.config.ConfigError) }
+
+pub struct Checked { pub findings: Vec<doclint.Finding>, pub excused: u64 }
+
+/// Every built-in and deterministic custom rule, then inline exceptions. Unsorted.
+pub fn check(policy: doclint.config.CompiledPolicy, s: doclint.workspace.Selection, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs) -> Checked needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RulesError } { check(policy, s, ix, docs)? }

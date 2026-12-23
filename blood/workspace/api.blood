@@ -1,0 +1,43 @@
+/// STUB interface of `doclint.workspace`; the owner replaces every self-recursive body and
+/// chooses the private fields of `PathIndex`.
+namespace doclint.workspace
+
+/// Lookup tables over every non-ignored file below the lint root.
+pub struct PathIndex { pub root: str, pub files: Vec<doclint.RepoPath>, pub unresolved: Vec<doclint.RepoPath> }
+
+pub fn Selection.select(root: str, policy: doclint.config.CompiledPolicy, files: Vec<str>, diff_base: Option<str>) -> Selection needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorkspaceError } { Selection.select(root, policy, files, diff_base)? }
+pub fn Selection.require_targets(s: Selection, policy: doclint.config.CompiledPolicy) fails { WorkspaceError } { s.require_targets(policy)? }
+/// `inventory` and `unresolved` are sorted.
+pub fn PathIndex.new(root: str, move inventory: Vec<doclint.RepoPath>, move unresolved: Vec<doclint.RepoPath>) -> PathIndex { PathIndex.new(root, move inventory, move unresolved) }
+pub fn PathIndex.contains(ix: PathIndex, path: doclint.RepoPath) -> bool { ix.contains(path) }
+pub fn PathIndex.is_unresolved(ix: PathIndex, path: doclint.RepoPath) -> bool { ix.is_unresolved(path) }
+pub fn PathIndex.kind(ix: PathIndex, path: doclint.RepoPath) -> PathKind needs { std.sys.Fs } fails { WorkspaceError } { ix.kind(path)? }
+/// Files and unresolved links merged in order.
+pub fn PathIndex.files_and_unresolved(ix: PathIndex) -> Vec<doclint.RepoPath> { ix.files_and_unresolved() }
+pub fn PathIndex.files_matching(ix: PathIndex, wanted: doclint.RepoPath -> bool) -> Vec<doclint.RepoPath> needs { std.sys.Fs } fails { WorkspaceError } { ix.files_matching(wanted)? }
+pub fn PathIndex.directories_matching(ix: PathIndex, wanted: doclint.RepoPath -> bool) -> Vec<doclint.RepoPath> needs { std.sys.Fs } fails { WorkspaceError } { ix.directories_matching(wanted)? }
+/// Indexes into `files` that a remedy may suggest, and those among them named `name`.
+pub fn PathIndex.remedy_files(ix: PathIndex) -> Vec<u64> { ix.remedy_files() }
+pub fn PathIndex.remedy_files_named(ix: PathIndex, name: str) -> Vec<u64> { ix.remedy_files_named(name) }
+
+/// Reads, parses, and resolves every target; parallel, errors in path order.
+pub fn LoadedDocs.load(s: Selection, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> LoadedDocs needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } { LoadedDocs.load(s, ix, policy)? }
+pub fn LoadedDocs.load_extras(mut d: LoadedDocs, paths: Vec<doclint.RepoPath>, ix: PathIndex, policy: doclint.config.CompiledPolicy) needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } { d.load_extras(paths, ix, policy)? }
+pub fn LoadedDocs.check_extras(d: LoadedDocs, s: Selection, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> Vec<doclint.RepoPath> { d.check_extras(s, ix, policy) }
+/// Extras the semantic rules numbered `rules` in `policy.custom_rules` read.
+pub fn LoadedDocs.rubric_extras(d: LoadedDocs, ix: PathIndex, policy: doclint.config.CompiledPolicy, rules: Vec<u64>) -> Vec<doclint.RepoPath> { d.rubric_extras(ix, policy, rules) }
+/// Position of `path` in `docs`, by binary search.
+pub fn LoadedDocs.find(d: LoadedDocs, path: doclint.RepoPath) -> Option<u64> { d.find(path) }
+
+pub fn LinkOutcome.target_file(o: LinkOutcome) -> Option<view doclint.RepoPath> { o.target_file() }
+pub fn LinkOutcome.has_fragment(o: LinkOutcome) -> bool { o.has_fragment() }
+/// Indexes into `doc.links` of the links that lead to another existing file.
+pub fn links_elsewhere(doc: LoadedDoc) -> Vec<u64> { links_elsewhere(doc) }
+/// `link` indexes `doc.links`; `unit` indexes `doc.parsed.claim_units`.
+@derive(Copy, Eq)
+pub struct SemanticPeer { pub link: u64, pub unit: Option<u64> }
+pub fn semantic_peers(ix: PathIndex, policy: doclint.config.CompiledPolicy, doc: LoadedDoc, context: doclint.config.SemanticContext) -> Vec<SemanticPeer> { semantic_peers(ix, policy, doc, context) }
+pub fn entity_members(ix: PathIndex, policy: doclint.config.CompiledPolicy, rule: u64) -> Vec<doclint.RepoPath> { entity_members(ix, policy, rule) }
+pub fn is_document(settings: doclint.config.Settings, path: doclint.RepoPath) -> bool { is_document(settings, path) }
+pub fn ExceptionDefect.message(d: ExceptionDefect) -> str { d.message() }
+pub fn InlineException.covers(e: InlineException, f: doclint.Finding) -> bool { e.covers(f) }

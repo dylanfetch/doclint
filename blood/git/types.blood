@@ -1,0 +1,11 @@
+/// Change evidence for `--diff-base` (`src/git/changes.rs`).
+namespace doclint.git
+
+/// Git failed or answered something doclint cannot read; `message` is the whole diagnostic.
+@derive(Eq)
+pub struct GitError { pub message: str }
+
+/// Sorted paths that differ from the diff base, and those among them where a submodule was
+/// added or removed.
+@derive(Eq, Default)
+pub struct ChangedPaths { pub paths: Vec<doclint.RepoPath>, pub submodules: Vec<doclint.RepoPath> }

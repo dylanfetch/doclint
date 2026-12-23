@@ -1,0 +1,122 @@
+/// Facts parsed from one Markdown document (`src/markdown/`). Every range is a half-open byte
+/// range of the original document, with the BOM and frontmatter included.
+namespace doclint.markdown
+
+@derive(Copy, Eq, Default)
+pub struct Options {
+    pub dialect: doclint.SluggerDialect = .Gfm
+    pub duplicates: doclint.DuplicateHeadingSlugs = .Suffix
+    pub admonition_tabs: bool = false
+    pub jsx_components: bool = false
+}
+
+/// Byte range with its 1-based start line, start column (in characters), and end line.
+@derive(Copy, Eq)
+pub struct SourceSpan {
+    pub bytes: doclint.text.Range
+    pub line: u64
+    pub col: u64
+    pub end_line: u64
+}
+
+pub fn SourceSpan.position(s: SourceSpan) -> doclint.Position { .At { line: s.line, col: s.col } }
+
+/// Offsets where lines start.
+pub struct LineIndex { pub starts: Vec<u64> }
+
+@derive(Copy, Eq, Ord)
+pub enum AnchorKind { HeadingSlug, CustomId, Html }
+
+@derive(Eq)
+pub struct Anchor { pub id: str, pub kind: AnchorKind, pub span: SourceSpan }
+
+@derive(Eq)
+pub struct Heading {
+    pub level: u8
+    pub text: str
+    pub slug: Option<str>
+    pub custom_id: Option<str>
+    pub is_ghost: bool
+    pub span: SourceSpan
+}
+
+@derive(Copy, Eq)
+pub enum LinkKind { Link, Image }
+
+@derive(Copy, Eq)
+pub enum LinkSyntax { Standard, Autolink, Email }
+
+@derive(Eq)
+pub struct Link { pub destination: str, pub kind: LinkKind, pub syntax: LinkSyntax, pub span: SourceSpan }
+
+@derive(Eq)
+pub enum WikilinkFragment { Heading(str), Block(str) }
+
+@derive(Eq)
+pub struct Wikilink {
+    pub target: str
+    pub fragment: Option<WikilinkFragment>
+    pub alias: Option<str>
+    pub embed: bool
+    pub span: SourceSpan
+}
+
+@derive(Eq)
+pub struct BlockId { pub id: str, pub span: SourceSpan }
+
+@derive(Eq)
+pub enum CodeBlockKind { Fenced { info: str, closed: bool }, Indented }
+
+@derive(Eq)
+pub struct CodeBlock { pub kind: CodeBlockKind, pub span: SourceSpan }
+
+@derive(Copy, Eq)
+pub enum ClaimUnitKind { Paragraph, ListItem }
+
+@derive(Copy, Eq)
+pub struct ClaimUnit { pub kind: ClaimUnitKind, pub span: SourceSpan }
+
+/// Whether a frontmatter wikilink span is its literal text or the YAML value around it.
+@derive(Copy, Eq)
+pub enum SpanProvenance { Exact, EnclosingValue }
+
+pub struct FrontmatterItem { pub value: FrontmatterValue, pub line: u64 }
+
+pub struct FrontmatterEntry { pub key: str, pub value: FrontmatterValue, pub line: u64 }
+
+pub enum FrontmatterValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    String(str)
+    List(Vec<FrontmatterItem>)
+    Map(Vec<FrontmatterEntry>)
+}
+
+@derive(Eq)
+pub struct FrontmatterWikilink { pub key: str, pub link: Wikilink, pub provenance: SpanProvenance }
+
+/// Mirrors `FrontmatterState`; `body_start` is the offset after the closing delimiter line.
+pub enum FrontmatterState {
+    Absent
+    Invalid { message: str, line: u64, body_start: u64 }
+    Parsed { entries: Vec<FrontmatterEntry>, wikilinks: Vec<FrontmatterWikilink>, body_start: u64 }
+}
+
+pub struct ParsedDoc {
+    pub line_index: LineIndex
+    pub frontmatter: FrontmatterState
+    pub body: doclint.text.Range
+    pub headings: Vec<Heading>
+    pub anchors: Vec<Anchor>
+    pub raw_html: Vec<SourceSpan>
+    pub tables: Vec<doclint.text.Range>
+    pub links: Vec<Link>
+    pub link_destinations: Vec<doclint.text.Range>
+    pub wikilinks: Vec<Wikilink>
+    pub block_ids: Vec<BlockId>
+    pub code_blocks: Vec<CodeBlock>
+    pub inline_code: Vec<SourceSpan>
+    pub claim_units: Vec<ClaimUnit>
+}

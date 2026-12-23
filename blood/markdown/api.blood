@@ -1,0 +1,17 @@
+/// STUB interface of `doclint.markdown`; the owner replaces every self-recursive body.
+namespace doclint.markdown
+
+pub fn parse(source: str, options: Options) -> ParsedDoc { parse(source, options) }
+/// Drops the raw HTML whose byte range is in `gone`, and the wikilinks written inside it.
+pub fn ParsedDoc.forget_html(mut d: ParsedDoc, gone: Vec<doclint.text.Range>) { d.forget_html(gone) }
+/// Index into `code_blocks` of the unclosed fence that reaches EOF (`STR005`).
+pub fn ParsedDoc.unclosed_fence_at_eof(d: ParsedDoc, source: str) -> Option<u64> { d.unclosed_fence_at_eof(source) }
+pub fn LineIndex.new(source: str) -> LineIndex { LineIndex.new(source) }
+pub fn LineIndex.line(ix: LineIndex, offset: u64) -> u64 { ix.line(offset) }
+pub fn LineIndex.position(ix: LineIndex, source: str, offset: u64) -> doclint.Position { ix.position(source, offset) }
+pub fn LineIndex.span(ix: LineIndex, source: str, bytes: doclint.text.Range) -> SourceSpan { ix.span(source, bytes) }
+/// Index into the entries of a parsed block; `None` when absent, invalid, or undeclared.
+pub fn FrontmatterState.find(f: FrontmatterState, key: str) -> Option<u64> { f.find(key) }
+pub fn FrontmatterValue.matches_type(v: FrontmatterValue, expected: doclint.FrontmatterType) -> bool { v.matches_type(expected) }
+pub fn is_calendar_date(s: str) -> bool { is_calendar_date(s) }
+pub fn slugify(heading: str, dialect: doclint.SluggerDialect) -> str { slugify(heading, dialect) }

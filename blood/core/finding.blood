@@ -1,0 +1,198 @@
+/// Positions, baseline identities, and findings (`src/diagnostic.rs`).
+namespace doclint
+
+/// Source location. `Document` sorts first and prints nothing; coordinates are 1-based.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Position { Document, At { line: u64, col: u64 } }
+
+pub fn Position.at(line: u64, col: u64) -> Position { .At { line, col } }
+
+@derive(Eq)
+pub enum IdentityParseError {
+    UnknownTag(str)
+    WrongArity
+    UnescapedDelimiter
+    InvalidEscape
+    UnknownSemanticMode(str)
+}
+
+pub fn IdentityParseError.message(e: IdentityParseError) -> str {
+    match e {
+        .UnknownTag(tag) => "unknown finding identity tag `$tag`",
+        .WrongArity => "unexpected number of fields in finding identity",
+        .UnescapedDelimiter => "unescaped delimiter character in finding identity",
+        .InvalidEscape => "invalid or non-canonical percent-escape in finding identity",
+        .UnknownSemanticMode(mode) => "unknown semantic mode `$mode` in finding identity",
+    }
+}
+
+/// Baseline identity of a finding, never derived from a line number. Declaration order is
+/// the sort order.
+@derive(Eq, Ord)
+pub enum FindingIdentity {
+    Document
+    LinkTarget(str)
+    Heading(str)
+    FrontmatterField(str)
+    FilenameDate(str)
+    TextMatch(str)
+    PathRef(str)
+    RegistryEntry(str)
+    GeneratedBlock { marker: str, item: Option<str> }
+    FactEdge { relation: str, target: str }
+    SemanticItem { mode: SemanticMode, subject: str }
+}
+
+pub fn FindingIdentity.canonical(id: FindingIdentity) -> str {
+    match id {
+        .Document => "doc",
+        .LinkTarget(v) => "link:${encode_component(v)}",
+        .Heading(v) => "heading:${encode_component(v)}",
+        .FrontmatterField(v) => "frontmatter:${encode_component(v)}",
+        .FilenameDate(v) => "filename_date:${encode_component(v)}",
+        .TextMatch(v) => "match:${encode_component(v)}",
+        .PathRef(v) => "path_ref:${encode_component(v)}",
+        .RegistryEntry(v) => "registry:${encode_component(v)}",
+        .GeneratedBlock { marker, item } => match item {
+            .None => "generated:${encode_component(marker)}",
+            .Some(it) => "generated:${encode_component(marker)}:${encode_component(it)}",
+        },
+        .FactEdge { relation, target } => "fact:${encode_component(relation)}:${encode_component(target)}",
+        .SemanticItem { mode, subject } => "semantic:${mode.name()}:${encode_component(subject)}",
+    }
+}
+
+pub fn FindingIdentity.parse_canonical(raw: str) -> FindingIdentity fails { IdentityParseError } {
+    let p = raw.split(":")
+    let tag = p[0].clone()
+    let n = p.len() - 1
+    let known = ["doc", "link", "heading", "frontmatter", "filename_date", "match", "path_ref", "registry", "generated", "fact", "semantic"]
+    let found = false
+    for k in known { if k == tag { found = true } }
+    if !found { fail .UnknownTag(tag) }
+    if tag == "doc" {
+        if n != 0 { fail .WrongArity }
+        return .Document
+    }
+    if tag == "generated" {
+        if n == 1 { return .GeneratedBlock { marker: decode_component(p[1])?, item: .None } }
+        if n != 2 { fail .WrongArity }
+        return .GeneratedBlock { marker: decode_component(p[1])?, item: .Some(decode_component(p[2])?) }
+    }
+    if tag == "fact" {
+        if n != 2 { fail .WrongArity }
+        return .FactEdge { relation: decode_component(p[1])?, target: decode_component(p[2])? }
+    }
+    if tag == "semantic" {
+        if n != 2 { fail .WrongArity }
+        let .Some(mode) = SemanticMode.parse_name(p[1]) else { fail .UnknownSemanticMode(p[1].clone()) }
+        return .SemanticItem { mode, subject: decode_component(p[2])? }
+    }
+    if n != 1 { fail .WrongArity }
+    let v = decode_component(p[1])?
+    if tag == "link" { return .LinkTarget(v) }
+    if tag == "heading" { return .Heading(v) }
+    if tag == "frontmatter" { return .FrontmatterField(v) }
+    if tag == "filename_date" { return .FilenameDate(v) }
+    if tag == "match" { return .TextMatch(v) }
+    if tag == "path_ref" { return .PathRef(v) }
+    .RegistryEntry(v)
+}
+
+/// Escapes the delimiters of baseline records (`%`, `:`, `|`, CR, LF, NUL).
+pub fn encode_component(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    for c in raw.chars() {
+        if c == '%' { out.push("%25") }
+        else if c == ':' { out.push("%3A") }
+        else if c == '|' { out.push("%7C") }
+        else if c == '\r' { out.push("%0D") }
+        else if c == '\n' { out.push("%0A") }
+        else if c == '\0' { out.push("%00") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// Inverse of `encode_component`; accepts only the exact spelling it emits.
+pub fn decode_component(encoded: str) -> str fails { IdentityParseError } {
+    let out = std.text.with_capacity(encoded.len())
+    let i: u64 = 0
+    while i < encoded.len() {
+        let d = std.text.decode_char(encoded, i)
+        if d.c == ':' || d.c == '|' || d.c == '\r' || d.c == '\n' || d.c == '\0' { fail .UnescapedDelimiter }
+        if d.c == '%' {
+            if std.text.matches_at(encoded, i, "%25") { out.push("%") }
+            else if std.text.matches_at(encoded, i, "%3A") { out.push(":") }
+            else if std.text.matches_at(encoded, i, "%7C") { out.push("|") }
+            else if std.text.matches_at(encoded, i, "%0D") { out.push("\r") }
+            else if std.text.matches_at(encoded, i, "%0A") { out.push("\n") }
+            else if std.text.matches_at(encoded, i, "%00") { out.push("\0") }
+            else { fail .InvalidEscape }
+            i += 3
+        } else {
+            out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    out
+}
+
+/// One diagnostic. Field order is not the sort order; see `Finding.cmp`.
+@derive(Eq)
+pub struct Finding {
+    pub code: RuleId
+    pub severity: Severity
+    pub file: RepoPath
+    pub position: Position = .Document
+    pub message: str
+    pub remedy: str
+    pub identity: FindingIdentity = .Document
+}
+
+impl std.Ord for Finding {
+    fn cmp(a: Finding, b: Finding) -> Ordering {
+        let o = a.file.cmp(b.file)
+        if o != .Equal { return o }
+        let o = a.position.cmp(b.position)
+        if o != .Equal { return o }
+        let o = a.code.cmp(b.code)
+        if o != .Equal { return o }
+        let o = a.identity.cmp(b.identity)
+        if o != .Equal { return o }
+        let o = a.severity.cmp(b.severity)
+        if o != .Equal { return o }
+        let o = std.text.cmp(a.message, b.message)
+        if o != .Equal { return o }
+        std.text.cmp(a.remedy, b.remedy)
+    }
+    fn unordered(_f: Finding) -> bool { false }
+}
+
+/// `file` or `file:line:col`.
+pub fn format_location(file: RepoPath, position: Position) -> str {
+    match position { .Document => file.as_str().to_owned(), .At { line, col } => "${file.as_str()}:$line:$col" }
+}
+
+pub fn Finding.format_text(f: Finding) -> str {
+    "${f.severity.name()}[${f.code.code()}] ${format_location(f.file, f.position)}: ${f.message}\n  remedy: ${f.remedy}"
+}
+
+test "identities round trip and reject loose spellings" {
+    let ids: Vec<FindingIdentity> = [
+        .Document, .LinkTarget("a:b|c%\n"), .GeneratedBlock { marker: "m", item: .Some("x:y") },
+        .SemanticItem { mode: .LinkedPair, subject: "docs/a.md" },
+    ]
+    for id in ids { assert FindingIdentity.parse_canonical(id.canonical())? == id }
+    assert (try FindingIdentity.parse_canonical("link:%3a")) == .Err(.InvalidEscape)
+    assert (try FindingIdentity.parse_canonical("doc:x")) == .Err(.WrongArity)
+    assert (try FindingIdentity.parse_canonical("nope:x")) == .Err(.UnknownTag("nope"))
+}
+
+test "findings print like the Rust build" {
+    let f = Finding {
+        code: .Builtin(.Lnk001), severity: .Error, file: RepoPath.parse("docs/a.md")?,
+        position: Position.at(3, 7), message: "missing", remedy: "fix it",
+    }
+    assert f.format_text() == "error[LNK001] docs/a.md:3:7: missing\n  remedy: fix it"
+}

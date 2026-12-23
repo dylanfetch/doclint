@@ -1,0 +1,24 @@
+/// STUB interface of the policy queries; the owner replaces every self-recursive body.
+namespace doclint.config
+
+/// Parses and compiles `doclint.toml` text; relative `file:` mounts resolve against `lint_root`.
+pub fn compile(source: str, lint_root: str) -> CompiledPolicy fails { ConfigError } { compile(source, lint_root)? }
+/// Classifies `path` once so each rule can be queried without matching kinds again.
+pub fn CompiledPolicy.for_doc(p: CompiledPolicy, path: doclint.RepoPath) -> DocPolicy { p.for_doc(path) }
+pub fn DocPolicy.scope(d: DocPolicy, p: CompiledPolicy) -> doclint.DocScope { d.scope(p) }
+pub fn DocPolicy.builtin_applies(d: DocPolicy, p: CompiledPolicy, rule: doclint.BuiltinRule) -> bool { d.builtin_applies(p, rule) }
+/// Whether custom rule number `rule` of `p.custom_rules` must run on `path`.
+pub fn DocPolicy.custom_applies(d: DocPolicy, p: CompiledPolicy, rule: u64, path: doclint.RepoPath) -> bool { d.custom_applies(p, rule, path) }
+/// `false` when custom rule number `rule` can run on no document whatever its path.
+pub fn CompiledPolicy.custom_can_run(p: CompiledPolicy, rule: u64) -> bool { p.custom_can_run(rule) }
+pub fn CustomRule.header(r: CustomRule) -> view RuleHeader { r.header() }
+pub fn DocMatcher.matches(m: DocMatcher, path: doclint.RepoPath) -> bool { m.matches(path) }
+pub fn FullMatchRegex.matches(r: FullMatchRegex, value: str) -> bool { r.matches(value) }
+pub fn FrontmatterSchema.canonical_key(s: FrontmatterSchema, key: str) -> Option<str> { s.canonical_key(key) }
+pub fn VocabEntry.compile(prefer: str, avoid: Vec<str>, context: str) -> VocabEntry fails { ConfigError } { VocabEntry.compile(prefer, avoid, context)? }
+pub fn RegistryRule.is_index(r: RegistryRule, path: doclint.RepoPath) -> bool { r.is_index(path) }
+pub fn RegistryRule.is_source(r: RegistryRule, index: doclint.RepoPath, path: doclint.RepoPath) -> bool { r.is_source(index, path) }
+pub fn RegistryRule.matches_source(r: RegistryRule, index: doclint.RepoPath, path: doclint.RepoPath) -> bool { r.matches_source(index, path) }
+pub fn RegistryRule.may_match_below(r: RegistryRule, index: doclint.RepoPath, dir: doclint.RepoPath) -> bool { r.may_match_below(index, dir) }
+pub fn RegistryRule.sources_from_root(r: RegistryRule, index: doclint.RepoPath) -> str { r.sources_from_root(index) }
+pub fn SemanticContext.mode(c: SemanticContext) -> doclint.SemanticMode { c.mode() }

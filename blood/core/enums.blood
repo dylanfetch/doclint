@@ -1,0 +1,128 @@
+/// Configuration vocabularies (`src/config/enums.rs`). Each enum has one table of wire names
+/// and descriptions; parsing, printing, and `doclint schema` all read it.
+namespace doclint
+
+/// One variant of a vocabulary as `doclint schema` prints it.
+pub struct VocabRow { pub name: str, pub description: str }
+
+priv fn row(name: str, description: str) -> VocabRow {
+    VocabRow { name: name.clone(), description: description.clone() }
+}
+
+/// Position of `raw` in a vocabulary table.
+pub fn vocab_index(rows: Vec<VocabRow>, raw: str) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].name == raw { return .Some(i) } }
+    .None
+}
+
+@derive(Copy, Eq, Ord, Hash, Default)
+pub enum SluggerDialect { @std.Default(default) Gfm, Toc }
+pub fn SluggerDialect.rows() -> Vec<VocabRow> {
+    [row("gfm", "GitHub Flavored Markdown heading slugger"), row("toc", "Table-of-contents compatible heading slugger")]
+}
+pub fn SluggerDialect.name(v: SluggerDialect) -> str { match v { .Gfm => "gfm", .Toc => "toc" } }
+pub fn SluggerDialect.parse_name(raw: str) -> Option<SluggerDialect> {
+    if raw == "gfm" { .Some(.Gfm) } else if raw == "toc" { .Some(.Toc) } else { .None }
+}
+
+@derive(Copy, Eq, Ord, Hash, Default)
+pub enum DuplicateHeadingSlugs { @std.Default(default) Suffix, Error }
+pub fn DuplicateHeadingSlugs.rows() -> Vec<VocabRow> {
+    [
+        row("suffix", "Append -1, -2, … to keep automatic slugs unique"),
+        row("error", "Keep repeated slugs unchanged so STR001 reports collisions"),
+    ]
+}
+pub fn DuplicateHeadingSlugs.name(v: DuplicateHeadingSlugs) -> str {
+    match v { .Suffix => "suffix", .Error => "error" }
+}
+pub fn DuplicateHeadingSlugs.parse_name(raw: str) -> Option<DuplicateHeadingSlugs> {
+    if raw == "suffix" { .Some(.Suffix) } else if raw == "error" { .Some(.Error) } else { .None }
+}
+
+@derive(Copy, Eq, Ord, Hash, Default)
+pub enum DocScope { @std.Default(default) Live, Archive, Frozen }
+pub fn DocScope.rows() -> Vec<VocabRow> {
+    [
+        row("live", "Active documentation subject to standard lint rules"),
+        row("archive", "Archived documentation skipped by live rules"),
+        row("frozen", "Immutable documentation skipped by live rules like `archive`, and protected against edits (`FRZ001`) only under --diff-base"),
+    ]
+}
+pub fn DocScope.name(v: DocScope) -> str {
+    match v { .Live => "live", .Archive => "archive", .Frozen => "frozen" }
+}
+pub fn DocScope.parse_name(raw: str) -> Option<DocScope> {
+    match vocab_index(DocScope.rows(), raw) {
+        .Some(0) => .Some(.Live), .Some(1) => .Some(.Archive), .Some(2) => .Some(.Frozen), _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum Severity { Error, Warning }
+pub fn Severity.rows() -> Vec<VocabRow> {
+    [
+        row("error", "Hard diagnostic failure (exit code 1)"),
+        row("warning", "Advisory diagnostic warning (exit code 2, or 1 with --deny-warnings)"),
+    ]
+}
+pub fn Severity.name(v: Severity) -> str { match v { .Error => "error", .Warning => "warning" } }
+pub fn Severity.parse_name(raw: str) -> Option<Severity> {
+    if raw == "error" { .Some(.Error) } else if raw == "warning" { .Some(.Warning) } else { .None }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum SemanticMode { Doc, Diff, LinkedPair, SharedEntityPair, ClaimCitation }
+pub fn SemanticMode.rows() -> Vec<VocabRow> {
+    [
+        row("doc", "Evaluate a single matched document"),
+        row("diff", "Evaluate changed diff hunks against --diff-base"),
+        row("linked_pair", "Evaluate pairs of documents connected by a link or wikilink"),
+        row("shared_entity_pair", "Evaluate document pairs sharing a frontmatter or entity key"),
+        row("claim_citation", "Evaluate paragraph or bullet claims against their cited targets"),
+    ]
+}
+pub fn SemanticMode.name(v: SemanticMode) -> str {
+    match v {
+        .Doc => "doc", .Diff => "diff", .LinkedPair => "linked_pair",
+        .SharedEntityPair => "shared_entity_pair", .ClaimCitation => "claim_citation",
+    }
+}
+pub fn SemanticMode.parse_name(raw: str) -> Option<SemanticMode> {
+    match vocab_index(SemanticMode.rows(), raw) {
+        .Some(0) => .Some(.Doc), .Some(1) => .Some(.Diff), .Some(2) => .Some(.LinkedPair),
+        .Some(3) => .Some(.SharedEntityPair), .Some(4) => .Some(.ClaimCitation), _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum FrontmatterType { String, Int, Float, Number, Bool, List, Map, Date }
+pub fn FrontmatterType.rows() -> Vec<VocabRow> {
+    [
+        row("string", "YAML string scalar"), row("int", "YAML integer scalar"),
+        row("float", "YAML floating-point scalar"),
+        row("number", "YAML integer or floating-point scalar"), row("bool", "YAML boolean scalar"),
+        row("list", "YAML sequence/list"), row("map", "YAML mapping/object"),
+        row("date", "Calendar-real ISO-8601 date (YYYY-MM-DD)"),
+    ]
+}
+pub fn FrontmatterType.name(v: FrontmatterType) -> str {
+    match v {
+        .String => "string", .Int => "int", .Float => "float", .Number => "number",
+        .Bool => "bool", .List => "list", .Map => "map", .Date => "date",
+    }
+}
+pub fn FrontmatterType.parse_name(raw: str) -> Option<FrontmatterType> {
+    match vocab_index(FrontmatterType.rows(), raw) {
+        .Some(0) => .Some(.String), .Some(1) => .Some(.Int), .Some(2) => .Some(.Float),
+        .Some(3) => .Some(.Number), .Some(4) => .Some(.Bool), .Some(5) => .Some(.List),
+        .Some(6) => .Some(.Map), .Some(7) => .Some(.Date), _ => .None,
+    }
+}
+
+test "every vocabulary parses its own table" {
+    for r in SemanticMode.rows() { assert SemanticMode.parse_name(r.name).is_some() }
+    for r in FrontmatterType.rows() { assert FrontmatterType.parse_name(r.name).is_some() }
+    for r in DocScope.rows() { assert DocScope.parse_name(r.name).is_some() }
+    assert Severity.parse_name("Error") == .None
+}

@@ -1,0 +1,33 @@
+/// STUB interface of `doclint.semantic`; the owner replaces every self-recursive body and
+/// chooses the private fields of `Setup` and `Report`.
+namespace doclint.semantic
+
+/// Redacted failure; `message` is exactly what the Rust build prints after `doclint: error: `.
+@derive(Eq)
+pub struct SemanticError { pub message: str }
+
+pub struct Setup { priv todo: bool }
+/// Outcome and cost of a Tier 3 run (`SemanticReport`).
+pub struct Report { priv todo: bool }
+pub struct Run { pub findings: Vec<doclint.Finding>, pub report: Report }
+pub struct Output { pub stdout: str, pub exit: u8 }
+pub struct RubricOptions {
+    pub root: str, pub config: Option<str>, pub rule: str, pub pass: Vec<str>, pub fail_docs: Vec<str>
+    pub model: str, pub max_cost: Option<str>, pub endpoint: Option<str>, pub diff_base: Option<str>, pub json: bool
+}
+
+/// Validates the flags without any I/O (`SemanticSetup::from_flags`).
+pub fn Setup.from_flags(model: str, max_cost: Option<str>, endpoint: Option<str>) -> Setup fails { SemanticError } { Setup.from_flags(model, max_cost, endpoint)? }
+/// Runs the semantic rules numbered `rules` in `policy.custom_rules`.
+pub fn check(root: str, policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, mut docs: doclint.workspace.LoadedDocs, rules: Vec<u64>, setup: Setup, diff_base: Option<str>) -> Run needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } { check(root, policy, ix, mut docs, rules, setup, diff_base)? }
+pub fn Report.is_complete(r: Report) -> bool { r.is_complete() }
+pub fn Report.to_text(r: Report) -> str { r.to_text() }
+/// The report as a JSON object, pretty-printed with two spaces as `serde_json` does at depth 0.
+pub fn Report.to_json(r: Report) -> str { r.to_json() }
+/// `policy` is already loaded; the root is known to be a directory.
+pub fn run_rubric(options: RubricOptions, policy: doclint.config.CompiledPolicy, setup: Setup) -> Output needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } { run_rubric(options, policy, setup)? }
+/// `doclint models` after the config was validated; `origin` is `DOCLINT_MODELS_ORIGIN`.
+pub fn run_models(origin: Option<str>, json: bool) -> str needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } { run_models(origin, json)? }
+pub fn auth_login(no_browser: bool) needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } { auth_login(no_browser)? }
+pub fn auth_status(json: bool) -> str needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } { auth_status(json)? }
+pub fn auth_logout() -> str needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } { auth_logout()? }
