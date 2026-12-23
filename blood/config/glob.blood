@@ -59,20 +59,72 @@ pub fn GlobList.matches_str(g: GlobList, path: str) -> bool {
 
 priv struct GlobBad { why: str }
 
-/// End of the class that opens at `at`, past its `]`.
-priv fn class_end(p: str, at: u64) -> u64 fails { GlobBad } {
+priv struct ClassAt { tok: GlobTok, end: u64 }
+
+/// The class that opens at `at`, and the offset past its `]`.
+priv fn class_at(p: str, at: u64) -> ClassAt fails { GlobBad } {
     let i = at + 1
-    if i < p.len() && (p.byte(i) == '!' || p.byte(i) == '^') { i += 1 }
+    let negated = i < p.len() && (p.byte(i) == '!' || p.byte(i) == '^')
+    if negated { i += 1 }
+    let ranges: Vec<(u32, u32)> = []
     let first = true
+    let in_range = false
     while i < p.len() {
-        if p.byte(i) == ']' && !first { return i + 1 }
+        let d = std.text.decode_char(p, i)
+        let c: u32 = d.c
+        i += d.len
+        if c == ']' && !first {
+            if in_range { ranges.push(('-', '-')) }
+            return ClassAt { tok: .Class { negated, ranges }, end: i }
+        }
+        if c == '-' && !first && !in_range { in_range = true; continue }
+        if in_range {
+            let lo = ranges[ranges.len() - 1].0
+            if c < lo {
+                fail GlobBad { why: "invalid range; '${std.text.from_scalar(lo)}' > '${std.text.from_scalar(c)}'" }
+            }
+            ranges[ranges.len() - 1] = (lo, c)
+        } else if posix_at(p, i - d.len) is .Some(found) {
+            for r in found.0 { ranges.push(r) }
+            i = found.1
+        } else {
+            ranges.push((c, c))
+        }
+        in_range = false
         first = false
-        i += 1
     }
     fail GlobBad { why: "unclosed character class; missing ']'" }
 }
 
-/// Expands `{a,b}` groups, nested ones included, into plain patterns.
+/// Ranges and end of a `[:name:]` at `at`.
+priv fn posix_at(p: str, at: u64) -> Option<(Vec<(u32, u32)>, u64)> {
+    if at + 1 >= p.len() || p.byte(at) != '[' || p.byte(at + 1) != ':' { return .None }
+    let end = doclint.text.find_from(p, ":]", at + 2) ?? return .None
+    let name = doclint.text.cut(p, at + 2, end)
+    let ranges: Vec<(u32, u32)> = match name {
+        "alnum" => [('0', '9'), ('A', 'Z'), ('a', 'z')],
+        "alpha" => [('A', 'Z'), ('a', 'z')],
+        "blank" => [(9, 9), (32, 32)],
+        "cntrl" => [(0, 31), (127, 127)],
+        "digit" => [('0', '9')],
+        "graph" => [('!', '~')],
+        "lower" => [('a', 'z')],
+        "print" => [(' ', '~')],
+        "punct" => [('!', '/'), (':', '@'), ('[', '`'), ('{', '~')],
+        "space" => [(9, 13), (32, 32)],
+        "upper" => [('A', 'Z')],
+        "xdigit" => [('0', '9'), ('A', 'F'), ('a', 'f')],
+        _ => { return .None },
+    }
+    .Some((ranges, end + 2))
+}
+
+/// Mark the edges of an expanded alternative, where `**` still counts as a whole segment.
+priv const OPEN: u8 = 1
+priv const CLOSE: u8 = 2
+
+/// Expands `{a,b}` groups, nested ones included, into plain patterns. An empty alternative is
+/// dropped.
 priv fn expand(p: str) -> Vec<str> fails { GlobBad } {
     let depth: u64 = 0
     let open: u64 = 0
@@ -80,8 +132,12 @@ priv fn expand(p: str) -> Vec<str> fails { GlobBad } {
     let i: u64 = 0
     while i < p.len() {
         let b = p.byte(i)
-        if b == '\\' { i += 2; continue }
-        if b == '[' { i = class_end(p, i)?; continue }
+        if b == '\\' {
+            if i + 1 >= p.len() { fail GlobBad { why: "dangling '\\'" } }
+            i += 1 + std.text.decode_char(p, i + 1).len
+            continue
+        }
+        if b == '[' { i = class_at(p, i)?.end; continue }
         if b == '{' {
             if depth == 0 { open = i; cuts = [i] }
             depth += 1
@@ -92,10 +148,16 @@ priv fn expand(p: str) -> Vec<str> fails { GlobBad } {
             depth -= 1
             if depth == 0 {
                 cuts.push(i)
-                let out: Vec<str> = []
+                let heads: Vec<str> = []
                 for k in 0..cuts.len() - 1 {
-                    let piece = "${doclint.text.cut(p, 0, open)}${doclint.text.cut(p, cuts[k] + 1, cuts[k + 1])}${doclint.text.tail(p, i + 1)}"
-                    for whole in expand(piece)? { out.push(whole.clone()) }
+                    if cuts[k] + 1 == cuts[k + 1] { continue }
+                    heads.push("\u{1}${doclint.text.cut(p, cuts[k] + 1, cuts[k + 1])}\u{2}")
+                }
+                if heads.is_empty() { heads.push("") }
+                let out: Vec<str> = []
+                for piece in heads {
+                    let whole = "${doclint.text.cut(p, 0, open)}$piece${doclint.text.tail(p, i + 1)}"
+                    for one in expand(whole)? { out.push(one.clone()) }
                 }
                 return out
             }
@@ -111,7 +173,9 @@ priv fn tokenize(p: str) -> Vec<GlobTok> fails { GlobBad } {
     let i: u64 = 0
     while i < p.len() {
         let d = std.text.decode_char(p, i)
-        if d.c == '\\' {
+        if d.c == OPEN || d.c == CLOSE {
+            i += 1
+        } else if d.c == '\\' {
             if i + 1 >= p.len() { fail GlobBad { why: "dangling '\\'" } }
             let e = std.text.decode_char(p, i + 1)
             out.push(.Lit(e.c))
@@ -120,25 +184,24 @@ priv fn tokenize(p: str) -> Vec<GlobTok> fails { GlobBad } {
             out.push(.Any)
             i += 1
         } else if d.c == '[' {
-            let end = class_end(p, i)?
-            out.push(class_tok(p, i + 1, end - 1)?)
-            i = end
+            let class = class_at(p, i)?
+            out.push(class.tok.clone())
+            i = class.end
         } else if d.c == '*' {
-            let j = i
-            while j < p.len() && p.byte(j) == '*' { j += 1 }
-            let starts = i == 0 || p.byte(i - 1) == '/'
-            let ends = j == p.len() || p.byte(j) == '/'
-            if j - i == 2 && starts && ends {
-                if i == 0 {
-                    if j == p.len() { out.push(.PrefixDirs); out.push(.SuffixDirs); return out }
-                    out.push(.PrefixDirs)
-                    i = j + 1
-                } else {
-                    // The `/` before is part of the token.
-                    if !out.is_empty() && out[out.len() - 1] is .Lit(47) { out.truncate(out.len() - 1) }
-                    if j == p.len() { out.push(.SuffixDirs) } else { out.push(.MidDirs) }
-                    i = if j == p.len() { j } else { j + 1 }
-                }
+            if i + 1 >= p.len() || p.byte(i + 1) != '*' { out.push(.Star); i += 1; continue }
+            let j = i + 2
+            let fresh = i == 0 || p.byte(i - 1) == OPEN
+            let segment = j == p.len() || p.byte(j) == '/'
+            let past = if j < p.len() && segment { j + 1 } else { j }
+            if fresh && segment {
+                out.push(.PrefixDirs)
+                i = past
+            } else if !fresh && p.byte(i - 1) == '/' && (segment || p.byte(j) == CLOSE) {
+                // Takes over the `/`, or the `**/`, before it.
+                let last = out.pop() ?? .Star
+                let suffix = j == p.len() || p.byte(j) == CLOSE
+                out.push(if last is .PrefixDirs { .PrefixDirs } else if suffix { .SuffixDirs } else { .MidDirs })
+                i = past
             } else {
                 out.push(.Star)
                 i = j
@@ -148,33 +211,9 @@ priv fn tokenize(p: str) -> Vec<GlobTok> fails { GlobBad } {
             i += d.len
         }
     }
+    // `**` alone matches everything.
+    if out.len() == 1 && out[0] is .PrefixDirs { out.push(.SuffixDirs) }
     out
-}
-
-priv fn class_tok(p: str, from: u64, to: u64) -> GlobTok fails { GlobBad } {
-    let i = from
-    let negated = i < to && (p.byte(i) == '!' || p.byte(i) == '^')
-    if negated { i += 1 }
-    let ranges: Vec<(u32, u32)> = []
-    while i < to {
-        let a = std.text.decode_char(p, i)
-        let lo: u32 = a.c
-        i += a.len
-        if i + 1 < to && p.byte(i) == '-' {
-            let b = std.text.decode_char(p, i + 1)
-            if b.c < a.c {
-                let first = std.text.from_scalar(a.c)
-                let last = std.text.from_scalar(b.c)
-                fail GlobBad { why: "invalid range; '$first' > '$last'" }
-            }
-            let hi: u32 = b.c
-            ranges.push((lo, hi))
-            i += 1 + b.len
-        } else {
-            ranges.push((lo, lo))
-        }
-    }
-    .Class { negated, ranges }
 }
 
 priv fn match_from(toks: Vec<GlobTok>, start: u64, path: str, from: u64) -> bool {
@@ -219,7 +258,14 @@ priv fn match_from(toks: Vec<GlobTok>, start: u64, path: str, from: u64) -> bool
             .SuffixDirs => {
                 // Alone it matches anything; after a prefix it needs a separator and a rest.
                 if t == 1 && toks[0] is .PrefixDirs { return true }
-                return i < path.len() && path.byte(i) == '/' && i + 1 < path.len()
+                if i >= path.len() || path.byte(i) != '/' { return false }
+                if t + 1 == toks.len() { return i + 1 < path.len() }
+                let k = i + 1
+                loop {
+                    if match_from(toks, t + 1, path, k) { return true }
+                    if k >= path.len() { return false }
+                    k += std.text.decode_char(path, k).len
+                }
             }
             .MidDirs => {
                 if i >= path.len() || path.byte(i) != '/' { return false }
@@ -247,6 +293,8 @@ test "globs follow globset with literal separators" {
     assert hit("{a,b/{c,d}}.md", "b/d.md")? && !hit("{a,b}.md", "c.md")?
     assert hit("[!a-c]x", "dx")? && !hit("[!a-c]x", "bx")? && !hit("a[/]b", "a/b")?
     assert hit("a?c", "aéc")? && !hit("a?c", "a/c")? && hit("**", "x/y")?
+    assert hit("a/**/**/b", "a/b")? && hit("**/**/a", "a")? && hit("[[:alpha:]]", "x")? && !hit("[[:alpha:]]", "1")?
+    assert !hit("{a,*}{b,*}", "x/y")? && hit("{x/**,a}", "x/y/z")? && !hit("a{,b}", "a")?
     assert hit("\\*.md", "*.md")? && !hit("\\*.md", "a.md")?
 }
 
