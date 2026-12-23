@@ -6,7 +6,8 @@ pub struct Done { pub stdout: str, pub exit: u8 }
 
 /// A reader that closed the pipe early has what it asked for, so the status stays; any other
 /// write failure is an error.
-pub fn write_output(out: str, exit: u8) -> u8 needs { std.sys.Stdio } {
+pub fn write_output(out: str, exit: u8) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
     let written = try std.sys.Stdio.write_out(out)
     if written is .Err(e) {
         if !(e.kind is .BrokenPipe) {
