@@ -1,0 +1,96 @@
+/// `[[rules.generated]]`: a marker-bounded generated section is present, non-empty, and links
+/// every source file (`src/rules/custom/generated.rs`).
+namespace doclint.rules
+
+/// Where the generated section of a document is, or why it has none.
+@derive(Copy, Eq)
+priv enum Section {
+    /// No start marker line.
+    Absent
+    /// A start marker line at `marker` with no end marker line after it; `reversed` when an end
+    /// marker line comes before it instead.
+    Unclosed { marker: u64, reversed: bool }
+    /// Start marker line at `marker`, with the section text in `inner`.
+    Found { marker: u64, inner: doclint.text.Range }
+}
+
+/// Finds the first start marker line and the first end marker line after it. A marker is a whole
+/// line outside code blocks, so a fenced example of the markers is no section.
+priv fn locate_section(doc: doclint.workspace.LoadedDoc, start: str, end: str) -> Section {
+    let opened: Option<doclint.text.Range> = .None
+    let reversed = false
+    for line in prose_lines(doc) {
+        let shown = trimmed(doclint.text.cut(doc.source, line.from, line.to))
+        if opened is .Some(at) {
+            if shown == end { return .Found { marker: at.from, inner: doclint.text.range(at.to, line.from) } }
+        } else if shown == start {
+            opened = .Some(line)
+        } else if shown == end {
+            reversed = true
+        }
+    }
+    match opened { .Some(at) => .Unclosed { marker: at.from, reversed }, .None => .Absent }
+}
+
+/// Reports a missing, unclosed, or empty generated section, or else every `source_glob` file the
+/// section does not link.
+///
+/// A link belongs to the section when its whole stored byte span lies between the markers, so the
+/// document is not parsed again and a reference definition may sit anywhere.
+///
+/// Fails when a link `source_glob` matches cannot be examined.
+priv fn check_generated(rule: doclint.config.GeneratedRule, ix: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
+    let start = trimmed(rule.start_marker)
+    let end = trimmed(rule.end_marker)
+    let section = locate_section(doc, start, end)
+    if section_problem(doc, section, start, end) is .Some(problem) {
+        let position: doclint.Position = match section {
+            .Absent => .Document,
+            .Unclosed { marker, .. } => doc.parsed.line_index.position(doc.source, marker),
+            .Found { marker, .. } => doc.parsed.line_index.position(doc.source, marker),
+        }
+        out.push(custom(rule.header, doc.path, Report {
+            position, identity: .GeneratedBlock { marker: start, item: .None },
+            message: problem.0.clone(), remedy: problem.1.clone(),
+        }))
+        return
+    }
+    let .Found { marker, inner } = section else { return }
+    if rule.sources is .Some(sources) {
+        let linked: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
+        for link in doc.links {
+            if link.span.bytes.from < inner.from || link.span.bytes.to > inner.to { continue }
+            if link.outcome.target_file() is .Some(target) { linked.insert(target.to_owned()) }
+        }
+        for source in ix.files_matching({ file => file != doc.path && sources.matches(file) })? {
+            if linked.contains(source) { continue }
+            out.push(custom(rule.header, doc.path, Report {
+                position: doc.parsed.line_index.position(doc.source, marker),
+                identity: .GeneratedBlock { marker: start.clone(), item: .Some(path_text(source)) },
+                message: "generated section does not link `${source.as_str()}`",
+                remedy: "regenerate the section, or add a link to `${relative_link(doc.path, source)}` inside it",
+            }))
+        }
+    }
+}
+
+/// Message and remedy for a section that is not there to be read.
+priv fn section_problem(doc: doclint.workspace.LoadedDoc, section: Section, start: str, end: str) -> Option<(str, str)> {
+    match section {
+        .Absent => .Some((
+            "generated section is missing: no `$start` line",
+            "add a `$start` line and a `$end` line, and generate the section between them",
+        )),
+        .Unclosed { reversed: true, .. } => .Some((
+            "generated section is never closed: `$end` comes before `$start`",
+            "put the `$end` line after the `$start` line",
+        )),
+        .Unclosed { .. } => .Some((
+            "generated section is never closed: no `$end` line follows `$start`",
+            "add a `$end` line where the generated section ends",
+        )),
+        .Found { inner, .. } => if doclint.text.skip_space(doc.source, inner.from, inner.to) == inner.to {
+            .Some(("generated section between `$start` and `$end` is empty", "regenerate the section"))
+        } else { .None },
+    }
+}

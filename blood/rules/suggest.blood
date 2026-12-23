@@ -1,0 +1,149 @@
+/// "Did you mean" support: Rust's `str::to_lowercase`, `strsim::jaro_winkler`, and the ranking
+/// that remedies share (`src/rules/mod.rs`).
+namespace doclint.rules
+
+/// Most candidates one remedy lists.
+priv const MAX_SUGGESTIONS: u64 = 3
+
+/// Jaro–Winkler similarity below which a candidate is not worth suggesting.
+priv const MIN_SIMILARITY: f64 = 0.8
+
+/// Items as a comma-separated list of inline code spans.
+priv fn code_list(items: Vec<str>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push("`${items[i]}`")
+    }
+    out
+}
+
+priv const FINAL_SIGMA: u32 = 0x3C2
+
+/// Rust's `str::to_lowercase`: the full mapping, with `Σ` written `ς` at the end of a word.
+priv fn lowercase(s: str) -> str {
+    if std.text.is_ascii(s) { return doclint.text.ascii_lower(s) }
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c == 0x130 {
+            out.push("i\u{307}")
+        } else if d.c == 0x3A3 {
+            out.push_scalar(if ends_word(s, i, i + d.len) { FINAL_SIGMA } else { 0x3C3 })
+        } else {
+            out.push_scalar(std.text.lower_char(std.text.Char(d.c)))
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Unicode `Final_Sigma`: a cased letter before `from`, none after `to`, and characters that
+/// casing ignores in between.
+priv fn ends_word(s: str, from: u64, to: u64) -> bool {
+    let before = has_match("[\\p{Cased}&&\\P{Case_Ignorable}]\\p{Case_Ignorable}*$$", doclint.text.cut(s, 0, from))
+    before && !has_match("^\\p{Case_Ignorable}*[\\p{Cased}&&\\P{Case_Ignorable}]", doclint.text.tail(s, to))
+}
+
+priv fn has_match(pattern: str, s: str) -> bool {
+    let m = regex.Matcher.compile(pattern, budget: .Runtime) catch { regex.Refused { .. } => { return false } }
+    regex.is_match(m, s)
+}
+
+/// `strsim::jaro` 0.11 over characters.
+priv fn jaro(a: Vec<u32>, b: Vec<u32>) -> f64 {
+    let a_len = a.len()
+    let b_len = b.len()
+    if a_len == 0 && b_len == 0 { return 1.0 }
+    if a_len == 0 || b_len == 0 { return 0.0 }
+    let half = (if a_len > b_len { a_len } else { b_len }) / 2
+    let reach = if half > 0 { half - 1 } else { 0 }
+    let a_flags: Vec<bool> = []
+    let b_flags: Vec<bool> = []
+    for _ in 0..b_len { b_flags.push(false) }
+    let matches: u64 = 0
+    for i in 0..a_len {
+        let low = if i > reach { i - reach } else { 0 }
+        let high = if i + reach + 1 < b_len { i + reach + 1 } else { b_len }
+        let hit = false
+        let j = low
+        while j < high && !hit {
+            if a[i] == b[j] && !b_flags[j] {
+                b_flags[j] = true
+                hit = true
+            }
+            j += 1
+        }
+        a_flags.push(hit)
+        if hit { matches += 1 }
+    }
+    if matches == 0 { return 0.0 }
+    let transpositions: u64 = 0
+    let k: u64 = 0
+    for i in 0..a_len {
+        if !a_flags[i] { continue }
+        while !b_flags[k] { k += 1 }
+        if a[i] != b[k] { transpositions += 1 }
+        k += 1
+    }
+    transpositions = transpositions / 2
+    let m = matches.to_f64()
+    (m / a_len.to_f64() + m / b_len.to_f64() + (matches - transpositions).to_f64() / m) / 3.0
+}
+
+/// `strsim::jaro_winkler` 0.11 over characters.
+priv fn jaro_winkler(a: Vec<u32>, b: Vec<u32>) -> f64 {
+    let sim = jaro(a, b)
+    if !(sim > 0.7) { return sim }
+    let shared: u64 = 0
+    while shared < 4 && shared < a.len() && shared < b.len() && a[shared] == b[shared] { shared += 1 }
+    sim + 0.1 * shared.to_f64() * (1.0 - sim)
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c: u32 = d.c
+        out.push(c)
+        i += d.len
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Scored { score: f64, at: u64 }
+
+/// Position of every one of `candidates` whose text is close to `wanted`, closest first. Case is
+/// ignored and ties keep candidate order, so sorted input ranks stably.
+priv fn similar(wanted: str, candidates: Vec<str>) -> Vec<u64> {
+    let want = scalars(lowercase(wanted))
+    let known: Map<str, f64> = Map.new()
+    let scored: Vec<Scored> = []
+    for at in 0..candidates.len() {
+        let score: f64 = 0.0
+        if known.lookup(candidates[at]) is .Some(seen) {
+            score = seen
+        } else {
+            score = jaro_winkler(want, scalars(lowercase(candidates[at])))
+            known.insert(candidates[at].clone(), score)
+        }
+        if score >= MIN_SIMILARITY { scored.push(Scored { score, at }) }
+    }
+    scored.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    let out: Vec<u64> = []
+    for s in scored { out.push(s.at) }
+    out
+}
+
+/// The first `MAX_SUGGESTIONS` of `similar`, as text: what one remedy lists.
+priv fn nearest(wanted: str, candidates: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for at in similar(wanted, candidates) {
+        if out.len() == MAX_SUGGESTIONS { break }
+        out.push(candidates[at].clone())
+    }
+    out
+}

@@ -1,0 +1,302 @@
+/// Second half of `[[rules.path_refs]]`: settles the gathered references against the index, the
+/// disk, and Git.
+namespace doclint.rules
+
+/// Initial per-target candidate cap for the first `git check-ignore` batch.
+///
+/// Must exceed `MAX_SUGGESTIONS` so normal runs settle in one batch while preventing thousands of
+/// fuzzy matches from being piped to Git up front.
+priv const INITIAL_CANDIDATE_BATCH: u64 = 16
+
+/// What the index and the disk say about the gathered references: everything `settle_refs` learns
+/// before it asks Git.
+priv struct Survey {
+    /// The references that count: all but the unanchored ones whose first component is no
+    /// existing directory, and those that fit beside their document.
+    kept: Vec<u64>
+    /// What each distinct place names.
+    kinds: std.BTreeMap<doclint.RepoPath, doclint.workspace.PathKind>
+    /// Places whose existence could not be determined. One fails the run unless Git ignores it.
+    unknown: std.BTreeMap<doclint.RepoPath, doclint.workspace.WorkspaceError>
+    /// Missing targets that may be files, sorted, and where each could have moved to.
+    missing: Vec<doclint.RepoPath>
+    moved: Vec<Moved>
+}
+
+/// Reports the gathered references that name nothing, or a file where a directory is spelled.
+///
+/// Distinct failing, mismatched, or unreadable targets, with their directory spelling where a
+/// reference may name a directory, and a bounded first slice of moved candidates are classified in
+/// one Git batch. A run where every referenced path exists with a compatible kind starts no Git at
+/// all. If Git ignores enough candidates to leave a remedy short, follow-up batches run until every
+/// remedy is complete. Outside a work tree every path is checked and every candidate stands. Only a
+/// confirmed absence is a finding; a failed Git or disk query is an error.
+priv fn settle_refs(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, refs: Vec<PathRef>, mut out: Vec<doclint.Finding>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
+    let survey = survey_refs(ix, docs, refs)?
+    let queries = initial_queries(refs, survey, ix.files)
+    if queries.is_empty() { return }
+    let flags = IgnoreFlags { known: std.BTreeMap.new() }
+    let found = doclint.git.GitContext.discover(ix.root) catch { e => { fail .Git(e) } }
+    if found is .Some(git) {
+        while !queries.is_empty() {
+            let answers = git.ignored(queries) catch { e => { fail .Git(e) } }
+            for i in 0..queries.len() { flags.known.insert(queries[i].clone(), answers[i]) }
+            fill_similar(mut survey, refs, ix, flags)
+            queries = overflow_queries(refs, survey, ix.files, flags)
+        }
+    }
+    let in_tree = found.is_some()
+    for i in survey.kept {
+        let r: view PathRef = refs[i]
+        if settle_ref(r, survey, ix.files, flags, in_tree)? is .Some(report) {
+            let .PathRefs(rule) = policy.custom_rules[r.rule] else { continue }
+            out.push(custom(rule.header, docs.docs[r.doc].path, report.clone()))
+        }
+    }
+}
+
+/// Every place the reference may name; one that fits is enough.
+priv fn places(r: PathRef) -> Vec<doclint.RepoPath> {
+    let out: Vec<doclint.RepoPath> = [r.target.clone()]
+    if r.beside is .Some(near) { out.push(near.clone()) }
+    out
+}
+
+/// The first directory of the path in each place it may name.
+priv fn first_dirs(r: PathRef, file: doclint.RepoPath) -> Vec<doclint.RepoPath> {
+    let whole: view str = r.target.as_str()
+    let first = doclint.text.cut(whole, 0, doclint.text.find(whole, "/") ?? whole.len())
+    let out: Vec<doclint.RepoPath> = []
+    if (try doclint.RepoPath.parse(first)).ok() is .Some(dir) { out.push(dir.clone()) }
+    if r.beside.is_some() { if (try file.resolve_relative(first)).ok() is .Some(dir) { out.push(dir.clone()) } }
+    out
+}
+
+priv fn may_be_directory(r: PathRef) -> bool { r.spelling != .File }
+
+/// Looks up each distinct first directory and each distinct place once, and gathers the candidates
+/// of every missing file.
+///
+/// Fails when the disk cannot say whether a first directory exists, and no other place the
+/// reference may start from has one.
+priv fn survey_refs(ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, refs: Vec<PathRef>) -> Survey needs { std.sys.Fs, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
+    let known_dirs: std.BTreeMap<doclint.RepoPath, bool> = std.BTreeMap.new()
+    let anchored: Vec<u64> = []
+    for i in 0..refs.len() {
+        if refs[i].spelling != .Unanchored || is_anchored(ix, docs.docs[refs[i].doc].path, refs[i], mut known_dirs)? { anchored.push(i) }
+    }
+    let kinds: std.BTreeMap<doclint.RepoPath, doclint.workspace.PathKind> = std.BTreeMap.new()
+    let unknown: std.BTreeMap<doclint.RepoPath, doclint.workspace.WorkspaceError> = std.BTreeMap.new()
+    for i in anchored {
+        for at in places(refs[i]) {
+            if kinds.contains(at) || unknown.contains(at) { continue }
+            let looked = try ix.kind(at)
+            match looked {
+                .Ok(kind) => { kinds.insert(at.clone(), kind) }
+                .Err(e) => { unknown.insert(at.clone(), e.clone()) }
+            }
+        }
+    }
+    let kept = keep_unsettled(refs, anchored, kinds)
+    let missing = missing_files(refs, kept, kinds)
+    let moved = std.tasks.par_map_dynamic(missing.view_of(), 1) { path => first_candidates(ix, path) }
+    Survey { kept, kinds, unknown, missing, moved }
+}
+
+/// Whether an unanchored reference starts at an existing directory. One confirmed directory is
+/// enough, whatever the other lookup says.
+priv fn is_anchored(ix: doclint.workspace.PathIndex, file: doclint.RepoPath, r: PathRef, mut known: std.BTreeMap<doclint.RepoPath, bool>) -> bool needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
+    let failed: Option<doclint.workspace.WorkspaceError> = .None
+    for dir in first_dirs(r, file) {
+        if known.get_cloned(dir) is .Some(exists) {
+            if exists { return true }
+            continue
+        }
+        let looked = try ix.kind(dir)
+        match looked {
+            .Ok(kind) => {
+                known.insert(dir.clone(), kind == .Directory)
+                if kind == .Directory { return true }
+            }
+            .Err(e) => { if failed.is_none() { failed = .Some(e.clone()) } }
+        }
+    }
+    if failed is .Some(e) { fail e.clone() }
+    false
+}
+
+/// A reference that fits beside its document needs no finding, remedy, or Git query.
+priv fn keep_unsettled(refs: Vec<PathRef>, anchored: Vec<u64>, kinds: std.BTreeMap<doclint.RepoPath, doclint.workspace.PathKind>) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for i in anchored {
+        let fits = false
+        if refs[i].beside is .Some(near) {
+            if kinds.get_cloned(near) is .Some(kind) { fits = accepts(refs[i].spelling, kind) }
+        }
+        if !fits { kept.push(i) }
+    }
+    kept
+}
+
+/// Distinct missing targets that may be files, sorted.
+priv fn missing_files(refs: Vec<PathRef>, kept: Vec<u64>, kinds: std.BTreeMap<doclint.RepoPath, doclint.workspace.PathKind>) -> Vec<doclint.RepoPath> {
+    let out: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
+    for i in kept {
+        if refs[i].spelling != .Directory && kinds.get_cloned(refs[i].target) == .Some(.Missing) { out.insert(refs[i].target.clone()) }
+    }
+    out.to_vec_cloned()
+}
+
+priv fn first_candidates(ix: doclint.workspace.PathIndex, missing: doclint.RepoPath) -> Moved {
+    let named = same_name(ix, missing)
+    if !named.is_empty() { return Moved { same_name: named, similar_stem: .None } }
+    Moved { same_name: [], similar_stem: .Some(similar_stems(ix.files, ix.remedy_files(), missing, .ExactType)) }
+}
+
+/// The initial ignore batch, sorted: every failing, mismatched, or unreadable place, with its
+/// directory spelling where it may be one, plus the first candidates of each missing file.
+priv fn initial_queries(refs: Vec<PathRef>, survey: Survey, files: Vec<doclint.RepoPath>) -> Vec<doclint.git.IgnoreQuery> {
+    let asked: std.BTreeSet<doclint.git.IgnoreQuery> = std.BTreeSet.new()
+    for i in survey.kept {
+        // Git matters only when it can change whether the reference is a finding or an error.
+        if survey.kinds.get_cloned(refs[i].target) is .Some(kind) { if accepts(refs[i].spelling, kind) { continue } }
+        for at in places(refs[i]) {
+            asked.insert(ignore_query(at, false))
+            if may_be_directory(refs[i]) { asked.insert(ignore_query(at, true)) }
+        }
+    }
+    for m in survey.moved {
+        if m.same_name.is_empty() {
+            if m.similar_stem is .Some(close) { ask_candidates(files, close, mut asked) }
+        } else {
+            ask_candidates(files, m.same_name, mut asked)
+        }
+    }
+    asked.to_vec_cloned()
+}
+
+priv fn ask_candidates(files: Vec<doclint.RepoPath>, found: Vec<u64>, mut asked: std.BTreeSet<doclint.git.IgnoreQuery>) {
+    for k in 0..found.len() {
+        if k == INITIAL_CANDIDATE_BATCH { return }
+        asked.insert(ignore_query(files[found[k]], false))
+    }
+}
+
+/// Whether Git ignores one of the places `r` may name.
+priv fn is_ignored_ref(r: PathRef, flags: IgnoreFlags) -> bool {
+    for at in places(r) {
+        if git_ignores(flags, at, false) || (may_be_directory(r) && git_ignores(flags, at, true)) { return true }
+    }
+    false
+}
+
+priv fn is_asked(flags: IgnoreFlags, path: doclint.RepoPath) -> bool { flags.known.contains(ignore_query(path, false)) }
+
+/// Counts candidates Git does not ignore, up to `MAX_SUGGESTIONS`, stopping at the first one it was
+/// not asked about, so lower-ranked files already classified for another target cannot cut off
+/// higher-ranked unchecked ones.
+priv fn settled_eligible(files: Vec<doclint.RepoPath>, found: Vec<u64>, flags: IgnoreFlags) -> u64 {
+    let eligible: u64 = 0
+    for i in found {
+        if eligible == MAX_SUGGESTIONS || !is_asked(flags, files[i]) { break }
+        if !git_ignores(flags, files[i], false) { eligible += 1 }
+    }
+    eligible
+}
+
+/// Positions in `survey.missing` of the targets a reported reference names.
+priv fn active_missing(refs: Vec<PathRef>, survey: Survey, flags: IgnoreFlags) -> Vec<u64> {
+    let wanted: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
+    for i in survey.kept {
+        if refs[i].spelling == .Directory || survey.kinds.get_cloned(refs[i].target) != .Some(.Missing) { continue }
+        if !is_ignored_ref(refs[i], flags) { wanted.insert(refs[i].target.clone()) }
+    }
+    let out: Vec<u64> = []
+    for k in 0..survey.missing.len() { if wanted.contains(survey.missing[k]) { out.push(k) } }
+    out
+}
+
+/// Whether every same-name candidate was asked about and Git ignores them all.
+priv fn same_names_ignored(files: Vec<doclint.RepoPath>, m: Moved, flags: IgnoreFlags) -> bool {
+    for i in m.same_name { if !is_asked(flags, files[i]) || !git_ignores(flags, files[i], false) { return false } }
+    true
+}
+
+/// Scans the stems for targets whose same-name candidates Git ignores altogether.
+priv fn fill_similar(mut survey: Survey, refs: Vec<PathRef>, ix: doclint.workspace.PathIndex, flags: IgnoreFlags) {
+    for k in active_missing(refs, survey, flags) {
+        if survey.moved[k].similar_stem.is_some() || !same_names_ignored(ix.files, survey.moved[k], flags) { continue }
+        survey.moved[k].similar_stem = .Some(similar_stems(ix.files, ix.remedy_files(), survey.missing[k], .ExactType))
+    }
+}
+
+/// Next ignore batch, sorted, for any reported missing file that still has fewer than
+/// `MAX_SUGGESTIONS` verified candidates and unchecked ones left.
+priv fn overflow_queries(refs: Vec<PathRef>, survey: Survey, files: Vec<doclint.RepoPath>, flags: IgnoreFlags) -> Vec<doclint.git.IgnoreQuery> {
+    let asked: std.BTreeSet<doclint.git.IgnoreQuery> = std.BTreeSet.new()
+    for k in active_missing(refs, survey, flags) {
+        let m: view Moved = survey.moved[k]
+        if same_names_ignored(files, m, flags) {
+            let .Some(close) = m.similar_stem else { continue }
+            if settled_eligible(files, close, flags) >= MAX_SUGGESTIONS { continue }
+            ask_unchecked(files, close, flags, mut asked)
+        } else if settled_eligible(files, m.same_name, flags) < MAX_SUGGESTIONS {
+            ask_unchecked(files, m.same_name, flags, mut asked)
+        }
+    }
+    asked.to_vec_cloned()
+}
+
+/// Asks about a first slice of candidates that are all new, else about every unchecked one.
+priv fn ask_unchecked(files: Vec<doclint.RepoPath>, found: Vec<u64>, flags: IgnoreFlags, mut asked: std.BTreeSet<doclint.git.IgnoreQuery>) {
+    if !found.any({ i => is_asked(flags, files[i]) }) {
+        ask_candidates(files, found, mut asked)
+        return
+    }
+    for i in found { if !is_asked(flags, files[i]) { asked.insert(ignore_query(files[i], false)) } }
+}
+
+/// What to report about one reference, if anything. `in_tree` tells whether Git was asked.
+priv fn settle_ref(r: PathRef, survey: Survey, files: Vec<doclint.RepoPath>, flags: IgnoreFlags, in_tree: bool) -> Option<Report> fails { doclint.workspace.WorkspaceError } {
+    let kind = survey.kinds.get_cloned(r.target)
+    if kind is .Some(known) { if accepts(r.spelling, known) { return .None } }
+    if is_ignored_ref(r, flags) { return .None }
+    for at in places(r) { if survey.unknown.get_cloned(at) is .Some(e) { fail e.clone() } }
+    // A file beside the document, spelled as a directory, is what the text means.
+    let target = r.target.clone()
+    let is_file = kind == .Some(.File)
+    if r.beside is .Some(near) {
+        if kind == .Some(.Missing) && survey.kinds.get_cloned(near) == .Some(.File) {
+            target = near.clone()
+            is_file = true
+        }
+    }
+    let shown: view str = target.as_str()
+    let problem = "does not exist"
+    let remedy = "fix the path, or create the directory `$shown`"
+    if is_file {
+        if r.spelling != .Directory { return .None }
+        problem = "is a file, not a directory"
+        remedy = "drop the trailing `/`, or name the directory"
+    } else if r.spelling != .Directory {
+        remedy = moved_remedy(survey, files, target, flags, in_tree)
+    }
+    // A shorthand or an unnormalized spelling is shown with the path it names.
+    let named = if doclint.text.trim_end_matches(r.written, "/") == shown { "" } else { " (`$shown`)" }
+    .Some(Report {
+        position: r.position, identity: .PathRef(r.written.clone()),
+        message: "path `${r.written}`$named $problem", remedy,
+    })
+}
+
+/// Path references only suggest files that passed the Git eligibility check.
+priv fn moved_remedy(survey: Survey, files: Vec<doclint.RepoPath>, target: doclint.RepoPath, flags: IgnoreFlags, in_tree: bool) -> str {
+    let hint: Option<str> = .None
+    for k in 0..survey.missing.len() {
+        if survey.missing[k] != target { continue }
+        hint = suggestion(files, survey.moved[k], target, "reference", { path =>
+            !in_tree || (is_asked(flags, path) && !git_ignores(flags, path, false))
+        })
+    }
+    hint ?? "fix the reference path, or create `${target.as_str()}`"
+}
