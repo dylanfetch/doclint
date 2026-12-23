@@ -1,0 +1,154 @@
+/// Running `git` and reading its answers (`src/git/mod.rs`).
+namespace doclint.git
+
+/// `e` as Rust's `io::Error` displays it, such as `No such file or directory (os error 2)`.
+/// `std.sys` reports `EPERM` and `EACCES` as one kind, so both read as `EACCES`.
+pub fn io_text(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .Other { code } => code,
+        .UnexpectedEof => { return "failed to fill whole buffer" }
+    }
+    "${(std.os.Errno { code }).message()} (os error $code)"
+}
+
+/// `true` for the two errors that mean a path does not exist.
+pub fn is_absent(e: std.sys.IoError) -> bool { e.kind is .NotFound | .NotDir }
+
+/// What `path` is once symbolic links are followed (Rust's `fs::metadata`).
+pub fn follow_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind
+}
+
+/// `path` below `root`, as Rust's `Path::join` spells it.
+pub fn on_disk(root: str, path: str) -> str {
+    if root.is_empty() { return path.clone() }
+    if root.ends_with("/") { "$root$path" } else { "$root/$path" }
+}
+
+/// Outcome of one `git` process. `unwritten` says why Git did not take the whole input.
+priv struct Ran { status: std.sys.Exit, stdout: std.bytes.Bytes, stderr: str, unwritten: Option<str> }
+
+priv fn malformed(args: Vec<str>, detail: str) -> GitError {
+    GitError { message: "unexpected `git ${std.text.join(args, " ")}` output: $detail" }
+}
+
+priv fn failed(args: Vec<str>, ran: Ran) -> GitError {
+    let status = match ran.status { .Code { code } => "$code", _ => "a signal" }
+    GitError { message: "`git ${std.text.join(args, " ")}` failed with $status: ${ran.stderr}" }
+}
+
+priv fn not_a_work_tree(root: str) -> GitError {
+    GitError { message: "`$root` is not inside a Git work tree" }
+}
+
+/// `git` with untranslated diagnostics and no inherited pathspec mode: `check-ignore` rejects
+/// literal pathspecs, and `--literal-pathspecs` is passed where wanted. `env` edits the
+/// environment, because reading it here would add `std.sys.Env` to every caller.
+priv fn git_command(cwd: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("env")
+    cmd.args = [
+        "-u", "GIT_LITERAL_PATHSPECS", "-u", "GIT_GLOB_PATHSPECS", "-u", "GIT_NOGLOB_PATHSPECS",
+        "-u", "GIT_ICASE_PATHSPECS", "LC_ALL=C", "git",
+    ]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd
+}
+
+/// Why `env` could not start `git`; its exit codes are 127 for absent and 126 for unusable.
+priv fn unavailable(ran: Ran) -> Option<str> {
+    if !ran.stderr.starts_with("env: ") { return .None }
+    let kind: std.sys.IoKind = match ran.status {
+        .Code { code: 127 } => .NotFound,
+        .Code { code: 126 } => .Denied,
+        _ => { return .None }
+    }
+    .Some("cannot run `git`: ${io_text(std.sys.io(kind, ""))}")
+}
+
+/// Runs `git` to completion. Input is fed while both outputs are drained, so a batch larger
+/// than the pipe buffers cannot deadlock.
+priv fn collect(cwd: str, args: Vec<str>, input: Option<std.bytes.Bytes>) -> Ran needs { std.sys.Process } fails { GitError } {
+    let options = std.sys.SpawnOptions {
+        stdin: if input is .Some(_) { .Pipe } else { .Null },
+        stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(git_command(cwd, args), options) catch { e => {
+        fail GitError { message: "cannot run `git` in `$cwd`: ${io_text(e)}" }
+    } }
+    let unwritten: Option<str> = .None
+    if input is .Some(bytes) {
+        child.write_all(bytes) catch { e => { unwritten = .Some(io_text(e)) } }
+        child.close_stdin()
+    }
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let broken: Option<str> = .None
+    try {
+        while child.read_stdout_some(mut stdout)? > 0 {}
+        while child.read_stderr_some(mut stderr)? > 0 {}
+    } catch { e => { broken = .Some(io_text(e)) } }
+    if broken is .Some(why) {
+        std.sys.IoChild.abort(move child)
+        fail GitError { message: "cannot read `git ${std.text.join(args, " ")}` output: $why" }
+    }
+    let status = std.sys.IoChild.close_exit(move child) catch { e => {
+        fail GitError { message: "cannot read `git ${std.text.join(args, " ")}` output: ${io_text(e)}" }
+    } }
+    let ran = Ran { status, stdout, stderr: doclint.text.trim(std.text.from_utf8_lossy(stderr)), unwritten }
+    if unavailable(ran) is .Some(why) { fail GitError { message: why.clone() } }
+    ran
+}
+
+/// Runs `git` in `cwd` and returns its stdout when the exit code is one of `accepted`.
+///
+/// The exit status is judged before the input: when Git dies early, its own diagnostic
+/// explains the broken pipe and is the error worth reporting.
+priv fn run(cwd: str, args: Vec<str>, input: Option<std.bytes.Bytes>, accepted: Vec<u8>) -> std.bytes.Bytes needs { std.sys.Process } fails { GitError } {
+    let ran = collect(cwd, args, input)?
+    let ok = match ran.status { .Code { code } => accepted.contains(code), _ => false }
+    if !ok { fail failed(args, ran) }
+    if ran.unwritten is .Some(why) {
+        fail GitError { message: "cannot write to `git ${std.text.join(args, " ")}`: $why" }
+    }
+    ran.stdout.clone()
+}
+
+/// Non-empty NUL-terminated records of `-z` output, as byte ranges.
+priv fn nul_records(bytes: [u8]) -> Vec<doclint.text.Range> {
+    let out: Vec<doclint.text.Range> = []
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 {
+            if i > from { out.push(doclint.text.range(from, i)) }
+            from = i + 1
+        }
+    }
+    if from < bytes.len() { out.push(doclint.text.range(from, bytes.len())) }
+    out
+}
+
+priv fn parse_path(args: Vec<str>, record: [u8]) -> doclint.RepoPath fails { GitError } {
+    let raw = std.text.from_utf8_slice(record) catch { std.Malformed { .. } => {
+        fail malformed(args, "path `${std.text.from_utf8_lossy(record)}` is not UTF-8")
+    } }
+    doclint.RepoPath.parse(raw) catch { e => { fail malformed(args, e.message()) } }
+}
+
+/// Parses `-z` path output into normalized root-relative paths.
+priv fn parse_paths(args: Vec<str>, stdout: std.bytes.Bytes) -> Vec<doclint.RepoPath> fails { GitError } {
+    let bytes: [u8] = stdout.view_of()
+    let out: Vec<doclint.RepoPath> = []
+    for r in nul_records(bytes) { out.push(parse_path(args, bytes[r.from..r.to])?) }
+    out
+}
