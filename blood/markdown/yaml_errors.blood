@@ -51,7 +51,11 @@ priv fn yaml_defect(e: yaml.Error, text: str, base: u64) -> Defect {
     let offset = e.offset
     let c: u8 = if offset < text.len() { text.byte(offset) } else { '\n' }
     if e.msg == "unexpected trailing content after document" || e.msg == "unexpected trailing content on line" {
-        message = if c != ':' && follows_quote(text, offset) { AFTER_QUOTE } else { NO_VALUE }
+        let before = last_visible(text, offset)
+        message = if c != ':' && follows_quote(text, offset) { AFTER_QUOTE }
+            else if c == '[' || c == ']' || c == '{' || c == '}' { "misplaced bracket" }
+            else if c != ':' && (before == ']' || before == '}') { NO_KEY }
+            else { NO_VALUE }
     } else if e.msg == "expected ':' after mapping key" {
         if c != ':' && !is_break(c) && follows_quote(text, offset) {
             message = AFTER_QUOTE
@@ -72,7 +76,20 @@ priv fn yaml_defect(e: yaml.Error, text: str, base: u64) -> Defect {
                 else { NO_KEY }
         }
     } else if e.msg == "unterminated flow collection" || e.msg == "expected ',' or closing bracket in flow collection" {
-        message = if in_braces(text, offset) { "while parsing a flow mapping, did not find expected ',' or '}'" } else { "while parsing a flow sequence, expected ',' or ']'" }
+        let before = last_visible(text, offset)
+        message = if offset >= text.len() && (before == '[' || before == '{' || before == ',' || before == ':') { NO_NODE }
+            else if in_braces(text, offset) { "while parsing a flow mapping, did not find expected ',' or '}'" } else { "while parsing a flow sequence, expected ',' or ']'" }
+    } else if e.msg == "flow continuation line not indented enough" {
+        let before = last_visible(text, offset)
+        if before == '[' || before == '{' {
+            message = "invalid indentation"
+        } else if before == ',' {
+            message = "invalid indentation in flow construct"
+        } else if in_braces(text, offset) {
+            message = "while parsing a flow mapping, did not find expected ',' or '}'"
+        } else if doclint.text.cut(text, offset, doclint.text.find_from(text, "\n", offset) ?? text.len()).contains(":") {
+            message = "illegal placement of ':' indicator"
+        }
     } else if message == OPEN_QUOTE || e.msg == "quoted scalar continuation not indented enough" || e.msg == "document marker inside quoted scalar" {
         // `saphyr` points at the opening quote.
         if e.msg != "unterminated double-quoted scalar" && e.msg != "unterminated single-quoted scalar" { offset = opening_quote(text, offset) }
@@ -94,6 +111,22 @@ priv fn after_long_key(text: str, from: u64) -> u64 {
         i = skip_yaml_space(text, i)
         if i == text.len() || yaml_column(text, i) <= indent { return i }
     }
+}
+
+/// The last character before `at` that is neither space nor in a comment, or a space.
+priv fn last_visible(text: str, at: u64) -> u8 {
+    let last: u8 = ' '
+    let i: u64 = 0
+    while i < at && i < text.len() {
+        let c = text.byte(i)
+        if c == '#' && (i == 0 || text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t' || is_break(text.byte(i - 1))) {
+            i = doclint.text.find_from(text, "\n", i) ?? return last
+            continue
+        }
+        if c != ' ' && c != '\t' && !is_break(c) { last = c }
+        i += 1
+    }
+    last
 }
 
 /// Whether the last visible character before `at` on its line is a quote.
