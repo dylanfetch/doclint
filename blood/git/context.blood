@@ -1,0 +1,234 @@
+/// Work-tree discovery, revisions, change sets, and ignore queries
+/// (`src/git/mod.rs`, `src/git/changes.rs`).
+namespace doclint.git
+
+/// Mode Git records for a submodule, which is one entry at its directory.
+priv const SUBMODULE: str = "160000"
+
+/// Looks for the work tree containing `root`.
+///
+/// `None` means Git confirmed that `root` is outside any repository. Every other failure
+/// (`git` missing, a corrupt or bare repository) is an error, because it leaves the question
+/// unanswered.
+pub fn GitContext.discover(root: str) -> Option<GitContext> needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["rev-parse", "--is-inside-work-tree"]
+    let ran = collect(root, args, .None)?
+    if ran.status is .Code { code: 0 } {
+        let stdout = ran.stdout.to_str() catch { std.Malformed { .. } => {
+            fail malformed(args, "the work-tree flag is not UTF-8")
+        } }
+        let flag = trim_line_end(stdout)
+        if flag == "true" { return .Some(GitContext { root: root.clone() }) }
+        if flag == "false" { fail not_a_work_tree(root) }
+        fail malformed(args, "unexpected `--is-inside-work-tree` value `$flag`")
+    }
+    // A broken `.git` pointer reports `not a git repository: <path>` and stays an error.
+    if ran.stderr.contains("not a git repository (or any") { return .None }
+    fail failed(args, ran)
+}
+
+/// Like `discover`, for a query that cannot be answered without a repository.
+pub fn GitContext.require(root: str) -> GitContext needs { std.sys.Process } fails { GitError } {
+    let .Some(git) = GitContext.discover(root)? else { fail not_a_work_tree(root) }
+    git.clone()
+}
+
+priv fn trim_line_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') { end -= 1 }
+    doclint.text.cut(s, 0, end)
+}
+
+priv fn is_object_id(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(doclint.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    id.len() >= 40
+}
+
+/// `<commit>...HEAD` for a validated `base`, so later commands never see caller-controlled text.
+priv fn range_since(root: str, base: str) -> str needs { std.sys.Process } fails { GitError } {
+    let invalid = "`$base` does not name a commit"
+    // A leading `-` would be parsed as an option, and a NUL cannot be passed at all.
+    if base.is_empty() || base.starts_with("-") || base.contains("\0") { fail GitError { message: invalid } }
+    let args: Vec<str> = ["rev-parse", "--verify", "--quiet", "$base^{commit}"]
+    let ran = collect(root, args, .None)?
+    match ran.status {
+        .Code { code: 0 } => {
+            let id = doclint.text.trim(std.text.from_utf8_lossy(ran.stdout))
+            if !is_object_id(id) { fail malformed(args, "`$id` is not a commit ID") }
+            "$id...HEAD"
+        }
+        .Code { code: 1 } => { fail GitError { message: invalid } }
+        _ => { fail failed(args, ran) }
+    }
+}
+
+priv const TRACKED_COMPARISONS: [Comparison; 3] = [.Committed, .Staged, .Unstaged]
+
+/// Arguments of one tracked-file comparison. `leading` holds global Git options and the
+/// `diff` options, `pathspecs` an optional literal path filter.
+priv fn comparison_args(c: Comparison, range: str, leading: Vec<str>, pathspecs: Vec<str>) -> Vec<str> {
+    let args = leading.clone()
+    match c {
+        .Committed => args.push(range.clone()),
+        .Staged => args.push("--cached"),
+        .Unstaged | .Untracked => {}
+    }
+    if !pathspecs.is_empty() {
+        args.push("--")
+        for p in pathspecs { args.push(p.clone()) }
+    }
+    args
+}
+
+/// Untracked, non-ignored files below the lint root.
+priv fn untracked(root: str) -> Vec<doclint.RepoPath> needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z"]
+    parse_paths(args, run(root, args, .None, [0])?)?
+}
+
+/// Every path that differs between the merge base of `base` and the work tree.
+///
+/// Unions committed (`base...HEAD`), staged, and unstaged changes with untracked non-ignored
+/// files. Renames are a deletion plus an addition, so both endpoints and plain deletions are
+/// listed. A file staged with an edit and then restored on disk stays listed, because the
+/// index still differs.
+pub fn GitContext.changed_files_since(g: GitContext, base: str) -> ChangedPaths needs { std.sys.Process } fails { GitError } {
+    let options: Vec<str> = ["diff", "--relative", "--raw", "--no-renames", "-z"]
+    let range = range_since(g.root, base)?
+    let changed: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
+    let submodules: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
+    for c in TRACKED_COMPARISONS {
+        let args = comparison_args(c, range, options, [])
+        let stdout = run(g.root, args, .None, [0])?
+        add_changes(args, stdout, mut changed, mut submodules)?
+    }
+    for path in untracked(g.root)? { changed.insert(path.clone()) }
+    ChangedPaths { paths: changed.to_vec_cloned(), submodules: submodules.to_vec_cloned() }
+}
+
+/// Reads `--raw -z` records: `:<old mode> <new mode> <old id> <new id> <status>`, then a path.
+priv fn add_changes(args: Vec<str>, stdout: std.bytes.Bytes, mut changed: std.BTreeSet<doclint.RepoPath>, mut submodules: std.BTreeSet<doclint.RepoPath>) fails { GitError } {
+    let bytes: [u8] = stdout.view_of()
+    let records = nul_records(bytes)
+    let i: u64 = 0
+    while i < records.len() {
+        let head = std.text.from_utf8_lossy(bytes[records[i].from..records[i].to])
+        let fields = head.split(" ")
+        if !head.starts_with(":") || fields.len() < 2 || i + 1 >= records.len() {
+            fail malformed(args, "a changed path has no mode or no name")
+        }
+        let path = parse_path(args, bytes[records[i + 1].from..records[i + 1].to])?
+        if (doclint.text.tail(fields[0], 1) == SUBMODULE) != (fields[1] == SUBMODULE) { submodules.insert(path.clone()) }
+        changed.insert(path.clone())
+        i += 2
+    }
+}
+
+/// Submodule directories recorded in the index, below the lint root.
+priv fn gitlinks(root: str) -> std.BTreeSet<doclint.RepoPath> needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["ls-files", "--stage", "-z"]
+    let stdout = run(root, args, .None, [0])?
+    let bytes: [u8] = stdout.view_of()
+    let out: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
+    // Each record is `<mode> <object> <stage>\t<path>`.
+    for r in nul_records(bytes) {
+        if bytes.len() < r.from + 7 || !std.slice.eq(bytes[r.from..r.from + 7], b"160000 ") { continue }
+        let at = r.from
+        while at < r.to && bytes[at] != '\t' { at += 1 }
+        if at == r.to { fail malformed(args, "a submodule entry has no usable path") }
+        let path = parse_path(args, bytes[at + 1..r.to]) catch { _ => {
+            fail malformed(args, "a submodule entry has no usable path")
+        } }
+        out.insert(path)
+    }
+    out
+}
+
+/// Whether the parent directories of `path`, or `path` itself with `include_self`, hold a
+/// symbolic link on disk. They are inspected from the lint root outward, so a link is
+/// recognized before descending through it into a target that may be unreadable.
+priv fn is_beyond_symlink(root: str, path: doclint.RepoPath, include_self: bool, mut known: std.Map<str, bool>) -> bool needs { std.sys.Fs } fails { GitError } {
+    let raw = path.as_str()
+    for i in 0..raw.len() + 1 {
+        if i < raw.len() && raw.byte(i) != '/' { continue }
+        if i == raw.len() && !include_self { break }
+        let dir = doclint.text.cut(raw, 0, i)
+        let found = known.lookup(dir)
+        let is_link = match found {
+            .Some(v) => v,
+            .None => {
+                let at = on_disk(root, dir)
+                let v = is_symlink(at)?
+                known.insert(dir.clone(), v)
+                v
+            }
+        }
+        if is_link { return true }
+    }
+    false
+}
+
+priv fn is_symlink(at: str) -> bool needs { std.sys.Fs } fails { GitError } {
+    let st = std.sys.Fs.lstat(at) catch { e => {
+        if is_absent(e) { return false }
+        fail GitError { message: "cannot inspect `$at`: ${io_text(e)}" }
+    } }
+    st.kind is .Symlink
+}
+
+/// One flag per query, in order: `true` when an ignore rule matches (`check-ignore --stdin
+/// -z`). A path below a symbolic link or inside a submodule is never reported ignored,
+/// because the work tree's rules do not reach it.
+pub fn GitContext.ignored(g: GitContext, queries: Vec<IgnoreQuery>) -> Vec<bool> needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    if queries.is_empty() { return [] }
+    let links = gitlinks(g.root)?
+    let known: std.Map<str, bool> = Map.new()
+    let sent: std.BTreeSet<IgnoreQuery> = std.BTreeSet.new()
+    let batch = std.bytes.Bytes.new()
+    for q in queries {
+        if sent.contains(q) || in_submodule(q.path, links) || is_beyond_symlink(g.root, q.path, q.as_dir, mut known)? { continue }
+        // `./` keeps a leading `:` from being read as pathspec magic.
+        batch.push_str("./")
+        batch.push_str(q.path.as_str())
+        if q.as_dir { batch.push_byte('/') }
+        batch.push_byte(0)
+        sent.insert(q.clone())
+    }
+    if batch.is_empty() { return [false for _q in queries] }
+    // Exit 1 means "nothing ignored". `--literal-pathspecs` is unsupported here.
+    let args: Vec<str> = ["check-ignore", "--stdin", "-z"]
+    let stdout = run(g.root, args, .Some(batch), [0, 1])?
+    let bytes: [u8] = stdout.view_of()
+    let ignored: std.BTreeSet<IgnoreQuery> = std.BTreeSet.new()
+    for r in nul_records(bytes) {
+        let echoed = std.text.from_utf8_lossy(bytes[r.from..r.to])
+        let answer = echoed_query(echoed)
+        if answer is .Some(q) && sent.contains(q) {
+            ignored.insert(q.clone())
+        } else {
+            fail malformed(args, "`$echoed` was not in the batch")
+        }
+    }
+    [ignored.contains(q) for q in queries]
+}
+
+priv fn in_submodule(path: doclint.RepoPath, links: std.BTreeSet<doclint.RepoPath>) -> bool {
+    if links.is_empty() { return false }
+    let dir = path.parent()
+    while dir is .Some(d) {
+        if links.contains(d) { return true }
+        dir = d.parent()
+    }
+    false
+}
+
+priv fn echoed_query(echoed: str) -> Option<IgnoreQuery> {
+    let .Some(rest) = doclint.text.strip_prefix(echoed, "./") else { return .None }
+    let as_dir = rest.ends_with("/")
+    let raw = if as_dir { doclint.text.cut(rest, 0, rest.len() - 1) } else { rest.clone() }
+    let path = doclint.RepoPath.parse(raw) catch { _ => { return .None } }
+    .Some(IgnoreQuery { path, as_dir })
+}

@@ -1,0 +1,243 @@
+/// Inline exceptions: `<!-- doclint-disable-next-line RULE -- reason -->` comments
+/// (`src/workspace/exceptions.rs`).
+///
+/// A valid exception is no document content, so its bytes become spaces in the source and the
+/// parse forgets the comment. The document is not parsed again, because renderers see the
+/// comment and its effect on the block structure around it.
+namespace doclint.workspace
+
+/// Start of every comment this file owns; nothing else may use it.
+priv const PREFIX: str = "doclint-disable"
+/// The one supported directive.
+priv const DIRECTIVE: str = "doclint-disable-next-line"
+priv const OPEN: str = "<!--"
+priv const CLOSE: str = "-->"
+
+pub fn ExceptionDefect.message(d: ExceptionDefect) -> str {
+    match d {
+        .UnknownDirective(word) => "`$word` is unknown; only `$DIRECTIVE` exists",
+        .MissingRule => "it names no rule ID",
+        .MissingReason => "` -- ` and a reason must follow its one rule ID",
+        .UnknownRule(id) => "no rule has the ID `$id`",
+        .SemanticRule(id) => "`$id` is a semantic rule, which only a baseline can accept",
+        .OwnRule => "`EXC001` cannot be excused",
+        .SeveralLines => "the comment must end on the line it starts on",
+        .Unclosed => "no `-->` closes the comment, so it hides the text after it",
+        .AfterTableRow => "it follows its table row; write it inside the last cell",
+        .TrailingText => "text follows the comment on its line",
+        .InsideHtml => "the comment is inside a larger HTML block",
+    }
+}
+
+/// `true` when this exception hides a finding of `rule` at `position` in the same document.
+pub fn InlineException.excuses(e: InlineException, code: str, position: doclint.Position) -> bool {
+    let .At { line: at, .. } = position else { return false }
+    let .Valid { rule, line } = e.excuse else { return false }
+    line == .Some(at) && rule.code() == code
+}
+
+/// `true` when this exception hides `f`, a finding of the same document.
+pub fn InlineException.covers(e: InlineException, f: doclint.Finding) -> bool { e.excuses(f.code.code(), f.position) }
+
+/// `true` when an inline exception hides a finding of `rule` at `position`.
+pub fn LoadedDoc.excuses(d: LoadedDoc, rule: str, position: doclint.Position) -> bool {
+    for e in d.exceptions { if e.excuses(rule, position) { return true } }
+    false
+}
+
+/// Bytes of the valid inline exceptions, now spaces in `source`, in source order.
+pub fn LoadedDoc.blanked(d: LoadedDoc) -> Vec<doclint.text.Range> { valid_bytes(d.exceptions) }
+
+priv fn valid_bytes(exceptions: Vec<InlineException>) -> Vec<doclint.text.Range> {
+    let out: Vec<doclint.text.Range> = []
+    for e in exceptions { if e.excuse is .Valid { .. } { out.push(e.bytes) } }
+    out
+}
+
+/// Finds the exceptions of a parsed document and blanks the valid ones in `source` and
+/// `parsed`. Malformed ones stay ordinary comments.
+priv fn extract_exceptions(mut source: str, mut parsed: doclint.markdown.ParsedDoc, policy: doclint.config.CompiledPolicy) -> Vec<InlineException> {
+    if !source.contains(PREFIX) { return [] }
+    let found: Vec<InlineException> = []
+    for span in parsed.raw_html {
+        for bytes in comments(source, span.bytes) {
+            let text = doclint.text.cut(source, bytes.from, bytes.to)
+            if !comment_content(text).starts_with(PREFIX) { continue }
+            let place = CommentPlace {
+                alone: doclint.text.skip_space(source, span.bytes.from, bytes.from) == bytes.from,
+                in_table: starts_in_any(bytes, parsed.tables),
+                after: rest_of_line(source, bytes.to),
+            }
+            let excuse: Excuse = .Valid { rule: parse_exception(text, place, policy)?, line: .None } catch { d => .Defect(d) }
+            found.push(InlineException { text, position: parsed.line_index.position(source, bytes.from), excuse, bytes })
+        }
+    }
+    for bytes in after_table_rows(source, parsed) {
+        found.push(InlineException {
+            text: doclint.text.cut(source, bytes.from, bytes.to),
+            position: parsed.line_index.position(source, bytes.from),
+            excuse: .Defect(.AfterTableRow),
+            bytes,
+        })
+    }
+    found.sort_by { a, b => a.bytes.from.cmp(b.bytes.from) }
+    let valid = valid_bytes(found)
+    if valid.is_empty() { return found }
+    source = blank_out(source, valid)
+    let gone: Vec<doclint.text.Range> = []
+    for span in parsed.raw_html {
+        for bytes in valid { if bytes.overlaps(span.bytes) { gone.push(span.bytes); break } }
+    }
+    parsed.forget_html(gone)
+    // Once every exception is blank, stacked ones are skipped like empty lines.
+    for i in 0..found.len() {
+        let next: Option<Excuse> = match found[i].excuse {
+            .Valid { rule, .. } => {
+                let line: Option<u64> = match next_content(source, found[i].bytes.to) {
+                    .Some(at) => .Some(parsed.line_index.line(at)),
+                    .None => .None,
+                }
+                .Some(.Valid { rule: rule.clone(), line })
+            }
+            .Defect(_) => .None,
+        }
+        if next is .Some(excuse) { found[i].excuse = excuse.clone() }
+    }
+    found
+}
+
+/// `source` with every range of `gone`, sorted and disjoint, replaced by as many spaces.
+priv fn blank_out(source: str, gone: Vec<doclint.text.Range>) -> str {
+    let out = std.text.with_capacity(source.len())
+    let at: u64 = 0
+    for r in gone {
+        out.push(source[at..r.from])
+        for _i in 0..r.len() { out.push(" ") }
+        at = r.to
+    }
+    out.push(source[at..])
+    out
+}
+
+/// `true` when `inner` starts inside one of `outer`.
+priv fn starts_in_any(inner: doclint.text.Range, outer: Vec<doclint.text.Range>) -> bool {
+    for r in outer { if r.contains(inner.from) { return true } }
+    false
+}
+
+/// Exceptions in cells beyond the header's last column, which the parser drops: without this
+/// they would do nothing and go unreported.
+priv fn after_table_rows(source: str, parsed: doclint.markdown.ParsedDoc) -> Vec<doclint.text.Range> {
+    let read: Vec<doclint.text.Range> = [span.bytes for span in parsed.raw_html]
+    let out: Vec<doclint.text.Range> = []
+    for table in parsed.tables {
+        for bytes in comments(source, table) {
+            if !comment_content(source[bytes.from..bytes.to]).starts_with(PREFIX) { continue }
+            // Directly after a `|` it is a comment, not escaped or quoted text of a cell.
+            let i = bytes.from
+            while i > 0 && (source.byte(i - 1) == ' ' || source.byte(i - 1) == '\t') { i -= 1 }
+            if i > 0 && source.byte(i - 1) == '|' && !starts_in_any(bytes, read) { out.push(bytes) }
+        }
+    }
+    out
+}
+
+/// Byte ranges in `source` of the comments within `span`; an unclosed one reaches its end.
+priv fn comments(source: str, span: doclint.text.Range) -> Vec<doclint.text.Range> {
+    let out: Vec<doclint.text.Range> = []
+    let html = doclint.text.cut(source, span.from, span.to)
+    let at: u64 = 0
+    while doclint.text.find_from(html, OPEN, at) is .Some(start) {
+        at = match doclint.text.find_from(html, CLOSE, start + OPEN.len()) {
+            .Some(close) => close + CLOSE.len(),
+            .None => html.len(),
+        }
+        out.push(doclint.text.range(span.from + start, span.from + at))
+    }
+    out
+}
+
+/// Text between the delimiters of `comment`, trimmed.
+priv fn comment_content(comment: str) -> str {
+    let inner = doclint.text.strip_prefix(comment, OPEN) ?? comment.clone()
+    doclint.text.trim(doclint.text.strip_suffix(inner, CLOSE) ?? inner)
+}
+
+/// Where a comment is written.
+priv struct CommentPlace {
+    /// `false` when other HTML comes before the comment in its raw HTML span.
+    alone: bool
+    in_table: bool
+    /// The rest of its last line.
+    after: str
+}
+
+priv fn line_break(s: str, from: u64) -> Option<u64> {
+    for i in from..s.len() { if s.byte(i) == '\n' || s.byte(i) == '\r' { return .Some(i) } }
+    .None
+}
+
+priv fn rest_of_line(source: str, from: u64) -> str { doclint.text.cut(source, from, line_break(source, from) ?? source.len()) }
+
+/// The rule a `comment` excuses: known, deterministic, and not `EXC001`.
+priv fn parse_exception(comment: str, place: CommentPlace, policy: doclint.config.CompiledPolicy) -> doclint.RuleId fails { ExceptionDefect } {
+    if !comment.ends_with(CLOSE) { fail .Unclosed }
+    if line_break(comment, 0).is_some() { fail .SeveralLines }
+    if !place.alone { fail .InsideHtml }
+    // The `|` that closes a table row belongs to the table, not to the text.
+    let tail = doclint.text.trim(place.after)
+    if !(tail.is_empty() || (place.in_table && tail == "|")) { fail .TrailingText }
+    let (directive, names) = next_word(comment_content(comment))
+    if directive != DIRECTIVE { fail .UnknownDirective(directive) }
+    let (id, rest) = next_word(names)
+    if id.is_empty() || id == "--" { fail .MissingRule }
+    let (separator, reason) = next_word(rest)
+    if separator != "--" || reason.is_empty() { fail .MissingReason }
+    if doclint.BuiltinRule.from_code(id) is .Some(rule) {
+        if rule == .Exc001 { fail .OwnRule }
+        return .Builtin(rule)
+    }
+    for custom in policy.custom_rules {
+        if rule_id(custom) != id { continue }
+        if custom is .Semantic(_) { fail .SemanticRule(id) }
+        return .Custom(id)
+    }
+    fail .UnknownRule(id)
+}
+
+priv fn rule_id(rule: doclint.config.CustomRule) -> str {
+    match rule {
+        .Pattern(r) => r.header.id.clone(),
+        .Vocabulary(r) => r.header.id.clone(),
+        .PathRefs(r) => r.header.id.clone(),
+        .Registry(r) => r.header.id.clone(),
+        .Generated(r) => r.header.id.clone(),
+        .Facts(r) => r.header.id.clone(),
+        .Semantic(r) => r.header.id.clone(),
+    }
+}
+
+/// First whitespace-delimited word of `text` and the trimmed rest.
+priv fn next_word(text: str) -> (str, str) {
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if doclint.text.is_space(d.c) {
+            return (doclint.text.cut(text, 0, i), doclint.text.tail(text, doclint.text.skip_space(text, i, text.len())))
+        }
+        i += d.len
+    }
+    (text.clone(), "")
+}
+
+/// Offset of the first content on the lines after the one holding byte `from`. Lines of only
+/// whitespace and blockquote markers have none.
+priv fn next_content(source: str, from: u64) -> Option<u64> {
+    let .Some(i) = line_break(source, from) else { return .None }
+    while i < source.len() {
+        let d = std.text.decode_char(source, i)
+        if d.c != '>' && !doclint.text.is_space(d.c) { return .Some(i) }
+        i += d.len
+    }
+    .None
+}

@@ -1,0 +1,407 @@
+/// Loader tests over throwaway trees. Documents are built by hand, so nothing here parses
+/// Markdown or a config.
+namespace doclint.workspace
+
+priv fn test_path(raw: str) -> doclint.RepoPath fails { doclint.RepoPathError } { doclint.RepoPath.parse(raw)? }
+
+priv fn test_paths(raw: Vec<str>) -> Vec<doclint.RepoPath> fails { doclint.RepoPathError } {
+    let out: Vec<doclint.RepoPath> = []
+    for r in raw { out.push(test_path(r)?) }
+    out
+}
+
+priv fn shown(paths: Vec<doclint.RepoPath>) -> str { std.text.join([p.as_str().to_owned() for p in paths], " ") }
+
+priv fn write_test_file(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let at = doclint.git.on_disk(root, path)
+    std.sys.Fs.make_dir_all(std.path.parent(at)?)?
+    std.sys.write_text(at, text)?
+}
+
+priv fn test_globs(patterns: Vec<str>) -> doclint.config.GlobList fails { doclint.config.ConfigError } {
+    doclint.config.GlobList.compile(patterns, "test")?
+}
+
+priv fn test_policy() -> doclint.config.CompiledPolicy fails { doclint.config.ConfigError } {
+    let schemes: std.BTreeSet<str> = std.BTreeSet.new()
+    for s in ["ftp", "http", "https", "mailto", "tel"] { schemes.insert(s.clone()) }
+    doclint.config.CompiledPolicy {
+        settings: doclint.config.Settings {
+            include_set: test_globs(["**/*.md"])?, ignore_set: test_globs([".git/**", "node_modules/**"])?,
+            dir_prune_set: test_globs([".git", "node_modules"])?, respect_gitignore: false,
+            slugger: .Gfm, duplicate_heading_slugs: .Suffix,
+            admonition_tab_files: test_globs([])?, jsx_component_files: test_globs([])?,
+            external_schemes: schemes, reserved_heading_ids: std.BTreeSet.new(), root_link_base: .None,
+            generated_targets: test_globs([])?,
+            link_fallbacks: doclint.config.LinkFallbacks { extensions: [], index_files: [], aliases: std.BTreeMap.new() },
+            file_url_roots: [], ignore_unmounted_file_urls: [], baseline: .None,
+        },
+        selection: doclint.config.RuleSelection { select: .None, ignore: std.BTreeSet.new() },
+        kinds: [], custom_rules: [],
+    }
+}
+
+priv fn select_error(root: str, policy: doclint.config.CompiledPolicy, files: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let _ = Selection.select(root, policy, files, .None) catch { e => { return e.message() } }
+    ""
+}
+
+test "selection keeps hidden files and scopes by --file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ws-select")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        for f in ["docs/guide.md", ".github/README.md", "node_modules/pkg/README.md", "a.png", "skipped.md", ".ignore", ".gitignore"] {
+            write_test_file(root, f, "skipped.md\nbad[z-a]\n")?
+        }
+        std.sys.Fs.symlink("docs/guide.md", "$root/link.md")?
+        std.sys.Fs.symlink("docs", "$root/dir.md")?
+        std.sys.Fs.symlink("absent", "$root/dangling.md")?
+        std.sys.Fs.symlink("loop.md", "$root/loop.md")?
+        let policy = test_policy()?
+        let s = Selection.select(root, policy, [], .None)?
+        assert shown(s.targets) == ".github/README.md docs/guide.md link.md loop.md skipped.md"
+        assert shown(s.inventory) == ".github/README.md .gitignore .ignore a.png docs/guide.md link.md skipped.md"
+        assert shown(s.unresolved) == "loop.md"
+        assert (try s.require_targets(policy)).is_ok()
+
+        // Outside a repository, `respect_gitignore` reads no `.gitignore`, malformed or not.
+        policy.settings.respect_gitignore = true
+        assert Selection.select(root, policy, [], .None)?.inventory == s.inventory
+
+        let scoped = Selection.select(root, policy, ["./docs/../skipped.md", "a.png", "skipped.md"], .None)?
+        assert shown(scoped.targets) == "skipped.md"
+        assert select_error(root, policy, ["gone.md"]) == "`--file gone.md` does not name a file"
+        assert select_error(root, policy, ["docs"]) == "`--file docs` does not name a file"
+        assert select_error(root, policy, ["../x"]).starts_with("invalid `--file ../x`: ")
+        assert select_error(root, policy, ["loop.md"]) == "cannot read `$root/loop.md`: Too many levels of symbolic links (os error 40)"
+        assert select_error("$root/none", policy, []) == "cannot lint `$root/none`: No such file or directory (os error 2)"
+        assert select_error("$root/a.png", policy, []) == "cannot lint `$root/a.png`: not a directory"
+
+        policy.settings.include_set = test_globs(["*.rst"])?
+        let none = Selection.select(root, policy, [], .None)?
+        assert (try none.require_targets(policy)).is_err()
+    }
+}
+
+test "respect_gitignore applies nested rules, the exclude file, and the nearest repository" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ws-gitignore")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(t.path())?
+        write_test_file(root, ".git/info/exclude", "/personal/\n")?
+        write_test_file(root, ".gitignore", "docs/gen/*\n!docs/gen/keep.md\n*.tmp.md\n")?
+        write_test_file(root, "docs/sub/.gitignore", "skip.md\n")?
+        write_test_file(root, "nested/.git/HEAD", "")?
+        for f in ["docs/gen/a.md", "docs/gen/keep.md", "docs/sub/skip.md", "docs/b.md", "personal/n.md", "x.tmp.md", "nested/x.tmp.md"] {
+            write_test_file(root, f, "")?
+        }
+        let policy = test_policy()?
+        policy.settings.respect_gitignore = true
+        assert shown(Selection.select(root, policy, [], .None)?.targets) == "docs/b.md docs/gen/keep.md nested/x.tmp.md"
+        assert shown(Selection.select("$root/docs", policy, [], .None)?.targets) == "b.md gen/keep.md"
+        let changed = test_paths(["docs/b.md", "docs/gen/gone.md", "docs/gen/keep.md", "personal/deep/n.md"])?
+        assert shown(gitignored_changed(root, policy.settings, changed)?) == "docs/gen/gone.md personal/deep/n.md"
+
+        // A linked worktree reads the exclude file of the common Git directory.
+        write_test_file(root, "tree/.git", "gitdir: $root/.git/worktrees/tree\n")?
+        write_test_file(root, ".git/worktrees/tree/commondir", "../..\n")?
+        write_test_file(root, "tree/personal/n.md", "")?
+        write_test_file(root, "tree/a.md", "")?
+        assert shown(Selection.select("$root/tree", policy, [], .None)?.targets) == "a.md"
+
+        write_test_file(root, "docs/sub/.gitignore", "ok\nbad[z-a]\n")?
+        assert select_error(root, policy, []) == "cannot walk the lint root: $root/docs/sub/.gitignore: line 2: error parsing glob 'bad[z-a]': invalid range; 'z' > 'a'"
+    }
+}
+
+priv fn rule_hits(line: str, path: str) -> bool fails { IgnoreError } {
+    let rules: Vec<IgnoreRule> = []
+    add_rule(mut rules, line)?
+    file_verdict(IgnoreFile { base: "/r", rules }, "/r/$path", false) ?? false
+}
+
+test "ignore lines follow Git's spelling" {
+    assert rule_hits("a.md", "x/a.md")? && !rule_hits("/a.md", "x/a.md")? && rule_hits("/a.md", "a.md")?
+    assert rule_hits("*.md  ", "x/a.md")? && rule_hits("a\\ ", "a ")? && rule_hits("\\#a", "#a")?
+    assert !rule_hits("#a", "#a")? && !rule_hits("a/", "a")? && !rule_hits("!", "a")?
+    assert rule_hits("d/**", "d/x/y")? && !rule_hits("d/**", "d")? && rule_hits("**/**", "q/w")?
+    assert rule_hits("a[b.md", "a[b.md")? && rule_hits("a[[:digit:]].md", "a1.md")? && !rule_hits("a[[:digit:]].md", "ab.md")?
+    assert rule_hits("a[[:punct:]]", "a]")? && rule_hits("{a,b}.md", "b.md")?
+    assert (try rule_hits("a[z-.md", "a")).is_err() && rule_hits("a[", "a[")? && rule_hits("a[b-", "a[b-")?
+    assert excludes_setting("[core]\n\tExcludesFile = \"~/x\"\n") == .Some("~/x")
+    assert excludes_setting("# excludesfile = a\nexcludesfile = a b\n") == .None
+}
+
+test "wikilinks resolve deterministically to markdown first" {
+    provide { std.sys.Host } {
+        let files = test_paths(["LICENSE", "archive/2024/guide.md", "archive/guide.md", "assets/arch.png", "assets/guide.png",
+            "notes/guide.md", "notes/index.md", "src/guide.rs", "v1.2 notes.md"])?
+        let ix = PathIndex.new("/nonexistent", move files, [])
+        let all = "notes/guide.md archive/guide.md archive/2024/guide.md"
+        let cases = [
+            ("notes/index.md", "guide", all.clone()), ("notes/index.md", "guide.md", all),
+            ("archive/2024/x.md", "guide", "archive/2024/guide.md archive/guide.md notes/guide.md"),
+            ("top.md", "guide", "archive/guide.md notes/guide.md archive/2024/guide.md"),
+            // A path from the lint root outranks nearer suffix matches.
+            ("archive/2024/x.md", "notes/guide", "notes/guide.md"), ("notes/index.md", "2024/guide", "archive/2024/guide.md"),
+            ("notes/index.md", "/guide", "unresolved:guide"), ("notes/index.md", "/archive/guide.md", "archive/guide.md"),
+            ("notes/index.md", "guide.png", "assets/guide.png"), ("notes/index.md", "guide.rs", "src/guide.rs"),
+            ("notes/index.md", "LICENSE", "LICENSE"), ("notes/index.md", "v1.2 notes", "v1.2 notes.md"),
+            ("notes/index.md", "arch", "unresolved:arch"), ("notes/index.md", "./guide", "notes/guide.md"),
+            ("notes/index.md", "..\\archive\\guide", "archive/guide.md"), ("archive/2024/x.md", "./index", "unresolved:archive/2024/index"),
+            ("notes/index.md", "../../guide", "escapes"), ("notes/index.md", "x/../../../guide", "escapes"),
+            ("notes/index.md", "C:\\vault\\guide", "unresolved"),
+        ]
+        for c in cases {
+            let got = match ix.resolve_wikilink(test_path(c.0)?, c.1)? {
+                .Candidates(files) => shown(files),
+                .Unresolved(.Some(p)) => "unresolved:${p.as_str()}",
+                .Unresolved(.None) => "unresolved",
+                .EscapesRoot => "escapes",
+            }
+            assert got == c.2
+        }
+        assert distance(test_path("docs/a/x.md")?, test_path("docs/b/c/y.md")?) == 3
+        assert distance(test_path("top.md")?, test_path("a/b/c.md")?) == 2
+    }
+}
+
+test "remedies leave out Git and dependency directories at any depth" {
+    let files = test_paths([".git/config.json", "config.json", "docs/node_modules", "node_modules/pkg/config.json",
+        "packages/x/config.json", "packages/x/node_modules/dep/config.json"])?
+    let ix = PathIndex.new(".", move files, [])
+    assert ix.remedy_files() == [1, 2, 4]
+    assert ix.remedy_files_named("config.json") == [1, 4] && ix.remedy_files_named("node_modules") == [2]
+    assert ix.remedy_files_named("absent").is_empty()
+}
+
+test "the index reports disk state beyond the inventory" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ws-kinds")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        write_test_file(root, "docs/guide.md", "")?
+        write_test_file(root, "vendor/x.md", "")?
+        std.sys.Fs.make_dir_all("$root/loops")?
+        std.sys.Fs.symlink("self.md", "$root/loops/self.md")?
+        let ix = PathIndex.new(root, test_paths(["docs/guide.md"])?, test_paths(["loops/self.md"])?)
+        assert ix.kind(test_path("vendor/x.md")?)? == .File && ix.kind(test_path("vendor")?)? == .Directory
+        assert ix.kind(test_path("gone.md")?)? == .Missing && ix.kind(test_path("docs/guide.md/below")?)? == .Missing
+        assert (try ix.kind(test_path("loops/self.md")?)).is_err()
+        assert shown(ix.files_and_unresolved()) == "docs/guide.md loops/self.md"
+        // Only a lookup that depends on the unresolved link fails.
+        assert shown(ix.files_matching({ p => p.as_str() == "docs/guide.md" })?) == "docs/guide.md"
+        assert (try ix.files_matching({ _p => true })).is_err()
+        assert shown(ix.directories_matching({ p => p.as_str() == "docs" })?) == "docs"
+        assert (try ix.directories_matching({ _p => true })).is_err()
+        assert ix.resolve_wikilink(test_path("a.md")?, "guide")? is .Candidates(_)
+        assert (try ix.resolve_wikilink(test_path("a.md")?, "self")).is_err()
+    }
+}
+
+priv fn show_target(t: RepoTarget) -> str {
+    match t {
+        .Root => "root", .File(p) => "file ${p.as_str()}", .Directory(p) => "dir ${p.as_str()}",
+        .Generated(p) => "generated ${p.as_str()}", .Missing(p) => "missing ${p.as_str()}",
+    }
+}
+
+priv fn show_outcome(o: LinkOutcome) -> str {
+    match o {
+        .Repo { target, fragment, trailing_slash } => "${show_target(target)}${if trailing_slash { "/" } else { "" }}${show_fragment(fragment)}",
+        .EscapesRoot { decoded } => "escapes $decoded",
+        .AbsoluteLocal { decoded } => "absolute $decoded",
+        .MalformedUrl => "malformed",
+        .Invalid(why) => if why is .NullByte { "invalid nul" } else { "invalid utf8" },
+        .External { scheme } => "external $scheme",
+        .UnknownScheme { scheme } => "unknown $scheme",
+        .Wiki { candidates, .. } => "wiki ${shown(candidates)}",
+        .WikiUnresolved { .. } => "unresolved",
+        .FileUrl { url, fragment } => {
+            let location = match url.location {
+                .Repo { mount, target } => "$mount -> ${show_target(target)}",
+                .External { mount, path } => "$mount -> outside $path",
+                .Unmounted => "unmounted", .RemoteHost(host) => "host $host", .Ignored { prefix } => "ignored by $prefix",
+            }
+            "url ${url.path}${if url.literal_space { " (literal space)" } else { "" }}: $location${show_fragment(fragment)}"
+        }
+    }
+}
+
+priv fn show_fragment(f: Option<str>) -> str { match f { .Some(v) => " #$v", .None => "" } }
+
+priv fn test_span(from: u64) -> doclint.markdown.SourceSpan {
+    .{ bytes: doclint.text.range(from, from + 1), line: 1, col: from + 1, end_line: 1 }
+}
+
+priv fn test_link(destination: str) -> doclint.markdown.Link {
+    .{ destination: destination.clone(), kind: .Link, syntax: .Standard, span: test_span(0) }
+}
+
+/// The files the links below point at, outside the inventory so that each is looked up.
+priv fn link_tree(root: str) -> PathIndex needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, doclint.RepoPathError } {
+    let files = ["README.md", "assets/logo.png", "docs/a b.md", "docs/file%20name.md", "docs/guide.md", "docs/index.md", "docs/other.md", "docs/sub/deep.md"]
+    for f in files { write_test_file(root, f, "")? }
+    PathIndex.new(root, test_paths([f.clone() for f in files])?, [])
+}
+
+test "links resolve once into typed outcomes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ws-links")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ix = link_tree(t.path())?
+        let settings = test_policy()?.settings
+        let source = test_path("docs/guide.md")?
+        let cases = [
+            ("other.md", "file docs/other.md"), ("../README.md#install", "file README.md #install"),
+            ("#top", "file docs/guide.md #top"), ("", "file docs/guide.md"), ("/README.md", "file README.md"),
+            ("sub/", "dir docs/sub/"), ("..", "root"), ("nope.md?v=1#x", "missing docs/nope.md #x"), ("other.md#a?b", "file docs/other.md #a?b"),
+            ("a%20b.md", "file docs/a b.md"), ("file%2520name.md", "file docs/file%20name.md"),
+            ("other.md#caf%C3%A9", "file docs/other.md #caf\u{e9}"), ("..%2F..%2Foutside.md", "escapes ../../outside.md"),
+            ("bad%00.md", "invalid nul"), ("bad%FF.md", "invalid utf8"), ("C:\\notes\\a.md", "absolute C:\\notes\\a.md"),
+            ("\\server\\a.md", "absolute \\server\\a.md"), ("https://example.com/a.md#x", "external https"),
+            ("obsidian://open?vault=x", "unknown obsidian"), ("//cdn.example.com/x.js", "external "),
+            ("(https://example.com", "malformed"), ("(other.md", "missing docs/(other.md"),
+        ]
+        for c in cases { assert show_outcome(resolve_link(source, ix, settings, test_link(c.0))?) == c.1 }
+        let auto = doclint.markdown.Link { syntax: .Email, ..test_link("user@example.com") }
+        assert show_outcome(resolve_link(source, ix, settings, auto)?) == "external mailto"
+
+        settings.root_link_base = .Some(test_path("docs")?)
+        settings.generated_targets = test_globs(["docs/api/**"])?
+        settings.link_fallbacks.index_files = ["index.md"]
+        settings.link_fallbacks.extensions = [".md"]
+        settings.link_fallbacks.aliases.insert(".html", [".md"])
+        let published = [
+            ("/", "file docs/index.md/"), ("/other", "file docs/other.md"), ("/other.html", "file docs/other.md"),
+            ("/../README.md", "escapes /../README.md"), ("/api/x.md", "generated docs/api/x.md"), ("/other/", "missing docs/other/"),
+        ]
+        for c in published { assert show_outcome(resolve_link(source, ix, settings, test_link(c.0))?) == c.1 }
+        let image = doclint.markdown.Link { kind: .Image, ..test_link("/other") }
+        assert show_outcome(resolve_link(source, ix, settings, image)?) == "missing docs/other"
+    }
+}
+
+test "file URLs resolve through mounts at path boundaries" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ws-mounts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ix = link_tree(t.path())?
+        let settings = test_policy()?.settings
+        settings.file_url_roots = [
+            .{ prefix: "file://wsl.localhost/me", target: .LintRoot }, .{ prefix: "/mnt/vault/notes", target: .Repo(test_path("docs")?) },
+            .{ prefix: "file://nas/team", target: .External("/srv/team/") }, .{ prefix: "/mnt/vault", target: .LintRoot },
+        ]
+        settings.ignore_unmounted_file_urls = ["file://wsl.localhost"]
+        let source = test_path("README.md")?
+        let cases = [
+            ("file:///mnt/vault/README.md", "url /mnt/vault/README.md: /mnt/vault -> file README.md"),
+            ("FILE://localhost/mnt/vault/notes/other.md#top", "url /mnt/vault/notes/other.md: /mnt/vault/notes -> file docs/other.md #top"),
+            ("file:/mnt/vault/notes", "url /mnt/vault/notes: /mnt/vault/notes -> dir docs"), ("file:///mnt/vault", "url /mnt/vault: /mnt/vault -> root"),
+            ("file:///mnt/vault2/x.md", "url /mnt/vault2/x.md: unmounted"), ("file://server/mnt/vault/x.md", "url /mnt/vault/x.md: host server"),
+            ("file:///mnt/vault/notes/a b.md", "url /mnt/vault/notes/a b.md (literal space): /mnt/vault/notes -> file docs/a b.md"),
+            ("file:///mnt/vault/notes/../../etc/passwd", "url /mnt/etc/passwd: unmounted"), ("file:///mnt/vault/bad%00.md", "invalid nul"),
+            ("file://WSL.localhost/me/gone.md", "url /me/gone.md: file://wsl.localhost/me -> missing gone.md"),
+            ("file://wsl.localhost/other/x.md", "url /other/x.md: ignored by file://wsl.localhost"),
+            ("file://nas/team/C:/x.md", "url /team/C:/x.md: file://nas/team -> outside /srv/team/C:/x.md"),
+        ]
+        for c in cases { assert show_outcome(resolve_link(source, ix, settings, test_link(c.0))?) == c.1 }
+        let o = resolve_link(source, ix, settings, test_link("file:///mnt/vault/README.md#a"))?
+        assert o.has_fragment() && o.target_file().is_some()
+    }
+}
+
+priv fn empty_doc() -> doclint.markdown.ParsedDoc {
+    .{
+        line_index: .{ starts: [0] }, frontmatter: .Absent, body: doclint.text.range(0, 0), headings: [], anchors: [], raw_html: [],
+        tables: [], links: [], link_destinations: [], wikilinks: [], block_ids: [], code_blocks: [], inline_code: [], claim_units: [],
+    }
+}
+
+test "wikilinks, frontmatter links, and links share one list in source order" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ws-order")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ix = link_tree(t.path())?
+        let settings = test_policy()?.settings
+        let wiki = doclint.markdown.Wikilink { target: "a&#32;b", fragment: .Some(.Heading("x&amp;y%20z")), alias: .None, embed: true, span: test_span(9) }
+        let doc = empty_doc()
+        doc.links = [doclint.markdown.Link { span: test_span(20), ..test_link("docs/other.md") }, doclint.markdown.Link { span: test_span(5), ..test_link("docs/sub") }]
+        doc.wikilinks = [wiki.clone(), doclint.markdown.Wikilink { target: "", span: test_span(7), ..wiki.clone() }]
+        doc.frontmatter = .Parsed { entries: [], wikilinks: [.{ key: "up", link: .{ span: test_span(1), ..wiki }, provenance: .Exact }], body_start: 0 }
+        let links = resolve_links(test_path("README.md")?, doc, ix, settings)?
+        // YAML spells no HTML references, so the frontmatter target stays undecoded.
+        assert std.text.join([show_outcome(l.outcome) for l in links], "; ") == "unresolved; dir docs/sub; wiki README.md; wiki docs/a b.md; file docs/other.md"
+        assert links[0].origin == .FrontmatterWikilink { key: "up", provenance: .Exact } && links[3].kind == .Embed
+        assert links[3].outcome is .Wiki { fragment: .Some(.Heading("x&y z")), .. }
+        assert links[0].outcome is .WikiUnresolved { fragment: .Some(.Heading("x&amp;y z")), .. }
+
+        // Peers are other indexed documents, once each, or once per claim unit that holds the link.
+        doc.claim_units = [.{ kind: .Paragraph, span: .{ bytes: doclint.text.range(15, 30), line: 1, col: 1, end_line: 1 } }]
+        let loaded = LoadedDoc { path: test_path("README.md")?, source: "", parsed: doc, links, exceptions: [] }
+        let policy = test_policy()?
+        assert links_elsewhere(loaded) == [3, 4]
+        assert semantic_peers(ix, policy, loaded, .LinkedPair { targets: .None }) == [.{ link: 3, unit: .None }, .{ link: 4, unit: .None }]
+        assert semantic_peers(ix, policy, loaded, .ClaimCitation { targets: .None }) == [.{ link: 4, unit: .Some(0) }]
+        assert semantic_peers(ix, policy, loaded, .Doc).is_empty()
+    }
+}
+
+priv fn defect_of(comment: str, after: str) -> str fails { doclint.config.ConfigError } {
+    let place = CommentPlace { alone: true, in_table: true, after: after.clone() }
+    let policy = test_policy()?
+    let id = parse_exception(comment, place, policy) catch { d => { return d.message() } }
+    id.code()
+}
+
+test "exceptions name one known rule and a reason" {
+    let ok = "<!-- doclint-disable-next-line LNK001 -- moved soon -->"
+    assert defect_of(ok, "")? == "LNK001" && defect_of(ok, " | ")? == "LNK001"
+    assert defect_of(ok, " text")? == "text follows the comment on its line"
+    assert defect_of("<!-- doclint-disable LNK001 -- x -->", "")? == "`doclint-disable` is unknown; only `doclint-disable-next-line` exists"
+    assert defect_of("<!-- doclint-disable-next-line -->", "")? == "it names no rule ID"
+    assert defect_of("<!-- doclint-disable-next-line -- x -->", "")? == "it names no rule ID"
+    assert defect_of("<!-- doclint-disable-next-line LNK001 -->", "")? == "` -- ` and a reason must follow its one rule ID"
+    assert defect_of("<!-- doclint-disable-next-line LNK001 LNK002 -- x -->", "")? == "` -- ` and a reason must follow its one rule ID"
+    assert defect_of("<!-- doclint-disable-next-line EXC001 -- x -->", "")? == "`EXC001` cannot be excused"
+    assert defect_of("<!-- doclint-disable-next-line nope -- x -->", "")? == "no rule has the ID `nope`"
+    assert defect_of("<!-- doclint-disable-next-line LNK001\n-- x -->", "")? == "the comment must end on the line it starts on"
+    assert defect_of("<!-- doclint-disable-next-line LNK001 -- x", "")?.starts_with("no `-->` closes")
+}
+
+test "exceptions cover the next line with content" {
+    let source = "a <!-- x --> b <!-- y"
+    assert comments(source, doclint.text.range(0, source.len())) == [doclint.text.range(2, 12), doclint.text.range(15, 21)]
+    assert next_content("xx\n\n > \t\n> text", 1) == .Some(11) && next_content("xx", 0) == .None
+    assert blank_out("ab\u{e9}cd", [doclint.text.range(1, 4)]) == "a   cd"
+    let e = InlineException { text: "", position: .Document, excuse: .Valid { rule: .Builtin(.Lnk001), line: .Some(3) }, bytes: doclint.text.range(0, 1) }
+    assert e.excuses("LNK001", doclint.Position.at(3, 9)) && !e.excuses("LNK002", doclint.Position.at(3, 9))
+    assert !e.excuses("LNK001", doclint.Position.at(4, 1)) && !e.excuses("LNK001", .Document)
+}
+
+test "a table row hides exceptions after its last cell" {
+    let source = "|a|\n|-|\n|b| <!-- doclint-disable-next-line LNK001 -- x -->\n"
+    let doc = empty_doc()
+    doc.tables = [doclint.text.range(0, source.len())]
+    assert after_table_rows(source, doc) == [doclint.text.range(12, source.len() - 1)]
+    doc.raw_html = [test_span(12)]
+    assert after_table_rows(source, doc).is_empty()
+}
+
+test "a registry directory counts as touched when nothing unchanged is left" {
+    let changed: DiffScope = .Changed(.{ paths: test_paths(["a/x.md", "b/new.md", "c/gone.md"])?, submodules: [] })
+    let inventory = test_paths(["a/x.md", "a/y.md", "b/new.md"])?
+    assert shown(touched_dirs(test_paths(["a/x.md", "b/new.md", "c/gone.md"])?, inventory, changed)) == "b c"
+}
+
+test "loading fails with the first error in path order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let targets: Vec<doclint.RepoPath> = []
+        for i in 10..90 { targets.push(test_path("d$i.md")?) }
+        let ix = PathIndex.new("/nonexistent", [], [])
+        let s = Selection { inventory: [], unresolved: [], targets, diff: .NotRequested, frozen_changed: [], registries: std.BTreeMap.new() }
+        let why = (try LoadedDocs.load(s, ix, test_policy()?)).err()
+        assert why == .Some(.Io { path: "/nonexistent/d10.md", source: "No such file or directory (os error 2)" })
+    }
+}
