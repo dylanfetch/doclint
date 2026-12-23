@@ -1,0 +1,84 @@
+/// Ports of the tests in `src/semantic/mod.rs`; keys and bodies were printed by the Rust build.
+namespace doclint.semantic
+
+test "the model guard blocks subscription IDs but not near matches" {
+    for id in ["nace-ai/drex-max", "~typesafe/jev-latest", "antdigital/lingdt-decision-fast-1.0:free", "openai/chatgpt-4o-latest", "acme/subscriptions-classifier", "acme/agent-only1", "local-model"] {
+        assert ModelId.parse(id)?.as_str() == id
+    }
+    let blocked: Vec<(str, str)> = [
+        ("github-copilot/gpt-decider", "github-copilot"), ("ChatGPT/decider", "chatgpt"), ("~claude-max/decider", "claude-max"),
+        ("acme/Claude-Code-decider", "claude-code"), ("acme/decider:subscription", "subscription"),
+        ("acme/decider_agent.only", "agent-only"), ("codex-cli", "codex-cli"),
+    ]
+    for row in blocked {
+        let refused = try ModelId.parse(row.0)
+        assert refused == .Err(.Blocked(row.1.clone()))
+    }
+    for blank in ["", "  ", "\t\n"] { assert (try ModelId.parse(blank)) == .Err(.Blank) }
+    for bad in ["acme/de cider", "acme/decider\n", "acme/décider"] { assert (try ModelId.parse(bad)) == .Err(.Malformed) }
+    assert ModelRejection.Blocked("chatgpt").message() == "the model ID matches the subscription or agent-only marker `chatgpt`; pick a pay-as-you-go decision model listed by `doclint models`"
+}
+
+test "endpoints accept bare HTTPS and loopback origins" {
+    let rows: Vec<(str, str, EndpointKind)> = [
+        ("HTTPS://OpenRouter.ai:443/", "https://openrouter.ai", .OpenRouter),
+        ("https://openrouter.ai:8443", "https://openrouter.ai:8443", .Remote),
+        ("https://openrouter.ai.example.com", "https://openrouter.ai.example.com", .Remote),
+        ("https://a:+5", "https://a:5", .Remote),
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080", .Loopback),
+        ("http://LOCALHOST:080", "http://localhost", .Loopback),
+        ("http://[::1]:9000/", "http://[::1]:9000", .Loopback),
+        ("https://LOCALHOST:8443", "https://localhost:8443", .Loopback),
+    ]
+    for r in rows {
+        let e = Endpoint.parse(r.0)?
+        assert e.origin() == r.1 && e.kind() == r.2
+    }
+    assert Endpoint.parse("https://openrouter.ai")? == Endpoint.openrouter()
+    assert (try Endpoint.parse_loopback("https://openrouter.ai")) == .Err(.NotLoopback)
+}
+
+test "endpoints refuse everything else for the same reason as the Rust build" {
+    let rows: Vec<(str, EndpointError)> = [
+        ("http://openrouter.ai", .InsecureRemote), ("http://127.0.0.2:8080", .InsecureRemote), ("http://[::2]", .InsecureRemote),
+        ("http://:80", .InsecureRemote), ("https://key:secret@openrouter.ai", .Credentials), ("https://user:p%40@h", .Credentials),
+        ("https://openrouter.ai/api/v1", .NotBareOrigin), ("https://openrouter.ai/?key=secret", .NotBareOrigin),
+        ("https://openrouter.ai#secret", .NotBareOrigin), ("http://localhost/é", .NotBareOrigin), ("https://a//", .NotBareOrigin),
+        ("http://localhost:0", .InvalidPort), ("http://localhost:65536", .InvalidPort), ("http://localhost:", .InvalidPort),
+        ("http://localhost:80a", .InvalidPort), ("http://[::1]x", .InvalidPort),
+        ("ftp://localhost", .UnsupportedScheme), ("openrouter.ai", .UnsupportedScheme), ("/", .UnsupportedScheme),
+        ("*", .UnsupportedScheme), ("://x", .UnsupportedScheme), ("mailto:x", .UnsupportedScheme),
+        ("", .Malformed), ("https://", .Malformed), ("http:///x", .Malformed), ("http://local host", .Malformed),
+        ("http://[::1", .Malformed), ("http://a:b:c", .Malformed), ("http://a@", .Malformed), ("https://a%20b", .Malformed),
+        ("https://ex\"a", .Malformed), ("http://localhost/ x", .Malformed), ("x/y", .Malformed), ("https://a?b c", .Malformed),
+    ]
+    for r in rows { assert (try Endpoint.parse(r.0)) == .Err(r.1) }
+}
+
+priv fn request_to(origin: str, state: str) -> DecisionRequest {
+    DecisionRequest {
+        endpoint: endpoint_of(origin), model: model_of("typesafe/jev-1.13"), instructions: "Judge the doc.",
+        when_true: "The doc \"contradicts\" itself.", when_false: "The doc is consistent.\t\u{7f}é\u{1}", state: state.clone(),
+    }
+}
+
+test "keys and bodies are the bytes of the Rust build" {
+    let state = "# Title\n\u{8}\u{c}\\"
+    let remote = request_to("https://openrouter.ai", state)
+    assert remote.inference_key() == "28fda7fa0d1a541cb452a3ece36fdd5f38074a98e7614dddaa930c190b0bab61"
+    assert remote.body() == "{\"model\":\"typesafe/jev-1.13\",\"provider\":{\"data_collection\":\"deny\"},\"questions\":{\"defect\":{\"criteria\":{\"false\":\"The doc is consistent.\\t\u{7f}é\\u0001\",\"true\":\"The doc \\\"contradicts\\\" itself.\"},\"instructions\":\"Judge the doc.\",\"type\":\"noul\"}},\"state\":\"# Title\\n\\b\\f\\\\\"}"
+    let local = request_to("http://127.0.0.1:8080", state)
+    assert local.inference_key() == "8d5d37305e0ec6f0f9c216b0f36b624f4f55b06ffeafcf3e08ffef448ab63d5d"
+    assert !local.body().contains("provider")
+    assert digest(["unstaged", "+a\n"]) == "c8f4e9cac84832312a5f1b45686e1e05f1a9587c060601488290934df8ca20d9"
+    // The same bytes split differently between two fields are another inference.
+    assert digest(["ab", "c"]) != digest(["a", "bc"])
+    let hex = remote.inference_key()
+    assert is_digest(hex) && !is_digest(hex[1..]) && !is_digest(hex.replace("f", "F"))
+}
+
+test "scores are finite probabilities" {
+    assert Score.new(- 0.0) is .Some(s) && s.get().to_bits() == 0 && s.text() == "0"
+    assert !score_of(0.4999).is_defect() && score_of(0.5).is_defect()
+    for bad in [- 0.01f64, 1.01, 0.0 / 0.0, 1.0 / 0.0] { assert Score.new(bad).is_none() }
+}

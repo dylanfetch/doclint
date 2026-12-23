@@ -1,0 +1,136 @@
+/// Reports against text the Rust build printed for the same values.
+namespace doclint.semantic
+
+priv fn stopped() -> Report {
+    let cost = Accounting.new(usd("0.01"))
+    cost.replayed = 1
+    cost.fresh = 2
+    cost.catalog_cost = usd("0.000224")
+    cost.reported = .Partial { total: usd("0.00025"), omitted: 1 }
+    cost.settled = usd("0.000424")
+    cost.unresolved = .Some(usd("0.0031"))
+    let site = FailureSite { rule: "tone", file: path_of("d\"é.md"), position: doclint.Position.at(1, 19), mode: .LinkedPair, subject: "specs/two.md" }
+    let stop = Stop { reason: .UpstreamError, detail: "x `y`", billing_uncertain: true, failed_item: .Some(site), remaining_items: .Some(2) }
+    Report { stop: .Some(stop), cost }
+}
+
+priv const STOPPED_TEXT: str = "semantic: incomplete (upstream_error, billing uncertain): x `y`\nsemantic stopped: rule `tone` on d\"é.md:1:19 (linked_pair `specs/two.md`; 2 item(s) remaining)\nsemantic cost: 2 fresh, 1 replayed; settled 0.000424 USD of --max-cost 0.01 USD (catalog 0.000224 USD; reported 0.00025 USD, 1 response(s) reported no cost); 0.0031 USD stays reserved for a request that may have been billed\n"
+
+test "an incomplete report prints like the Rust build" {
+    let r = stopped()
+    assert !r.is_complete() && r.to_text() == STOPPED_TEXT
+    let want = """
+        {
+          "status": "incomplete",
+          "reason": "upstream_error",
+          "detail": "x `y`",
+          "billing_uncertain": true,
+          "failed_item": {
+            "rule": "tone",
+            "file": "d\\"é.md",
+            "line": 1,
+            "col": 19,
+            "mode": "linked_pair",
+            "subject": "specs/two.md"
+          },
+          "remaining_items": 2,
+          "cost": {
+            "max_cost_usd": "0.01",
+            "replayed": 1,
+            "fresh": 2,
+            "catalog_cost_usd": "0.000224",
+            "reported_cost": {
+              "status": "partial",
+              "total_usd": "0.00025",
+              "omitted_responses": 1
+            },
+            "settled_usd": "0.000424",
+            "unresolved_reservation_usd": "0.0031"
+          }
+        }
+        """
+    assert r.to_json() == want.trim()
+}
+
+test "a complete report prints like the Rust build" {
+    let r = Report { stop: .None, cost: Accounting.new(usd("0.01")) }
+    assert r.is_complete()
+    assert r.to_text() == "semantic: complete\nsemantic cost: 0 fresh, 0 replayed; settled 0 USD of --max-cost 0.01 USD (catalog 0 USD; nothing reported)\n"
+    let want = """
+        {
+          "status": "complete",
+          "cost": {
+            "max_cost_usd": "0.01",
+            "replayed": 0,
+            "fresh": 0,
+            "catalog_cost_usd": "0",
+            "reported_cost": {
+              "status": "no_fresh_calls"
+            },
+            "settled_usd": "0",
+            "unresolved_reservation_usd": null
+          }
+        }
+        """
+    assert r.to_json() == want.trim()
+}
+
+test "a rubric report prints like the Rust build" {
+    let cases: Vec<RubricCase> = [
+        RubricCase { path: path_of("bad.md"), expected: .Fail, observed: .Fail, items: 2, defects: 1, scores: [score_of(0.12), score_of(0.87)] },
+        RubricCase { path: path_of("good.md"), expected: .Pass, observed: .Fail, items: 3, defects: 1, scores: [score_of(1.0)] },
+        RubricCase { path: path_of("x.md"), expected: .Pass, observed: .Unfinished, items: 1, defects: 0, scores: [] },
+    ]
+    let r = RubricReport { rule: "links", cases, semantic: stopped() }
+    assert r.to_text() == "match       bad.md: expected fail, observed fail (1 of 2 item(s) defective; max score 0.87, min 0.12)\nMISMATCH    good.md: expected pass, observed fail (1 of 3 item(s) defective; 1 of 3 scored, score 1)\nunfinished  x.md: expected pass, observed unfinished (0 of 1 item(s) defective)\n${STOPPED_TEXT}verdict: incomplete (rule `links`: 1 matched, 1 mismatched, 1 unfinished)\n"
+    let head = """
+        {
+          "verdict": "incomplete",
+          "rule": "links",
+          "matched": 1,
+          "mismatched": 1,
+          "unfinished": 1,
+          "cases": [
+            {
+              "path": "bad.md",
+              "expected": "fail",
+              "observed": "fail",
+              "items": 2,
+              "defects": 1,
+              "max_score": 0.87,
+              "min_score": 0.12,
+              "scores": [
+                0.12,
+                0.87
+              ]
+            },
+            {
+              "path": "good.md",
+              "expected": "pass",
+              "observed": "fail",
+              "items": 3,
+              "defects": 1,
+              "max_score": 1.0,
+              "min_score": 1.0,
+              "scores": [
+                1.0
+              ]
+            },
+            {
+              "path": "x.md",
+              "expected": "pass",
+              "observed": "unfinished",
+              "items": 1,
+              "defects": 0
+            }
+          ],
+          "semantic": {
+            "status": "incomplete",
+        """
+    assert r.to_json().starts_with(head.trim())
+    assert r.exit_code() == 75
+    r.semantic.stop = .None
+    assert r.exit_code() == 1
+    r.cases.remove(1)?
+    assert r.exit_code() == 0
+}

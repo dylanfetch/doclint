@@ -1,0 +1,87 @@
+/// Ports of the tests in `src/semantic/cache.rs`, on a real directory.
+namespace doclint.semantic
+
+/// A digest of one repeated digit.
+priv fn repeated(fill: str) -> str {
+    let out = ""
+    for _ in 0..64u64 { out.push(fill) }
+    out
+}
+
+priv fn line_of(fill: str, noul: str) -> str { "{\"v\":1,\"inference_sha256\":\"${repeated(fill)}\",\"noul\":$noul}\n" }
+
+test "records replay after reopening and hold only digest and score" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cache-replay")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/$CACHE_FILE"
+        let cache = DecisionCache.open(dir.path())?
+        assert !std.sys.Fs.exists("${dir.path()}/.doclint")?
+        for row in [("a", 0.0f64), ("b", 1.0), ("c", 0.1 + 0.2), ("d", 0.0000001), ("a", 0.75)] {
+            cache.record(repeated(row.0), score_of(row.1))?
+            assert cache.lookup(repeated(row.0)) == .Some(score_of(row.1))
+        }
+        let again = DecisionCache.open(dir.path())?
+        for row in [("a", 0.75f64), ("b", 1.0), ("c", 0.1 + 0.2), ("d", 0.0000001)] {
+            assert again.lookup(repeated(row.0)) == .Some(score_of(row.1))
+        }
+        assert again.lookup(repeated("e")) == .None
+        // Byte for byte what the Rust build writes for these scores.
+        let want: Vec<str> = [line_of("a", "0"), line_of("b", "1"), line_of("c", "0.30000000000000004"), line_of("d", "0.0000001"), line_of("a", "0.75")]
+        assert std.sys.Fs.read_text(file)? == std.text.join(want, "")
+    }
+}
+
+test "a torn tail is ignored and repaired before the next append" {
+    provide { std.sys.Host } {
+        let torn = doclint.text.cut(line_of("b", "0.5"), 0, 40)
+        for prefix in [line_of("a", "0.25"), ""] {
+            let dir = std.r#test.TempDir.with_prefix("cache-torn")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            std.sys.Fs.make_dir_all("${dir.path()}/.doclint/cache")?
+            let file = "${dir.path()}/$CACHE_FILE"
+            std.sys.write_text(file, "$prefix$torn")?
+            let cache = DecisionCache.open(dir.path())?
+            assert cache.lookup(repeated("a")).is_some() == !prefix.is_empty() && cache.lookup(repeated("b")) == .None
+            cache.record(repeated("c"), score_of(0.5))?
+            assert std.sys.Fs.read_text(file)? == "$prefix${line_of("c", "0.5")}"
+        }
+    }
+}
+
+test "an invalid complete record is corruption, not a miss" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cache-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/.doclint/cache")?
+        let file = "${dir.path()}/$CACHE_FILE"
+        let good = line_of("a", "0.25")
+        let b = line_of("b", "0.5")
+        for bad in [
+            "{\"v\":1,\"inference_sha256\":\"zz\",\"noul\":0.5}\n", b.replace("\"v\":1", "\"v\":2"), line_of("b", "1.5"),
+            line_of("b", "\"0.5\""), b.replace("}\n", ",\"state\":\"x\"}\n"), b.replace("bbbb", "BBBB"),
+            "${doclint.text.cut(b, 0, 40)}\n", "\n", "\u{feff}\n",
+        ] {
+            std.sys.write_text(file, "$good$bad$good")?
+            let opened = try DecisionCache.open(dir.path())
+            let .Err(e) = opened else { assert false; return }
+            assert e == .Corrupt { path: file.clone(), line: 2 }
+            assert e.message().ends_with("has an invalid record on line 2; delete the file to rebuild it")
+        }
+    }
+}
+
+test "a failed write is an error and leaves memory unchanged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cache-write")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = DecisionCache.open(dir.path())?
+        std.sys.write_text("${dir.path()}/.doclint", "not a directory")?
+        let failed = try cache.record(repeated("a"), score_of(0.5))
+        assert failed.is_err() && cache.lookup(repeated("a")) == .None
+        // The same obstacle is a read error, not an empty cache.
+        let opened = try DecisionCache.open(dir.path())
+        let .Err(e) = opened else { assert false; return }
+        assert e.message() == "cannot use decision cache `${dir.path()}/$CACHE_FILE`: Not a directory (os error 20)"
+    }
+}

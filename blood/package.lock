@@ -19,6 +19,15 @@ Lock {
       path: "pkg/toml"
     }
     LockedDep {
+      name: "uint"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.20"
+      commit: "aca318dd3399d2e5fd63f1c4ac201eb34419c615"
+      hash: "blake3:74afabefc1f25287684c7aceab4776e8756173750c017eba4eb2371118cd8516"
+      path: "pkg/uint"
+    }
+    LockedDep {
       name: "yaml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

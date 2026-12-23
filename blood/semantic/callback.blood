@@ -1,0 +1,242 @@
+/// PKCE secrets and the loopback listener that waits for OpenRouter's OAuth redirect
+/// (`src/semantic/auth.rs`). No type here has a `Show`, so no secret can be printed by mistake.
+namespace doclint.semantic
+
+pub const CALLBACK_PATH: str = "/callback"
+priv const MAX_CALLBACK_REQUEST_BYTES: u64 = 16384
+priv const MAX_IGNORED_CONNECTIONS: u64 = 64
+priv const CONNECTION_IO_NS: u64 = 5000000000
+
+/// RFC 4648 section 5 base64url without padding.
+pub fn base64url(input: [u8]) -> str {
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = std.text.with_capacity(input.len() / 3 * 4 + 4)
+    let i: u64 = 0
+    while i < input.len() {
+        let left = input.len() - i
+        let b0 = input[i].to_u64()
+        let b1: u64 = if left > 1 { input[i + 1].to_u64() } else { 0 }
+        let b2: u64 = if left > 2 { input[i + 2].to_u64() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(table.byte((triple >> 18) & 63))
+        out.push_byte(table.byte((triple >> 12) & 63))
+        if left > 1 { out.push_byte(table.byte((triple >> 6) & 63)) }
+        if left > 2 { out.push_byte(table.byte(triple & 63)) }
+        i += 3
+    }
+    out
+}
+
+/// RFC 7636 `S256` verifier and challenge.
+pub struct PkcePair { pub code_verifier: str, pub code_challenge: str }
+
+pub fn PkcePair.from_entropy(entropy: [u8]) -> PkcePair {
+    let code_verifier = base64url(entropy)
+    let code_challenge = base64url(std.crypto.sha256(code_verifier))
+    PkcePair { code_verifier, code_challenge }
+}
+
+pub fn percent_encode(input: str) -> str {
+    let out = std.text.with_capacity(input.len())
+    let digits = "0123456789ABCDEF"
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if doclint.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push_byte(digits.byte((b / 16).to_u64()))
+            out.push_byte(digits.byte((b % 16).to_u64()))
+        }
+    }
+    out
+}
+
+/// Decodes one query component; `None` for a malformed escape or invalid UTF-8.
+pub fn decode_query(input: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == '%' {
+            if i + 2 >= input.len() { return .None }
+            let .Some(hi) = nibble(input.byte(i + 1)) else { return .None }
+            let .Some(lo) = nibble(input.byte(i + 2)) else { return .None }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(if b == '+' { ' ' } else { b })
+            i += 1
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn constant_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
+    diff == 0
+}
+
+/// Why no callback was accepted. No variant carries what the browser sent.
+@derive(Copy, Eq)
+pub enum CallbackError { Timeout, Denied, StateMismatch, Invalid }
+
+/// Authorization code of a callback query.
+pub fn validate_callback_query(query: str, expected_state: str) -> str fails { CallbackError } {
+    let code: Option<str> = .None
+    let state: Option<str> = .None
+    let denied = false
+    if !query.is_empty() {
+        for pair in query.split("&") {
+            let parts = doclint.text.split_once(pair, "=") ?? (pair.clone(), "")
+            let .Some(key) = decode_query(parts.0) else { fail .Invalid }
+            let .Some(value) = decode_query(parts.1) else { fail .Invalid }
+            if key == "error" && !value.is_empty() {
+                denied = true
+            } else if key == "code" {
+                if code.is_some() { fail .Invalid }
+                code = .Some(value)
+            } else if key == "state" {
+                if state.is_some() { fail .Invalid }
+                state = .Some(value)
+            }
+        }
+    }
+    // Denial comes first: OpenRouter omits `state` when the user denies access.
+    if denied { fail .Denied }
+    let .Some(returned) = state else { fail .StateMismatch }
+    if !constant_time_eq(expected_state, returned) { fail .StateMismatch }
+    let .Some(raw) = code else { fail .Invalid }
+    if !is_graphic(raw) { fail .Invalid }
+    raw
+}
+
+priv const TEXT: str = "text/plain; charset=utf-8"
+priv const HTML: str = "text/html; charset=utf-8"
+
+/// Answers one browser request. A browser that has gone away is not an error.
+priv fn answer(fd: std.os.Fd, status: str, extra: str, content_type: str, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\n${extra}content-type: $content_type\r\ncontent-length: ${body.len()}\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\nx-content-type-options: nosniff\r\nconnection: close\r\n\r\n$body")
+    let _ = try send_all(fd, out, std.sys.Clock.now() + CONNECTION_IO_NS)
+}
+
+priv fn page(title: str, heading: str, text: str) -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>$title</title></head><body><h1>$heading</h1><p>$text</p></body></html>\n"
+}
+
+/// Validated callback whose browser still waits, so it can be told the true outcome.
+pub linear struct PendingCallback { pub code: str, stream: std.os.Fd }
+
+pub fn PendingCallback.respond(move p: PendingCallback, ok: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let PendingCallback { code: _, stream } = move p
+    if ok {
+        answer(stream, "200 OK", "", HTML, page("doclint authenticated", "Authenticated with OpenRouter", "You can close this tab and return to your terminal."))
+    } else {
+        answer(stream, "500 Internal Server Error", "", HTML, page("doclint authentication failed", "Authentication failed", "Check your terminal for details and re-run <code>doclint auth login</code>."))
+    }
+    std.sys.Net.close_quiet(move stream)
+}
+
+/// Reads one request head. `None` when the browser sent nothing usable, which it was told.
+priv fn read_request(fd: std.os.Fd, deadline: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let got = recv_some(fd, mut bytes, deadline) catch { _ => .None }
+        if bytes.len() > MAX_CALLBACK_REQUEST_BYTES {
+            answer(fd, "431 Request Header Fields Too Large", "", TEXT, "Request headers too large.\n")
+            return .None
+        }
+        let text = std.text.from_utf8_lossy(bytes)
+        if text.contains("\r\n\r\n") || text.contains("\n\n") { return .Some(text) }
+        // A speculative connection of the browser sends nothing at all.
+        if got == .None || got == .Some(0) {
+            if bytes.is_empty() { return .None }
+            if got == .Some(0) { return .Some(text) }
+            answer(fd, "400 Bad Request", "", TEXT, "Malformed HTTP request.\n")
+            return .None
+        }
+    }
+}
+
+/// Method and target of a request, `None` when its first line is malformed.
+priv fn request_line(text: str) -> Option<(str, str)> {
+    let line = doclint.text.cut(text, 0, doclint.text.find(text, "\n") ?? text.len())
+    let words = (doclint.text.strip_suffix(line, "\r") ?? line.clone()).split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/") || line.contains("\u{fffd}") { return .None }
+    .Some((words[0].clone(), words[1].clone()))
+}
+
+/// Code of a valid callback; `None` for browser noise, which is answered and ignored.
+priv fn handle_connection(fd: std.os.Fd, deadline: u64, expected_state: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallbackError } {
+    let .Some(text) = read_request(fd, deadline) else { return .None }
+    let .Some(line) = request_line(text) else {
+        answer(fd, "400 Bad Request", "", TEXT, "Malformed HTTP request.\n")
+        return .None
+    }
+    if line.1.contains("#") {
+        answer(fd, "400 Bad Request", "", TEXT, "Invalid request target.\n")
+        return .None
+    }
+    let target = doclint.text.split_once(line.1, "?") ?? (line.1.clone(), "")
+    if target.0 != CALLBACK_PATH {
+        answer(fd, "404 Not Found", "", TEXT, "Not found.\n")
+        return .None
+    }
+    if line.0 != "GET" {
+        answer(fd, "405 Method Not Allowed", "allow: GET\r\n", TEXT, "Method not allowed.\n")
+        return .None
+    }
+    let code = validate_callback_query(target.1, expected_state) catch {
+        e => {
+            answer(fd, "400 Bad Request", "", HTML, page("doclint authentication not completed", "Authentication was not completed", "You can close this tab and return to your terminal."))
+            fail e
+        },
+    }
+    .Some(code)
+}
+
+/// Opens a non-blocking listener on `127.0.0.1` and a port the system picks.
+pub fn bind_callback() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Waits up to `timeout_ns` for the one valid callback and ignores browser noise before it.
+pub fn accept_callback(listener: std.os.Fd, timeout_ns: u64, expected_state: str) -> PendingCallback needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallbackError } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let ignored: u64 = 0
+    loop {
+        if std.sys.Clock.now() >= deadline { fail .Timeout }
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => .None,
+            _ => { fail .Invalid },
+        }
+        match move accepted {
+            .None => {
+                let ready = wait_ready(listener, false, deadline) catch { _ => { fail .Invalid } }
+                if !ready { fail .Timeout }
+            },
+            .Some(stream) => {
+                let io_deadline = std.num.min(deadline, std.sys.Clock.now() + CONNECTION_IO_NS)
+                let handled = try handle_connection(stream, io_deadline, expected_state)
+                match handled {
+                    .Ok(.Some(code)) => { return PendingCallback { code: code.clone(), stream: move stream } },
+                    .Ok(.None) => {
+                        std.sys.Net.close_quiet(move stream)
+                        ignored += 1
+                        if ignored >= MAX_IGNORED_CONNECTIONS { fail .Invalid }
+                    },
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move stream)
+                        fail e
+                    },
+                }
+            },
+        }
+    }
+}

@@ -1,0 +1,243 @@
+/// Outcome and cost of a Tier 3 run, and the `lint-rubric` report (`src/diagnostic.rs`,
+/// `src/semantic/budget.rs`).
+namespace doclint.semantic
+
+/// Typed cause of an incomplete run.
+@derive(Copy, Eq)
+pub enum IncompleteReason { BudgetExhausted, TransportError, UpstreamError, PreconditionFailed }
+
+pub fn IncompleteReason.name(r: IncompleteReason) -> str {
+    match r {
+        .BudgetExhausted => "budget_exhausted",
+        .TransportError => "transport_error",
+        .UpstreamError => "upstream_error",
+        .PreconditionFailed => "precondition_failed",
+    }
+}
+
+/// Redacted item where execution stopped: never document text, prompts, headers, response
+/// bodies, or credentials.
+@derive(Eq)
+pub struct FailureSite {
+    pub rule: str
+    pub file: doclint.RepoPath
+    pub position: doclint.Position
+    pub mode: doclint.SemanticMode
+    pub subject: str
+}
+
+/// Fail-closed stop of a run. `detail` holds fixed vocabulary, amounts, and local paths only;
+/// `billing_uncertain` says that a dispatched request may have been billed.
+@derive(Eq)
+pub struct Stop {
+    pub reason: IncompleteReason
+    pub detail: str
+    pub billing_uncertain: bool
+    pub failed_item: Option<FailureSite>
+    pub remaining_items: Option<u64>
+}
+
+/// A stop before anything was sent, so nothing can have been billed.
+pub fn Stop.precondition(detail: str) -> Stop {
+    Stop { reason: .PreconditionFailed, detail: detail.clone(), billing_uncertain: false, failed_item: .None, remaining_items: .None }
+}
+
+/// What the provider said the fresh requests of a run cost. `Partial` counts answers that
+/// reported no cost, which is not a cost of zero.
+@derive(Copy, Eq)
+pub enum ReportedCost {
+    NoFreshCalls
+    Complete(Picodollars)
+    Partial { total: Picodollars, omitted: u64 }
+}
+
+/// Cost evidence of one run. `settled` is what the cap was charged: per request, the greater of
+/// its catalog and reported cost. `unresolved` is the reservation of a request that was sent,
+/// gave no trustworthy result, and may have been billed.
+@derive(Copy, Eq)
+pub struct Accounting {
+    pub max_cost: Picodollars
+    pub replayed: u64
+    pub fresh: u64
+    pub catalog_cost: Picodollars
+    pub reported: ReportedCost
+    pub settled: Picodollars
+    pub unresolved: Option<Picodollars>
+}
+
+pub fn Accounting.new(cap: Picodollars) -> Accounting {
+    let zero = Picodollars.zero()
+    Accounting { max_cost: cap, replayed: 0, fresh: 0, catalog_cost: zero, reported: .NoFreshCalls, settled: zero, unresolved: .None }
+}
+
+/// One line: request counts, what was charged against the cap, and its evidence.
+pub fn Accounting.text(a: Accounting) -> str {
+    let out = "${a.fresh} fresh, ${a.replayed} replayed; settled ${a.settled.text()} USD of --max-cost ${a.max_cost.text()} USD (catalog ${a.catalog_cost.text()} USD; "
+    out.push(match a.reported {
+        .NoFreshCalls => "nothing reported)",
+        .Complete(total) => "reported ${total.text()} USD)",
+        .Partial { total, omitted } => "reported ${total.text()} USD, $omitted response(s) reported no cost)",
+    })
+    if a.unresolved is .Some(reserved) {
+        out.push("; ${reserved.text()} USD stays reserved for a request that may have been billed")
+    }
+    out
+}
+
+priv fn accounting_json(a: Accounting) -> str {
+    let reported = match a.reported {
+        .NoFreshCalls => "{\"status\":\"no_fresh_calls\"}",
+        .Complete(total) => "{\"status\":\"complete\",\"total_usd\":\"${total.text()}\"}",
+        .Partial { total, omitted } => "{\"status\":\"partial\",\"total_usd\":\"${total.text()}\",\"omitted_responses\":$omitted}",
+    }
+    let unresolved = match a.unresolved { .Some(p) => "\"${p.text()}\"", .None => "null" }
+    "{\"max_cost_usd\":\"${a.max_cost.text()}\",\"replayed\":${a.replayed},\"fresh\":${a.fresh},\"catalog_cost_usd\":\"${a.catalog_cost.text()}\",\"reported_cost\":$reported,\"settled_usd\":\"${a.settled.text()}\",\"unresolved_reservation_usd\":$unresolved}"
+}
+
+/// Outcome and cost of a Tier 3 run (`SemanticReport`). `stop` is `None` when it completed.
+pub struct Report { pub stop: Option<Stop>, pub cost: Accounting }
+
+pub fn Report.is_complete(r: Report) -> bool { r.stop.is_none() }
+
+/// Redacted failure site and remaining items of an incomplete run.
+priv fn stop_line(s: Stop) -> Option<str> {
+    let details: Vec<str> = []
+    let remaining = match s.remaining_items { .Some(n) => "$n item(s) remaining", .None => "" }
+    let .Some(site) = s.failed_item else {
+        if remaining.is_empty() { return .None }
+        return .Some(remaining)
+    }
+    if site.mode != .Doc || site.subject != "document" { details.push("${site.mode.name()} `${site.subject}`") }
+    if !remaining.is_empty() { details.push(remaining) }
+    let line = "rule `${site.rule}` on ${doclint.format_location(site.file, site.position)}"
+    if !details.is_empty() { line.push(" (${std.text.join(details, "; ")})") }
+    .Some(line)
+}
+
+/// Completion state with safe detail, an optional failure-site line, and cost evidence.
+pub fn Report.to_text(r: Report) -> str {
+    let out = ""
+    if r.stop is .Some(s) {
+        let billing = if s.billing_uncertain { ", billing uncertain" } else { "" }
+        out.push("semantic: incomplete (${s.reason.name()}$billing): ${s.detail}\n")
+        if stop_line(s) is .Some(line) { out.push("semantic stopped: $line\n") }
+    } else {
+        out.push("semantic: complete\n")
+    }
+    out.push("semantic cost: ${r.cost.text()}\n")
+    out
+}
+
+priv fn report_json(r: Report) -> str {
+    let fields: Vec<str> = []
+    if r.stop is .Some(s) {
+        fields.push("\"status\":\"incomplete\",\"reason\":\"${s.reason.name()}\",\"detail\":${quote(s.detail)},\"billing_uncertain\":${s.billing_uncertain}")
+        if s.failed_item is .Some(site) {
+            let at = match site.position { .Document => "", .At { line, col } => "\"line\":$line,\"col\":$col," }
+            fields.push("\"failed_item\":{\"rule\":${quote(site.rule)},\"file\":${quote(site.file.as_str())},$at\"mode\":\"${site.mode.name()}\",\"subject\":${quote(site.subject)}}")
+        }
+        if s.remaining_items is .Some(n) { fields.push("\"remaining_items\":$n") }
+    } else {
+        fields.push("\"status\":\"complete\"")
+    }
+    fields.push("\"cost\":${accounting_json(r.cost)}")
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// The report as a JSON object, pretty-printed with two spaces as `serde_json` does at depth 0.
+pub fn Report.to_json(r: Report) -> str { pretty(report_json(r)) }
+
+/// What a rule should decide about a case, and what a run decided about it. `Unfinished` means
+/// that the run stopped before the case was settled, which is not a pass.
+@derive(Copy, Eq)
+pub enum RubricVerdict { Pass, Fail, Unfinished }
+
+pub fn RubricVerdict.name(v: RubricVerdict) -> str {
+    match v { .Pass => "pass", .Fail => "fail", .Unfinished => "unfinished" }
+}
+
+/// One labeled case. `items` counts what the rule assembles from it, `defects` the finished
+/// items judged defective, and `scores` holds the finished items in order.
+@derive(Eq)
+pub struct RubricCase {
+    pub path: doclint.RepoPath
+    pub expected: RubricVerdict
+    pub observed: RubricVerdict
+    pub items: u64
+    pub defects: u64
+    pub scores: Vec<Score>
+}
+
+/// Lowest and highest score of the finished items.
+priv fn score_range(c: RubricCase) -> Option<(Score, Score)> {
+    if c.scores.is_empty() { return .None }
+    let low = c.scores[0]
+    let high = c.scores[0]
+    for s in c.scores {
+        if s < low { low = s }
+        if s > high { high = s }
+    }
+    .Some((low, high))
+}
+
+/// Result of one `lint-rubric` run. A mismatch fails the calibration whatever the severity of
+/// the rule, and an incomplete run makes the verdict incomplete whatever matched.
+pub struct RubricReport { pub rule: str, pub cases: Vec<RubricCase>, pub semantic: Report }
+
+/// How many cases matched, did not match, and stayed unfinished.
+priv fn tally(r: RubricReport) -> (u64, u64, u64) {
+    let matched: u64 = 0
+    let mismatched: u64 = 0
+    let unfinished: u64 = 0
+    for c in r.cases {
+        if c.observed == .Unfinished { unfinished += 1 }
+        else if c.observed == c.expected { matched += 1 }
+        else { mismatched += 1 }
+    }
+    (matched, mismatched, unfinished)
+}
+
+priv fn verdict_name(r: RubricReport) -> str {
+    if !r.semantic.is_complete() { "incomplete" } else if tally(r).1 > 0 { "fail" } else { "pass" }
+}
+
+/// `0` pass, `1` mismatch, `75` incomplete.
+pub fn RubricReport.exit_code(r: RubricReport) -> u8 {
+    if !r.semantic.is_complete() { 75 } else if tally(r).1 > 0 { 1 } else { 0 }
+}
+
+/// One line per case, the Tier 3 lines, and the verdict line.
+pub fn RubricReport.to_text(r: RubricReport) -> str {
+    let out = ""
+    for c in r.cases {
+        out.push(if c.observed == .Unfinished { "unfinished" } else if c.observed == c.expected { "match     " } else { "MISMATCH  " })
+        out.push("  ${c.path.as_str()}: expected ${c.expected.name()}, observed ${c.observed.name()} (${c.defects} of ${c.items} item(s) defective")
+        if score_range(c) is .Some(range) {
+            let n = c.scores.len()
+            out.push("; ")
+            if n < c.items { out.push("$n of ${c.items} scored, ") }
+            out.push(if n == 1 { "score ${range.1.text()}" } else { "max score ${range.1.text()}, min ${range.0.text()}" })
+        }
+        out.push(")\n")
+    }
+    out.push(r.semantic.to_text())
+    let (matched, mismatched, unfinished) = tally(r)
+    out.push("verdict: ${verdict_name(r)} (rule `${r.rule}`: $matched matched, $mismatched mismatched, $unfinished unfinished)\n")
+    out
+}
+
+pub fn RubricReport.to_json(r: RubricReport) -> str {
+    let rows: Vec<str> = []
+    for c in r.cases {
+        let row = "{\"path\":${quote(c.path.as_str())},\"expected\":\"${c.expected.name()}\",\"observed\":\"${c.observed.name()}\",\"items\":${c.items},\"defects\":${c.defects}"
+        if score_range(c) is .Some(range) {
+            let scores: Vec<str> = []
+            for s in c.scores { scores.push(json_f64(s.get())) }
+            row.push(",\"max_score\":${json_f64(range.1.get())},\"min_score\":${json_f64(range.0.get())},\"scores\":[${std.text.join(scores, ",")}]")
+        }
+        row.push("}")
+        rows.push(row)
+    }
+    let (matched, mismatched, unfinished) = tally(r)
+    pretty("{\"verdict\":\"${verdict_name(r)}\",\"rule\":${quote(r.rule)},\"matched\":$matched,\"mismatched\":$mismatched,\"unfinished\":$unfinished,\"cases\":[${std.text.join(rows, ",")}],\"semantic\":${report_json(r.semantic)}}")
+}

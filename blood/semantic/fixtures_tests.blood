@@ -1,0 +1,61 @@
+/// Fixtures of the semantic tests: a scripted transport and hand-built documents, so no test
+/// needs a server, a parser, or a config file.
+namespace doclint.semantic
+
+/// What a test reads back about one exchange.
+priv struct Sent { url: str, bearer: str, body: str, post: bool, loopback: bool }
+
+priv struct Script { replies: Vec<Result<str, Failure>>, next: u64, sent: Vec<Sent> }
+
+priv service ScriptControl {
+    fn reply(answer: Result<str, Failure>);
+    fn sent() -> Vec<Sent>;
+}
+
+priv fn script_send(state: Shared<Mutex<Script>>, out: Outbound) -> Vec<u8> fails { Failure } {
+    let bearer = if out.bearer is .Some(k) { k.reveal().to_owned() } else { "" }
+    let body = if out.body is .Some(b) { b.clone() } else { "" }
+    let answer: Result<str, Failure> = state.with_mutex { mut s =>
+        s.sent.push(Sent { url: out.url.clone(), bearer: bearer.clone(), body: body.clone(), post: out.body.is_some(), loopback: out.loopback })
+        s.next += 1
+        if s.next <= s.replies.len() { s.replies[s.next - 1].clone() } else { .Err(.Transport) }
+    }
+    match answer { .Ok(text) => std.bytes.of_str(text), .Err(f) => { fail f } }
+}
+
+/// Answers each exchange with the next scripted reply and records what was sent. An exchange
+/// past the script is a transport failure.
+pub layer Transport.Scripted: Transport, ScriptControl {
+    let state: Shared<Mutex<Script>> = Shared.new_mutex<Script>(Script { replies: [], next: 0, sent: [] })
+    fn send(out: Outbound, _limit: u64) -> Vec<u8> fails { Failure } { script_send(state, out)? }
+    fn reply(answer: Result<str, Failure>) { state.with_mutex { mut s => s.replies.push(answer.clone()) } }
+    fn sent() -> Vec<Sent> { state.with_mutex { mut s => s.sent.clone() } }
+}
+
+priv fn path_of(raw: str) -> doclint.RepoPath { doclint.RepoPath.parse(raw) catch { _ => { assert false; doclint.RepoPath.parse("x") ?? path_of("x") } } }
+
+/// A document whose facts the test fills in itself.
+priv fn doc_of(path: str, source: str) -> doclint.workspace.LoadedDoc {
+    doclint.workspace.LoadedDoc {
+        path: path_of(path), source: source.clone(), links: [], exceptions: [],
+        parsed: doclint.markdown.ParsedDoc {
+            line_index: doclint.markdown.LineIndex { starts: [0] }, frontmatter: .Absent,
+            body: doclint.text.range(0, source.len()), headings: [], anchors: [], raw_html: [], tables: [], links: [],
+            link_destinations: [], wikilinks: [], block_ids: [], code_blocks: [], inline_code: [], claim_units: [],
+        },
+    }
+}
+
+priv fn rule_of(id: str, context: doclint.config.SemanticContext) -> doclint.config.CustomRule {
+    .Semantic(doclint.config.SemanticRule {
+        header: doclint.config.RuleHeader { id: id.clone(), severity: .Warning, description: .None, message: .None, remedy: .None },
+        docs: doclint.config.DocMatcher { files: .None, exclude: doclint.config.GlobList.empty() },
+        when_true: "DEFECT", when_false: "CLEAN", context: context.clone(),
+    })
+}
+
+priv fn usd(text: str) -> Picodollars { Picodollars.parse(text) ?? Picodollars.of(std.u64.MAX) }
+priv fn model_of(id: str) -> ModelId { ModelId.parse(id) catch { _ => { assert false; model_of("x") } } }
+priv fn endpoint_of(origin: str) -> Endpoint { Endpoint.parse(origin) catch { _ => { assert false; Endpoint.openrouter() } } }
+priv fn score_of(v: f64) -> Score { Score.new(v) ?? score_of(0.0) }
+priv fn key_of(raw: str) -> ApiKey { ApiKey.new(raw) ?? key_of("x") }

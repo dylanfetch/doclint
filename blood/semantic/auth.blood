@@ -1,0 +1,196 @@
+/// `doclint auth login`, `status`, and `logout` (`src/semantic/auth.rs`). No failure carries a
+/// code, verifier, state, response body, or key.
+namespace doclint.semantic
+
+priv const AUTH_ROUTE: str = "/auth"
+priv const EXCHANGE_ROUTE: str = "/api/v1/auth/keys"
+priv const MAX_EXCHANGE_BYTES: u64 = 65536
+pub const LOGIN_TIMEOUT_NS: u64 = 300000000000
+
+pub enum AuthError {
+    Randomness
+    ConfigDirUnavailable
+    InvalidEnvKey
+    UnreadableStore { path: str, source: str }
+    CorruptStore { path: str }
+    WriteStore { path: str, source: str }
+    RemoveStore { path: str, source: str }
+    CallbackBind { source: str }
+    Callback(CallbackError)
+    Exchange(Failure)
+    Output { source: str }
+}
+
+pub fn AuthError.message(e: AuthError) -> str {
+    match e {
+        .Randomness => "cannot generate cryptographic randomness for PKCE",
+        .ConfigDirUnavailable => "cannot determine user config directory; set `XDG_CONFIG_HOME` or `HOME`",
+        .InvalidEnvKey => "`$API_KEY_ENV` is set to an invalid value; it must be printable ASCII without spaces (fix or unset it)",
+        .UnreadableStore { path, source } => "cannot read stored credentials `$path`: $source",
+        .CorruptStore { path } => "stored credentials `$path` are invalid; run `doclint auth login` or remove them with `doclint auth logout`",
+        .WriteStore { path, source } => "cannot save stored credentials `$path`: $source",
+        .RemoveStore { path, source } => "cannot remove stored credentials `$path`: $source",
+        .CallbackBind { source } => "cannot bind loopback OAuth callback listener: $source",
+        .Callback(.Timeout) => "timed out waiting for the OpenRouter authorization callback; re-run `doclint auth login` and complete sign-in in your browser",
+        .Callback(.Denied) => "OpenRouter authorization was denied or cancelled",
+        .Callback(.StateMismatch) => "OAuth callback state did not match this login session; re-run `doclint auth login`",
+        .Callback(.Invalid) => "OAuth callback did not contain a valid authorization code; re-run `doclint auth login`",
+        .Exchange(failure) => "cannot exchange OpenRouter authorization code: ${exchange_advice(failure)}",
+        .Output { source } => "cannot write login prompt: $source",
+    }
+}
+
+priv fn exchange_advice(f: Failure) -> str {
+    match f {
+        .Timeout => "the request timed out; retry `doclint auth login`",
+        .Transport => "the connection failed; check your network and proxy settings, then retry `doclint auth login`",
+        .Status(status) => "the server answered HTTP $status; the authorization code may have expired or been rejected — retry `doclint auth login`",
+        .ResponseTooLarge => "the response is larger than doclint accepts; retry `doclint auth login`",
+        .MalformedResponse => "the response did not contain a valid API key; retry `doclint auth login`",
+        .NoCurl => NO_CURL,
+        .MissingApiKey | .Credential(_) => "the exchange could not be completed; retry `doclint auth login`",
+    }
+}
+
+/// Opens a URL in the user's browser; `false` when no launcher is available.
+pub service Browser { fn open(url: str) -> bool; }
+
+pub layer Browser.System: Browser needs { std.sys.Process } {
+    fn open(url: str) -> bool {
+        let cmd = std.sys.command(if std.os.macos() { "open" } else { "xdg-open" })
+        cmd.args = [url.clone()]
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = .Null
+        options.stdout = .Null
+        options.stderr = .Null
+        options.detached = true
+        let child = std.sys.spawn_io(cmd, options) catch { _ => { return false } }
+        // The browser outlives this process.
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => {},
+            .Err(kept) => {
+                let std.sys.IoDetachError { child, error: _ } = move kept
+                child.abort()
+            },
+        }
+        true
+    }
+}
+
+pub fn authorization_url(e: Endpoint, callback_url: str, pkce: PkcePair, state: str) -> str {
+    "${e.url(AUTH_ROUTE)}?callback_url=${percent_encode(callback_url)}&code_challenge=${pkce.code_challenge}&code_challenge_method=S256&state=$state&key_label=doclint"
+}
+
+/// Exchanges the callback `code` and the PKCE verifier for an API key.
+pub fn exchange_code(e: Endpoint, code: str, pkce: PkcePair) -> ApiKey needs { Transport } fails { AuthError } {
+    let body = "{\"code\":${quote(code)},\"code_challenge_method\":\"S256\",\"code_verifier\":${quote(pkce.code_verifier)}}"
+    let out = Outbound { url: e.url(EXCHANGE_ROUTE), bearer: .None, body: .Some(body), loopback: e.kind() == .Loopback }
+    let answer = Transport.send(out, MAX_EXCHANGE_BYTES) catch { f => { fail .Exchange(f) } }
+    let .Some(root) = parse_json(answer) else { fail .Exchange(.MalformedResponse) }
+    let .Some(field) = sole_member(root, "key") else { fail .Exchange(.MalformedResponse) }
+    let .Some(raw) = text_of(field) else { fail .Exchange(.MalformedResponse) }
+    let .Some(key) = ApiKey.new(raw) else { fail .Exchange(.MalformedResponse) }
+    key
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { AuthError } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => { fail .Output { source: io_text(kind) } } }
+}
+
+priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { AuthError } {
+    base64url(std.sys.Random.bytes(n) catch { _ => { fail .Randomness } })
+}
+
+/// Runs the browser login against `e` and stores the resulting key.
+pub fn login(e: Endpoint, no_browser: bool, timeout_ns: u64) needs { Transport, Browser, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { AuthError } {
+    let .Some(path) = auth_file_path() else { fail .ConfigDirUnavailable }
+    let entropy = std.sys.Random.bytes(32) catch { _ => { fail .Randomness } }
+    let pkce = PkcePair.from_entropy(entropy)
+    let state = random_text(16)?
+    let listener = bind_callback() catch { std.sys.IoError { kind, .. } => { fail .CallbackBind { source: io_text(kind) } } }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { kind, .. } => { fail .CallbackBind { source: io_text(kind) } } }
+    let url = authorization_url(e, "http://127.0.0.1:$port$CALLBACK_PATH", pkce, state)
+
+    say("Open this URL in your browser to authenticate with OpenRouter:\n  $url\n")?
+    if !no_browser && !Browser.open(url) {
+        say("Could not open a browser automatically; open the URL above manually.\n")?
+    }
+    say("Waiting for authorization callback...\n")?
+
+    let pending = accept_callback(listener, timeout_ns, state) catch { why => { fail .Callback(why) } }
+    // The browser learns whether the key was obtained and saved, not only that it called back.
+    let saved: Result<(), AuthError> = try { save_key(e, pending.code, pkce, path)? }
+    PendingCallback.respond(move pending, saved.is_ok())
+    if saved is .Err(why) { fail why }
+
+    say("Authenticated with OpenRouter. Credentials saved to $path.\n")?
+    match env_key() {
+        .Valid(_) => say("Note: `$API_KEY_ENV` is set in your environment and takes precedence over stored credentials.\n")?,
+        .Invalid => say("Note: `$API_KEY_ENV` is set in your environment (currently invalid) and must be fixed or unset before stored credentials can be used.\n")?,
+        .Absent => {},
+    }
+}
+
+priv fn save_key(e: Endpoint, code: str, pkce: PkcePair, path: str) needs { Transport, std.sys.Fs } fails { AuthError } {
+    let key = exchange_code(e, code, pkce)?
+    write_stored_key(path, key) catch { std.sys.IoError { kind, .. } => { fail .WriteStore { path: path.clone(), source: io_text(kind) } } }
+}
+
+/// Reports the credential source and the state of the stored file, never key text. A valid
+/// environment variable wins over a broken file, which is an error otherwise.
+pub fn status(json: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { AuthError } {
+    let env = env_key()
+    if env == .Invalid { fail .InvalidEnvKey }
+    let path = auth_file_path()
+    let shown = if path is .Some(p) { p.clone() } else { "" }
+    let stored: StoredKey = if path is .Some(p) { read_stored_key(p) } else { .Absent }
+    if env == .Absent {
+        if stored is .Unreadable(source) { fail .UnreadableStore { path: shown, source: source.clone() } }
+        if stored is .Corrupt { fail .CorruptStore { path: shown } }
+    }
+    let from_env = env != .Absent
+    let present = stored is .Present(_)
+    if json {
+        let state = match stored { .Present(_) => "present", .Absent => "absent", .Unreadable(_) => "unreadable", .Corrupt => "corrupt" }
+        let file = if path.is_none() { "{\"state\":\"path_unavailable\"}" } else { "{\"state\":\"$state\",\"path\":${quote(shown)}}" }
+        let source = if from_env { "env_var" } else if present { "stored_file" } else { "none" }
+        let out = pretty("{\"authenticated\":${from_env || present},\"source\":\"$source\",\"stored_file\":$file}")
+        out.push("\n")
+        return out
+    }
+    if present && !from_env { return "authenticated: yes\nsource: stored file ($shown)\n" }
+    let file = if path.is_none() { "unavailable (no user config directory)" } else {
+        match stored {
+            .Present(_) => "$shown (present; overridden by $API_KEY_ENV)",
+            .Absent => "$shown (not present)",
+            .Unreadable(_) => "$shown (unreadable)",
+            .Corrupt => "$shown (invalid)",
+        }
+    }
+    if from_env { return "authenticated: yes\nsource: $API_KEY_ENV (environment variable)\nstored file: $file\n" }
+    "authenticated: no\nsource: none\nstored file: $file\nremedy: run `doclint auth login` or set `$API_KEY_ENV`\n"
+}
+
+/// Removes the stored credentials; removing nothing is a success.
+pub fn logout() -> str needs { std.sys.Env, std.sys.Fs } fails { AuthError } {
+    let .Some(path) = auth_file_path() else { fail .ConfigDirUnavailable }
+    let removed = try {
+        // `Fs.remove` would also delete an empty directory, which is not a credentials file.
+        if std.sys.Fs.stat(path)?.kind is .Dir { fail std.sys.io(.IsDir, path) }
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail .RemoveStore { path, source: io_text(kind) } }
+            false
+        },
+    }
+    let out = if removed { "Removed stored OpenRouter credentials ($path).\n" } else { "Not logged in (no stored credentials at $path).\n" }
+    match env_key() {
+        .Valid(_) => out.push("Note: `$API_KEY_ENV` is still set in your environment and will continue to be used until unset.\n"),
+        .Invalid => out.push("Note: `$API_KEY_ENV` is still set in your environment (currently invalid) and should be fixed or unset.\n"),
+        .Absent => {},
+    }
+    out
+}

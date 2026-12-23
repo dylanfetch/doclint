@@ -1,0 +1,43 @@
+/// Ports of the calibration tests in `src/semantic/execution_tests.rs`.
+namespace doclint.semantic
+
+test "labels are one per file" {
+    let cases = labels(["b.md", "./a.md"], ["c.md"])?
+    let shown: Vec<str> = []
+    for e in cases.entries_cloned() { shown.push("${e.0.as_str()}=${e.1.name()}") }
+    assert std.text.join(shown, " ") == "a.md=pass b.md=pass c.md=fail"
+    assert (try labels(["a.md"], [])) is .Err(.MissingLabel)
+    let twice = try labels(["a.md"], ["docs/../a.md"])
+    let .Err(e) = twice else { assert false; return }
+    assert e.message() == "case `a.md` is given more than once; label each file once"
+    let outside = try labels(["a.md"], ["../x.md"])
+    let .Err(e) = outside else { assert false; return }
+    assert e.message() == "invalid case `../x.md`: repository path `../x.md` escapes the repository root"
+}
+
+test "a rule is found by ID and takes a diff base only in diff mode" {
+    let rules: Vec<doclint.config.CustomRule> = [rule_of("tone", .Doc), rule_of("change", .Diff)]
+    assert find_rule(rules, "change")? == 1
+    assert (try find_rule(rules, "LNK001")) == .Err(.NotSemantic("LNK001"))
+    assert (try find_rule(rules, "nope")) == .Err(.UnknownRule("nope"))
+    assert (try check_diff_base(.Doc, .None)).is_ok() && (try check_diff_base(.Diff, .Some("main"))).is_ok()
+    assert (try check_diff_base(.Diff, .None)).err() == .Some(.NeedsDiffBase)
+    assert (try check_diff_base(.Doc, .Some("main"))).err() == .Some(.UnexpectedDiffBase(.Doc))
+}
+
+test "a defect settles a case and a stopped run leaves the rest unfinished" {
+    let docs: Vec<doclint.workspace.LoadedDoc> = [doc_of("a.md", "A"), doc_of("b.md", "B"), doc_of("c.md", "C"), doc_of("d.md", "D")]
+    // Pairs count for both members: (a, b) is defective, and (c, d) never finished.
+    let members: Vec<(u64, Entity)> = [(0, .Int(1)), (1, .Int(1)), (2, .Int(2)), (3, .Int(2))]
+    let all = doclint.workspace.LoadedDocs { docs: docs.clone(), is_target: [true, true, true, true] }
+    let items = entity_pairs(all, 0, "team", members)
+    let cases = labels(["c.md", "d.md"], ["a.md", "b.md"])?
+    check_items(cases, .SharedEntityPair, docs, items)?
+    let shown: Vec<str> = []
+    for c in compare(cases, docs, items, [score_of(0.9)]) { shown.push("${c.path.as_str()}=${c.observed.name()}/${c.items}/${c.defects}") }
+    assert std.text.join(shown, " ") == "a.md=fail/1/1 b.md=fail/1/1 c.md=unfinished/1/0 d.md=unfinished/1/0"
+    let done = compare(cases, docs, items, [score_of(0.9), score_of(0.1)])
+    assert done[2].observed == .Pass && done[2].scores == [score_of(0.1)]
+    let none = try check_items(cases, .Diff, docs, [])
+    assert none.err() == .Some(.NoItems { path: path_of("a.md"), mode: .Diff })
+}
