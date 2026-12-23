@@ -7,7 +7,7 @@ pub enum Value {
     Bool(bool)
     Num(u64)
     Str(str)
-    /// Already rendered JSON whose nested lines are indented from depth 0.
+    /// Already rendered JSON.
     Raw(str)
     List(Vec<Value>)
     /// Members in output order.
@@ -21,76 +21,34 @@ pub fn strings(items: Vec<str>) -> Value {
     .List(out)
 }
 
+/// `s` as a JSON string token.
 pub fn quote(s: str) -> str {
-    let out = std.text.with_capacity(s.len() + 2)
-    out.push("\"")
-    let hex = "0123456789abcdef"
-    for c in s.chars() {
-        if c == '"' { out.push("\\\"") }
-        else if c == '\\' { out.push("\\\\") }
-        else if c == '\n' { out.push("\\n") }
-        else if c == '\r' { out.push("\\r") }
-        else if c == '\t' { out.push("\\t") }
-        else if c == 8 { out.push("\\b") }
-        else if c == 12 { out.push("\\f") }
-        else if c < 32 {
-            out.push("\\u00")
-            out.push_byte(hex.byte((c >> 4).to_u64()))
-            out.push_byte(hex.byte((c & 15).to_u64()))
-        }
-        else { out.push_scalar(c) }
-    }
-    out.push("\"")
-    out
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out)
 }
 
 pub fn Value.render(v: Value) -> str {
-    let out = ""
-    write(v, 0, mut out)
-    out
+    let compact = v.compact()
+    std.json.format_pretty(compact) ?? compact
 }
 
-priv fn newline(depth: u64, mut out: str) {
-    out.push("\n")
-    for _ in 0..depth { out.push("  ") }
-}
-
-priv fn write(v: Value, depth: u64, mut out: str) {
+pub fn Value.compact(v: Value) -> str {
     match v {
-        .Null => out.push("null"),
-        .Bool(b) => out.push(if b { "true" } else { "false" }),
-        .Num(n) => out.push("$n"),
-        .Str(s) => out.push(quote(s)),
-        .Raw(s) => {
-            let lines = s.split("\n")
-            for i in 0..lines.len() {
-                if i > 0 { newline(depth, mut out) }
-                out.push(lines[i])
-            }
-        }
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => "$n",
+        .Str(s) => quote(s),
+        .Raw(s) => s.clone(),
         .List(items) => {
-            if items.is_empty() { out.push("[]"); return }
-            out.push("[")
-            for i in 0..items.len() {
-                if i > 0 { out.push(",") }
-                newline(depth + 1, mut out)
-                write(items[i], depth + 1, mut out)
-            }
-            newline(depth, mut out)
-            out.push("]")
+            let parts: Vec<str> = []
+            for i in items { parts.push(i.compact()) }
+            "[${std.text.join(parts, ",")}]"
         }
         .Object(members) => {
-            if members.is_empty() { out.push("{}"); return }
-            out.push("{")
-            for i in 0..members.len() {
-                if i > 0 { out.push(",") }
-                newline(depth + 1, mut out)
-                out.push(quote(members[i].0))
-                out.push(": ")
-                write(members[i].1, depth + 1, mut out)
-            }
-            newline(depth, mut out)
-            out.push("}")
+            let parts: Vec<str> = []
+            for m in members { parts.push("${quote(m.0)}:${m.1.compact()}") }
+            "{${std.text.join(parts, ",")}}"
         }
     }
 }

@@ -30,7 +30,7 @@ pub fn FrontmatterValue.matches_type(v: FrontmatterValue, expected: doclint.Fron
 pub fn is_calendar_date(s: str) -> bool {
     if s.len() != 10 { return false }
     for i in 0..10 {
-        let ok = if i == 4 || i == 7 { s.byte(i) == '-' } else { doclint.text.is_ascii_digit(s.byte(i)) }
+        let ok = if i == 4 || i == 7 { s.byte(i) == '-' } else { std.text.is_ascii_digit(s.byte(i)) }
         if !ok { return false }
     }
     let year = std.num.parse_u64(s[0..4]) ?? 0
@@ -236,7 +236,7 @@ priv fn plain_value(text: str) -> FrontmatterValue {
     if text == "false" || text == "False" || text == "FALSE" { return .Bool(false) }
     if (text.starts_with("0x") || text.starts_with("0o")) && text.len() > 2 {
         let digits: view str = text[2..]
-        if doclint.text.is_ascii_alnum(digits.byte(0)) {
+        if std.text.is_ascii_alnum(digits.byte(0)) {
             let radix: u8 = if text.byte(1) == 'x' { 16 } else { 8 }
             if (try std.num.parse_i64_radix(digits, radix)).ok() is .Some(n) { return .Int(n) }
         }
@@ -255,7 +255,7 @@ priv fn decimal(text: str) -> Option<i64> {
 
 priv fn digits_end(text: str, from: u64) -> u64 {
     let i = from
-    while i < text.len() && doclint.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
     i
 }
 

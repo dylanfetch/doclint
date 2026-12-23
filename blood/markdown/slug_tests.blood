@@ -43,7 +43,7 @@ test "every ASCII byte is kept, separated, or dropped" {
         let sample = "a"
         sample.push_byte(b)
         sample.push("b")
-        let gfm: str = if doclint.text.is_ascii_alnum(b) || b == '_' || b == '-' {
+        let gfm: str = if std.text.is_ascii_alnum(b) || b == '_' || b == '-' {
             doclint.text.ascii_lower(sample)
         } else if b == ' ' { "a-b" } else { "ab" }
         let toc: str = if b == '-' || b == ' ' || (b >= 9 && b <= 13) { "a-b" } else { gfm.clone() }

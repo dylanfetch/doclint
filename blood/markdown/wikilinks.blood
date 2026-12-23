@@ -98,7 +98,7 @@ priv fn body_block_ids(source: str, index: LineIndex, body: doclint.text.Range, 
         let next = match doclint.text.find_byte(source, '\n', line) { .Some(at) => at + 1, .None => body.to }
         let end = doclint.text.rskip_space(source, line, next)
         let id = end
-        while id > line && (b[id - 1] == '-' || doclint.text.is_ascii_alnum(b[id - 1])) { id -= 1 }
+        while id > line && (b[id - 1] == '-' || std.text.is_ascii_alnum(b[id - 1])) { id -= 1 }
         if id < end && id > line && b[id - 1] == '^' {
             let from = id - 1
             let alone = from == line || doclint.text.is_space(std.text.scalar_at(source, std.text.char_start_before(source, from)))

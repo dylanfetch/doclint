@@ -83,7 +83,7 @@ pub fn authorization_url(e: Endpoint, callback_url: str, pkce: PkcePair, state: 
 
 /// Exchanges the callback `code` and the PKCE verifier for an API key.
 pub fn exchange_code(e: Endpoint, code: str, pkce: PkcePair) -> ApiKey needs { Transport } fails { AuthError } {
-    let body = "{\"code\":${quote(code)},\"code_challenge_method\":\"S256\",\"code_verifier\":${quote(pkce.code_verifier)}}"
+    let body = "{\"code\":${doclint.json.quote(code)},\"code_challenge_method\":\"S256\",\"code_verifier\":${doclint.json.quote(pkce.code_verifier)}}"
     let out = Outbound { url: e.url(EXCHANGE_ROUTE), bearer: .None, body: .Some(body), loopback: e.kind() == .Loopback }
     let answer = Transport.send(out, MAX_EXCHANGE_BYTES) catch { f => { fail .Exchange(f) } }
     let .Some(root) = parse_json(answer) else { fail .Exchange(.MalformedResponse) }
@@ -94,7 +94,7 @@ pub fn exchange_code(e: Endpoint, code: str, pkce: PkcePair) -> ApiKey needs { T
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } fails { AuthError } {
-    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => { fail .Output { source: io_text(kind) } } }
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => { fail .Output { source: doclint.git.io_text(std.sys.io(kind, "")) } } }
 }
 
 priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { AuthError } {
@@ -107,9 +107,9 @@ pub fn login(e: Endpoint, no_browser: bool, timeout_ns: u64) needs { Transport, 
     let entropy = std.sys.Random.bytes(32) catch { _ => { fail .Randomness } }
     let pkce = PkcePair.from_entropy(entropy)
     let state = random_text(16)?
-    let listener = bind_callback() catch { std.sys.IoError { kind, .. } => { fail .CallbackBind { source: io_text(kind) } } }
+    let listener = bind_callback() catch { std.sys.IoError { kind, .. } => { fail .CallbackBind { source: doclint.git.io_text(std.sys.io(kind, "")) } } }
     defer std.sys.Net.close_quiet(move listener)
-    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { kind, .. } => { fail .CallbackBind { source: io_text(kind) } } }
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { kind, .. } => { fail .CallbackBind { source: doclint.git.io_text(std.sys.io(kind, "")) } } }
     let url = authorization_url(e, "http://127.0.0.1:$port$CALLBACK_PATH", pkce, state)
 
     say("Open this URL in your browser to authenticate with OpenRouter:\n  $url\n")?
@@ -134,7 +134,7 @@ pub fn login(e: Endpoint, no_browser: bool, timeout_ns: u64) needs { Transport, 
 
 priv fn save_key(e: Endpoint, code: str, pkce: PkcePair, path: str) needs { Transport, std.sys.Fs } fails { AuthError } {
     let key = exchange_code(e, code, pkce)?
-    write_stored_key(path, key) catch { std.sys.IoError { kind, .. } => { fail .WriteStore { path: path.clone(), source: io_text(kind) } } }
+    write_stored_key(path, key) catch { std.sys.IoError { kind, .. } => { fail .WriteStore { path: path.clone(), source: doclint.git.io_text(std.sys.io(kind, "")) } } }
 }
 
 /// Reports the credential source and the state of the stored file, never key text. A valid
@@ -153,7 +153,7 @@ pub fn status(json: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { AuthE
     let present = stored is .Present(_)
     if json {
         let state = match stored { .Present(_) => "present", .Absent => "absent", .Unreadable(_) => "unreadable", .Corrupt => "corrupt" }
-        let file = if path.is_none() { "{\"state\":\"path_unavailable\"}" } else { "{\"state\":\"$state\",\"path\":${quote(shown)}}" }
+        let file = if path.is_none() { "{\"state\":\"path_unavailable\"}" } else { "{\"state\":\"$state\",\"path\":${doclint.json.quote(shown)}}" }
         let source = if from_env { "env_var" } else if present { "stored_file" } else { "none" }
         let out = pretty("{\"authenticated\":${from_env || present},\"source\":\"$source\",\"stored_file\":$file}")
         out.push("\n")
@@ -182,7 +182,7 @@ pub fn logout() -> str needs { std.sys.Env, std.sys.Fs } fails { AuthError } {
         true
     } catch {
         std.sys.IoError { kind, .. } => {
-            if !(kind is .NotFound) { fail .RemoveStore { path, source: io_text(kind) } }
+            if !(kind is .NotFound) { fail .RemoveStore { path, source: doclint.git.io_text(std.sys.io(kind, "")) } }
             false
         },
     }

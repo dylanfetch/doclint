@@ -46,7 +46,7 @@ pub fn slugify(heading: str, dialect: doclint.SluggerDialect) -> str {
 }
 
 priv fn is_slug_char(c: u32) -> bool {
-    if c < 128 { return doclint.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_' }
+    if c < 128 { return std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_' }
     std.text.is_alphanumeric(std.text.Char(c)) || in_ranges(MARKS, c)
         || c == 0x203F || c == 0x2040 || c == 0x2054 || c == 0xFE33 || c == 0xFE34
         || (c >= 0xFE4D && c <= 0xFE4F) || c == 0xFF3F

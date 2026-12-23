@@ -19,7 +19,7 @@ pub enum Input {
 }
 
 priv fn document_json(d: doclint.workspace.LoadedDoc) -> str {
-    "{\"path\":${quote(d.path.as_str())},\"content\":${quote(d.source)}}"
+    "{\"path\":${doclint.json.quote(d.path.as_str())},\"content\":${doclint.json.quote(d.source)}}"
 }
 
 /// Deterministic JSON sent as the request state.
@@ -27,13 +27,13 @@ pub fn Input.state(in_: Input, docs: Vec<doclint.workspace.LoadedDoc>) -> str {
     match in_ {
         .Doc { doc } => "{\"mode\":\"doc\",\"document\":${document_json(docs[doc])}}",
         .Diff { doc, comparison, patch } =>
-            "{\"mode\":\"diff\",\"path\":${quote(docs[doc].path.as_str())},\"comparison\":${quote(comparison)},\"patch\":${quote(patch)}}",
+            "{\"mode\":\"diff\",\"path\":${doclint.json.quote(docs[doc].path.as_str())},\"comparison\":${doclint.json.quote(comparison)},\"patch\":${doclint.json.quote(patch)}}",
         .LinkedPair { source, linked } =>
             "{\"mode\":\"linked_pair\",\"source\":${document_json(docs[source])},\"linked\":${document_json(docs[linked])}}",
         .SharedEntityPair { entity_field, left, right } =>
-            "{\"mode\":\"shared_entity_pair\",\"entity_field\":${quote(entity_field)},\"documents\":[${document_json(docs[left])},${document_json(docs[right])}]}",
+            "{\"mode\":\"shared_entity_pair\",\"entity_field\":${doclint.json.quote(entity_field)},\"documents\":[${document_json(docs[left])},${document_json(docs[right])}]}",
         .ClaimCitation { doc, claim, cited } =>
-            "{\"mode\":\"claim_citation\",\"path\":${quote(docs[doc].path.as_str())},\"claim\":${quote(docs[doc].source[claim.from..claim.to])},\"cited\":${document_json(docs[cited])}}",
+            "{\"mode\":\"claim_citation\",\"path\":${doclint.json.quote(docs[doc].path.as_str())},\"claim\":${doclint.json.quote(docs[doc].source[claim.from..claim.to])},\"cited\":${document_json(docs[cited])}}",
     }
 }
 

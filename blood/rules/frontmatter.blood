@@ -344,7 +344,7 @@ priv fn date_part(name: str) -> Option<str> {
 priv fn is_date_shaped(s: str) -> bool {
     if s.len() != 10 { return false }
     for i in 0..10 {
-        let ok = if i == 4 || i == 7 { s.byte(i) == '-' } else { doclint.text.is_ascii_digit(s.byte(i)) }
+        let ok = if i == 4 || i == 7 { s.byte(i) == '-' } else { std.text.is_ascii_digit(s.byte(i)) }
         if !ok { return false }
     }
     true

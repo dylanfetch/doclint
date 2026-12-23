@@ -144,7 +144,7 @@ priv fn has_scheme(s: str) -> bool {
     let .Some(at) = doclint.text.find(s, "://") else { return false }
     for i in 0..at {
         let b = s.byte(i)
-        if !(doclint.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return false }
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return false }
     }
     true
 }
@@ -155,7 +155,7 @@ priv fn parse_port(raw: str) -> Option<u64> {
     if digits.is_empty() { return .None }
     let port: u64 = 0
     for i in 0..digits.len() {
-        if !doclint.text.is_ascii_digit(digits.byte(i)) { return .None }
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
         port = port * 10 + (digits.byte(i) - '0').to_u64()
         if port > 65535 { return .None }
     }
@@ -235,7 +235,7 @@ pub fn digest(fields: Vec<str>) -> str {
         framed.push_u64_le(f.len())
         framed.push_str(f)
     }
-    hex(std.crypto.sha256(framed))
+    std.enc.hex_str(std.crypto.sha256(framed))
 }
 
 /// Whether `s` is a digest as `digest` prints it.
@@ -243,7 +243,7 @@ pub fn is_digest(s: str) -> bool {
     if s.len() != 64 { return false }
     for i in 0..64 {
         let b = s.byte(i)
-        if !(doclint.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false }
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false }
     }
     true
 }
@@ -273,8 +273,8 @@ pub fn DecisionRequest.inference_key(r: DecisionRequest) -> str {
 /// JSON body of `POST /api/v1/decisions`, with keys in the sorted order `serde_json` gives them.
 pub fn DecisionRequest.body(r: DecisionRequest) -> str {
     let policy = data_collection(r)
-    let provider = if policy.is_empty() { "" } else { "\"provider\":{\"data_collection\":${quote(policy)}}," }
-    let criteria = "{\"false\":${quote(r.when_false)},\"true\":${quote(r.when_true)}}"
-    let question = "{\"criteria\":$criteria,\"instructions\":${quote(r.instructions)},\"type\":${quote(QUESTION_TYPE)}}"
-    "{\"model\":${quote(r.model.raw)},$provider\"questions\":{${quote(QUESTION_KEY)}:$question},\"state\":${quote(r.state)}}"
+    let provider = if policy.is_empty() { "" } else { "\"provider\":{\"data_collection\":${doclint.json.quote(policy)}}," }
+    let criteria = "{\"false\":${doclint.json.quote(r.when_false)},\"true\":${doclint.json.quote(r.when_true)}}"
+    let question = "{\"criteria\":$criteria,\"instructions\":${doclint.json.quote(r.instructions)},\"type\":${doclint.json.quote(QUESTION_TYPE)}}"
+    "{\"model\":${doclint.json.quote(r.model.raw)},$provider\"questions\":{${doclint.json.quote(QUESTION_KEY)}:$question},\"state\":${doclint.json.quote(r.state)}}"
 }

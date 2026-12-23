@@ -1,312 +1,67 @@
-/// Git ignore rules as the Rust `ignore` crate applies them: from files alone, never from the
-/// index, so a tracked file that a rule matches is ignored too.
+/// Git ignore rules for a walk, on the `walk` package's rule stack. They come from files alone,
+/// never from the index, so a tracked file that a rule matches is ignored too.
 namespace doclint.workspace
 
-/// How a compiled pattern is matched. Most rules name a file or an extension.
-priv enum IgnorePattern { Name(str), Suffix(str), Glob(doclint.config.GlobList) }
+/// The rules in force at one directory of the repository at `top`. Paths are relative to `top`.
+pub struct GitRules { priv top: str, priv stack: walk.Ignore }
 
-priv struct IgnoreRule { pattern: IgnorePattern, negated: bool, only_dir: bool }
-
-/// The rules of one ignore file, matched against paths below `base`.
-priv struct IgnoreFile { base: str, rules: Vec<IgnoreRule> }
-
-/// One directory that holds rules or a repository. `up` is the nearest such directory above.
-priv struct IgnoreDir {
-    up: Option<u64>
-    gitignore: IgnoreFile
-    exclude: IgnoreFile
-    has_git: bool
-    /// Whether this directory or one above it holds a repository.
-    in_repo: bool
-}
-
-/// Rules loaded so far. A directory without any reuses the entry above it.
-priv struct IgnoreRules { dirs: Vec<IgnoreDir>, global: IgnoreFile }
-
-/// Unreadable rules; `message` is what the `ignore` crate reports.
-priv struct IgnoreError { message: str }
-
-/// `true` for ignored, `false` for re-included, `None` when no rule matches.
-priv fn file_verdict(f: IgnoreFile, path: str, is_dir: bool) -> Option<bool> {
-    if f.rules.is_empty() { return .None }
-    let from = if f.base == "/" { 1 } else { f.base.len() + 1 }
-    let below: view str = path[from..]
-    let name_at = match doclint.text.rfind(below, "/") { .Some(at) => at + 1, .None => 0 }
-    let name: view str = below[name_at..]
-    let i = f.rules.len()
-    while i > 0 {
-        i -= 1
-        if f.rules[i].only_dir && !is_dir { continue }
-        let hit = match f.rules[i].pattern {
-            .Name(want) => name == want,
-            .Suffix(want) => name.ends_with(want),
-            .Glob(globs) => globs.matches_str(below),
-        }
-        if hit { return .Some(!f.rules[i].negated) }
-    }
-    .None
-}
-
-/// Whether the rules in force at entry `at` ignore the absolute `path`. The rules of the
-/// nearest repository apply, never those of one around it.
-priv fn is_ignored(r: IgnoreRules, at: Option<u64>, path: str, is_dir: bool) -> bool {
-    let .Some(first) = at else { return false }
-    if !r.dirs[first].in_repo { return false }
-    let exclude: Option<bool> = .None
-    let next = at
-    while next is .Some(i) {
-        let found = file_verdict(r.dirs[i].gitignore, path, is_dir)
-        if found is .Some(v) { return v }
-        if exclude is .None { exclude = file_verdict(r.dirs[i].exclude, path, is_dir) }
-        if r.dirs[i].has_git { break }
-        next = r.dirs[i].up
-    }
-    // Every `.gitignore` outranks `info/exclude`, which outranks the global rules.
-    if exclude is .Some(v) { return v }
-    file_verdict(r.global, path, is_dir) ?? false
-}
-
-/// Which names of interest a directory listing held.
+/// What `GitRules.leave` puts back.
 @derive(Copy)
-priv struct IgnoreNames { gitignore: bool, git: bool, jj: bool }
+pub struct Entered { priv mark: (u64, u64), priv repo: u64 }
+
+pub fn GitRules.none() -> GitRules { GitRules { top: "", stack: walk.Ignore.empty() } }
+
+/// The global rules of the repository at `top`.
+pub fn GitRules.new(top: str) -> GitRules needs { std.sys.Fs, std.sys.Env } {
+    let rules = GitRules { top: top.clone(), stack: walk.Ignore.empty() }
+    if walk.resolve_global_ignore_env() is .Some(path) { rules.read(path, "", .Global) }
+    rules
+}
+
+/// Adds the rules of the file at `path` for what is below `base`. An unreadable file has none.
+priv fn GitRules.read(mut r: GitRules, path: str, base: str, tier: walk.Tier) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return } }
+    r.stack.add_bytes_tiered(base, .UnderRoot, bytes.view_of(), tier)
+}
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try doclint.git.follow_kind(path)).is_ok() }
 
-/// Loads the rules of the absolute directory `dir`, below entry `up`, and returns the entry in
-/// force for what the directory holds.
-priv fn enter_dir(mut r: IgnoreRules, up: Option<u64>, dir: str, names: IgnoreNames) -> Option<u64> needs { std.sys.Fs } fails { IgnoreError } {
-    let git_kind: Option<std.sys.FileKind> = if names.git {
-        (try doclint.git.follow_kind(doclint.git.on_disk(dir, ".git"))).ok()
-    } else { .None }
-    let has_git = git_kind.is_some() || (names.jj && exists(doclint.git.on_disk(dir, ".jj")))
-    let errors: Vec<str> = []
-    let gitignore = if names.gitignore {
-        read_rules(doclint.git.on_disk(dir, ".gitignore"), dir, mut errors)
-    } else { IgnoreFile { base: dir.clone(), rules: [] } }
-    let common: Option<str> = if names.git { git_common_dir(dir, git_kind) } else { .None }
-    let exclude = match common {
-        .Some(at) => read_rules(doclint.git.on_disk(at, "info/exclude"), dir, mut errors),
-        .None => IgnoreFile { base: dir.clone(), rules: [] },
+/// Adds the rules that the directory `rel` holds. A nested repository starts afresh.
+pub fn GitRules.enter(mut r: GitRules, rel: str) -> Entered needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { r.top.clone() } else { doclint.git.on_disk(r.top, rel) }
+    let before = Entered { mark: r.stack.mark(), repo: r.stack.peek_repo() }
+    let dot_git = try doclint.git.follow_kind(doclint.git.on_disk(dir, ".git"))
+    if dot_git.is_ok() || exists(doclint.git.on_disk(dir, ".jj")) { let _ = r.stack.enter_repo() }
+    if dot_git is .Ok(kind) {
+        if git_common_dir(dir, kind) is .Some(common) { r.read(doclint.git.on_disk(common, "info/exclude"), rel, .Exclude) }
     }
-    if !errors.is_empty() { fail IgnoreError { message: std.text.join(errors, "\n") } }
-    if !has_git && gitignore.rules.is_empty() && exclude.rules.is_empty() { return up }
-    let above = match up { .Some(i) => r.dirs[i].in_repo, .None => false }
-    r.dirs.push(IgnoreDir { up, gitignore, exclude, has_git, in_repo: above || has_git })
-    .Some(r.dirs.len() - 1)
+    r.read(doclint.git.on_disk(dir, ".gitignore"), rel, .Gitignore)
+    before
 }
 
-/// Rules of the directories above the absolute `dir`, from the filesystem root down.
-priv fn enter_parents(mut r: IgnoreRules, dir: str) -> Option<u64> needs { std.sys.Fs } fails { IgnoreError } {
-    let all = IgnoreNames { gitignore: true, git: true, jj: true }
-    let at: Option<u64> = .None
-    let errors: Vec<str> = []
-    if dir != "/" {
-        for i in 0..dir.len() {
-            if dir.byte(i) != '/' { continue }
-            let parent = if i == 0 { "/" } else { doclint.text.cut(dir, 0, i) }
-            at = enter_dir(mut r, at, parent, all) catch { e => { errors.push(e.message.clone()); at } }
-        }
-    }
-    if !errors.is_empty() { fail IgnoreError { message: std.text.join(errors, "\n") } }
-    at
+pub fn GitRules.leave(mut r: GitRules, before: Entered) {
+    r.stack.rewind(before.mark)
+    r.stack.restore_repo(before.repo)
+}
+
+pub fn GitRules.ignores(r: GitRules, rel: [u8], is_dir: bool) -> bool {
+    r.stack.ignored_bytes(rel, if is_dir { .Dir } else { .File })
 }
 
 /// First line of the file at `path`.
 priv fn first_line(path: str) -> Option<str> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read(path) catch { _ => { return .None } }
-    if bytes.is_empty() { return .None }
-    let end: u64 = 0
-    while end < bytes.len() && bytes[end] != '\n' { end += 1 }
-    if end > 0 && end < bytes.len() && bytes[end - 1] == '\r' { end -= 1 }
-    (try std.text.from_utf8_slice(bytes.view_of()[0..end])).ok()
+    let text = std.sys.Fs.read_text(path) catch { _ => { return .None } }
+    if text.is_empty() { return .None }
+    .Some(doclint.text.trim_end_matches(text.split("\n")[0], "\r"))
 }
 
 /// Directory holding `info/exclude`: `.git` itself, or what the `commondir` of a linked
 /// worktree names. A submodule has none, so its exclude file is not read.
-priv fn git_common_dir(dir: str, kind: Option<std.sys.FileKind>) -> Option<str> needs { std.sys.Fs } {
+priv fn git_common_dir(dir: str, kind: std.sys.FileKind) -> Option<str> needs { std.sys.Fs } {
     let dot_git = doclint.git.on_disk(dir, ".git")
-    if !(kind is .Some(.File)) { return .Some(dot_git) }
+    if !(kind is .File) { return .Some(dot_git) }
     let .Some(line) = first_line(dot_git) else { return .None }
     let .Some(real) = doclint.text.strip_prefix(line, "gitdir: ") else { return .None }
     let .Some(common) = first_line(doclint.git.on_disk(real, "commondir")) else { return .None }
     if common.starts_with(".") { .Some(doclint.git.on_disk(real, common)) } else { .Some(common.clone()) }
-}
-
-/// Parses an ignore file. A missing or unreadable one has no rules, and one undecodable line
-/// alone is skipped; any other defect is reported.
-priv fn read_rules(path: str, base: str, mut errors: Vec<str>) -> IgnoreFile needs { std.sys.Fs } {
-    let out = IgnoreFile { base: base.clone(), rules: [] }
-    let bytes = std.sys.Fs.read(path) catch { _ => { return out } }
-    let found: Vec<str> = []
-    let undecodable: u64 = 0
-    let number: u64 = 0
-    let from: u64 = 0
-    while from < bytes.len() {
-        let end = from
-        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
-        let to = if end > from && end < bytes.len() && bytes[end - 1] == '\r' { end - 1 } else { end }
-        number += 1
-        let raw: view [u8] = bytes.view_of()[from..to]
-        from = end + 1
-        let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => {
-            found.push("$path: line $number: stream did not contain valid UTF-8")
-            undecodable += 1
-            continue
-        } }
-        let line = if number == 1 { doclint.text.trim_start_matches(text, "\u{feff}") } else { text }
-        add_rule(mut out.rules, line) catch { e => { found.push("$path: line $number: ${e.message}") } }
-    }
-    if found.len() == 1 && undecodable == 1 { return out }
-    for f in found { errors.push(f.clone()) }
-    out
-}
-
-priv fn trim_unescaped_spaces(line: str) -> str {
-    let last: Option<u64> = .None
-    let i: u64 = 0
-    while i < line.len() {
-        let b = line.byte(i)
-        if b == '\\' {
-            if i + 1 >= line.len() { return line.clone() }
-            i += 2
-            last = .None
-        } else {
-            if b != ' ' { last = .None } else if last is .None { last = .Some(i) }
-            i += 1
-        }
-    }
-    doclint.text.cut(line, 0, last ?? line.len())
-}
-
-/// Adds the rule one line of an ignore file spells, if it spells one.
-priv fn add_rule(mut rules: Vec<IgnoreRule>, raw: str) fails { IgnoreError } {
-    if raw.starts_with("#") { return }
-    let original = trim_unescaped_spaces(raw)
-    let line = original.clone()
-    let negated = false
-    let anchored = false
-    if line.starts_with("\\!") || line.starts_with("\\#") {
-        line = doclint.text.tail(line, 1)
-    } else {
-        if line.starts_with("!") { negated = true; line = doclint.text.tail(line, 1) }
-        if line.starts_with("/") { anchored = true; line = doclint.text.tail(line, 1) }
-    }
-    if line.is_empty() { return }
-    let only_dir = line.ends_with("/")
-    if only_dir {
-        line = doclint.text.cut(line, 0, line.len() - 1)
-        if line.ends_with("\\") { line = doclint.text.cut(line, 0, line.len() - 1) }
-    }
-    // `//` names nothing.
-    if anchored && line.is_empty() { return }
-    // Without a slash the pattern matches at any depth.
-    if !anchored && !line.contains("/") && line != "**" { line = "**/$line" }
-    // `dir/**` matches what is inside, not the directory.
-    if line.ends_with("/**") { line = "$line/*" }
-    if line == "**/" { line = "**" }
-    // Neither spelling is a path below the base, so such a rule matches nothing.
-    if line.starts_with("/") || line.starts_with("./") { return }
-    let pattern = compile_rule(line) catch { e => {
-        fail IgnoreError { message: "error parsing glob '$original': ${e.message}" }
-    } }
-    rules.push(IgnoreRule { pattern, negated, only_dir })
-}
-
-priv fn is_plain(s: str) -> bool {
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '*' || b == '?' || b == '[' || b == ']' || b == '{' || b == '}' || b == '\\' || b == '/' { return false }
-    }
-    !s.is_empty()
-}
-
-priv fn compile_rule(raw: str) -> IgnorePattern fails { IgnoreError } {
-    if doclint.text.strip_prefix(raw, "**/") is .Some(name) {
-        if is_plain(name) { return .Name(name.clone()) }
-        if name.starts_with("*") && is_plain(name[1..]) { return .Suffix(doclint.text.tail(name, 1)) }
-    }
-    .Glob(compile_glob(literal_brackets(raw))?)
-}
-
-/// Compiles one glob; a failure keeps only what follows `error parsing glob '…': `.
-priv fn compile_glob(glob: str) -> doclint.config.GlobList fails { IgnoreError } {
-    doclint.config.GlobList.compile([glob.clone()], "") catch { e => {
-        let why = e.message()
-        let from = match doclint.text.find(why, "'$glob': ") { .Some(at) => at + glob.len() + 4, .None => 0 }
-        fail IgnoreError { message: doclint.text.tail(why, from) }
-    } }
-}
-
-/// `glob` with every `[` that no `]` closes escaped, since Git reads it literally.
-priv fn literal_brackets(glob: str) -> str {
-    let out = ""
-    let i: u64 = 0
-    while i < glob.len() {
-        let len = std.text.decode_char(glob, i).len
-        if glob.byte(i) == '\\' && i + 1 < glob.len() { len = 1 + std.text.decode_char(glob, i + 1).len }
-        if glob.byte(i) == '[' {
-            let end = doclint.config.glob_class_end(glob, i)
-            if end is .Some(e) { len = e - i } else { out.push("\\") }
-        }
-        out.push(glob[i..i + len])
-        i += len
-    }
-    out
-}
-
-/// Global rules, matched from the repository root. A defective line is skipped, as Git's own
-/// configuration is not this repository's to fix.
-priv fn global_rules(git_root: str) -> IgnoreFile needs { std.sys.Fs, std.sys.Env } {
-    let ignored: Vec<str> = []
-    let none = IgnoreFile { base: git_root.clone(), rules: [] }
-    let .Some(path) = excludes_path() else { return none }
-    let kind = doclint.git.follow_kind(path) catch { _ => { return none } }
-    if !(kind is .File) { return none }
-    read_rules(path, git_root, mut ignored)
-}
-
-priv fn env_path(name: str) -> Option<str> needs { std.sys.Env } {
-    match std.sys.Env.var(name) { .Some(v) if !v.is_empty() => .Some(v), _ => .None }
-}
-
-/// `core.excludesFile` by Git's precedence, or the default place for it.
-priv fn excludes_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let home = env_path("HOME")
-    let xdg: Option<str> = match env_path("XDG_CONFIG_HOME") {
-        .Some(dir) => .Some(dir.clone()),
-        .None => match home { .Some(h) => .Some(doclint.git.on_disk(h, ".config")), .None => .None },
-    }
-    let configs: Vec<str> = []
-    if env_path("GIT_CONFIG_GLOBAL") is .Some(p) { configs.push(p.clone()) }
-    if home is .Some(h) { configs.push(doclint.git.on_disk(h, ".gitconfig")) }
-    if xdg is .Some(x) { configs.push(doclint.git.on_disk(x, "git/config")) }
-    configs.push(env_path("GIT_CONFIG_SYSTEM") ?? "/etc/gitconfig")
-    for config in configs {
-        let bytes = std.sys.Fs.read(config) catch { _ => { continue } }
-        let named = excludes_setting(std.text.from_utf8_lossy(bytes))
-        if named is .Some(p) {
-            if home is .Some(h) {
-                if p == "~" || p.starts_with("~/") { return .Some("$h${doclint.text.tail(p, 1)}") }
-            }
-            return .Some(p.clone())
-        }
-    }
-    match xdg { .Some(x) => .Some(doclint.git.on_disk(x, "git/ignore")), .None => .None }
-}
-
-/// Value of the first `excludesFile = value` line whose value holds no whitespace.
-priv fn excludes_setting(config: str) -> Option<str> {
-    for raw in config.split("\n") {
-        let line = doclint.text.trim(raw)
-        if line.len() < 12 || doclint.text.ascii_lower(line[..line.floor_char_boundary(12)]) != "excludesfile" { continue }
-        let rest = doclint.text.trim(line[12..])
-        if !rest.starts_with("=") { continue }
-        let value = doclint.text.trim(rest[1..])
-        if value.len() > 1 && value.starts_with("\"") { value = doclint.text.trim(value[1..]) }
-        if value.len() > 1 && value.ends_with("\"") { value = doclint.text.trim(value[..value.len() - 1]) }
-        let blank = value.is_empty()
-        for c in value.chars() { if doclint.text.is_space(c) { blank = true } }
-        if !blank { return .Some(value) }
-    }
-    .None
 }

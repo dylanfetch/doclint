@@ -42,7 +42,7 @@ priv fn trim_line_end(s: str) -> str {
 priv fn is_object_id(id: str) -> bool {
     for i in 0..id.len() {
         let b = id.byte(i)
-        if !(doclint.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
     }
     id.len() >= 40
 }

@@ -5,48 +5,23 @@ namespace doclint.cli
 @derive(Eq)
 pub struct CliError { pub message: str }
 
-/// `No such file or directory (os error 2)`.
-pub fn os_error(e: std.sys.IoError) -> str {
-    let code: i64 = match e.kind {
-        .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21, .NotEmpty => 39,
-        .Invalid => 22, .TimedOut => 110, .BrokenPipe => 32, .WouldBlock => 11, .UnexpectedEof => 0,
-        .Other { code } => code.to_i64(),
-    }
-    if code == 0 { return e.kind.message() }
-    "${e.kind.message()} (os error $code)"
-}
-
-/// Text of `path`, or the reason it cannot be read.
-pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { CliError } {
-    std.sys.Fs.read_text(path) catch {
+/// Text of the UTF-8 file at `path`.
+priv fn read_text(path: std.path.OsPath) -> str needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.read_text_os(path) catch {
         std.Malformed { .. } => { fail CliError { message: "stream did not contain valid UTF-8" } },
-        e => { fail CliError { message: os_error(e) } },
+        e => { fail CliError { message: doclint.git.io_text(e) } },
     }
 }
 
-/// Rust's `Path::join`.
-pub fn join_path(root: str, path: str) -> str {
-    if path.starts_with("/") || root.is_empty() { return path.clone() }
-    if root.ends_with("/") { "$root$path" } else { "$root/$path" }
-}
-
-/// Loads the policy for `root`. Only a missing default config yields the defaults; a broken
-/// link at that path is still an error.
-pub fn load_policy(root: str, explicit: Option<str>) -> doclint.config.CompiledPolicy needs { std.sys.Fs } fails { CliError } {
-    let path = match explicit { .Some(p) => p.clone(), .None => join_path(root, "doclint.toml") }
-    let read = try read_text(path)
-    let source = match read {
-        .Ok(text) => text.clone(),
-        .Err(e) => {
-            let absent = explicit.is_none() && e.message.ends_with("(os error 2)") && !is_link(path)
-            if !absent { fail CliError { message: (doclint.config.ConfigError.Read { path, source: e.message.clone() }).message() } }
-            ""
-        }
+/// Compiles the config at `explicit`, or `doclint.toml` below `root`. Only that default may be
+/// absent, which means the built-in rules; a broken link in its place is an error.
+pub fn load_policy(root: str, explicit: Option<std.path.OsPath>) -> doclint.config.CompiledPolicy needs { std.sys.Fs } fails { CliError } {
+    let path = match explicit { .Some(p) => p.clone(), .None => std.path.OsPath.from_str(root).join_str("doclint.toml") }
+    if explicit.is_none() && (try std.sys.Fs.stat_os(path)) is .Err(e) {
+        if e.kind is .NotFound { return doclint.config.compile("", root) catch { e => { fail CliError { message: e.message() } } } }
     }
+    let source = read_text(path) catch { e => {
+        fail CliError { message: (doclint.config.ConfigError.Read { path: path.to_str_lossy(), source: e.message.clone() }).message() }
+    } }
     doclint.config.compile(source, root) catch { e => { fail CliError { message: e.message() } } }
-}
-
-priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
-    let target = try std.sys.Fs.read_link(path)
-    target.is_ok()
 }

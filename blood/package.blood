@@ -9,6 +9,8 @@ Package {
         Dep { name: "regex", source: .Blood }
         Dep { name: "toml", source: .Blood }
         Dep { name: "uint", source: .Blood }
+        // `allow_ffi` covers one macOS directory call.
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "yaml", source: .Blood }
     ]
 }

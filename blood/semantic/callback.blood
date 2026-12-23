@@ -8,24 +8,7 @@ priv const MAX_IGNORED_CONNECTIONS: u64 = 64
 priv const CONNECTION_IO_NS: u64 = 5000000000
 
 /// RFC 4648 section 5 base64url without padding.
-pub fn base64url(input: [u8]) -> str {
-    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-    let out = std.text.with_capacity(input.len() / 3 * 4 + 4)
-    let i: u64 = 0
-    while i < input.len() {
-        let left = input.len() - i
-        let b0 = input[i].to_u64()
-        let b1: u64 = if left > 1 { input[i + 1].to_u64() } else { 0 }
-        let b2: u64 = if left > 2 { input[i + 2].to_u64() } else { 0 }
-        let triple = (b0 << 16) | (b1 << 8) | b2
-        out.push_byte(table.byte((triple >> 18) & 63))
-        out.push_byte(table.byte((triple >> 12) & 63))
-        if left > 1 { out.push_byte(table.byte((triple >> 6) & 63)) }
-        if left > 2 { out.push_byte(table.byte(triple & 63)) }
-        i += 3
-    }
-    out
-}
+pub fn base64url(input: [u8]) -> str { std.enc.base64_str(input, .UrlNoPad) }
 
 /// RFC 7636 `S256` verifier and challenge.
 pub struct PkcePair { pub code_verifier: str, pub code_challenge: str }
@@ -37,46 +20,16 @@ pub fn PkcePair.from_entropy(entropy: [u8]) -> PkcePair {
 }
 
 pub fn percent_encode(input: str) -> str {
-    let out = std.text.with_capacity(input.len())
-    let digits = "0123456789ABCDEF"
-    for i in 0..input.len() {
-        let b = input.byte(i)
-        if doclint.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' {
-            out.push_byte(b)
-        } else {
-            out.push("%")
-            out.push_byte(digits.byte((b / 16).to_u64()))
-            out.push_byte(digits.byte((b % 16).to_u64()))
-        }
-    }
+    let out = ""
+    std.url.encode_component(mut out, input)
     out
 }
 
 /// Decodes one query component; `None` for a malformed escape or invalid UTF-8.
 pub fn decode_query(input: str) -> Option<str> {
-    let out = std.bytes.Bytes.with_capacity(input.len())
-    let i: u64 = 0
-    while i < input.len() {
-        let b = input.byte(i)
-        if b == '%' {
-            if i + 2 >= input.len() { return .None }
-            let .Some(hi) = nibble(input.byte(i + 1)) else { return .None }
-            let .Some(lo) = nibble(input.byte(i + 2)) else { return .None }
-            out.push_byte(hi * 16 + lo)
-            i += 3
-        } else {
-            out.push_byte(if b == '+' { ' ' } else { b })
-            i += 1
-        }
-    }
-    (try out.to_str()).ok()
-}
-
-priv fn constant_time_eq(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    let diff: u8 = 0
-    for i in 0..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
-    diff == 0
+    let out = ""
+    let read = try std.enc.push_percent_decode_form(mut out, input)
+    if read.is_ok() { .Some(out) } else { .None }
 }
 
 /// Why no callback was accepted. No variant carries what the browser sent.
@@ -107,7 +60,7 @@ pub fn validate_callback_query(query: str, expected_state: str) -> str fails { C
     // Denial comes first: OpenRouter omits `state` when the user denies access.
     if denied { fail .Denied }
     let .Some(returned) = state else { fail .StateMismatch }
-    if !constant_time_eq(expected_state, returned) { fail .StateMismatch }
+    if !std.crypto.ct_eq(returned, expected_state) { fail .StateMismatch }
     let .Some(raw) = code else { fail .Invalid }
     if !is_graphic(raw) { fail .Invalid }
     raw

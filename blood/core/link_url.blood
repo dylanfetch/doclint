@@ -9,10 +9,10 @@ pub enum InvalidTarget { NullByte, InvalidUtf8 }
 /// Lowercase scheme and the text after its `:`. One letter is a Windows drive, not a scheme.
 pub fn scheme_of(destination: str) -> Option<(str, str)> {
     let .Some(at) = text.find(destination, ":") else { return .None }
-    if at < 2 || !text.is_ascii_alpha(destination.byte(0)) { return .None }
+    if at < 2 || !std.text.is_ascii_alpha(destination.byte(0)) { return .None }
     for i in 1..at {
         let b = destination.byte(i)
-        if !(text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-') { return .None }
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-') { return .None }
     }
     .Some((text.ascii_lower(destination[..at]), text.tail(destination, at + 1)))
 }
@@ -108,7 +108,7 @@ priv fn is_local(authority: str) -> bool {
 }
 
 priv fn is_drive(seg: str) -> bool {
-    seg.len() == 2 && text.is_ascii_alpha(seg.byte(0)) && seg.byte(1) == ':'
+    seg.len() == 2 && std.text.is_ascii_alpha(seg.byte(0)) && seg.byte(1) == ':'
 }
 
 priv fn is_host_name(authority: str) -> bool {
@@ -189,7 +189,7 @@ pub fn FileAddress.from_config(raw: str) -> FileAddress fails { PrefixError } {
         return from_config_url(pair.1)?
     }
     if two_separators(key) { fail .AmbiguousUnc }
-    let drive = key.len() >= 3 && text.is_ascii_alpha(key.byte(0)) && key.byte(1) == ':' && is_sep(key.byte(2))
+    let drive = key.len() >= 3 && std.text.is_ascii_alpha(key.byte(0)) && key.byte(1) == ':' && is_sep(key.byte(2))
     if !drive && !is_sep(key.byte(0)) { fail .Relative }
     assemble("", literal_segments(key)?)
 }

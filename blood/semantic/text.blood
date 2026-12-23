@@ -2,41 +2,6 @@
 /// and I/O failures as Rust prints them.
 namespace doclint.semantic
 
-/// `s` as a JSON string token: the escapes `serde_json` writes, and nothing else escaped.
-pub fn quote(s: str) -> str {
-    let out = std.text.with_capacity(s.len() + 2)
-    out.push("\"")
-    for c in s.chars() {
-        if c == '"' { out.push("\\\"") }
-        else if c == '\\' { out.push("\\\\") }
-        else if c == '\n' { out.push("\\n") }
-        else if c == '\r' { out.push("\\r") }
-        else if c == '\t' { out.push("\\t") }
-        else if c == 8 { out.push("\\b") }
-        else if c == 12 { out.push("\\f") }
-        else if c < 32 {
-            out.push(if c < 16 { "\\u000" } else { "\\u001" })
-            out.push_byte(hex_char((c % 16).to_u8()))
-        }
-        else { out.push_scalar(c) }
-    }
-    out.push("\"")
-    out
-}
-
-/// Lowercase hexadecimal digit of a value below 16.
-priv fn hex_char(v: u8) -> u8 { if v < 10 { v + '0' } else { v - 10 + 'a' } }
-
-/// Lowercase hexadecimal text of `bytes`.
-pub fn hex(bytes: [u8]) -> str {
-    let out = std.text.with_capacity(bytes.len() * 2)
-    for i in 0..bytes.len() {
-        out.push_byte(hex_char(bytes[i] / 16))
-        out.push_byte(hex_char(bytes[i] % 16))
-    }
-    out
-}
-
 /// `compact` as `serde_json::to_string_pretty` lays it out.
 pub fn pretty(compact: str) -> str { std.json.format_pretty(compact) ?? compact.clone() }
 
@@ -240,28 +205,4 @@ pub fn f64_of(v: std.json.Value) -> Option<f64> {
         },
         _ => .None,
     }
-}
-
-/// An I/O failure as Rust's `io::Error` prints it.
-pub fn io_text(kind: std.sys.IoKind) -> str {
-    let code: i32 = match kind {
-        .NotFound => std.os.ENOENT,
-        .Denied => std.os.EACCES,
-        .Exists => std.os.EEXIST,
-        .NotDir => std.os.ENOTDIR,
-        .IsDir => std.os.EISDIR,
-        .Invalid => std.os.EINVAL,
-        .NotEmpty => std.os.ENOTEMPTY,
-        .TimedOut => std.os.ETIMEDOUT,
-        .BrokenPipe => std.os.EPIPE,
-        .WouldBlock => std.os.EAGAIN,
-        .UnexpectedEof => { return "failed to fill whole buffer" },
-        .Other { code } => code,
-    }
-    "${kind.message()} (os error $code)"
-}
-
-/// Rust's `Path::join` for a relative `rest`.
-pub fn join_path(base: str, rest: str) -> str {
-    if base.is_empty() || base.ends_with("/") { "$base$rest" } else { "$base/$rest" }
 }

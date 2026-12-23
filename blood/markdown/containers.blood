@@ -121,10 +121,10 @@ priv fn is_admonition(line: str) -> bool {
     }
     if prefix != "!!!" && prefix != "???" && prefix != "???+" { return false }
     let end = next_space(line, start, line.len())
-    if !doclint.text.is_ascii_alpha(line.byte(start)) { return false }
+    if !std.text.is_ascii_alpha(line.byte(start)) { return false }
     for i in start..end {
         let c = line.byte(i)
-        if !(doclint.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false }
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false }
     }
     true
 }
@@ -145,7 +145,7 @@ priv fn component_marker(body: str, start: u64, end: u64) -> Marker {
     }
     if name.is_empty() || body.byte(name.from) < 'A' || body.byte(name.from) > 'Z' { return .None }
     for i in name.from..name.to {
-        if !(body.byte(i) == '-' || doclint.text.is_ascii_alnum(body.byte(i))) { return .None }
+        if !(body.byte(i) == '-' || std.text.is_ascii_alnum(body.byte(i))) { return .None }
     }
     if is_native_html(body[name.from..name.to]) { return .None }
     if closing { .Close(name) } else { .Open(name) }

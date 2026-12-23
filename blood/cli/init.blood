@@ -38,14 +38,15 @@ ignore_rules = []
 "#
 
 /// Creates `path` with the starter config, failing if anything already exists there.
-pub fn write_starter(path: str) needs { std.sys.Fs } fails { CliError } {
-    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => {
+pub fn write_starter(at: std.path.OsPath) needs { std.sys.Fs } fails { CliError } {
+    let path = at.to_str_lossy()
+    let fd = std.sys.Fs.open_os(at, .CreateNew) catch { e => {
         if e.kind is .Exists { fail CliError { message: "`$path` already exists; not overwriting it (delete it first to start over)" } }
-        fail CliError { message: "cannot write `$path`: ${os_error(e)}" }
+        fail CliError { message: "cannot write `$path`: ${doclint.git.io_text(e)}" }
     } }
     let written = try std.sys.Fs.write_all(fd, STARTER_CONFIG)
     std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
-    if written is .Err(e) { fail CliError { message: "cannot write `$path`: ${os_error(e)}" } }
+    if written is .Err(e) { fail CliError { message: "cannot write `$path`: ${doclint.git.io_text(e)}" } }
 }
 
 test "the starter config is the zero-config default" {

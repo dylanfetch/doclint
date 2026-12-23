@@ -58,7 +58,7 @@ priv fn syntax_message(msg: str) -> str {
 /// End of the bare or quoted word at `at`, at least one character long.
 priv fn lexeme_end(s: str, at: u64) -> u64 {
     let i = at
-    while i < s.len() && (doclint.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_' || s.byte(i) == '-') { i += 1 }
+    while i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_' || s.byte(i) == '-') { i += 1 }
     if i == at && at < s.len() { at + std.text.decode_char(s, at).len } else { i }
 }
 
@@ -188,7 +188,7 @@ priv fn scalar(raw: str) -> NodeVal {
 /// serde's `Unexpected` display.
 priv fn unexpected(v: NodeVal) -> str {
     match v {
-        .Str(s) => "string ${debug_str(s)}",
+        .Str(s) => "string ${doclint.text.debug_quote(s)}",
         .Int(n) => "integer `$n`",
         .Float(x) => "floating point `${float_text(x)}`",
         .Bool(b) => "boolean `$b`",
@@ -200,31 +200,6 @@ priv fn unexpected(v: NodeVal) -> str {
 priv fn float_text(x: f64) -> str {
     let s = "$x"
     if s.contains(".") || s.contains("e") || s.contains("n") { s } else { "$s.0" }
-}
-
-/// Rust's `{:?}` for a string, for the characters TOML text can hold.
-pub fn debug_str(s: str) -> str {
-    let out = "\""
-    for c in s.chars() {
-        if c == '"' { out.push("\\\"") }
-        else if c == '\\' { out.push("\\\\") }
-        else if c == '\n' { out.push("\\n") }
-        else if c == '\r' { out.push("\\r") }
-        else if c == '\t' { out.push("\\t") }
-        else if c == 0 { out.push("\\0") }
-        else if doclint.is_control(c) { out.push("\\u{${hex(c)}}") }
-        else { out.push_scalar(c) }
-    }
-    out.push("\"")
-    out
-}
-
-priv fn hex(c: u32) -> str {
-    let digits = "0123456789abcdef"
-    let out = ""
-    if c >= 16 { out.push_byte(digits.byte((c >> 4).to_u64())) }
-    out.push_byte(digits.byte((c & 15).to_u64()))
-    out
 }
 
 /// serde's list of accepted names: `` `a` ``, `` `a` or `b` ``, or `` one of `a`, `b`, `c` ``.

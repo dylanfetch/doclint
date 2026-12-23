@@ -219,10 +219,10 @@ priv fn compile_schemes(raw: Node) -> std.BTreeSet<str> fails { ConfigError } {
 priv fn normalize_scheme(raw: str, setting: str) -> str fails { ConfigError } {
     let lower = doclint.text.ascii_lower(doclint.text.trim(raw))
     let s = doclint.text.trim_end_matches(doclint.text.trim_end_matches(lower, "//"), ":")
-    let ok = !s.is_empty() && doclint.text.is_ascii_alpha(s.byte(0))
+    let ok = !s.is_empty() && std.text.is_ascii_alpha(s.byte(0))
     for i in 0..s.len() {
         let b = s.byte(i)
-        if !(doclint.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-') { ok = false }
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-') { ok = false }
     }
     if !ok { fail invalid(setting, "`$raw` is not a URL scheme such as `https`") }
     s

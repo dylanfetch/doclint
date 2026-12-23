@@ -36,7 +36,7 @@ priv fn regex_error(pattern: str, e: regex.Refused) -> str {
     if e.why == "a capture group name needs `>`" { from = pattern.len() }
     if e.why == "an unclosed character class" { to = from + 1 }
     if e.why == "a class range needs one scalar on each side, in order" && from > 0 { from -= 1; to = std.num.min(to, from + 3) }
-    if e.why == "an unknown escape" && from + 1 < pattern.len() && doclint.text.is_ascii_digit(pattern.byte(from + 1)) { why = "backreferences are not supported" }
+    if e.why == "an unknown escape" && from + 1 < pattern.len() && std.text.is_ascii_digit(pattern.byte(from + 1)) { why = "backreferences are not supported" }
     if e.why == "an unknown escape" && from + 1 == pattern.len() { why = "incomplete escape sequence, reached end of pattern prematurely" }
     if e.why.starts_with("`(?") && e.why.contains("is refused") { why = "look-around, including look-ahead and look-behind, is not supported" }
     if e.why == "an unknown group prefix is refused" { from = std.num.min(from + 2, pattern.len()); to = from + 1 }

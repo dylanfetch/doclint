@@ -125,9 +125,31 @@ pub fn ascii_lower(s: str) -> str {
     out
 }
 
-pub fn is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
-pub fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
-pub fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+
+/// Rust's `{:?}` for a string.
+pub fn debug_quote(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if doclint.is_control(c) { out.push("\\u{${hex_scalar(c)}}") }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex_scalar(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    if c >= 16 { out.push_byte(digits.byte((c >> 4).to_u64())) }
+    out.push_byte(digits.byte((c & 15).to_u64()))
+    out
+}
 
 test "trimming and splitting follow Rust" {
     assert trim("\u{a0} hi \n") == "hi"

@@ -182,7 +182,7 @@ priv fn below_prefix(written: str, prefix: str) -> Option<str> {
 }
 
 priv fn is_digits(s: str) -> bool {
-    for i in 0..s.len() { if !doclint.text.is_ascii_digit(s.byte(i)) { return false } }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
     !s.is_empty()
 }
 

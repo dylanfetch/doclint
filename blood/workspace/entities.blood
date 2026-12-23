@@ -11,7 +11,7 @@ priv fn numeric_entity(body: str) -> Option<str> {
     let value: u64 = 0
     while i < body.len() {
         let b = body.byte(i)
-        let digit: u8 = if doclint.text.is_ascii_digit(b) { b - '0' }
+        let digit: u8 = if std.text.is_ascii_digit(b) { b - '0' }
             else if hex && b >= 'a' && b <= 'f' { b - 'a' + 10 }
             else if hex && b >= 'A' && b <= 'F' { b - 'A' + 10 }
             else { return .None }

@@ -8,7 +8,7 @@ namespace doclint.semantic
 pub struct Run { pub findings: Vec<doclint.Finding>, pub report: Report }
 pub struct Output { pub stdout: str, pub exit: u8 }
 pub struct RubricOptions {
-    pub root: str, pub config: Option<str>, pub rule: str, pub pass: Vec<str>, pub fail_docs: Vec<str>
+    pub root: str, pub rule: str, pub pass: Vec<str>, pub fail_docs: Vec<str>
     pub model: str, pub max_cost: Option<str>, pub endpoint: Option<str>, pub diff_base: Option<str>, pub json: bool
 }
 
@@ -16,7 +16,7 @@ pub struct RubricOptions {
 pub fn check(root: str, policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, mut docs: doclint.workspace.LoadedDocs, rules: Vec<u64>, setup: Setup, diff_base: Option<str>) -> Run needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } {
     let items = assemble(root, policy, ix, mut docs, rules, diff_base) catch { e => { fail SemanticError { message: e.message() } } }
     let client = DecisionClient.for_endpoint(setup.endpoint)
-    let decided = provide { Transport.Loopback, Transport.Curl } { execute(root, setup, client, policy.custom_rules, docs.docs, items) }
+    let decided = provide { Transport.Curl } { execute(root, setup, client, policy.custom_rules, docs.docs, items) }
     let findings: Vec<doclint.Finding> = []
     for i in 0..decided.scores.len() {
         if !decided.scores[i].is_defect() { continue }
@@ -56,7 +56,7 @@ priv fn calibrate(options: RubricOptions, policy: doclint.config.CompiledPolicy,
     let items = assemble(root, policy, ix, mut docs, [at], options.diff_base) catch { e => { fail .Workspace(e) } }
     check_items(cases, mode, docs.docs, items)?
     let client = DecisionClient.for_endpoint(setup.endpoint)
-    let decided = provide { Transport.Loopback, Transport.Curl } { execute(root, setup, client, policy.custom_rules, docs.docs, items) }
+    let decided = provide { Transport.Curl } { execute(root, setup, client, policy.custom_rules, docs.docs, items) }
     let report = RubricReport {
         rule: options.rule.clone(), cases: compare(cases, docs.docs, items, decided.scores), semantic: decided.report,
     }
@@ -71,7 +71,7 @@ priv fn calibrate(options: RubricOptions, policy: doclint.config.CompiledPolicy,
 /// `doclint models` after the config was validated; `origin` is `DOCLINT_MODELS_ORIGIN`. The one
 /// request is a public `GET` without credentials.
 pub fn run_models(origin: Option<str>, json: bool) -> str needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } {
-    provide { Transport.Loopback, Transport.Curl } { list_models(origin, json)? }
+    provide { Transport.Curl } { list_models(origin, json)? }
 }
 
 pub fn list_models(origin: Option<str>, json: bool) -> str needs { Transport } fails { SemanticError } {
@@ -84,7 +84,7 @@ pub fn list_models(origin: Option<str>, json: bool) -> str needs { Transport } f
 }
 
 pub fn auth_login(no_browser: bool) needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } {
-    provide { Transport.Loopback, Transport.Curl, Browser.System } {
+    provide { Transport.Curl, Browser.System } {
         login(Endpoint.openrouter(), no_browser, LOGIN_TIMEOUT_NS) catch { e => { fail SemanticError { message: e.message() } } }
     }
 }

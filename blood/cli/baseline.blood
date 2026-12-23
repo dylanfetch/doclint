@@ -37,8 +37,9 @@ pub fn Baseline.parse(path: str, source: str) -> Baseline fails { CliError } {
     Baseline { accepted }
 }
 
-pub fn Baseline.read(path: str) -> Baseline needs { std.sys.Fs } fails { CliError } {
-    let source = read_text(path) catch { e => { fail CliError { message: "cannot read baseline `$path`: ${e.message}" } } }
+pub fn Baseline.read(at: std.path.OsPath) -> Baseline needs { std.sys.Fs } fails { CliError } {
+    let path = at.to_str_lossy()
+    let source = read_text(at) catch { e => { fail CliError { message: "cannot read baseline `$path`: ${e.message}" } } }
     Baseline.parse(path, source)?
 }
 
@@ -55,22 +56,13 @@ pub fn Baseline.suppress(b: Baseline, findings: Vec<doclint.Finding>) -> (Vec<do
     (out, hidden)
 }
 
-/// Stages the records in a sibling file and renames it over `path`, so a failed write never
-/// leaves a truncated baseline.
-pub fn write_baseline(path: str, findings: Vec<doclint.Finding>) needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+/// Replaces the baseline at `path` in one step, so a failed write keeps the old one.
+pub fn write_baseline(path: std.path.OsPath, findings: Vec<doclint.Finding>) needs { std.sys.Fs } fails { CliError } {
     let out = ""
     for f in findings { out.push("${record_of(f)}\n") }
-    let staged = "$path.tmp-${std.sys.Clock.now()}"
-    let wrote = try std.sys.write_text(staged, out)
-    if wrote is .Err(e) {
-        std.sys.Fs.remove(staged) catch { std.sys.IoError { .. } => () }
-        fail CliError { message: "cannot write baseline `$staged`: ${os_error(e)}" }
-    }
-    let moved = try std.sys.Fs.rename(staged, path)
-    if moved is .Err(e) {
-        std.sys.Fs.remove(staged) catch { std.sys.IoError { .. } => () }
-        fail CliError { message: "cannot write baseline `$path`: ${os_error(e)}" }
-    }
+    std.sys.Fs.write_atomic_os(path, out) catch { e => {
+        fail CliError { message: "cannot write baseline `${path.to_str_lossy()}`: ${doclint.git.io_text(e)}" }
+    } }
 }
 
 test "each record hides one occurrence" {

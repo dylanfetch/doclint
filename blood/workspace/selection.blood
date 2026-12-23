@@ -78,7 +78,7 @@ pub fn Selection.select(root: str, policy: doclint.config.CompiledPolicy, files:
 pub fn Selection.with_diff(root: str, policy: doclint.config.CompiledPolicy, files: Vec<str>, move diff: DiffScope) -> Selection needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
     let w = Walker.new(root, policy.settings)?
     if !w.git { reject_linked_root(root)? }
-    w.visit("", policy.settings, w.top)?
+    w.visit("", policy.settings)?
     let gitignored: Vec<doclint.RepoPath> = []
     let changed: Option<Vec<doclint.RepoPath>> = .None
     if diff is .Changed(c) {
@@ -210,18 +210,16 @@ priv fn explicit_files(root: str, inputs: Vec<str>, changed: Option<Vec<doclint.
     .Some(sort_unique(move out))
 }
 
-/// Traversal of the lint root. When Git rules apply, `root` is canonical and `top` is the rule
-/// entry in force at it.
+/// Traversal of the lint root. When Git rules apply, `root` is canonical and `below` is its path
+/// inside the repository.
 priv struct Walker {
     root: str
+    below: str
     git: bool
-    rules: IgnoreRules
-    top: Option<u64>
+    rules: GitRules
     inventory: Vec<doclint.RepoPath>
     unresolved: Vec<doclint.RepoPath>
 }
-
-priv fn no_rules() -> IgnoreRules { IgnoreRules { dirs: [], global: IgnoreFile { base: "", rules: [] } } }
 
 /// Canonical lint root and the nearest directory above it, or itself, that holds `.git`.
 priv fn git_roots(root: str) -> Option<(str, str)> needs { std.sys.Fs } fails { WorkspaceError } {
@@ -248,16 +246,40 @@ priv fn Walker.new(root: str, settings: doclint.config.Settings) -> Walker needs
     } }
     // Rust names this error itself, so it carries no OS code.
     if !(kind is .Dir) { fail .Root { root: root.clone(), source: "not a directory" } }
-    let w = Walker { root: root.clone(), git: false, rules: no_rules(), top: .None, inventory: [], unresolved: [] }
+    let w = Walker { root: root.clone(), below: "", git: false, rules: GitRules.none(), inventory: [], unresolved: [] }
     if !settings.respect_gitignore { return w }
     if git_roots(root)? is .Some(roots) {
         w.root = roots.0.clone()
+        let rules = GitRules.new(roots.1)
+        // The rules above the lint root, from the top of its repository down.
+        if roots.0 != roots.1 {
+            w.below = doclint.text.tail(roots.0, if roots.1 == "/" { 1 } else { roots.1.len() + 1 })
+            let _ = rules.enter("")
+            for i in 0..w.below.len() { if w.below.byte(i) == '/' { let _ = rules.enter(doclint.text.cut(w.below, 0, i)) } }
+        }
         w.git = true
-        w.rules.global = global_rules(roots.1)
-        w.top = enter_parents(mut w.rules, roots.0) catch { e => { fail walk_failure(e.message) } }
+        w.rules = rules
     }
     w
 }
+
+/// `rel`, a path below the lint root, as the Git rules name it.
+priv fn Walker.in_repo(w: Walker, rel: str) -> str {
+    if w.below.is_empty() || rel.is_empty() { "${w.below}$rel" } else { "${w.below}/$rel" }
+}
+
+/// Adds the Git rules that the directory `rel` holds, if Git rules apply.
+priv fn Walker.enter(mut w: Walker, rel: str) -> Option<Entered> needs { std.sys.Fs } {
+    if !w.git { return .None }
+    let at = w.in_repo(rel)
+    .Some(w.rules.enter(at))
+}
+
+priv fn Walker.leave(mut w: Walker, before: Option<Entered>) {
+    if before is .Some(b) { w.rules.leave(b) }
+}
+
+priv fn Walker.ignores(w: Walker, rel: [u8], is_dir: bool) -> bool { w.git && w.rules.ignores(rel, is_dir) }
 
 /// The Rust walk reports a lint root that is itself a symbolic link as an entry without a name,
 /// unless Git rules made it canonical. A trailing `/` names the directory and passes.
@@ -272,35 +294,26 @@ priv fn list_failure(dir: str, e: std.sys.IoError) -> WorkspaceError {
 
 /// Lists every file below `rel` that the settings and the Git rules do not exclude, beside the
 /// symbolic links whose target cannot be examined.
-priv fn Walker.visit(mut w: Walker, rel: str, settings: doclint.config.Settings, up: Option<u64>) needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn Walker.visit(mut w: Walker, rel: str, settings: doclint.config.Settings) needs { std.sys.Fs } fails { WorkspaceError } {
     let dir = if rel.is_empty() { w.root.clone() } else { doclint.git.on_disk(w.root, rel) }
     let listing = std.sys.Fs.list_lossless(dir) catch { e => { fail list_failure(dir, e) } }
-    let names = IgnoreNames { gitignore: false, git: false, jj: false }
-    let rules = up
-    if w.git {
-        for entry in listing.entries {
-            if entry.name == ".gitignore" { names.gitignore = true }
-            else if entry.name == ".git" { names.git = true }
-            else if entry.name == ".jj" { names.jj = true }
-        }
-        rules = enter_dir(mut w.rules, up, dir, names) catch { e => { fail walk_failure(e.message) } }
-    }
+    let before = w.enter(rel)
     for name in listing.invalid {
-        let at = doclint.git.on_disk(dir, std.text.from_utf8_lossy(name))
-        if !w.git || !is_ignored(w.rules, rules, at, false) {
-            fail .UnsupportedPath { path: at, source: .InvalidUtf8 }
+        let raw = std.path.OsPath.from_str(w.in_repo(rel)).join(name.view_of())
+        if !w.ignores(raw.view_of(), false) {
+            fail .UnsupportedPath { path: doclint.git.on_disk(dir, std.text.from_utf8_lossy(name)), source: .InvalidUtf8 }
         }
     }
     for entry in listing.entries {
         let below = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
         let at = doclint.git.on_disk(dir, entry.name)
         let is_dir = entry.kind is .Dir
-        if w.git && is_ignored(w.rules, rules, at, is_dir) { continue }
+        if w.ignores(w.in_repo(below), is_dir) { continue }
         let parsed = try doclint.RepoPath.parse(below)
         if is_dir {
             // A name that is no repository path is kept, so a file below it reports it.
             let pruned = match parsed { .Ok(path) => settings.dir_prune_set.matches(path), .Err(_) => false }
-            if !pruned { w.visit(below, settings, rules)? }
+            if !pruned { w.visit(below, settings)? }
             continue
         }
         let path = match parsed {
@@ -316,37 +329,27 @@ priv fn Walker.visit(mut w: Walker, rel: str, settings: doclint.config.Settings,
         } }
         if kind is .File { w.inventory.push(path) }
     }
+    w.leave(before)
 }
 
 /// Paths of `changed` that Git rules exclude. One that `settings.ignore` already excludes is
 /// skipped, so a pruned directory is never inspected.
 priv fn gitignored_changed(root: str, settings: doclint.config.Settings, changed: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
     let w = Walker.new(root, settings)?
-    let all = IgnoreNames { gitignore: true, git: true, jj: true }
-    let top = enter_dir(mut w.rules, w.top, w.root, all) catch { e => { fail walk_failure(e.message) } }
     let out: Vec<doclint.RepoPath> = []
-    // Directory to the rule entry in force inside it; `None` for an ignored one.
-    let known: std.Map<str, Option<Option<u64>>> = Map.new()
     for path in changed {
         if settings.ignore_set.matches(path) { continue }
         let raw = path.as_str().to_owned()
-        let at: Option<Option<u64>> = .Some(top)
+        let start = w.enter("")
+        let ignored = false
         for i in 0..raw.len() {
-            if raw.byte(i) != '/' { continue }
-            let .Some(rules) = at else { break }
+            if ignored || raw.byte(i) != '/' { continue }
             let dir = doclint.text.cut(raw, 0, i)
-            if known.lookup(dir) is .Some(found) { at = found; continue }
-            let on_disk = doclint.git.on_disk(w.root, dir)
-            at = if is_ignored(w.rules, rules, on_disk, true) { .None } else {
-                .Some(enter_dir(mut w.rules, rules, on_disk, all) catch { e => { fail walk_failure(e.message) } })
-            }
-            known.insert(dir, at)
+            ignored = w.ignores(w.in_repo(dir), true)
+            if !ignored { let _ = w.enter(dir) }
         }
-        let ignored = match at {
-            .Some(rules) => is_ignored(w.rules, rules, doclint.git.on_disk(w.root, raw), false),
-            .None => true,
-        }
-        if ignored { out.push(path.clone()) }
+        if ignored || w.ignores(w.in_repo(raw), false) { out.push(path.clone()) }
+        w.leave(start)
     }
     out
 }

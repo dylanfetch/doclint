@@ -131,10 +131,10 @@ pub fn Report.to_text(r: Report) -> str {
 priv fn report_json(r: Report) -> str {
     let fields: Vec<str> = []
     if r.stop is .Some(s) {
-        fields.push("\"status\":\"incomplete\",\"reason\":\"${s.reason.name()}\",\"detail\":${quote(s.detail)},\"billing_uncertain\":${s.billing_uncertain}")
+        fields.push("\"status\":\"incomplete\",\"reason\":\"${s.reason.name()}\",\"detail\":${doclint.json.quote(s.detail)},\"billing_uncertain\":${s.billing_uncertain}")
         if s.failed_item is .Some(site) {
             let at = match site.position { .Document => "", .At { line, col } => "\"line\":$line,\"col\":$col," }
-            fields.push("\"failed_item\":{\"rule\":${quote(site.rule)},\"file\":${quote(site.file.as_str())},$at\"mode\":\"${site.mode.name()}\",\"subject\":${quote(site.subject)}}")
+            fields.push("\"failed_item\":{\"rule\":${doclint.json.quote(site.rule)},\"file\":${doclint.json.quote(site.file.as_str())},$at\"mode\":\"${site.mode.name()}\",\"subject\":${doclint.json.quote(site.subject)}}")
         }
         if s.remaining_items is .Some(n) { fields.push("\"remaining_items\":$n") }
     } else {
@@ -229,7 +229,7 @@ pub fn RubricReport.to_text(r: RubricReport) -> str {
 pub fn RubricReport.to_json(r: RubricReport) -> str {
     let rows: Vec<str> = []
     for c in r.cases {
-        let row = "{\"path\":${quote(c.path.as_str())},\"expected\":\"${c.expected.name()}\",\"observed\":\"${c.observed.name()}\",\"items\":${c.items},\"defects\":${c.defects}"
+        let row = "{\"path\":${doclint.json.quote(c.path.as_str())},\"expected\":\"${c.expected.name()}\",\"observed\":\"${c.observed.name()}\",\"items\":${c.items},\"defects\":${c.defects}"
         if score_range(c) is .Some(range) {
             let scores: Vec<str> = []
             for s in c.scores { scores.push(json_f64(s.get())) }
@@ -239,5 +239,5 @@ pub fn RubricReport.to_json(r: RubricReport) -> str {
         rows.push(row)
     }
     let (matched, mismatched, unfinished) = tally(r)
-    pretty("{\"verdict\":\"${verdict_name(r)}\",\"rule\":${quote(r.rule)},\"matched\":$matched,\"mismatched\":$mismatched,\"unfinished\":$unfinished,\"cases\":[${std.text.join(rows, ",")}],\"semantic\":${report_json(r.semantic)}}")
+    pretty("{\"verdict\":\"${verdict_name(r)}\",\"rule\":${doclint.json.quote(r.rule)},\"matched\":$matched,\"mismatched\":$mismatched,\"unfinished\":$unfinished,\"cases\":[${std.text.join(rows, ",")}],\"semantic\":${report_json(r.semantic)}}")
 }

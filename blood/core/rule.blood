@@ -172,7 +172,7 @@ pub fn check_custom_id(raw: str) fails { RuleIdError } {
     if BuiltinRule.from_code(raw).is_some() { fail .ConflictsWithBuiltin(raw.clone()) }
     for i in 0..raw.len() {
         let b = raw.byte(i)
-        let ok = text.is_ascii_alnum(b) || (i > 0 && (b == '.' || b == '_' || b == '-'))
+        let ok = std.text.is_ascii_alnum(b) || (i > 0 && (b == '.' || b == '_' || b == '-'))
         if !ok { fail .InvalidFormat(raw.clone()) }
     }
 }

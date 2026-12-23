@@ -59,10 +59,10 @@ priv fn read_locked(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { s
 /// Loads the cache below the lint root; a missing file is an empty cache. Every record that ends
 /// in a newline must be valid, and the last record of a key wins.
 pub fn DecisionCache.open(root: str) -> DecisionCache needs { std.sys.Fs } fails { CacheError } {
-    let path = join_path(root, CACHE_FILE)
+    let path = doclint.git.on_disk(root, CACHE_FILE)
     let bytes = read_locked(path) catch {
         std.sys.IoError { kind, .. } => {
-            if !(kind is .NotFound) { fail .Io { path, source: io_text(kind) } }
+            if !(kind is .NotFound) { fail .Io { path, source: doclint.git.io_text(std.sys.io(kind, "")) } }
             std.bytes.Bytes.new()
         },
     }
@@ -85,7 +85,7 @@ pub fn DecisionCache.lookup(c: DecisionCache, key: str) -> Option<Score> { c.sco
 /// Persists a validated score, then makes it visible to `lookup`.
 pub fn DecisionCache.record(mut c: DecisionCache, key: str, score: Score) needs { std.sys.Fs } fails { CacheError } {
     let line = "{\"v\":1,\"inference_sha256\":\"$key\",\"noul\":${score.text()}}\n"
-    append(c.path, line) catch { std.sys.IoError { kind, .. } => { fail .Io { path: c.path.clone(), source: io_text(kind) } } }
+    append(c.path, line) catch { std.sys.IoError { kind, .. } => { fail .Io { path: c.path.clone(), source: doclint.git.io_text(std.sys.io(kind, "")) } } }
     c.scores.insert(key.clone(), score)
 }
 

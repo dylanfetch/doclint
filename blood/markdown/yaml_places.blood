@@ -212,7 +212,7 @@ priv fn block_scalar_end(text: str, from: u64, indent: u64) -> u64 {
     let i = from
     let width: u64 = 0
     while i < b.len() && !is_break(b[i]) && b[i] != '#' {
-        if doclint.text.is_ascii_digit(b[i]) { width = (if indent == 0 { 0 } else { indent - 1 }) + (b[i] - '0').to_u64() }
+        if std.text.is_ascii_digit(b[i]) { width = (if indent == 0 { 0 } else { indent - 1 }) + (b[i] - '0').to_u64() }
         i += 1
     }
     let (_, next) = line_at(text, i)

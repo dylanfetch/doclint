@@ -94,10 +94,10 @@ priv fn next_space(s: str, from: u64, end: u64) -> u64 {
 priv fn is_attribute_key(s: str, from: u64, to: u64) -> bool {
     if from >= to { return false }
     let first = s.byte(from)
-    if !(doclint.text.is_ascii_alpha(first) || first == '_' || first == ':') { return false }
+    if !(std.text.is_ascii_alpha(first) || first == '_' || first == ':') { return false }
     for i in from..to {
         let c = s.byte(i)
-        if !(doclint.text.is_ascii_alnum(c) || c == '_' || c == ':' || c == '.' || c == '-') { return false }
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == ':' || c == '.' || c == '-') { return false }
     }
     true
 }
@@ -200,8 +200,8 @@ priv fn skip_tag_blanks(s: str, from: u64) -> u64 {
 /// Reads the opening tag whose `<` ends at `from`. A `>` in a quoted value does not end it.
 priv fn opening_tag(s: str, from: u64) -> Option<OpeningTag> {
     let i = from
-    while i < s.len() && (s.byte(i) == '-' || doclint.text.is_ascii_alnum(s.byte(i))) { i += 1 }
-    if i == s.len() || i == from || !doclint.text.is_ascii_alpha(s.byte(from)) { return .None }
+    while i < s.len() && (s.byte(i) == '-' || std.text.is_ascii_alnum(s.byte(i))) { i += 1 }
+    if i == s.len() || i == from || !std.text.is_ascii_alpha(s.byte(from)) { return .None }
     let name = doclint.text.range(from, i)
     let attributes: Vec<TagAttribute> = []
     loop {

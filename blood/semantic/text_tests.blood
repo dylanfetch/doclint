@@ -33,7 +33,7 @@ test "number tokens read to the same bits as serde_json" {
 }
 
 test "strings escape like serde_json" {
-    assert quote("a\"b\\c\n\t\r\u{8}\u{c}\u{1}\u{1f}\u{7f}é") == "\"a\\\"b\\\\c\\n\\t\\r\\b\\f\\u0001\\u001f\u{7f}é\""
+    assert doclint.json.quote("a\"b\\c\n\t\r\u{8}\u{c}\u{1}\u{1f}\u{7f}é") == "\"a\\\"b\\\\c\\n\\t\\r\\b\\f\\u0001\\u001f\u{7f}é\""
 }
 
 test "objects give the last duplicate, or none to a strict reader" {
@@ -44,7 +44,7 @@ test "objects give the last duplicate, or none to a strict reader" {
 }
 
 test "I/O failures read like Rust's" {
-    assert io_text(.NotFound) == "No such file or directory (os error 2)"
-    assert io_text(.NotDir) == "Not a directory (os error 20)"
-    assert join_path("/a", "b") == "/a/b" && join_path("/a/", "b") == "/a/b" && join_path("", "b") == "b"
+    assert doclint.git.io_text(std.sys.io(.NotFound, "")) == "No such file or directory (os error 2)"
+    assert doclint.git.io_text(std.sys.io(.NotDir, "")) == "Not a directory (os error 20)"
+    assert doclint.git.on_disk("/a", "b") == "/a/b" && doclint.git.on_disk("/a/", "b") == "/a/b" && doclint.git.on_disk("", "b") == "b"
 }

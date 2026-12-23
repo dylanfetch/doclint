@@ -29,7 +29,7 @@ priv fn parse_i32(raw: str) -> Option<i64> {
     if raw.len() == from { return .None }
     let v: i64 = 0
     for i in from..raw.len() {
-        if !doclint.text.is_ascii_digit(raw.byte(i)) { return .None }
+        if !std.text.is_ascii_digit(raw.byte(i)) { return .None }
         v = v * 10 + (raw.byte(i) - '0').to_i64()
         if v > 2147483648 { return .None }
     }
@@ -60,7 +60,7 @@ priv fn decimal(text: str) -> Option<(uint.U128, bool)> {
     }
     if whole.is_empty() { return .None }
     let digits = "$whole$fraction"
-    for i in 0..digits.len() { if !doclint.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
     let shift = 12 + exponent - fraction.len().to_i64()
     let ten = uint.U128.from_u64(10)
     try {
@@ -126,34 +126,12 @@ pub fn Picodollars.text(p: Picodollars) -> str {
 @derive(Eq)
 pub enum PricingGap { NoPricing, MissingRate(str), InvalidRate(str), UnsupportedCharge(str) }
 
-/// `s` as Rust's `{:?}` prints it, which escapes whatever the catalog put in a key.
-priv fn debug_quote(s: str) -> str {
-    let out = "\""
-    for c in s.chars() {
-        if c == '"' { out.push("\\\"") }
-        else if c == '\\' { out.push("\\\\") }
-        else if c == '\n' { out.push("\\n") }
-        else if c == '\r' { out.push("\\r") }
-        else if c == '\t' { out.push("\\t") }
-        else if c == '\0' { out.push("\\0") }
-        else if doclint.is_control(c) {
-            out.push("\\u{")
-            let digits = hex([(c % 256).to_u8()])
-            out.push(doclint.text.trim_start_matches(digits, "0"))
-            out.push("}")
-        }
-        else { out.push_scalar(c) }
-    }
-    out.push("\"")
-    out
-}
-
 pub fn PricingGap.message(g: PricingGap) -> str {
     match g {
         .NoPricing => "the catalog lists no pricing",
         .MissingRate(key) => "the `$key` rate is missing",
-        .InvalidRate(key) => "the ${debug_quote(key)} rate is not a non-negative amount",
-        .UnsupportedCharge(key) => "the ${debug_quote(key)} charge is not covered by a cost bound",
+        .InvalidRate(key) => "the ${doclint.text.debug_quote(key)} rate is not a non-negative amount",
+        .UnsupportedCharge(key) => "the ${doclint.text.debug_quote(key)} charge is not covered by a cost bound",
     }
 }
 
@@ -301,9 +279,9 @@ pub fn Catalog.to_json(c: Catalog) -> str {
         let context = match m.context_length { .Some(n) => "$n", .None => "null" }
         let pricing = match m.pricing {
             .Quotable(r) => "{\"status\":\"quotable\",\"prompt_usd_per_token\":\"${r.prompt.text()}\",\"completion_usd_per_token\":\"${r.completion.text()}\",\"request_usd\":\"${r.request.text()}\"}",
-            .Unavailable(gap) => "{\"status\":\"unavailable\",\"reason\":${quote(gap.message())}}",
+            .Unavailable(gap) => "{\"status\":\"unavailable\",\"reason\":${doclint.json.quote(gap.message())}}",
         }
-        rows.push("{\"id\":${quote(m.id.as_str())},\"context_length\":$context,\"pricing\":$pricing}")
+        rows.push("{\"id\":${doclint.json.quote(m.id.as_str())},\"context_length\":$context,\"pricing\":$pricing}")
     }
     let out = pretty("[${std.text.join(rows, ",")}]")
     out.push("\n")

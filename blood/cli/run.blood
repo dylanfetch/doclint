@@ -11,7 +11,7 @@ pub fn write_output(out: str, exit: u8) -> u8 needs { std.sys.Process, std.sys.S
     let written = try std.sys.Stdio.write_out(out)
     if written is .Err(e) {
         if !(e.kind is .BrokenPipe) {
-            write_error("doclint: error: cannot write the output: ${os_error(e)}\n")
+            write_error("doclint: error: cannot write the output: ${doclint.git.io_text(e)}\n")
             return 1
         }
     }
@@ -26,43 +26,41 @@ pub fn write_error(text: str) needs { std.sys.Stdio } {
 
 priv fn failed(message: str) -> CliError { CliError { message: message.clone() } }
 
-pub fn run(a: Args) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
-    if a.command == "schema" {
-        let view: doclint.config.SchemaView = if a.positional is .Some(name) { .Section(name.clone()) } else if a.has("all") { .All } else { .Overview }
-        let out = if a.json() {
-            doclint.config.schema_json(view) catch { e => { fail failed(e.message) } }
-        } else {
-            doclint.config.schema_text(view) catch { e => { fail failed(e.message) } }
+pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
+    match command {
+        .Schema { section, all, format } => {
+            let view: doclint.config.SchemaView = if section is .Some(name) { .Section(name.clone()) } else if all { .All } else { .Overview }
+            printed(match format {
+                .Json => doclint.config.schema_json(view) catch { e => { fail failed(e.message) } },
+                .Text => doclint.config.schema_text(view) catch { e => { fail failed(e.message) } },
+            })
         }
-        return Done { stdout: out, exit: 0 }
+        .Rules { config, format } => {
+            let policy = load_policy(".", config.config)?
+            printed(match format { .Json => rules_json(policy), .Text => rules_text(policy) })
+        }
+        .Init { path } => {
+            write_starter(path)?
+            printed("Created ${path.to_str_lossy()}. Run `doclint schema` to see every section.\n")
+        }
+        .Check { args } => run_check(args)?,
+        .LintRubric { args } => run_rubric(args)?,
+        .Models { config, format } => {
+            let _ = load_policy(".", config.config)?
+            printed(doclint.semantic.run_models(std.sys.Env.var("DOCLINT_MODELS_ORIGIN"), format == .Json) catch { e => { fail failed(e.message) } })
+        }
+        .Auth { action } => match action {
+            .Login { no_browser } => {
+                doclint.semantic.auth_login(no_browser) catch { e => { fail failed(e.message) } }
+                printed("")
+            }
+            .Status { format } => printed(doclint.semantic.auth_status(format == .Json) catch { e => { fail failed(e.message) } }),
+            .Logout => printed(doclint.semantic.auth_logout() catch { e => { fail failed(e.message) } }),
+        },
     }
-    if a.command == "rules" {
-        let policy = load_policy(".", a.get("config"))?
-        return Done { stdout: if a.json() { rules_json(policy) } else { rules_text(policy) }, exit: 0 }
-    }
-    if a.command == "init" {
-        let path = a.get("path") ?? "doclint.toml"
-        write_starter(path)?
-        return Done { stdout: "Created $path. Run `doclint schema` to see every section.\n", exit: 0 }
-    }
-    if a.command == "models" {
-        let _ = load_policy(".", a.get("config"))?
-        let out = doclint.semantic.run_models(std.sys.Env.var("DOCLINT_MODELS_ORIGIN"), a.json()) catch { e => { fail failed(e.message) } }
-        return Done { stdout: out, exit: 0 }
-    }
-    if a.command == "auth login" {
-        doclint.semantic.auth_login(a.has("no-browser")) catch { e => { fail failed(e.message) } }
-        return Done { stdout: "", exit: 0 }
-    }
-    if a.command == "auth status" {
-        return Done { stdout: doclint.semantic.auth_status(a.json()) catch { e => { fail failed(e.message) } }, exit: 0 }
-    }
-    if a.command == "auth logout" {
-        return Done { stdout: doclint.semantic.auth_logout() catch { e => { fail failed(e.message) } }, exit: 0 }
-    }
-    if a.command == "lint-rubric" { return run_rubric(a)? }
-    run_check(a)?
 }
+
+priv fn printed(stdout: str) -> Done { Done { stdout: stdout.clone(), exit: 0 } }
 
 priv fn require_directory(root: str, flags: str) needs { std.sys.Fs } fails { CliError } {
     let stat = try std.sys.Fs.stat(root)
@@ -71,67 +69,75 @@ priv fn require_directory(root: str, flags: str) needs { std.sys.Fs } fails { Cl
     }
 }
 
-priv fn run_rubric(a: Args) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
-    let .Some(model) = a.get("model") else { fail failed("`lint-rubric` needs `--model ID`; `doclint models` lists the decision models") }
-    let root = match a.positional { .Some(p) => p.clone(), .None => "." }
-    let setup = doclint.semantic.Setup.from_flags(model, a.get("max-cost"), a.get("endpoint")) catch { e => { fail failed(e.message) } }
-    require_directory(root, "`--pass PATH` or `--fail PATH`")?
-    let policy = load_policy(root, a.get("config"))?
+priv fn run_rubric(a: RubricArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
+    if a.pass.is_empty() || a.fail_docs.is_empty() { fail failed("`lint-rubric` needs at least one `--pass PATH` and one `--fail PATH`") }
+    let x = a.execution
+    let .Some(model) = x.model else { fail failed("`lint-rubric` needs `--model ID`; `doclint models` lists the decision models") }
+    let setup = doclint.semantic.Setup.from_flags(model, x.max_cost, x.endpoint) catch { e => { fail failed(e.message) } }
+    require_directory(a.root, "`--pass PATH` or `--fail PATH`")?
+    let policy = load_policy(a.root, a.config.config)?
     let options = doclint.semantic.RubricOptions {
-        root, config: a.get("config"), rule: a.get("rule") ?? "", pass: a.all("pass"), fail_docs: a.all("fail"),
-        model, max_cost: a.get("max-cost"), endpoint: a.get("endpoint"), diff_base: a.get("diff-base"), json: a.json(),
+        root: a.root.clone(), rule: a.rule.clone(), pass: a.pass.clone(), fail_docs: a.fail_docs.clone(),
+        model: model.clone(), max_cost: x.max_cost.clone(), endpoint: x.endpoint.clone(), diff_base: a.diff_base.clone(), json: a.format == .Json,
     }
     let out = doclint.semantic.run_rubric(options, policy, setup) catch { e => { fail failed(e.message) } }
     Done { stdout: out.stdout.clone(), exit: out.exit }
 }
 
+/// The first flag given of those that only a paid run reads.
+priv fn ExecutionArgs.given(x: ExecutionArgs) -> Option<str> {
+    if x.model.is_some() { return .Some("--model") }
+    if x.max_cost.is_some() { return .Some("--max-cost") }
+    if x.endpoint.is_some() { return .Some("--endpoint") }
+    .None
+}
+
 /// Decides what the Tier 3 flags mean, without any I/O. `Some` is a validated execution.
-priv fn tier3_setup(a: Args) -> Option<doclint.semantic.Setup> fails { CliError } {
-    let semantic = a.has("semantic")
-    let flag = ""
-    for name in ["model", "max-cost", "endpoint"] { if flag.is_empty() && a.has(name) { flag = "--$name" } }
-    if a.has("list-files") || a.has("explain") {
-        if !flag.is_empty() { fail failed("`$flag` cannot be combined with `--list-files` or `--explain`: inspection sends nothing and costs nothing") }
-        if semantic && !a.has("explain") { fail failed("`--semantic` cannot be combined with `--list-files` alone; add `--explain` to see what the semantic rules would run on") }
+priv fn tier3_setup(a: CheckArgs) -> Option<doclint.semantic.Setup> fails { CliError } {
+    let given = a.execution.given()
+    if a.list_files || a.explain {
+        if given is .Some(flag) { fail failed("`$flag` cannot be combined with `--list-files` or `--explain`: inspection sends nothing and costs nothing") }
+        if a.semantic && !a.explain { fail failed("`--semantic` cannot be combined with `--list-files` alone; add `--explain` to see what the semantic rules would run on") }
         return .None
     }
-    if !semantic {
-        if !flag.is_empty() { fail failed("`$flag` needs `--semantic`: an ordinary check stays offline") }
+    if !a.semantic {
+        if given is .Some(flag) { fail failed("`$flag` needs `--semantic`: an ordinary check stays offline") }
         return .None
     }
-    let .Some(model) = a.get("model") else { fail failed("`--semantic` needs `--model ID`; `doclint models` lists the decision models") }
-    let setup = doclint.semantic.Setup.from_flags(model, a.get("max-cost"), a.get("endpoint")) catch { e => { fail failed(e.message) } }
+    let .Some(model) = a.execution.model else { fail failed("`--semantic` needs `--model ID`; `doclint models` lists the decision models") }
+    let setup = doclint.semantic.Setup.from_flags(model, a.execution.max_cost, a.execution.endpoint) catch { e => { fail failed(e.message) } }
     .Some(setup)
+}
+
+/// The baseline a plain lint run reads: `--baseline`, or the configured one.
+priv fn accepted_findings(a: CheckArgs, policy: doclint.config.CompiledPolicy) -> Option<Baseline> needs { std.sys.Fs } fails { CliError } {
+    if a.list_files || a.explain || a.write_baseline.is_some() { return .None }
+    if a.baseline is .Some(path) { return .Some(Baseline.read(path)?) }
+    let .Some(path) = policy.settings.baseline else { return .None }
+    .Some(Baseline.read(std.path.OsPath.from_str(a.root).join_str(path.as_str()))?)
 }
 
 /// `doclint check`: the policy and the input baseline are validated before anything is
 /// selected, parsed, or sent.
-priv fn run_check(a: Args) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
-    let root = match a.positional { .Some(p) => p.clone(), .None => "." }
+priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
+    let root = a.root.clone()
+    let json = a.format == .Json
     let setup = tier3_setup(a)?
     require_directory(root, "`--file PATH`")?
-    let policy = load_policy(root, a.get("config"))?
-    let inspect = a.has("list-files") || a.has("explain")
-    let accepted: Option<Baseline> = .None
-    if !inspect && !a.has("write-baseline") {
-        if a.get("baseline") is .Some(path) { accepted = .Some(Baseline.read(path)?) }
-        else if policy.settings.baseline is .Some(path) { accepted = .Some(Baseline.read(join_path(root, path.as_str().to_owned()))?) }
+    let policy = load_policy(root, a.config.config)?
+    let accepted = accepted_findings(a, policy)?
+    let selection = doclint.workspace.Selection.select(root, policy, a.files, a.diff_base) catch { e => { fail failed(e.message()) } }
+    if a.explain {
+        return printed(if json { explain_json(policy, selection, a.list_files, a.semantic) } else { explain_text(policy, selection, a.list_files, a.semantic) })
     }
-    let files = a.all("file")
-    let diff_base = a.get("diff-base")
-    let selection = doclint.workspace.Selection.select(root, policy, files, diff_base) catch { e => { fail failed(e.message()) } }
-    if a.has("explain") {
-        let out = if a.json() { explain_json(policy, selection, a.has("list-files"), a.has("semantic")) } else { explain_text(policy, selection, a.has("list-files"), a.has("semantic")) }
-        return Done { stdout: out, exit: 0 }
-    }
-    if a.has("list-files") {
-        if a.json() { return Done { stdout: targets_json(selection.targets), exit: 0 } }
+    if a.list_files {
+        if json { return printed(targets_json(selection.targets)) }
         let out = ""
         for t in selection.targets { out.push("${t.as_str()}\n") }
-        return Done { stdout: out, exit: 0 }
+        return printed(out)
     }
     // A scoped run may have nothing to do; a run of the whole tree never should.
-    if files.is_empty() && diff_base.is_none() { selection.require_targets(policy) catch { e => { fail failed(e.message()) } } }
+    if a.files.is_empty() && a.diff_base.is_none() { selection.require_targets(policy) catch { e => { fail failed(e.message()) } } }
     let index = doclint.workspace.PathIndex.new(root, selection.inventory.clone(), selection.unresolved.clone())
     let docs = doclint.workspace.LoadedDocs.load(selection, index, policy) catch { e => { fail failed(e.message()) } }
     let extras = docs.check_extras(selection, index, policy)
@@ -142,17 +148,17 @@ priv fn run_check(a: Args) -> Done needs { std.sys.Host, std.tasks.Tasks } fails
     if setup is .Some(ready) {
         let rules: Vec<u64> = []
         for i in 0..policy.custom_rules.len() {
-            if policy.custom_rules[i] is .Semantic(rule) { if semantic_runs(rule, diff_base.is_some()) { rules.push(i) } }
+            if policy.custom_rules[i] is .Semantic(rule) { if semantic_runs(rule, a.diff_base.is_some()) { rules.push(i) } }
         }
-        let run = doclint.semantic.check(root, policy, index, mut docs, rules, ready, diff_base) catch { e => { fail failed(e.message) } }
+        let run = doclint.semantic.check(root, policy, index, mut docs, rules, ready, a.diff_base) catch { e => { fail failed(e.message) } }
         for f in run.findings { findings.push(f.clone()) }
         semantic = .Some(run.report.clone())
     }
     findings.sort()
     // An incomplete run never becomes a baseline: it reports what it has and exits 75.
     let complete = match semantic { .Some(s) => s.is_complete(), .None => true }
-    if a.get("write-baseline") is .Some(path) {
-        if complete { return Done { stdout: baseline_written(path, findings, semantic, a.json())?, exit: 0 } }
+    if a.write_baseline is .Some(path) {
+        if complete { return printed(baseline_written(path, findings, semantic, json)?) }
     }
     let baselined: Option<u64> = .None
     if accepted is .Some(b) {
@@ -162,13 +168,14 @@ priv fn run_check(a: Args) -> Done needs { std.sys.Host, std.tasks.Tasks } fails
     }
     let report = CheckReport { files: selection.targets.len(), findings, excused: checked.excused, baselined, semantic }
     Done {
-        stdout: if a.json() { report.to_json(a.has("summary")) } else { report.to_text(a.has("summary")) },
-        exit: report.verdict().exit(a.has("deny-warnings")),
+        stdout: if json { report.to_json(a.summary) } else { report.to_text(a.summary) },
+        exit: report.verdict().exit(a.deny_warnings),
     }
 }
 
-priv fn baseline_written(path: str, findings: Vec<doclint.Finding>, semantic: Option<doclint.semantic.Report>, json: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
-    write_baseline(path, findings)?
+priv fn baseline_written(at: std.path.OsPath, findings: Vec<doclint.Finding>, semantic: Option<doclint.semantic.Report>, json: bool) -> str needs { std.sys.Fs } fails { CliError } {
+    write_baseline(at, findings)?
+    let path = at.to_str_lossy()
     if json {
         let m: Vec<(str, doclint.json.Value)> = [("baseline", doclint.json.string(path)), ("findings", .Num(findings.len()))]
         if semantic is .Some(s) { m.push(("semantic", .Raw(s.to_json()))) }

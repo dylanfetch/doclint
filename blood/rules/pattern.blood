@@ -179,13 +179,13 @@ priv fn bare_urls(s: str) -> Vec<doclint.text.Range> {
         let from = colon
         while from > 0 && is_scheme_byte(s.byte(from - 1)) { from -= 1 }
         // A scheme starts with a letter.
-        while from < colon && !doclint.text.is_ascii_alpha(s.byte(from)) { from += 1 }
+        while from < colon && !std.text.is_ascii_alpha(s.byte(from)) { from += 1 }
         if from < colon { out.push(doclint.text.range(from, address_end(s, colon, false))) }
     }
     out
 }
 
-priv fn is_scheme_byte(b: u8) -> bool { doclint.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-' }
+priv fn is_scheme_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-' }
 
 /// End of the address that starts at `from`: everything up to whitespace, a character that cannot
 /// be written in a bare address, or with `cell` a `|` or `]`, without trailing punctuation.
@@ -220,7 +220,7 @@ priv fn domain_paths(s: str) -> Vec<doclint.text.Range> {
         let from = slash
         while from > 0 && is_host_byte(s.byte(from - 1)) { from -= 1 }
         if from == slash || (from > 0 && s.byte(from - 1) == '/') { continue }
-        while from < slash && !doclint.text.is_ascii_alnum(s.byte(from)) { from += 1 }
+        while from < slash && !std.text.is_ascii_alnum(s.byte(from)) { from += 1 }
         if !is_host_name(doclint.text.cut(s, from, slash)) { continue }
         let to = address_end(s, slash + 1, true)
         if to == slash + 1 { continue }
@@ -230,7 +230,7 @@ priv fn domain_paths(s: str) -> Vec<doclint.text.Range> {
     out
 }
 
-priv fn is_host_byte(b: u8) -> bool { doclint.text.is_ascii_alnum(b) || b == '.' || b == '-' }
+priv fn is_host_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '-' }
 
 /// `true` for two or more dot-separated labels with inner hyphens only, the last at least two
 /// letters: `example.com` and `docs.example.co`, but not `v1.2`, `e.g.`, or `localhost`.
@@ -240,7 +240,7 @@ priv fn is_host_name(host: str) -> bool {
     for label in labels { if label.is_empty() || label.starts_with("-") || label.ends_with("-") { return false } }
     let top: view str = labels[labels.len() - 1]
     if top.len() < 2 { return false }
-    for i in 0..top.len() { if !doclint.text.is_ascii_alpha(top.byte(i)) { return false } }
+    for i in 0..top.len() { if !std.text.is_ascii_alpha(top.byte(i)) { return false } }
     true
 }
 

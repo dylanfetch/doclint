@@ -1,5 +1,4 @@
-/// One HTTP exchange behind one service, with two layers: plain HTTP over std sockets for a
-/// loopback server, and the system `curl` for every `https://` origin.
+/// One HTTP exchange behind one service, run by the system `curl`.
 ///
 /// Blood's own TLS is unaudited, and the OpenRouter path carries an API key, so TLS is left to
 /// `curl`. `curl` gets the URL, headers, and body on stdin, never in its arguments, where any
@@ -45,7 +44,6 @@ pub struct Outbound {
 pub const TIMEOUT_SECS: u64 = 120
 priv const NS: u64 = 1000000000
 priv const USER_AGENT: str = "doclint/0.3.0"
-priv const MAX_HEAD_BYTES: u64 = 65536
 
 /// Sends once and returns the body of a `2xx` answer of at most `limit` bytes. Redirects are
 /// never followed and nothing is retried.
@@ -53,15 +51,10 @@ pub service Transport {
     fn send(out: Outbound, limit: u64) -> Vec<u8> fails { Failure };
 }
 
-/// Plain HTTP/1.1 to `127.0.0.1`, `localhost`, or `[::1]`, one connection per exchange.
-pub layer Transport.Loopback: Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    fn send(out: Outbound, limit: u64) -> Vec<u8> fails { Failure } { send_plain(out, limit)? }
-}
-
-/// Runs `curl` for `https://` and hands every other URL to the layer below.
-pub layer Transport.Curl: Transport needs { Transport, std.sys.Process } {
+/// Runs `curl` for each exchange, in plain text only to a loopback server.
+pub layer Transport.Curl: Transport needs { std.sys.Process } {
     fn send(out: Outbound, limit: u64) -> Vec<u8> fails { Failure } {
-        if out.url.starts_with("https://") { send_curl(out, limit, "=https")? } else { Transport.send(out, limit)? }
+        send_curl(out, limit, if out.loopback { "=http" } else { "=https" })?
     }
 }
 
@@ -105,179 +98,6 @@ pub fn recv_some(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline: u64) -> Opt
         if got.is_some() { return got }
         if !wait_ready(fd, false, deadline)? { return .None }
     }
-}
-
-/// `host[:port]` of a URL, its port, and its path with the query.
-priv fn split_url(url: str) -> (str, u16, str) {
-    let rest = doclint.text.strip_prefix(url, "http://") ?? url.clone()
-    let slash = doclint.text.find(rest, "/") ?? rest.len()
-    let authority = doclint.text.cut(rest, 0, slash)
-    let port: u64 = 80
-    if !authority.ends_with("]") && doclint.text.rsplit_once(authority, ":") is .Some(parts) {
-        port = std.num.parse_u64(parts.1) ?? 80
-    }
-    (authority, port.to_u16(), doclint.text.tail(rest, slash))
-}
-
-priv fn connect(authority: str, port: u16, timeout: std.os.Timespec) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    let v4 = std.sys.SocketAddr.localhost(port)
-    let v6 = std.sys.SocketAddr.localhost_v6(port)
-    if authority.starts_with("[") { return std.sys.Net.connect(v6, .Some(timeout))? }
-    if authority.starts_with("127.") { return std.sys.Net.connect(v4, .Some(timeout))? }
-    // `localhost` names both.
-    std.sys.Net.connect(v4, .Some(timeout)) catch { _ => std.sys.Net.connect(v6, .Some(timeout))? }
-}
-
-priv fn send_plain(out: Outbound, limit: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
-    let deadline = std.sys.Clock.now() + TIMEOUT_SECS * NS
-    let (authority, port, path) = split_url(out.url)
-    let head = ""
-    head.push(if out.body.is_some() { "POST" } else { "GET" })
-    head.push(" $path HTTP/1.1\r\nhost: $authority\r\nuser-agent: $USER_AGENT\r\naccept: application/json\r\nconnection: close\r\n")
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str(head)
-    if out.body is .Some(body) {
-        bytes.push_str("content-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n")
-        bytes.push_str(body)
-    } else {
-        bytes.push_str("\r\n")
-    }
-    let fd = connect(authority, port, std.os.Timespec { sec: TIMEOUT_SECS.to_i64(), nsec: 0 }) catch {
-        std.sys.IoError { kind, .. } => { fail if kind is .TimedOut { Failure.Timeout } else { Failure.Transport } },
-    }
-    defer std.sys.Net.close_quiet(move fd)
-    exchange(fd, bytes, deadline, limit) catch {
-        std.sys.IoError { .. } => { fail .Transport },
-        _ => ?,
-    }
-}
-
-priv fn exchange(fd: std.os.Fd, request: std.bytes.Bytes, deadline: u64, limit: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure } {
-    std.sys.Net.set_nonblocking(fd, true)?
-    if !send_all(fd, request, deadline)? { fail Failure.Timeout }
-    let buffer = std.bytes.Bytes.new()
-    let head = read_head(fd, mut buffer, deadline)?
-    // An interim answer such as `100 Continue` precedes the final one.
-    while head.status < 200 { head = read_head(fd, mut buffer, deadline)? }
-    if head.status > 299 { fail Failure.Status(head.status) }
-    if head.status == 204 { return [] }
-    let body = if head.chunked { read_chunked(fd, mut buffer, deadline, limit)? }
-        else { read_plain(fd, mut buffer, deadline, limit, head.length)? }
-    std.bytes.Bytes.into_vec(move body)
-}
-
-priv struct Head { status: u64, length: Option<u64>, chunked: bool }
-
-/// Reads one response head and leaves the bytes after it in `buffer`.
-priv fn read_head(fd: std.os.Fd, mut buffer: std.bytes.Bytes, deadline: u64) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure } {
-    let scanned: u64 = 0
-    loop {
-        while scanned + 4 <= buffer.len() {
-            if std.bytes.starts_with(buffer.view_of()[scanned..], b"\r\n\r\n") {
-                let head = parse_head(buffer.view_of()[0..scanned])?
-                let rest = std.bytes.Bytes.new()
-                rest.push_bytes(buffer.view_of()[scanned + 4..])
-                buffer = rest
-                return head
-            }
-            scanned += 1
-        }
-        if buffer.len() > MAX_HEAD_BYTES { fail Failure.ResponseTooLarge }
-        let .Some(got) = recv_some(fd, mut buffer, deadline)? else { fail Failure.Timeout }
-        if got == 0 { fail Failure.Transport }
-    }
-}
-
-priv fn parse_head(raw: [u8]) -> Head fails { Failure } {
-    let text = std.text.from_utf8_lossy(raw)
-    let lines = text.split("\r\n")
-    let first = lines[0].clone()
-    let versioned = first.starts_with("HTTP/1.1 ") || first.starts_with("HTTP/1.0 ")
-    if !versioned || first.len() < 12 || (first.len() > 12 && first.byte(12) != ' ') { fail .Transport }
-    let status: u64 = 0
-    for i in 9..12 {
-        if !doclint.text.is_ascii_digit(first.byte(i)) { fail .Transport }
-        status = status * 10 + (first.byte(i) - '0').to_u64()
-    }
-    if status < 100 { fail .Transport }
-    let head = Head { status, length: .None, chunked: false }
-    for i in 1..lines.len() {
-        let .Some(field) = doclint.text.split_once(lines[i], ":") else { fail .Transport }
-        let name = doclint.text.ascii_lower(field.0)
-        let value = doclint.text.ascii_lower(doclint.text.trim(field.1))
-        if name == "transfer-encoding" && value.ends_with("chunked") { head.chunked = true }
-        if name == "content-length" {
-            let length = std.num.parse_u64(value) catch { _ => { fail .Transport } }
-            if head.length is .Some(other) && other != length { fail .Transport }
-            head.length = .Some(length)
-        }
-    }
-    head
-}
-
-/// Body of `length` bytes, or up to the end of the connection without one.
-priv fn read_plain(fd: std.os.Fd, mut buffer: std.bytes.Bytes, deadline: u64, limit: u64, length: Option<u64>) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure } {
-    if length is .Some(n) && n > limit { fail Failure.ResponseTooLarge }
-    loop {
-        if length is .Some(n) && buffer.len() >= n {
-            buffer.truncate(n)
-            break
-        }
-        if buffer.len() > limit { fail Failure.ResponseTooLarge }
-        let .Some(got) = recv_some(fd, mut buffer, deadline)? else { fail Failure.Timeout }
-        if got == 0 {
-            if length.is_some() { fail Failure.Transport }
-            break
-        }
-    }
-    std.mem.replace(mut buffer, std.bytes.Bytes.new())
-}
-
-priv fn read_chunked(fd: std.os.Fd, mut buffer: std.bytes.Bytes, deadline: u64, limit: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure } {
-    let body = std.bytes.Bytes.new()
-    let at: u64 = 0
-    loop {
-        // The size line, then that many bytes and a line end.
-        let eol = at
-        while eol + 1 >= buffer.len() || buffer.view_of()[eol] != '\r' || buffer.view_of()[eol + 1] != '\n' {
-            if eol + 1 < buffer.len() {
-                eol += 1
-                if eol - at > 1024 { fail Failure.Transport }
-                continue
-            }
-            let .Some(got) = recv_some(fd, mut buffer, deadline)? else { fail Failure.Timeout }
-            if got == 0 { fail Failure.Transport }
-        }
-        let size: u64 = 0
-        let digits: u64 = 0
-        for i in at..eol {
-            let b = buffer.view_of()[i]
-            if b == ';' || b == ' ' || b == '\t' { break }
-            let .Some(d) = nibble(b) else { fail Failure.Transport }
-            size = size * 16 + d.to_u64()
-            digits += 1
-            if digits > 15 { fail Failure.Transport }
-        }
-        if digits == 0 { fail Failure.Transport }
-        // Trailers carry nothing this client reads.
-        if size == 0 { return body }
-        if body.len() + size > limit { fail Failure.ResponseTooLarge }
-        let from = eol + 2
-        while buffer.len() < from + size + 2 {
-            let .Some(got) = recv_some(fd, mut buffer, deadline)? else { fail Failure.Timeout }
-            if got == 0 { fail Failure.Transport }
-        }
-        body.push_bytes(buffer.view_of()[from..from + size])
-        at = from + size + 2
-    }
-}
-
-/// Value of one hexadecimal digit.
-pub fn nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
-    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
-    .None
 }
 
 /// `s` as a quoted value of a `curl` config file.
@@ -347,7 +167,7 @@ pub fn curl_result(exit: std.sys.Exit, answer: std.bytes.Bytes, limit: u64) -> V
     if bytes.len() >= 4 {
         body_len = bytes.len() - 4
         for i in body_len + 1..bytes.len() {
-            if !doclint.text.is_ascii_digit(bytes[i]) { fail .Transport }
+            if !std.text.is_ascii_digit(bytes[i]) { fail .Transport }
             status = status * 10 + (bytes[i] - '0').to_u64()
         }
     }
