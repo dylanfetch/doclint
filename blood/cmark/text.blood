@@ -108,6 +108,9 @@ pub fn named_entity(name: str) -> Option<str> {
     .Some(out)
 }
 
+/// The destination that a link with `written` as its destination has.
+pub fn plain_destination(written: str) -> str { unescape(written, doclint.text.range(0, written.len()), true) }
+
 /// `s[r]` without its backslash escapes, character references, and carriage returns. In a
 /// table, `\\|` is an escaped pipe.
 priv fn unescape(s: str, r: doclint.text.Range, table: bool) -> str {

@@ -1,0 +1,252 @@
+/// `doclint mv` on random trees in memory: what the plan imagined is what the move leaves, every
+/// link still leads to its file, and a move that fails halfway leaves no trace.
+namespace doclint.relocate
+
+priv const ROOT: str = "/w"
+
+priv fn policy(toml: str) -> doclint.config.CompiledPolicy fails { doclint.config.ConfigError } { doclint.config.compile(toml, ROOT)? }
+
+priv fn write_tree(files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        let path = "$ROOT/${f.0}"
+        std.sys.Fs.make_dir_all(doclint.text.cut(path, 0, doclint.text.rfind(path, "/") ?? 0))?
+        std.sys.Fs.write(path, std.bytes.of_str(f.1))?
+    }
+}
+
+/// Every file below `dir` with its text, in path order.
+priv fn read_tree(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(str, str)> = []
+    let todo: Vec<str> = [dir.clone()]
+    while (try todo.pop()).ok() is .Some(next) {
+        for e in std.sys.Fs.list(next)? {
+            let path = "$next/${e.name}"
+            if e.kind is .Dir { todo.push(path) } else { out.push((path, std.sys.Fs.read_text(path)?)) }
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    out
+}
+
+priv fn text_of(tree: Vec<(str, str)>, path: str) -> str {
+    for f in tree { if f.0 == "$ROOT/$path" { return f.1.clone() } }
+    "(missing)"
+}
+
+priv fn planned(toml: str, from: str, to: str) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { MoveError, doclint.config.ConfigError } {
+    plan(ROOT, policy(toml)?, Request.read(ROOT, from, to)?)?
+}
+
+/// Moves `from` to `to` in a fresh tree and returns the tree it leaves, or the objections.
+priv fn moved(toml: str, files: Vec<(str, str)>, from: str, to: str) -> Result<Vec<(str, str)>, str> needs { std.tasks.Tasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        try {
+            write_tree(files)?
+            let p = planned(toml, from, to)?
+            if !p.is_clear(false) { return .Err(p.objections()) }
+            p.apply()?
+            .Ok(read_tree(ROOT)?)
+        } catch {
+            MoveError { message } => .Err(message.clone()),
+            _ => .Err("test setup failed"),
+        }
+    }
+}
+
+test "every style of link keeps its style" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("a.md", "[1](docs/g.md#s) [2][r] [3](/docs/g.md?q=1) [4](./docs/g.md) [5](<docs/g.md>) ![6](docs/i.png)\n\n[r]: docs/g.md \"T\"\n"),
+            ("docs/g.md", "# G\n\n## S\n\n[up](../a.md) [self](#s) [in](i.png) [gone](x.md)\n"),
+            ("docs/i.png", "png"),
+            ("w.md", "---\nup: \"[[g]]\"\n---\n[[g]] [[docs/g#S|alias]] ![[g.md]] [[/docs/g]] [[#top]]\n"),
+        ]
+        let .Ok(tree) = moved("", files, "docs/g.md", "n/new name.md") else { assert false; return }
+        assert text_of(tree, "a.md") == "[1](n/new%20name.md#s) [2][r] [3](/n/new%20name.md?q=1) [4](./n/new%20name.md) [5](<n/new%20name.md>) ![6](docs/i.png)\n\n[r]: n/new%20name.md \"T\"\n"
+        assert text_of(tree, "n/new name.md") == "# G\n\n## S\n\n[up](../a.md) [self](#s) [in](../docs/i.png) [gone](../docs/x.md)\n"
+        assert text_of(tree, "w.md") == "---\nup: \"[[new name]]\"\n---\n[[new name]] [[n/new name#S|alias]] ![[new name.md]] [[/n/new name]] [[#top]]\n"
+    }
+}
+
+test "a directory moves with everything in it" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("a.md", "[d](docs/) [g](docs/in/g.md)\n"), ("docs/in/g.md", "[s](s.md) [a](../../a.md)\n"), ("docs/in/s.md", "# S\n")]
+        let .Ok(tree) = moved("", files, "docs", "x/y") else { assert false; return }
+        assert text_of(tree, "a.md") == "[d](x/y/) [g](x/y/in/g.md)\n"
+        assert text_of(tree, "x/y/in/g.md") == "[s](s.md) [a](../../../a.md)\n"
+        // As with `mv`, an existing directory takes the file in.
+        let .Ok(into) = moved("", files, "a.md", "docs") else { assert false; return }
+        assert text_of(into, "docs/a.md") == "[d](./) [g](in/g.md)\n"
+    }
+}
+
+test "published spellings stay published" {
+    provide { std.tasks.PoolTasks } {
+        let toml = "[settings]\nlink_fallback_extensions = [\".md\"]\nlink_index_files = [\"index.md\"]\nlink_extension_aliases = { \".html\" = [\".md\"] }\n"
+        let files: Vec<(str, str)> = [("a.md", "[1](d/g) [2](d/g.html) [3](d/) [4](d/g.md)\n"), ("d/g.md", "# G\n"), ("d/index.md", "# I\n")]
+        let .Ok(tree) = moved(toml, files, "d", "e/f") else { assert false; return }
+        assert text_of(tree, "a.md") == "[1](e/f/g) [2](e/f/g.html) [3](e/f/) [4](e/f/g.md)\n"
+    }
+}
+
+test "inline exceptions survive a rewrite" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("a.md", "<!-- doclint-disable-next-line LNK001: later -->\n[x](gone.md)\n\n[g](g.md)\n"), ("g.md", "# G\n"),
+        ]
+        let .Ok(tree) = moved("", files, "g.md", "h.md") else { assert false; return }
+        assert text_of(tree, "a.md") == "<!-- doclint-disable-next-line LNK001: later -->\n[x](gone.md)\n\n[g](h.md)\n"
+    }
+}
+
+priv fn objection(toml: str, files: Vec<(str, str)>, from: str, to: str) -> str needs { std.tasks.Tasks } {
+    match moved(toml, files, from, to) { .Ok(_) => "(moved)", .Err(why) => why.clone() }
+}
+
+test "a move that would break something is refused" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("a.md", "See `docs/g.md`.\n"), ("docs/g.md", "# G\n"), ("docs/h.md", "# H\n")]
+        assert objection("", files, "docs/g.md", "docs/h.md") == "`docs/h.md` already exists"
+        assert objection("", files, "docs", "docs/in") == "cannot move `docs` into itself"
+        assert objection("", files, "docs/no.md", "x.md").starts_with("cannot move `docs/no.md`: No such file")
+        assert objection("", files, "../x", "y").contains("escapes")
+        let refs = "[[rules.path_refs]]\nid = \"paths\"\ndescription = \"d\"\nremedy = \"r\"\n"
+        assert objection(refs, files, "docs/g.md", "docs/n.md").contains("new error[paths] a.md:1:5")
+        assert objection("[settings]\ninclude = [\"docs/**/*.md\"]\n", files, "docs/g.md", "g.md").contains("`docs/g.md` would no longer be linted")
+    }
+}
+
+/// Fails the `after`th change to the disk, and only that one.
+priv layer Faulty(changes: Shared<std.sync.Atomic<u64>>, after: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } { trip(changes, after, to)?; std.sys.Fs.rename(from, to)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { trip(changes, after, to.to_str_lossy())?; std.sys.Fs.rename_os(from, to)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { trip(changes, after, "a file")?; std.sys.Fs.write_all(fd, bytes)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { trip(changes, after, path)?; std.sys.Fs.create_dir_mode(path, mode)? }
+    ..
+}
+
+priv fn trip(changes: Shared<std.sync.Atomic<u64>>, after: u64, path: str) fails { std.sys.IoError } {
+    if (changes.with { c => c.fetch_add(1, .Relaxed) }) == after { fail std.sys.io_of(std.os.ENOSPC, path) }
+}
+
+test "a disk that fails at any step leaves the tree as it was" {
+    let files: Vec<(str, str)> = [("a.md", "[g](d/g.md)\n"), ("b.md", "[g](d/g.md)\n"), ("d/g.md", "[a](../a.md)\n")]
+    let failures: u64 = 0
+    for step in 0..20 {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.tasks.PoolTasks } {
+            write_tree(files)?
+            let before = read_tree(ROOT)?
+            let p = planned("", "d/g.md", "x/y/g.md")?
+            let changes = Shared.new(std.sync.Atomic.new(0u64))
+            let failed = provide { Faulty(changes, step) } { (try p.apply()).is_err() }
+            std.sync.Shared.release(move changes)
+            if failed {
+                failures += 1
+                assert read_tree(ROOT)? == before
+                assert !std.sys.Fs.exists("$ROOT/x")?
+            } else {
+                assert text_of(read_tree(ROOT)?, "x/y/g.md") == "[a](../../a.md)\n"
+            }
+        }
+    }
+    // Two directories, one rename, and a write and a rename for each of three documents.
+    assert failures == 9
+}
+
+test "a document that changed after the check stops the move" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.tasks.PoolTasks } {
+        write_tree([("a.md", "[g](g.md)\n"), ("g.md", "# G\n")])?
+        let p = planned("", "g.md", "h.md")?
+        std.sys.Fs.write("$ROOT/a.md", std.bytes.of_str("[g](g.md) and more\n"))?
+        assert (try p.apply()).is_err() && std.sys.Fs.exists("$ROOT/g.md")?
+    }
+}
+
+priv const DIRS: [str; 6] = ["", "d/", "d/e/", "f/", "f/d/", "my dir/"]
+priv const NAMES: [str; 6] = ["a.md", "b.md", "index.md", "a b.md", "c(1).md", "i.png"]
+
+/// A link in a random style from the file `from` to the file `to`.
+priv fn random_link(mut t: std.Tape, from: str, to: str) -> str {
+    let dir = doclint.text.cut(from, 0, doclint.text.rfind(from, "/") ?? 0)
+    let near = encode_path(std.path.relative("/$dir", "/$to"), false)
+    let note = if to.ends_with(".md") { doclint.text.cut(to, 0, to.len() - 3) } else { to.clone() }
+    match t.pick(7) {
+        0 => "[x]($near)", 1 => "[x](./$near)", 2 => "[x](/${encode_path(to, false)}#h)", 3 => "![x](<$near>)",
+        4 => "[[$note]]", 5 => "[[/$to|x]]", _ => "[x][r]\n\n[r]: $near 'T'",
+    }
+}
+
+priv fn random_tree(mut t: std.Tape) -> Vec<(str, str)> {
+    let paths: Vec<str> = []
+    for dir in DIRS { for name in NAMES { if t.pick(3) == 0 { paths.push("$dir$name") } } }
+    if paths.is_empty() { paths.push("a.md") }
+    let out: Vec<(str, str)> = []
+    for path in paths {
+        let text = "# H\n\n"
+        if path.ends_with(".md") {
+            for _ in 0..t.pick(4) {
+                let target = paths[t.pick(paths.len())].clone()
+                // One reference definition a document, or they would shadow each other.
+                let link = random_link(mut t, path, target)
+                if !(link.contains("[r]") && text.contains("[r]")) { text.push("$link\n\n") }
+            }
+            if t.pick(4) == 0 { text.push("[gone](nowhere.md) [[no note]]\n") }
+        }
+        out.push((path.clone(), text))
+    }
+    out
+}
+
+/// Where every link leads, as the check sees the tree, by document and place in it.
+priv fn graph(p: doclint.config.CompiledPolicy) -> Vec<(str, u64, str)> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { doclint.rules.RulesError } {
+    let world: doclint.world.World = .Disk(doclint.world.Index { tracked: Set.new(), modules: Set.new() })
+    let linted = provide { doclint.world.Blobs.Nowhere } { world.lint(ROOT, p)? }
+    let out: Vec<(str, u64, str)> = []
+    for doc in linted.docs.docs {
+        for k in 0..doc.links.len() { out.push((doc.path.as_str().to_owned(), k, leads_to(doc.links[k].outcome) ?? "(nothing)")) }
+    }
+    out
+}
+
+/// One random move in one random tree; the answer is whether everything held. `rewritten` counts
+/// the links of moves that went through.
+priv fn holds(mut t: std.Tape, mut rewritten: u64) -> bool needs { std.tasks.Tasks } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        try {
+            let files = random_tree(mut t)
+            write_tree(files)?
+            let rules = policy("")?
+            let from = files[t.pick(files.len())].0.clone()
+            if t.pick(3) == 0 { if doclint.text.rfind(from, "/") is .Some(cut) { from = doclint.text.cut(from, 0, cut) } }
+            let to = "${DIRS[t.pick(DIRS.len())]}${if t.pick(2) == 0 { "" } else { "new/" }}${["n.md", "a.md", "z z.md", "i.png"][t.pick(4)]}"
+            let tree = read_tree(ROOT)?
+            let old = graph(rules)?
+            let request = Request.read(ROOT, from, to) catch { MoveError { .. } => { return true } }
+            let p = plan(ROOT, rules, request) catch { MoveError { .. } => { return read_tree(ROOT)? == tree } }
+            // Planning writes nothing, whatever it decides.
+            if read_tree(ROOT)? != tree { return false }
+            if !p.is_clear(false) { return true }
+            p.apply()?
+            rewritten += p.rewrites.len()
+            let wanted: Vec<(str, u64, str)> = []
+            for e in old {
+                let doc = request.after(doclint.RepoPath.parse(e.0)?).as_str().to_owned()
+                let leads = if e.2 == "(nothing)" || e.2.is_empty() { e.2.clone() } else { request.after(doclint.RepoPath.parse(e.2)?).as_str().to_owned() }
+                wanted.push((doc, e.1, leads))
+            }
+            wanted.sort()
+            let now = graph(rules)?
+            now.sort()
+            now == wanted
+        } catch { _ => false }
+    }
+}
+
+test "random moves keep the link graph" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let rewritten: u64 = 0
+        verify.property(.{ name: "mv keeps the link graph", seed, trials: 60 }) { mut t => holds(mut t, mut rewritten) }
+        // Trees whose moves are all refused would prove nothing.
+        assert rewritten >= 40
+    }
+}

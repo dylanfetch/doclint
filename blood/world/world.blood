@@ -7,6 +7,27 @@ pub enum World {
     Commit(Snapshot)
     /// The disk after a move that has not happened.
     Moved(Move)
+    /// The disk as it is, beside which the others can be compared.
+    Disk(Index)
+}
+
+/// What Git's index holds, by absolute path: files with every directory above them, and
+/// submodules.
+pub struct Index { pub tracked: Set<str>, pub modules: Set<str> }
+
+/// Reads the index of the repository that holds `root`; empty outside one.
+pub fn Index.read(root: str) -> Index needs { std.sys.Fs } fails { git.index.Error, std.sys.IoError } {
+    let out = Index { tracked: Set.new(), modules: Set.new() }
+    let opened = try { Option.Some(git.index.open_with(root, git.index.Options.all())?) } catch { git.index.Error.NotARepo => .None, _ => ? }
+    let .Some((repo, index)) = opened else { return out }
+    for i in 0..index.len() {
+        let .Some(entry) = index.entry(i) else { continue }
+        // The lint root has no other names, so one that is not UTF-8 is never asked about.
+        let path = "${repo.root}/${std.text.from_utf8_lossy(entry.path(index))}"
+        if entry.mode == git.index.MODE_GITLINK { let _ = out.modules.insert(path.clone()) }
+        while path.len() > repo.root.len() && out.tracked.insert(path.clone()) { path = parent_of(path) }
+    }
+    out
 }
 
 /// What stands at a path.
@@ -23,7 +44,7 @@ pub enum Place {
 }
 
 priv fn World.place(w: World, path: str, follow: bool) -> Place needs { std.sys.Fs } {
-    match w { .Commit(s) => s.place(path, follow), .Moved(m) => m.place(path, follow) }
+    match w { .Commit(s) => s.place(path, follow), .Moved(m) => m.place(path, follow), .Disk(_) => .Disk(path.clone()) }
 }
 
 /// The whole offline check of `root` as this world has it.
@@ -157,7 +178,7 @@ pub layer Imagined(w: World): std.sys.Fs needs { std.sys.Fs, Blobs } {
 }
 
 priv fn World.resolve(w: World, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    match w { .Commit(s) => s.resolve(path)?, .Moved(m) => m.resolve(path)? }
+    match w { .Commit(s) => s.resolve(path)?, .Moved(m) => m.resolve(path)?, .Disk(_) => std.sys.Fs.resolve(path)? }
 }
 
 /// Ignore answers for files that Git cannot see. They follow `git check-ignore`: a tracked path
@@ -192,9 +213,9 @@ priv fn World.exempt(w: World, root: str, rel: str, as_dir: bool) -> bool needs 
 
 /// Whether Git tracks `path`, or something below it.
 priv fn World.tracks(w: World, path: str) -> bool {
-    match w { .Commit(s) => s.tracks(path), .Moved(m) => m.tracked.contains(m.before(path)) }
+    match w { .Commit(s) => s.tracks(path), .Moved(m) => m.index.tracked.contains(m.before(path)), .Disk(ix) => ix.tracked.contains(path) }
 }
 
 priv fn World.is_module(w: World, path: str) -> bool {
-    match w { .Commit(s) => s.is_module(path), .Moved(m) => m.modules.contains(m.before(path)) }
+    match w { .Commit(s) => s.is_module(path), .Moved(m) => m.index.modules.contains(m.before(path)), .Disk(ix) => ix.modules.contains(path) }
 }

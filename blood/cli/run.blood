@@ -45,6 +45,7 @@ pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks } fai
         }
         .Check { args } => run_check(args)?,
         .History { args } => run_history(args)?,
+        .Mv { args } => run_mv(args)?,
         .LintRubric { args } => run_rubric(args)?,
         .Models { config, format } => {
             let _ = load_policy(".", config.config)?
@@ -70,11 +71,27 @@ priv fn require_directory(root: str, flags: str) needs { std.sys.Fs } fails { Cl
     }
 }
 
+/// The canonical path of a lint root.
+priv fn real_root(root: str) -> str needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.resolve(root) catch { e => { fail failed("cannot lint `$root`: ${doclint.git.io_text(e)}") } }
+}
+
+/// `doclint mv`: checks the tree as it would be, and only then writes.
+priv fn run_mv(a: MoveArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
+    let root = real_root(a.root)?
+    let policy = load_policy(root, a.config.config)?
+    let request = doclint.relocate.Request.read(root, a.from, a.to) catch { e => { fail failed(e.message) } }
+    let plan = doclint.relocate.plan(root, policy, request) catch { e => { fail failed(e.message) } }
+    if !plan.is_clear(a.force) { fail failed(plan.objections()) }
+    if !a.dry_run { plan.apply() catch { e => { fail failed(e.message) } } }
+    printed(plan.to_text(!a.dry_run))
+}
+
 /// `doclint history`: every commit is judged by the config on disk, so the rules stay the same
 /// along the line.
 priv fn run_history(a: HistoryArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
     if a.last == 0 { fail failed("`--last` needs at least 1 commit") }
-    let root = std.sys.Fs.resolve(a.root) catch { e => { fail failed("cannot lint `${a.root}`: ${doclint.git.io_text(e)}") } }
+    let root = real_root(a.root)?
     let policy = load_policy(root, a.config.config)?
     let line = doclint.history.read(root, policy, a.rev, a.last) catch { e => { fail failed(e.message) } }
     printed(match a.format { .Json => doclint.history.to_json(line), .Text => doclint.history.to_text(line) })

@@ -1,0 +1,295 @@
+/// `doclint mv`: decides what a move changes and proves that it breaks nothing, on an imagined
+/// filesystem. Nothing here writes.
+namespace doclint.relocate
+
+pub struct MoveError { pub message: str }
+
+/// One link that is written anew.
+pub struct Rewrite { pub doc: doclint.RepoPath, pub line: u64, pub from: str, pub to: str }
+
+/// One document that changes: its bytes today, and those it gets. `path` is the one before the
+/// move.
+pub struct Edit { pub path: doclint.RepoPath, pub old: str, pub new: str }
+
+pub struct Plan {
+    pub root: str
+    pub request: Request
+    pub edits: Vec<Edit>
+    pub rewrites: Vec<Rewrite>
+    /// Reasons against the move that nothing overrides: a link would lead elsewhere.
+    pub obstacles: Vec<str>
+    /// Findings that only the move would bring, and documents that would no longer be checked.
+    pub new_findings: Vec<doclint.Finding>
+    pub unchecked: Vec<doclint.RepoPath>
+}
+
+priv fn refuse(message: str) -> MoveError { MoveError { message: message.clone() } }
+
+priv fn at(root: str, path: doclint.RepoPath) -> str { doclint.git.on_disk(root, path.as_str().to_owned()) }
+
+/// Reads `FROM` and `TO` below the canonical `root`. As with `mv`, a `TO` that is a directory
+/// takes `FROM` in.
+pub fn Request.read(root: str, from: str, to: str) -> Request needs { std.sys.Fs } fails { MoveError } {
+    let source = doclint.RepoPath.parse(from) catch { e => { fail refuse(e.message()) } }
+    let target = doclint.RepoPath.parse(to) catch {
+        doclint.RepoPathError.Empty => { return Request { from: source, to: doclint.RepoPath.parse(source.file_name()) catch { e => { fail refuse(e.message()) } } } }
+        e => { fail refuse(e.message()) }
+    }
+    if (try doclint.git.follow_kind(at(root, target))) == .Ok(.Dir) {
+        target = target.join(source.file_name()) catch { e => { fail refuse(e.message()) } }
+    }
+    Request { from: source, to: target }
+}
+
+/// Refuses what cannot be moved as plain files, or has no free place to go.
+priv fn check_places(root: str, r: Request) needs { std.sys.Fs } fails { MoveError } {
+    let from = r.from.as_str().to_owned()
+    let to = r.to.as_str().to_owned()
+    if from == to { fail refuse("`$from` is already there") }
+    if doclint.below(to, from).is_some() { fail refuse("cannot move `$from` into itself") }
+    for path in [from.clone(), to.clone()] {
+        if path.split("/").contains(".git") { fail refuse("`$path` belongs to Git") }
+    }
+    let real = try { let _ = std.sys.Fs.lstat(at(root, r.from))?; std.sys.Fs.resolve(at(root, r.from))? } catch { e => { fail refuse("cannot move `$from`: ${doclint.git.io_text(e)}") } }
+    if real != at(root, r.from) { fail refuse("`$from` is, or is reached through, a symbolic link; move what it names instead") }
+    match try std.sys.Fs.lstat(at(root, r.to)) {
+        .Ok(_) => { fail refuse("`$to` already exists") }
+        .Err(e) => if !(e.kind is .NotFound) { fail refuse("cannot move to `$to`: ${doclint.git.io_text(e)}") }
+    }
+    // The new place must be below the root on disk, not through a link that leaves it.
+    if r.to.parent() is .Some(dir) {
+        let place = std.sys.Fs.resolve(at(root, dir)) catch { e => { fail refuse("cannot move to `$to`: ${doclint.git.io_text(e)}") } }
+        if place != at(root, dir) { fail refuse("`${dir.as_str()}` is reached through a symbolic link") }
+    }
+    check_contents(at(root, r.from))?
+}
+
+/// A relative link or a repository inside the moved directory would not survive the move.
+priv fn check_contents(path: str) needs { std.sys.Fs } fails { MoveError } {
+    let todo: Vec<str> = [path.clone()]
+    while (try todo.pop()).ok() is .Some(next) {
+        let st = std.sys.Fs.lstat(next) catch { e => { fail refuse("cannot inspect `$next`: ${doclint.git.io_text(e)}") } }
+        if !(st.kind is .Dir) { continue }
+        for e in std.sys.Fs.list(next) catch { e => { fail refuse("cannot list `$next`: ${doclint.git.io_text(e)}") } } {
+            if e.name == ".git" { fail refuse("`$next` is a repository of its own; move it with Git") }
+            if e.kind is .Symlink { fail refuse("`$next/${e.name}` is a symbolic link, which the move could break; move it by hand") }
+            if e.kind is .Dir { todo.push("$next/${e.name}") }
+        }
+    }
+}
+
+/// Where a link leads: the path of an existing file or directory, `""` for the lint root.
+priv fn leads_to(o: doclint.workspace.LinkOutcome) -> Option<str> {
+    let place: doclint.workspace.RepoTarget = match o {
+        .Wiki { candidates, .. } => { return if candidates.is_empty() { .None } else { .Some(candidates[0].as_str().to_owned()) } }
+        .Repo { target, .. } => target.clone(),
+        .FileUrl { url, .. } => match url.location { .Repo { target, .. } => target.clone(), _ => { return .None } },
+        _ => { return .None }
+    }
+    match place { .Root => .Some(""), .File(p) | .Directory(p) => .Some(p.as_str().to_owned()), .Generated(_) | .Missing(_) => .None }
+}
+
+/// New text for one byte range of a document.
+priv struct Patch { bytes: doclint.text.Range, text: str }
+
+/// What changes in one document, and the links that cannot be carried over.
+priv struct DocChange { patches: Vec<Patch>, rewrites: Vec<Rewrite>, obstacles: Vec<str> }
+
+priv fn change_doc(r: Request, settings: doclint.config.Settings, moved: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc) -> DocChange needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
+    let out = DocChange { patches: [], rewrites: [], obstacles: [] }
+    let doc_moves = r.after(doc.path) != doc.path
+    // Markdown links by destination: reference links share one written destination.
+    let written: Map<str, str> = Map.new()
+    for link in doc.links {
+        let target: Option<doclint.RepoPath> = match link.outcome {
+            .Repo { target, .. } => path_of(target),
+            .FileUrl { url, .. } => match url.location { .Repo { target, .. } => path_of(target), _ => { continue } },
+            .Wiki { candidates, .. } => { change_wikilink(r, moved, doc, link, candidates[0], mut out)?; continue }
+            _ => { continue }
+        }
+        let target_moves = match target { .Some(t) => r.after(t) != t, .None => false }
+        if !doc_moves && !target_moves { continue }
+        let new: Option<str> = .None
+        if link.outcome is .FileUrl { url, .. } {
+            if !target_moves { continue }
+            let mount = match url.location { .Repo { mount, .. } => mount.clone(), _ => "" }
+            match file_destination(r, settings, link.raw, mount, target ?? doc.path) {
+                .Ok(text) => { new = .Some(text.clone()) }
+                .Err(why) => out.obstacles.push("${place(doc, link)}: `${link.raw}` cannot be rewritten: $why"),
+            }
+        } else {
+            new = markdown_destination(r, settings, doc.path, link.raw, target)
+        }
+        if new is .Some(text) {
+            if text != link.raw {
+                written.insert(link.raw.clone(), text.clone())
+                out.rewrites.push(Rewrite { doc: doc.path.clone(), line: link.span.line, from: link.raw.clone(), to: text.clone() })
+            }
+        }
+    }
+    if written.is_empty() { return out }
+    for range in doc.parsed.link_destinations {
+        let raw = doclint.cmark.plain_destination(doclint.text.cut(doc.source, range.from, range.to))
+        if written.get_view(raw) is .Some(text) { out.patches.push(Patch { bytes: range, text: text.to_owned() }) }
+    }
+    out
+}
+
+priv fn path_of(t: doclint.workspace.RepoTarget) -> Option<doclint.RepoPath> {
+    match t { .Root => .None, .File(p) | .Directory(p) | .Generated(p) | .Missing(p) => .Some(p.clone()) }
+}
+
+priv fn place(doc: doclint.workspace.LoadedDoc, link: doclint.workspace.LinkOccurrence) -> str {
+    doclint.format_location(doc.path, link.span.position())
+}
+
+/// Finds a spelling that leads to the same note after the move, keeping today's when it does.
+priv fn change_wikilink(r: Request, moved: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc, link: doclint.workspace.LinkOccurrence, target: doclint.RepoPath, mut out: DocChange) needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
+    // `[[#Section]]` names the note itself.
+    if link.raw.is_empty() { return }
+    let is_body = link.origin is .BodyWikilink
+    let decoded = doclint.percent_decode(if is_body { doclint.workspace.decode_html_entities(link.raw) } else { link.raw.clone() }) catch { _ => { return } }
+    let wanted = r.after(target)
+    let new_doc = r.after(doc.path)
+    let spelled: Vec<str> = [decoded.clone()]
+    spelled.append_move(wiki_spellings(decoded, new_doc, wanted))
+    for i in 0..spelled.len() {
+        if !(moved.resolve_wikilink(new_doc, spelled[i])? is .Candidates(found) && found[0] == wanted) { continue }
+        if i == 0 { return }
+        let text = encode_wiki(spelled[i])
+        let shown = doclint.text.cut(doc.source, link.span.bytes.from, link.span.bytes.to)
+        let is_literal = match link.origin { .FrontmatterWikilink { provenance, .. } => provenance == .Exact, _ => true }
+        let open = doclint.text.find(shown, "[[")
+        if !is_literal { break }
+        let .Some(brackets) = open else { break }
+        let .Some(offset) = doclint.text.find_from(shown, link.raw, brackets + 2) else { break }
+        let from = link.span.bytes.from + offset
+        out.patches.push(Patch { bytes: doclint.text.range(from, from + link.raw.len()), text: text.clone() })
+        out.rewrites.push(Rewrite { doc: doc.path.clone(), line: link.span.line, from: link.raw.clone(), to: text })
+        return
+    }
+    out.obstacles.push("${place(doc, link)}: `[[${link.raw}]]` has no spelling that would still lead to `${wanted.as_str()}`")
+}
+
+/// `old` with every patch applied, or `.None` when two of them overlap.
+priv fn patched(old: str, patches: Vec<Patch>) -> Option<str> {
+    let sorted = patches.clone()
+    sorted.sort_by { a, b => a.bytes.from.cmp(b.bytes.from) }
+    let out = std.text.with_capacity(old.len())
+    let done: u64 = 0
+    for p in sorted {
+        if p.bytes.from < done { return .None }
+        out.push(old[done..p.bytes.from])
+        out.push(p.text)
+        done = p.bytes.to
+    }
+    out.push(old[done..])
+    .Some(out)
+}
+
+priv fn failed(what: str, message: str) -> MoveError { MoveError { message: "$what: $message" } }
+
+/// Works out the move and checks the whole tree as it would be.
+pub fn plan(root: str, policy: doclint.config.CompiledPolicy, r: Request) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { MoveError } {
+    check_places(root, r)?
+    let index = doclint.world.Index.read(root) catch {
+        std.sys.IoError { kind, path } => { fail failed("cannot read the Git index", doclint.git.io_text(std.sys.io(kind, path))) }
+        e => { fail failed("cannot read the Git index", "$e") }
+    }
+    let today: doclint.world.World = .Disk(index.clone())
+    let before = provide { doclint.world.Blobs.Nowhere } { today.lint(root, policy) catch { e => { fail refuse(e.message()) } } }
+    let out = Plan { root: root.clone(), request: r.clone(), edits: [], rewrites: [], obstacles: [], new_findings: [], unchecked: [] }
+    let change = doclint.world.Move { from: at(root, r.from), to: at(root, r.to), edits: Map.new(), index }
+    rewrite_links(policy, before, mut change, mut out)?
+    if !out.obstacles.is_empty() { return out }
+
+    let imagined: doclint.world.World = .Moved(change)
+    let after = provide { doclint.world.Blobs.Nowhere } {
+        imagined.lint(root, policy) catch { e => { fail failed("after the move the check itself would fail", e.message()) } }
+    }
+    compare(before, after, mut out)
+    out
+}
+
+/// Fills in the edits of `change` and `out`.
+priv fn rewrite_links(policy: doclint.config.CompiledPolicy, before: doclint.Linted, mut change: doclint.world.Move, mut out: Plan) needs { std.sys.Fs } fails { MoveError } {
+    let r = out.request.clone()
+    let files = [r.after(f) for f in before.index.files]
+    files.sort()
+    let unresolved = [r.after(f) for f in before.index.unresolved]
+    unresolved.sort()
+    let moved = doclint.workspace.PathIndex.new(out.root, files, unresolved)
+    for i in 0..before.docs.docs.len() {
+        if !before.docs.is_target[i] { continue }
+        let doc: view doclint.workspace.LoadedDoc = before.docs.docs[i]
+        let found = change_doc(r, policy.settings, moved, doc) catch { e => { fail refuse(e.message()) } }
+        let is_frozen = policy.for_doc(doc.path).scope(policy) == .Frozen
+        if is_frozen && (!found.patches.is_empty() || r.after(doc.path) != doc.path) {
+            out.obstacles.push("`${doc.path.as_str()}` is frozen and would have to change")
+        }
+        for o in found.obstacles { out.obstacles.push(o.clone()) }
+        if found.patches.is_empty() { continue }
+        for w in found.rewrites { out.rewrites.push(w.clone()) }
+        // Inline exceptions are blanked in `doc.source`, so the edit starts from the file.
+        let path = at(out.root, doc.path)
+        let old = std.sys.Fs.read_text(path) catch { _ => { fail refuse("cannot read `$path` again") } }
+        if old.len() != doc.source.len() { fail refuse("`$path` changed while it was read; try again") }
+        if (std.sys.Fs.resolve(path) catch { _ => "" }) != path { out.obstacles.push("`${doc.path.as_str()}` is reached through a symbolic link and would have to change") }
+        let .Some(new) = patched(old, found.patches) else {
+            out.obstacles.push("`${doc.path.as_str()}` has links inside links that cannot both be rewritten")
+            continue
+        }
+        change.edits.insert(at(out.root, r.after(doc.path)), new.clone())
+        out.edits.push(Edit { path: doc.path.clone(), old, new })
+    }
+}
+
+/// The proof: every link that led to a file still leads to it, and no finding is new.
+priv fn compare(before: doclint.Linted, after: doclint.Linted, mut out: Plan) {
+    let r = out.request.clone()
+    // What a finding about a link was called before, by document, and what it is called now.
+    let renamed: Map<(str, str), str> = Map.new()
+    for i in 0..before.docs.docs.len() {
+        if !before.docs.is_target[i] { continue }
+        let old: view doclint.workspace.LoadedDoc = before.docs.docs[i]
+        let path = r.after(old.path)
+        let there = after.docs.find(path)
+        let .Some(j) = there else { out.unchecked.push(old.path.clone()); continue }
+        if !after.docs.is_target[j] { out.unchecked.push(old.path.clone()); continue }
+        let new: view doclint.workspace.LoadedDoc = after.docs.docs[j]
+        if new.links.len() != old.links.len() {
+            out.obstacles.push("`${old.path.as_str()}` would no longer have the same links")
+            continue
+        }
+        for k in 0..old.links.len() {
+            renamed.insert((path.as_str().to_owned(), doclint.rules.written(old.links[k])), doclint.rules.written(new.links[k]))
+            let .Some(was) = leads_to(old.links[k].outcome) else { continue }
+            let wanted = match try doclint.RepoPath.parse(was) { .Ok(p) => r.after(p).as_str().to_owned(), .Err(_) => was.clone() }
+            let now = leads_to(new.links[k].outcome)
+            if now == .Some(wanted.clone()) { continue }
+            let where_ = match now { .Some(p) => "`$p`", .None => "nothing" }
+            out.obstacles.push("${place(old, old.links[k])}: `${old.links[k].raw}` would lead to $where_ instead of `$wanted`")
+        }
+    }
+    let known: Map<str, u64> = Map.new()
+    for f in before.findings { let key = record_after(r, renamed, f); let n = known.get_cloned(key) ?? 0; known.insert(key, n + 1) }
+    for f in after.findings {
+        let key = f.record()
+        let n = known.get_cloned(key) ?? 0
+        if n > 0 { known.insert(key, n - 1) } else { out.new_findings.push(f.clone()) }
+    }
+}
+
+/// The record a finding of today has after the move, if nothing else changes about it.
+priv fn record_after(r: Request, renamed: Map<(str, str), str>, f: doclint.Finding) -> str {
+    let g = f.clone()
+    g.file = r.after(f.file)
+    match f.identity {
+        .LinkTarget(raw) => {
+            if renamed.get_view((g.file.as_str().to_owned(), raw.clone())) is .Some(now) { g.identity = .LinkTarget(now.to_owned()) }
+        }
+        .RegistryEntry(raw) => if (try doclint.RepoPath.parse(raw)) is .Ok(p) { g.identity = .RegistryEntry(r.after(p).as_str().to_owned()) }
+        _ => {}
+    }
+    g.record()
+}

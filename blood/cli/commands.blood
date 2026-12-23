@@ -32,6 +32,8 @@ pub enum Command {
     Check { args: CheckArgs }
     @cli.Command(help: "Lint past commits straight from Git, and name the one behind each finding")
     History { args: HistoryArgs }
+    @cli.Command(help: "Move a file or directory and rewrite the links to it, if that breaks nothing")
+    Mv { args: MoveArgs }
     @cli.Command(help: "Calibrate one semantic rule: check that its criteria decide labeled documents as labeled")
     LintRubric { args: RubricArgs }
     @cli.Command(help: "List the pay-as-you-go decision models of the catalog with context length and prices")
@@ -93,6 +95,21 @@ pub struct CheckArgs {
     @cli.Command(help: "Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`")
     pub semantic: bool,
     pub execution: ExecutionArgs,
+}
+
+@derive(cli.Command)
+pub struct MoveArgs {
+    @cli.Command(positional: true, help: "File or directory to move, relative to ROOT")
+    pub from: str,
+    @cli.Command(positional: true, help: "New path, or an existing directory to move it into, relative to ROOT")
+    pub to: str,
+    @cli.Command(value_name: "ROOT", default: ".", help: "Lint root holding the documents and `doclint.toml`")
+    pub root: str,
+    pub config: ConfigFlag,
+    @cli.Command(help: "Show what would change without writing anything")
+    pub dry_run: bool,
+    @cli.Command(help: "Move even if that brings new findings; a link that would lead elsewhere still stops it")
+    pub force: bool,
 }
 
 @derive(cli.Command)

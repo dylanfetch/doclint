@@ -128,7 +128,7 @@ priv fn report_link(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.wor
 
 /// A link's destination as written, which for a Markdown link includes its fragment. A wikilink
 /// stores its target alone, so its typed fragment is added back in wikilink spelling.
-priv fn written(link: doclint.workspace.LinkOccurrence) -> str {
+pub fn written(link: doclint.workspace.LinkOccurrence) -> str {
     match link.outcome {
         .Wiki { fragment, .. } => spelled(link.raw, fragment),
         .WikiUnresolved { fragment, .. } => spelled(link.raw, fragment),

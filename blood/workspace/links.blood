@@ -126,7 +126,7 @@ priv fn resolve_link(source: doclint.RepoPath, ix: PathIndex, settings: doclint.
 }
 
 /// The suffix is normalized on its own, so it cannot climb out of `root_link_base`.
-priv fn below_root_base(settings: doclint.config.Settings, suffix: str) -> Result<doclint.RepoPath, doclint.RepoPathError> {
+pub fn below_root_base(settings: doclint.config.Settings, suffix: str) -> Result<doclint.RepoPath, doclint.RepoPathError> {
     let parsed = try doclint.RepoPath.parse(suffix)
     if settings.root_link_base is .Some(base) {
         if parsed is .Ok(p) { return try base.join(p.as_str().to_owned()) }
@@ -244,7 +244,7 @@ priv fn join_below(dir: str, suffix: str) -> str {
 ///
 /// The fragment is cut first and a `?query` is dropped from the path, both before any percent
 /// decoding, so an encoded `%23` or `%3F` stays part of the file name.
-priv fn split_destination(destination: str) -> (str, Option<str>) {
+pub fn split_destination(destination: str) -> (str, Option<str>) {
     let hash = doclint.text.find_byte(destination, '#', 0) ?? destination.len()
     let query = doclint.text.find_byte(destination, '?', 0) ?? hash
     let path = doclint.text.cut(destination, 0, if query < hash { query } else { hash })

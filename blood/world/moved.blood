@@ -7,10 +7,8 @@ pub struct Move {
     pub to: str
     /// New text of the documents that change, by the path they will have.
     pub edits: Map<str, str>
-    /// What Git's index holds before the move: files with every directory above them, and
-    /// submodules.
-    pub tracked: Set<str>
-    pub modules: Set<str>
+    /// Before the move.
+    pub index: Index
 }
 
 /// `path` with `from` in place of its leading `to`.
@@ -29,19 +27,22 @@ pub fn Move.place(m: Move, path: str, follow: bool) -> Place needs { std.sys.Fs 
     if m.edits.get_view(path) is .Some(text) { return .Text(text.to_owned()) }
     if swap_prefix(path, m.to, m.from) is .Some(old) { return .Disk(old) }
     if doclint.below(path, m.from).is_some() { return .Nothing }
-    let real = (try std.sys.Fs.resolve(path)).ok()
-    if real is .Some(at) {
-        // A link that led to what has moved now leads nowhere.
-        let is_link = at != path
-        if follow && is_link {
-            if doclint.below(at, m.from).is_some() { return .Nothing }
-            if m.edits.get_view(at) is .Some(text) { return .Text(text.to_owned()) }
-        }
-        return .Disk(path.clone())
-    }
     // The directories that the move creates on the way to `to`.
-    if doclint.below(m.to, path) is .Some(rest) { return .Directory([std.sys.DirEntry { name: rest.split("/")[0].clone(), kind: if rest.contains("/") { .Dir } else { m.kind() } }]) }
+    if doclint.below(m.to, path) is .Some(rest) {
+        if (try std.sys.Fs.lstat(path)).is_err() { return .Directory([m.step(rest)]) }
+    }
+    if follow {
+        let real = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+        // A link that led to what has moved now leads nowhere.
+        if doclint.below(real, m.from).is_some() { return .Nothing }
+        if m.edits.get_view(real) is .Some(text) { return .Text(text.to_owned()) }
+    }
     .Disk(path.clone())
+}
+
+/// The entry that leads along `rest`, the way from a directory to `to`.
+priv fn Move.step(m: Move, rest: str) -> std.sys.DirEntry needs { std.sys.Fs } {
+    std.sys.DirEntry { name: rest.split("/")[0].clone(), kind: if rest.contains("/") { .Dir } else { m.kind() } }
 }
 
 priv fn Move.kind(m: Move) -> std.sys.FileKind needs { std.sys.Fs } {
@@ -55,10 +56,10 @@ pub fn Move.amend(m: Move, dir: str, mut entries: Vec<std.sys.DirEntry>) needs {
         entries.retain { e => e.name != gone }
     }
     let .Some(rest) = doclint.below(m.to, dir) else { return }
-    let name = rest.split("/")[0].clone()
-    if name.is_empty() { return }
-    for e in entries { if e.name == name { return } }
-    entries.push(std.sys.DirEntry { name, kind: if rest.contains("/") { .Dir } else { m.kind() } })
+    if rest.is_empty() { return }
+    let step = m.step(rest)
+    for e in entries { if e.name == step.name { return } }
+    entries.push(step)
 }
 
 pub fn Move.resolve(m: Move, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
