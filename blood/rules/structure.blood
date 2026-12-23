@@ -1,0 +1,107 @@
+/// Structure rules `STR001`–`STR005`: heading IDs, ghost headings, raw HTML, body H1s, and
+/// unclosed code fences (`src/rules/structure.rs`).
+namespace doclint.rules
+
+priv fn check_structure(settings: doclint.config.Settings, doc: doclint.workspace.LoadedDoc, g: Gate, mut out: Vec<doclint.Finding>) {
+    let parsed: view doclint.markdown.ParsedDoc = doc.parsed
+    if runs(g, .Str001) { heading_ids(settings, doc, mut out) }
+    if runs(g, .Str002) {
+        for h in parsed.headings {
+            if !h.is_ghost { continue }
+            let marker = std.text.repeat("#", h.level.to_u64())
+            out.push(builtin(
+                .Str002, doc.path, h.span.position(), .Heading(marker.clone()),
+                "empty `$marker` heading renders no text",
+                "add the heading text, or delete the empty heading line",
+            ))
+        }
+    }
+    if runs(g, .Str003) {
+        for span in parsed.raw_html {
+            let tag = opening_tag(doclint.text.cut(doc.source, span.bytes.from, span.bytes.to))
+            out.push(builtin(
+                .Str003, doc.path, span.position(), .TextMatch(tag.clone()),
+                "raw HTML `$tag` in the Markdown body",
+                "write it as Markdown, or remove the HTML",
+            ))
+        }
+    }
+    if runs(g, .Str004) {
+        for h in parsed.headings {
+            if h.level != 1 { continue }
+            out.push(builtin(
+                .Str004, doc.path, h.span.position(), .Heading(h.text.clone()),
+                "level-1 heading `${h.text}` in the body",
+                "demote it to `## ${h.text}`",
+            ))
+        }
+    }
+    if runs(g, .Str005) {
+        if parsed.unclosed_fence_at_eof(doc.source) is .Some(at) {
+            let span = parsed.code_blocks[at].span
+            let fence = opening_fence(doclint.text.cut(doc.source, span.bytes.from, span.bytes.to))
+            out.push(builtin(
+                .Str005, doc.path, span.position(), .Document,
+                "code fence is never closed, so everything after it is parsed as code",
+                "add a closing $fence line where the code ends",
+            ))
+        }
+    }
+}
+
+priv struct FirstUse { line: u64, custom: bool }
+
+/// `STR001`: check each published heading ID against its first use and layout reservations.
+priv fn heading_ids(settings: doclint.config.Settings, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) {
+    let first_use: Map<str, FirstUse> = Map.new()
+    for h in doc.parsed.headings {
+        let is_custom = h.custom_id.is_some()
+        let .Some(id) = (if is_custom { h.custom_id.clone() } else { h.slug.clone() }) else { continue }
+        if first_use.get_view(id) is .Some(first) {
+            let line = first.line
+            let (message, remedy) = if is_custom {
+                ("duplicate heading ID `{#$id}`, first used on line $line", "give this heading an ID other than `$id`")
+            } else if first.custom {
+                (
+                    "duplicate heading ID `$id`, first used as `{#$id}` on line $line",
+                    "rename this heading or change `{#$id}` on line $line so their IDs differ",
+                )
+            } else {
+                (
+                    "duplicate heading ID `$id`, first used on line $line",
+                    "rename this heading or give it an explicit ID other than `$id`",
+                )
+            }
+            out.push(builtin(.Str001, doc.path, h.span.position(), .Heading(id.clone()), message, remedy))
+        } else {
+            first_use.insert(id.clone(), FirstUse { line: h.span.line, custom: is_custom })
+        }
+        if settings.reserved_heading_ids.contains(id) {
+            out.push(builtin(
+                .Str001, doc.path, h.span.position(), .Heading(id.clone()),
+                "heading ID `$id` is reserved by the rendering layout",
+                "rename the heading, or give it another ID such as `{#$id-section}`",
+            ))
+        }
+    }
+}
+
+/// First tag or comment of a raw HTML span: its first line, cut after the first `>`.
+priv fn opening_tag(html: str) -> str {
+    let line = first_line(html)
+    match doclint.text.find(line, ">") { .Some(end) => doclint.text.cut(line, 0, end + 1), .None => line.clone() }
+}
+
+/// The run of fence characters that opens `block`.
+priv fn opening_fence(block: str) -> str {
+    let from = doclint.text.skip_space(block, 0, block.len())
+    if from == block.len() { return "" }
+    let first = std.text.decode_char(block, from)
+    let to = from
+    while to < block.len() {
+        let d = std.text.decode_char(block, to)
+        if d.c != first.c { break }
+        to += d.len
+    }
+    doclint.text.cut(block, from, to)
+}

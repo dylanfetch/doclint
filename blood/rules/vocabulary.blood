@@ -1,0 +1,154 @@
+/// `[[rules.vocabulary]]`: avoided spellings, from inline terms or a Markdown glossary
+/// (`src/rules/custom/vocabulary.rs`).
+namespace doclint.rules
+
+/// Reports every avoided spelling of `entries` in the searched body.
+///
+/// Four things are never findings: a term listed in the rule's `skip`, text inside an exact
+/// preferred spelling (which covers both a case-only match of the preferred term and a preferred
+/// phrase that contains an avoided word), a spelling inside a longer avoided spelling of another
+/// entry, and a spelling that is one component of a hyphen-joined identifier such as
+/// `tool-5-upgrade`. URLs are never searched, with or without a scheme.
+priv fn check_vocabulary(rule: doclint.config.VocabularyRule, entries: Vec<doclint.config.VocabEntry>, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) {
+    // A glossary is where the avoided spellings are written down.
+    if rule.source is .Glossary(glossary) { if glossary == doc.path { return } }
+    // An avoided term must match the body with its exceptions blanked, too.
+    let blanked = doclint.text.cut(doc.source, doc.parsed.body.from, doc.parsed.body.to)
+    let active: Vec<u64> = []
+    for i in 0..entries.len() {
+        if !is_skipped(rule, entries[i].prefer) && regex.is_match(entries[i].matcher, blanked) { active.push(i) }
+    }
+    if active.is_empty() { return }
+    let t = body_text(doc)
+    skip_parts(mut t, doc, Skip {
+        code_blocks: rule.exclude_code_blocks, inline_code: rule.exclude_inline_code, urls: .UrlsAndDomainPaths,
+    })
+    let hits = avoided_hits(rule, entries, active, t)
+    if hits.is_empty() { return }
+    let preferred = preferred_ranges(entries, t.body)
+    for hit in hits {
+        if is_covered(hit.at, preferred, hits) { continue }
+        let written = doclint.text.cut(t.body, hit.at.from, hit.at.to)
+        let prefer: view str = entries[hit.entry].prefer
+        out.push(custom(rule.header, doc.path, Report {
+            position: search_position(t, doc, hit.at.from), identity: .TextMatch(written.clone()),
+            message: "`$written` is an avoided spelling of `$prefer`",
+            remedy: "write `$prefer`",
+        }))
+    }
+}
+
+priv fn is_skipped(rule: doclint.config.VocabularyRule, term: str) -> bool {
+    !rule.skip.is_empty() && rule.skip.contains(lowercase(term))
+}
+
+@derive(Copy)
+priv struct Hit { at: doclint.text.Range, entry: u64 }
+
+/// Matches of the `active` entries that are enforced, entry by entry.
+priv fn avoided_hits(rule: doclint.config.VocabularyRule, entries: Vec<doclint.config.VocabEntry>, active: Vec<u64>, t: SearchText) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    for entry in active {
+        for at in search(t, entries[entry].matcher, std.u64.MAX) {
+            if is_skipped(rule, doclint.text.cut(t.body, at.from, at.to)) || is_slug_part(t.body, at) { continue }
+            hits.push(Hit { at, entry })
+        }
+    }
+    hits
+}
+
+/// Where a preferred spelling is written exactly.
+priv fn preferred_ranges(entries: Vec<doclint.config.VocabEntry>, body: str) -> Vec<doclint.text.Range> {
+    let out: Vec<doclint.text.Range> = []
+    for e in entries {
+        let at: u64 = 0
+        while doclint.text.find_from(body, e.prefer, at) is .Some(from) {
+            at = from + e.prefer.len()
+            out.push(doclint.text.range(from, at))
+        }
+    }
+    out
+}
+
+priv fn is_covered(at: doclint.text.Range, preferred: Vec<doclint.text.Range>, hits: Vec<Hit>) -> bool {
+    for p in preferred { if p.from <= at.from && at.to <= p.to { return true } }
+    for h in hits { if h.at.len() > at.len() && h.at.from <= at.from && at.to <= h.at.to { return true } }
+    false
+}
+
+/// `true` when the text at `at` is joined by an ASCII hyphen, on either side, to another letter,
+/// digit, or underscore: one component of an identifier such as `tool-5-upgrade`, not a term of
+/// its own. A configured spelling that contains the hyphen (`e-mail`) is matched whole.
+priv fn is_slug_part(body: str, at: doclint.text.Range) -> bool {
+    if at.from > 1 && body.byte(at.from - 1) == '-' {
+        if is_word(std.text.scalar_at(body, std.text.char_start_before(body, at.from - 1))) { return true }
+    }
+    at.to + 1 < body.len() && body.byte(at.to) == '-' && is_word(std.text.decode_char(body, at.to + 1).c)
+}
+
+priv fn is_word(c: u32) -> bool { c == '_' || std.text.is_alphanumeric(std.text.Char(c)) }
+
+/// Compiles the entries of the loaded glossary at `path`.
+///
+/// An entry is a `**Term**:` line, optionally a list item, followed on that line or a later one
+/// by `_Avoid_:` (or `*Avoid*:`) and comma-separated spellings up to the end of the line. Terms
+/// without avoided spellings are definitions only. A glossary that declares no avoided spelling
+/// at all, or a malformed one, is an error: the rule would otherwise silently check nothing.
+priv fn glossary_entries(path: doclint.RepoPath, docs: doclint.workspace.LoadedDocs) -> Vec<doclint.config.VocabEntry> fails { RulesError } {
+    let .Some(at) = docs.find(path) else { fail .Workspace(not_loaded(path)) }
+    let doc: view doclint.workspace.LoadedDoc = docs.docs[at]
+    let out: Vec<doclint.config.VocabEntry> = []
+    for item in glossary_items(doc) {
+        let number = doc.parsed.line_index.line(item.offset)
+        let context = "glossary `${path.as_str()}` line $number (`${item.prefer}`)"
+        out.push(doclint.config.VocabEntry.compile(item.prefer, item.avoid, context) catch { e => { fail .Config(e) } })
+    }
+    if out.is_empty() {
+        fail .Config(doclint.config.invalid(
+            "glossary `${path.as_str()}`",
+            "found no `**Term**: ... _Avoid_: spelling, ...` entry; add one, or remove the rule that reads this glossary",
+        ))
+    }
+    out
+}
+
+/// A document a rule needs that the loader was not asked for; `LoadedDocs.check_extras` makes
+/// this unreachable.
+priv fn not_loaded(path: doclint.RepoPath) -> doclint.workspace.WorkspaceError {
+    .Io { path: path_text(path), source: "missing required text" }
+}
+
+priv struct GlossaryItem { offset: u64, prefer: str, avoid: Vec<str> }
+
+/// Every line of a glossary that lists avoided spellings, with the term it belongs to.
+priv fn glossary_items(doc: doclint.workspace.LoadedDoc) -> Vec<GlossaryItem> {
+    let out: Vec<GlossaryItem> = []
+    let term = ""
+    for r in prose_lines(doc) {
+        let rest = trimmed(doclint.text.cut(doc.source, r.from, r.to))
+        if term_line(rest) is .Some(entry) {
+            term = entry.0.clone()
+            rest = entry.1.clone()
+        }
+        if term.is_empty() { continue }
+        let cut = doclint.text.split_once(rest, "_Avoid_:")
+        if cut.is_none() { cut = doclint.text.split_once(rest, "*Avoid*:") }
+        let .Some(parts) = cut else { continue }
+        let avoid: Vec<str> = []
+        for spelling in parts.1.split(",") { avoid.push(trimmed(spelling)) }
+        out.push(GlossaryItem { offset: r.from, prefer: term.clone(), avoid })
+    }
+    out
+}
+
+/// Splits a `**Term**: rest` line, with or without a list marker, into the term and the text
+/// after its colon.
+priv fn term_line(line: str) -> Option<(str, str)> {
+    let marked = line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ")
+    let item = trimmed(doclint.text.tail(line, if marked { 2 } else { 0 }))
+    let .Some(bold) = doclint.text.strip_prefix(item, "**") else { return .None }
+    let .Some(parts) = doclint.text.split_once(bold, "**") else { return .None }
+    let .Some(rest) = doclint.text.strip_prefix(trimmed(parts.1), ":") else { return .None }
+    let name = trimmed(parts.0)
+    if name.is_empty() { .None } else { .Some((name, rest)) }
+}
