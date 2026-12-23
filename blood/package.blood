@@ -1,5 +1,5 @@
 /// `doclint`: agent-first Markdown linter and typechecker, ported from the Rust crate at the
-/// repository root. The Rust build stays the reference until this port replaces it.
+/// repository root. The Rust build is the reference.
 Package {
     name: "doclint"
     version: "0.3.0"

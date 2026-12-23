@@ -1,6 +1,6 @@
 # doclint in Blood
 
-A port of the Rust crate at the repository root to [Blood](https://blood-lang.org/). The Rust build is the reference: for the same input, both must print the same bytes and exit with the same status.
+A port of the Rust crate at the repository root to [Blood](https://blood-lang.org/). The Rust build is the reference: for the same input, both must print the same bytes and exit with the same status. The local gate does not build or test this port.
 
 ## Build and test
 
@@ -19,13 +19,22 @@ blood build -o ./doclint
 
 | Directory | Namespace | Rust source |
 | --- | --- | --- |
-| `core/` | `doclint`, `doclint.text` | `src/diagnostic.rs`, `src/link_url.rs`, `src/rules/mod.rs`, `src/config/enums.rs` |
-| `config/` | `doclint.config` | `src/config/` |
-| `cmark/` | `doclint.cmark` | the parts of `pulldown-cmark` 0.13 that doclint enables |
-| `markdown/` | `doclint.markdown` | `src/markdown/` |
-| `git/`, `workspace/` | `doclint.git`, `doclint.workspace` | `src/git/`, `src/workspace/` |
-| `rules/` | `doclint.rules` | `src/rules/` |
-| `semantic/` | `doclint.semantic` | `src/semantic/` |
+| `blood/core/` | `doclint`, `doclint.text` | `src/diagnostic.rs`, `src/link_url.rs`, `src/rules/mod.rs`, `src/config/enums.rs` |
+| `blood/config/` | `doclint.config` | `src/config/` |
+| `blood/cmark/` | `doclint.cmark` | the parts of `pulldown-cmark` 0.13 that doclint enables |
+| `blood/markdown/` | `doclint.markdown` | `src/markdown/` |
+| `blood/git/`, `blood/workspace/` | `doclint.git`, `doclint.workspace` | `src/git/`, `src/workspace/` |
+| `blood/rules/` | `doclint.rules` | `src/rules/` |
+| `blood/semantic/` | `doclint.semantic` | `src/semantic/` |
+
+## Known differences
+
+- **Not ported:** the in-memory Rust library, its WebAssembly adapter, and builds with fewer features.
+- **Semantic checks need `curl`.** HTTPS requests run the system `curl`, with its certificates and proxy settings.
+- **`--version`** prints the version without a commit.
+- **Malformed TOML, regexes, and YAML** can be worded differently. YAML that breaks the indentation rules in ways `saphyr` tolerates is an error here.
+- **Globs:** a class such as `[é]` matches the character here and never matches in the Rust build.
+- **Names that are not UTF-8:** an empty directory with such a name is an error here.
 
 ## Porting rules
 
