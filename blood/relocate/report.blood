@@ -6,8 +6,6 @@ pub fn Plan.is_clear(p: Plan, force: bool) -> bool {
     p.obstacles.is_empty() && (force || (p.new_findings.is_empty() && p.unchecked.is_empty()))
 }
 
-priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
-
 pub fn Plan.to_text(p: Plan, is_done: bool) -> str {
     let r: view Request = p.request
     let out = ""
@@ -15,7 +13,7 @@ pub fn Plan.to_text(p: Plan, is_done: bool) -> str {
     out.push(if is_done { "Moved" } else { "Would move" })
     out.push(" `${r.from.as_str()}` to `${r.to.as_str()}`")
     if p.rewrites.is_empty() { out.push("; no link had to change.\n") } else {
-        out.push(" and ${if is_done { "rewrote" } else { "rewrite" }} ${plural(p.rewrites.len(), "link")} in ${plural(p.edits.len(), "document")}.\n")
+        out.push(" and ${if is_done { "rewrote" } else { "rewrite" }} ${doclint.text.counted(p.rewrites.len(), "link")} in ${doclint.text.counted(p.edits.len(), "document")}.\n")
     }
     out
 }

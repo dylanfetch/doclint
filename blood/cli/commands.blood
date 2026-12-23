@@ -34,6 +34,8 @@ pub enum Command {
     History { args: HistoryArgs }
     @cli.Command(help: "Move a file or directory and rewrite the links to it, if that breaks nothing")
     Mv { args: MoveArgs }
+    @cli.Command(help: "Show the findings live, checking again whenever a file changes")
+    Watch { args: WatchArgs }
     @cli.Command(help: "Calibrate one semantic rule: check that its criteria decide labeled documents as labeled")
     LintRubric { args: RubricArgs }
     @cli.Command(help: "List the pay-as-you-go decision models of the catalog with context length and prices")
@@ -110,6 +112,13 @@ pub struct MoveArgs {
     pub dry_run: bool,
     @cli.Command(help: "Move even if that brings new findings; a link that would lead elsewhere still stops it")
     pub force: bool,
+}
+
+@derive(cli.Command)
+pub struct WatchArgs {
+    @cli.Command(positional: true, default: ".", help: "Lint root holding the documents and `doclint.toml`")
+    pub root: str,
+    pub config: ConfigFlag,
 }
 
 @derive(cli.Command)

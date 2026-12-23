@@ -32,14 +32,12 @@ pub fn CheckReport.verdict(r: CheckReport) -> Verdict {
     if r.errors() > 0 { .Fail } else if !r.findings.is_empty() { .Warn } else { .Pass }
 }
 
-priv fn counted(n: u64, noun: str) -> str { if n == 1 { "$n $noun" } else { "$n ${noun}s" } }
-
 pub fn CheckReport.to_text(r: CheckReport, summary: bool) -> str {
     let out = std.bytes.Bytes.new()
     if !summary { for f in r.findings { out.push_str(f.format_text()); out.push_str("\n\n") } }
     if r.semantic is .Some(s) { out.push_str(s.to_text()) }
     let errors = r.errors()
-    out.push_str("verdict: ${r.verdict().name()} (${counted(r.files, "file")}, ${counted(errors, "error")}, ${counted(r.findings.len() - errors, "warning")}")
+    out.push_str("verdict: ${r.verdict().name()} (${doclint.text.counted(r.files, "file")}, ${doclint.text.counted(errors, "error")}, ${doclint.text.counted(r.findings.len() - errors, "warning")}")
     if r.excused > 0 { out.push_str(", ${r.excused} excused") }
     if r.baselined is .Some(n) { out.push_str(", $n baselined") }
     out.push_str(")\n")

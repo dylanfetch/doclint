@@ -11,7 +11,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         // Exit status 2 means "warnings only", so a usage error exits 1.
         return 1
     } }
-    let done = try { provide { std.tasks.PoolTasks } { doclint.cli.run(command)? } } catch { e => {
+    let done = try { provide { std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } { doclint.cli.run(command)? } } catch { e => {
         doclint.cli.write_error("doclint: error: ${e.message}\n")
         return 1
     } }

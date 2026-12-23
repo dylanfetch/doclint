@@ -34,7 +34,7 @@ pub fn effects(line: Line) -> Vec<Effect> {
     for at in 0..line.commits.len() {
         out.push(Effect { introduced: [], fixed: [] })
         let .Linted(now) = line.commits[at].outcome else { continue }
-        for f in extra(last, now) {
+        for f in doclint.extra_findings(last, now) {
             let from = pop_origin(mut standing, f.record())
             let other: Option<str> = .None
             if from is .Some(o) {
@@ -43,7 +43,7 @@ pub fn effects(line: Line) -> Vec<Effect> {
             }
             out[at].fixed.push(Change { finding: f.clone(), other })
         }
-        for f in extra(now, last) {
+        for f in doclint.extra_findings(now, last) {
             if known {
                 standing.push_entry(f.record(), .Some(Origin { commit: at, place: out[at].introduced.len() }))
                 out[at].introduced.push(Change { finding: f.clone(), other: .None })
@@ -64,19 +64,6 @@ priv fn pop_origin(mut standing: Map<str, Vec<Option<Origin>>>, record: str) -> 
     let first = all[0]
     standing.insert(record.clone(), all.view_of()[1..].to_vec())
     first
-}
-
-/// The findings of `of` that `than` does not have, counting repeats.
-priv fn extra(of: Vec<doclint.Finding>, than: Vec<doclint.Finding>) -> Vec<doclint.Finding> {
-    let left: Map<str, u64> = Map.new()
-    for f in than { let n = left.get_cloned(f.record()) ?? 0; left.insert(f.record(), n + 1) }
-    let out: Vec<doclint.Finding> = []
-    for f in of {
-        let key = f.record()
-        let n = left.get_cloned(key) ?? 0
-        if n > 0 { left.insert(key, n - 1) } else { out.push(f.clone()) }
-    }
-    out
 }
 
 priv fn finding(target: str, line: u64) -> doclint.Finding fails { doclint.RepoPathError } {

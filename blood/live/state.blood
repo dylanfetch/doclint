@@ -1,0 +1,158 @@
+/// What `doclint watch` shows, and how checks and keys change it. Nothing here touches a
+/// terminal or a disk.
+namespace doclint.live
+
+/// A finding and the line of source it points at.
+pub struct Shown { pub finding: doclint.Finding, pub excerpt: str }
+
+/// One finished check.
+pub struct Report { pub targets: u64, pub shown: Vec<Shown>, pub took_ns: u64 }
+
+pub enum Outcome {
+    Checked(Report)
+    /// The tree could not be checked, such as while `doclint.toml` is half written.
+    Failed(str)
+}
+
+pub enum Msg {
+    Checking
+    Finished(Outcome)
+    /// Something about watching itself that the reader must know.
+    Notice(str)
+    /// A click on a row.
+    Pick(u64)
+}
+
+/// What the last change that mattered did to a finding.
+@derive(Copy, Eq)
+pub enum Mark { Standing, New, Fixed }
+
+pub struct Row { pub shown: Shown, pub mark: Mark }
+
+pub struct State {
+    pub root: str
+    pub rows: Vec<Row>
+    pub selected: u64
+    /// The first row on screen.
+    pub top: u64
+    pub targets: u64
+    pub took_ns: u64
+    pub is_checking: bool
+    pub has_checked: bool
+    pub failure: Option<str>
+    pub notice: Option<str>
+    /// Findings of the first check, for the running tally.
+    priv start: Vec<doclint.Finding>
+    priv now: Vec<doclint.Finding>
+    /// The effect of the last change that had one.
+    priv fresh: Vec<doclint.Finding>
+    priv fixed: Vec<Shown>
+}
+
+pub fn State.new(root: str) -> State {
+    State {
+        root: root.clone(), rows: [], selected: 0, top: 0, targets: 0, took_ns: 0, is_checking: true, has_checked: false,
+        failure: .None, notice: .None, start: [], now: [], fresh: [], fixed: [],
+    }
+}
+
+/// Errors and warnings that stand now.
+pub fn State.counts(s: State) -> (u64, u64) {
+    let errors: u64 = 0
+    for f in s.now { if f.severity == .Error { errors += 1 } }
+    (errors, s.now.len() - errors)
+}
+
+/// Findings resolved and brought in since the first check.
+pub fn State.tally(s: State) -> (u64, u64) {
+    (doclint.extra_findings(s.start, s.now).len(), doclint.extra_findings(s.now, s.start).len())
+}
+
+pub fn State.receive(mut s: State, msg: Msg) {
+    match msg {
+        .Checking => { s.is_checking = true }
+        .Notice(text) => { s.notice = .Some(text.clone()) }
+        .Pick(at) => { if at < s.rows.len() { s.selected = at } }
+        .Finished(.Failed(why)) => { s.is_checking = false; s.failure = .Some(why.clone()) }
+        .Finished(.Checked(report)) => { s.is_checking = false; s.failure = .None; s.show(report) }
+    }
+}
+
+priv fn State.show(mut s: State, report: Report) {
+    let now = [r.finding.clone() for r in report.shown]
+    if s.has_checked {
+        let fresh = doclint.extra_findings(now, s.now)
+        let gone = doclint.extra_findings(s.now, now)
+        // A save that changes no finding leaves the last effect on screen.
+        if !fresh.is_empty() || !gone.is_empty() {
+            let left = tally_of(gone)
+            let fixed: Vec<Shown> = []
+            for r in s.rows { if r.mark != .Fixed && take(mut left, r.shown.finding) { fixed.push(r.shown.clone()) } }
+            s.fresh = fresh
+            s.fixed = fixed
+        }
+    } else {
+        s.start = now.clone()
+        s.has_checked = true
+    }
+    let held: Option<str> = if s.selected < s.rows.len() { .Some(s.rows[s.selected].shown.finding.record()) } else { .None }
+    let is_news = now != s.now
+    s.now = now
+    s.targets = report.targets
+    s.took_ns = report.took_ns
+    let fresh = tally_of(s.fresh)
+    let rows: Vec<Row> = []
+    for r in report.shown { rows.push(Row { shown: r.clone(), mark: if take(mut fresh, r.finding) { .New } else { .Standing } }) }
+    for r in s.fixed { rows.push(Row { shown: r.clone(), mark: .Fixed }) }
+    rows.sort_by { a, b => a.shown.finding.cmp(b.shown.finding) }
+    s.rows = rows
+    s.reselect(held, is_news)
+}
+
+/// Goes to what the change just broke; otherwise stays on the finding it was on.
+priv fn State.reselect(mut s: State, held: Option<str>, is_news: bool) {
+    let last = s.rows.len().saturating_sub(1)
+    let same: Option<u64> = .None
+    for i in 0..s.rows.len() {
+        if is_news && s.rows[i].mark == .New { s.selected = i; return }
+        if same.is_none() { if held is .Some(record) { if s.rows[i].shown.finding.record() == record { same = .Some(i) } } }
+    }
+    s.selected = same ?? std.num.min<u64>(s.selected, last)
+}
+
+/// Moves the selection by `by` rows, stopping at either end.
+pub fn State.step(mut s: State, by: i64) {
+    let last = s.rows.len().saturating_sub(1)
+    s.selected = if by < 0 { s.selected.saturating_sub((-by).to_u64()) } else { std.num.min<u64>(s.selected + by.to_u64(), last) }
+}
+
+/// The rows that fit in `height`, scrolled as little as keeps the selection in sight.
+pub fn State.window(mut s: State, height: u64) -> (u64, u64) {
+    if s.selected < s.top { s.top = s.selected }
+    if height > 0 && s.selected >= s.top + height { s.top = s.selected + 1 - height }
+    s.top = std.num.min<u64>(s.top, s.rows.len().saturating_sub(height))
+    (s.top, std.num.min<u64>(s.top + height, s.rows.len()))
+}
+
+priv fn tally_of(findings: Vec<doclint.Finding>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for f in findings { let n = out.get_cloned(f.record()) ?? 0; out.insert(f.record(), n + 1) }
+    out
+}
+
+/// Whether `left` still counts this finding, which then counts one less.
+priv fn take(mut left: Map<str, u64>, f: doclint.Finding) -> bool {
+    let key = f.record()
+    let n = left.get_cloned(key) ?? 0
+    if n > 0 { left.insert(key, n - 1) }
+    n > 0
+}
+
+/// Selects the next finding that the last change brought in, wrapping around.
+pub fn State.next_new(mut s: State) {
+    let n = s.rows.len()
+    for k in 1..n + 1 {
+        let at = (s.selected + k) % n
+        if s.rows[at].mark == .New { s.selected = at; return }
+    }
+}

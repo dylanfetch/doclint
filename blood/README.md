@@ -1,10 +1,10 @@
 # doclint in Blood
 
-A port of the Rust crate at the repository root to [Blood](https://blood-lang.org/). The Rust build is the reference: for the same documents and config, both must report the same bytes and exit with the same status. The local gate does not build or test this port.
+A port of the Rust crate at the repository root to [Blood](https://blood-lang.org/). The Rust build is the reference: for the same documents and config, both must report the same bytes and exit with the same status. Three commands exist only here: `history`, `mv`, and `watch`. The local gate does not build or test this port.
 
 ## Build and test
 
-You need the Blood 0.0.20 toolchain and Clang 16 or newer.
+You need the Blood 0.0.21 toolchain and Clang 16 or newer.
 
 ```sh
 cd blood
@@ -14,6 +14,21 @@ blood build -o ./doclint
 ```
 
 `blood test` skips code that no test reaches, so it can pass while `blood check` fails. Run both.
+
+## Commands beyond the Rust build
+
+| Command | What it does |
+| --- | --- |
+| `doclint history [ROOT]` | Lints the last 50 commits from Git's object store, without a checkout, and names the commit behind each finding. |
+| `doclint mv FROM TO` | Moves a file or directory and rewrites the links to it and in it. |
+| `doclint watch [ROOT]` | Shows the findings live and checks again when a file changes. |
+
+All three run the one check in `blood/core/lint.blood`. It reads files through the `std.sys.Fs` service, so a caller decides what it sees. `blood/world/` provides the layers: `Imagined` answers from a commit or from a move that has not happened, and refuses every write.
+
+- **`history`** judges every commit by the config on disk. A commit that cannot be linted is reported and changes nothing.
+- **`mv`** lints the tree as the move would leave it before it writes. It stops if a link would lead elsewhere, a frozen document would change, a new finding would appear, or a document would drop out of the check. `--force` accepts only the last two. If a write fails, every file gets its old bytes back.
+- **`mv` does not rewrite** HTML links, paths in `doclint.toml`, or links in documents that the config does not include.
+- **`watch`** ignores changes to files that the root's `.gitignore` or `.ignore` excludes, and to a `--config` file outside ROOT. Press `r` to check again.
 
 ## Layout
 
@@ -26,6 +41,8 @@ blood build -o ./doclint
 | `blood/git/`, `blood/workspace/` | `doclint.git`, `doclint.workspace` | `src/git/`, `src/workspace/` |
 | `blood/rules/` | `doclint.rules` | `src/rules/` |
 | `blood/semantic/` | `doclint.semantic` | `src/semantic/` |
+| `blood/cli/` | `doclint.cli` | `src/main.rs`, `src/native.rs`, `src/baseline.rs`, `src/init.rs` |
+| `blood/world/`, `blood/history/`, `blood/relocate/`, `blood/live/` | `doclint.world`, `doclint.history`, `doclint.relocate`, `doclint.live` | none |
 
 ## Known differences
 
@@ -42,7 +59,8 @@ blood build -o ./doclint
 - **Blood first.** Use `std` or one of Blood's packages before writing a helper. `blood/config/glob.blood` is an exception: `walk.Glob` reads a malformed pattern as plain text, and a config error must be reported.
 - **Same behavior.** Keep messages, remedies, ordering, and identities byte for byte, except for the known differences above.
 - **Names.** Rust `Type::method` becomes `Type.method`, in the namespace of its module. A child namespace does not see its parent's names: write `doclint.RepoPath` and `doclint.text.cut`.
-- **Ownership.** `s[a..b]` is a borrowed view. To store or return text, use `doclint.text.cut` or `.clone()`. Structs do not hold borrows, so refer to a list item by index.
+- **Ownership.** `s[a..b]` is a borrowed view. To store or return text, use `doclint.text.cut` or `.clone()`. A `view T` field can hold a borrow, but the struct then cannot outlive it, so stored data refers to a list item by index.
+- **Services.** A function names what it touches in `needs { ... }`. Take the narrowest service, and let `main` or a test choose the layer. A worker task can only use a `shareable` service.
 - **Private names are per namespace.** Two files in one namespace cannot both declare `priv fn helper`.
 - **Closures** can only be passed directly as an argument. Write a loop instead of storing one.
 - **Errors** are typed: `fails { E }`, `f()?`, and `f() catch { e => ... }`.

@@ -1,0 +1,128 @@
+/// `doclint watch`: one task checks the tree whenever it changes, the other owns the terminal.
+namespace doclint.live
+
+/// The check to repeat. It reads its config every time, so an edit there counts too.
+pub shareable service Checker {
+    fn check() -> Report fails { CheckFailed };
+}
+
+pub struct CheckFailed { pub message: str }
+
+/// How soon the watching task notices a key or the end, in milliseconds.
+priv const HEARTBEAT: u64 = 100
+
+/// Shows the findings below `root` until the reader quits; the status is 1 when the terminal was
+/// lost.
+pub fn run(root: str) -> u8 needs { Checker, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    let config = tui.RunConfig { title: "doclint watch" }
+    let rt = tui.Runtime.new<Msg>(80, 24, .Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(move inbox)
+    let again = std.sync.Atomic.new(false)
+    let state = State.new(root)
+    let status: i32 = 0
+    scope {
+        let waker = wake.waker()
+        let checking = fork { keep_checking(root, inbox, waker, again) }
+        status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg => s.receive(msg); .Redraw },
+            { mut s, ev, _ => on_event(mut s, ev, again) },
+        )
+        // The task ends when nobody listens any more.
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.join_ok(move checking)
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+pub fn on_event(mut s: State, ev: terminal.Event, again: std.sync.Atomic<bool>) -> tui.Action {
+    if ev is terminal.Event.Mouse { kind, .. } {
+        if kind != terminal.MOUSE_SCROLL_UP && kind != terminal.MOUSE_SCROLL_DOWN { return .None }
+        s.step(if kind == terminal.MOUSE_SCROLL_UP { -3 } else { 3 })
+        return .Redraw
+    }
+    if pressed(ev, 'q') || pressed(ev, terminal.KEY_ESCAPE) { return .Quit }
+    if pressed(ev, 'r') { again.store(true, .Release); return .None }
+    if pressed(ev, terminal.KEY_UP) || pressed(ev, 'k') { s.step(-1) }
+    else if pressed(ev, terminal.KEY_DOWN) || pressed(ev, 'j') { s.step(1) }
+    else if pressed(ev, terminal.KEY_PAGE_UP) { s.step(-10) }
+    else if pressed(ev, terminal.KEY_PAGE_DOWN) { s.step(10) }
+    else if pressed(ev, terminal.KEY_HOME) || pressed(ev, 'g') { s.selected = 0 }
+    else if pressed(ev, terminal.KEY_END) || pressed(ev, 'G') { s.step(s.rows.len().to_i64()) }
+    else if pressed(ev, 'n') { s.next_new() }
+    else { return .None }
+    .Redraw
+}
+
+priv fn pressed(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
+
+/// Whether the screen is still there to hear it.
+priv fn tell(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) -> bool needs { terminal.TermWakeSys } {
+    if inbox.send(move msg) is .Err(_) { return false }
+    let _ = waker.wake()
+    true
+}
+
+/// Checks now, and after every change below `root`, until `inbox` closes.
+priv fn keep_checking(root: str, inbox: std.sync.Channel<Msg>, waker: terminal.Waker, again: std.sync.Atomic<bool>) needs { Checker, std.sys.Fs, std.sys.Clock, std.os.Libc, terminal.TermWakeSys } {
+    check_on_change(root, inbox, waker, again) catch { e => {
+        let _ = tell(inbox, waker, .Notice("cannot watch for changes (${doclint.git.io_text(e)}); press r to check"))
+        check_on_request(inbox, waker, again)
+    } }
+}
+
+priv fn check_on_change(root: str, inbox: std.sync.Channel<Msg>, waker: terminal.Waker, again: std.sync.Atomic<bool>) needs { Checker, std.sys.Fs, std.sys.Clock, std.os.Libc, terminal.TermWakeSys } fails { std.sys.IoError } {
+    while !inbox.is_closed() {
+        // What Git ignores, such as build output, would only wake the check for nothing.
+        let config = watch.Config { ignore: [".git"], gitignore: true, ..watch.Config.new() }
+        let eye = watch.Watch.open(move config)?
+        defer watch.Watch.close(move eye)
+        // Attached before the check, so no change falls between the two.
+        if eye.attach(root).is_none() || eye.watch_errors() > 0 {
+            let _ = tell(inbox, waker, .Notice("some directories cannot be watched; press r to check"))
+        }
+        while tell_check(inbox, waker) {
+            if wait_for_change(mut eye, inbox, again)? == .Rules { break }
+        }
+    }
+}
+
+priv fn check_on_request(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, again: std.sync.Atomic<bool>) needs { Checker, std.sys.Clock, terminal.TermWakeSys } {
+    while tell_check(inbox, waker) {
+        while !again.compare_exchange(true, false, .AcqRel, .Relaxed).1 {
+            if inbox.is_closed() { return }
+            std.sys.Clock.sleep(std.time.millis(HEARTBEAT.to_i64()))
+        }
+    }
+}
+
+priv fn tell_check(inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> bool needs { Checker, terminal.TermWakeSys } {
+    if !tell(inbox, waker, .Checking) { return false }
+    let outcome: Outcome = try { .Checked(Checker.check()?) } catch { e => .Failed(e.message.clone()) }
+    tell(inbox, waker, .Finished(move outcome))
+}
+
+@derive(Copy, Eq)
+priv enum Change {
+    Files
+    /// What is ignored changed, which the watcher reads only when it starts.
+    Rules
+}
+
+/// Waits until something is worth another check, or the screen is gone.
+priv fn wait_for_change(mut eye: watch.Watch, inbox: std.sync.Channel<Msg>, again: std.sync.Atomic<bool>) -> Change needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let events: Vec<watch.Event> = []
+    let missed: Vec<watch.Overflow> = []
+    loop {
+        if inbox.is_closed() || again.compare_exchange(true, false, .AcqRel, .Relaxed).1 { return .Files }
+        let _ = eye.next_batch(mut events, HEARTBEAT)?
+        // Too many events at once: which files changed is lost, that they did is not.
+        if eye.take_overflow(mut missed) > 0 { return .Rules }
+        for e in events { if e.path.ends_with("/.gitignore") || e.path.ends_with("/.ignore") { return .Rules } }
+        if !events.is_empty() { return .Files }
+    }
+}

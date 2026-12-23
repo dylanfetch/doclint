@@ -1,0 +1,46 @@
+/// `doclint watch`, wired to the check that `doclint check` runs.
+namespace doclint.cli
+
+/// Reads everything from disk each time, and starts no process to do it.
+priv layer DiskChecker(root: str, config: Option<std.path.OsPath>, env: std.sys.EnvMap): doclint.live.Checker needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn check() -> doclint.live.Report fails { doclint.live.CheckFailed } {
+        let start = std.sys.Clock.now()
+        let (targets, shown) = findings_on_disk(root, config, env) catch { e => { fail doclint.live.CheckFailed { message: e.message.clone() } } }
+        doclint.live.Report { targets, shown, took_ns: std.sys.Clock.now() - start }
+    }
+}
+
+priv fn findings_on_disk(root: str, config: Option<std.path.OsPath>, env: std.sys.EnvMap) -> (u64, Vec<doclint.live.Shown>) needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
+    let policy = load_policy(root, config)?
+    let index = doclint.world.Index.read(root) catch {
+        std.sys.IoError { kind, path } => { fail failed("cannot read the Git index: ${doclint.git.io_text(std.sys.io(kind, path))}") }
+        e => { fail failed("cannot read the Git index: $e") }
+    }
+    let world: doclint.world.World = .Disk(index)
+    let linted = provide { doclint.world.Blobs.Nowhere, std.sys.Env.Fixed(env.clone()) } {
+        world.lint(root, policy) catch { e => { fail failed(e.message()) } }
+    }
+    let standing = linted.findings
+    if policy.settings.baseline is .Some(path) {
+        standing = Baseline.read(std.path.OsPath.from_str(root).join_str(path.as_str()))?.suppress(standing).0
+    }
+    let lines: Map<str, Vec<str>> = Map.new()
+    for f in standing { lines.insert(f.file.as_str().to_owned(), []) }
+    for doc in linted.docs.docs {
+        let path = doc.path.as_str().to_owned()
+        if lines.contains(path) { lines.insert(path, doc.source.split("\n")) }
+    }
+    (linted.targets, [doclint.live.Shown { finding: f.clone(), excerpt: excerpt(lines.get_cloned(f.file.as_str().to_owned()) ?? [], f.position) } for f in standing])
+}
+
+priv fn excerpt(lines: Vec<str>, at: doclint.Position) -> str {
+    let .At { line, .. } = at else { return "" }
+    if line == 0 || line > lines.len() { "" } else { lines[line - 1].trim() }
+}
+
+pub fn run_watch(a: WatchArgs) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { CliError } {
+    if !(std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)) { fail failed("`watch` needs a terminal; `doclint check` prints the findings once") }
+    require_directory(a.root, "`doclint check --file PATH`")?
+    let root = real_root(a.root)?
+    provide { DiskChecker(root, a.config.config, std.sys.Env.snapshot()) } { doclint.live.run(root) }
+}

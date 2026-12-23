@@ -1,0 +1,174 @@
+/// `doclint watch` without a terminal: the screen is drawn into memory, and the watching task
+/// runs against a real directory.
+namespace doclint.live
+
+priv fn broken(file: str, line: u64, target: str) -> Shown fails { doclint.RepoPathError } {
+    Shown {
+        finding: doclint.Finding {
+            code: .Builtin(.Lnk001), severity: .Error, file: doclint.RepoPath.parse(file)?, position: .At { line, col: 1 },
+            message: "`$target` is missing", remedy: "create `$target`", identity: .LinkTarget(target.clone()),
+        },
+        excerpt: "[x]($target)",
+    }
+}
+
+priv fn checked(shown: Vec<Shown>) -> Msg { .Finished(.Checked(Report { targets: 2, shown: shown.clone(), took_ns: 1_500_000 })) }
+
+priv fn marks(s: State) -> str {
+    let out = ""
+    for r in s.rows { out.push(match r.mark { .Standing => "=", .New => "+", .Fixed => "-" }) }
+    out
+}
+
+test "a change marks what it broke and what it fixed until the next one" {
+    let s = State.new("/w")
+    s.receive(checked([broken("a.md", 1, "x")?, broken("b.md", 1, "y")?]))
+    assert marks(s) == "==" && s.tally() == (0u64, 0u64)
+    s.receive(checked([broken("a.md", 1, "x")?, broken("c.md", 1, "z")?]))
+    assert marks(s) == "=-+" && s.selected == 2 && s.tally() == (1u64, 1u64) && s.counts() == (2u64, 0u64)
+    // A save that only moves lines keeps the marks.
+    s.receive(checked([broken("a.md", 5, "x")?, broken("c.md", 9, "z")?]))
+    assert marks(s) == "=-+" && s.selected == 2
+    s.receive(checked([broken("c.md", 9, "z")?]))
+    assert marks(s) == "-=" && s.selected == 1
+    s.receive(checked([]))
+    assert marks(s) == "-" && s.tally() == (2u64, 0u64)
+}
+
+test "the selection stays on its finding when others come and go above it" {
+    let s = State.new("/w")
+    s.receive(checked([broken("b.md", 1, "x")?, broken("c.md", 1, "y")?]))
+    s.step(1)
+    s.receive(checked([broken("c.md", 1, "y")?]))
+    assert s.rows[s.selected].shown.finding.file.as_str() == "c.md"
+    s.step(-9)
+    assert s.selected == 0
+    s.step(9)
+    assert s.selected == 1
+}
+
+test "the list scrolls as little as keeps the selection in sight" {
+    let s = State.new("/w")
+    let many: Vec<Shown> = []
+    for i in 1..21u64 { many.push(broken("a.md", i, "x$i")?) }
+    s.receive(checked(many))
+    assert s.window(5) == (0u64, 5u64)
+    s.step(6)
+    assert s.window(5) == (2u64, 7u64)
+    s.step(-1)
+    assert s.window(5) == (2u64, 7u64)
+    s.step(99)
+    assert s.window(5) == (15u64, 20u64) && s.window(0) == (15u64, 15u64)
+    s.receive(checked([]))
+    assert s.window(30) == (0u64, 20u64)
+}
+
+test "the screen says what is wrong and how to fix it" {
+    let s = State.new("/w")
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("first check")
+    s.receive(checked([broken("a.md", 3, "x")?]))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("✗ 1 error") && app.contains("2 documents in 1 ms") && app.contains("error a.md:3:1 `x` is missing")
+    assert app.contains("LNK001 a.md:3:1") && app.contains("[x](x)") && app.contains("→ create `x`")
+    s.receive(.Finished(.Failed("broken config\nline two")))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("✗ cannot check") && app.contains("line two")
+    s.receive(checked([]))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("✓ clean  −1 fixed") && app.contains("fixed a.md:3:1")
+    // Text from documents never reaches the terminal as control codes.
+    s.receive(checked([broken("a.md", 3, "\x1b[2Jx")?]))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !app.ansi_str().contains("\x1b[2J")
+}
+
+test "every terminal size can be drawn" {
+    let s = State.new("/w")
+    s.receive(checked([broken("a.md", 3, "x")?, broken("a/very/long/path/to/a/document.md", 3, "日本語")?]))
+    for size in [(1u16, 1u16), (10, 3), (20, 11), (40, 12), (200, 60)] {
+        let app = tui.TestApp.new<Msg>(size.0, size.1)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    }
+}
+
+priv fn key(code: u32) -> terminal.Event { .Key { code, mods: 0, kind: terminal.KEY_PRESS } }
+
+test "keys and clicks move the selection" {
+    let s = State.new("/w")
+    let again = std.sync.Atomic.new(false)
+    s.receive(checked([broken("a.md", 1, "x")?, broken("b.md", 1, "y")?, broken("c.md", 1, "z")?]))
+    assert on_event(mut s, key('j'), again) is .Redraw
+    assert s.selected == 1 && on_event(mut s, key(terminal.KEY_END), again) is .Redraw
+    assert s.selected == 2 && on_event(mut s, key('r'), again) is .None
+    assert again.load(.Acquire) && on_event(mut s, key('q'), again) is .Quit
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    let .Some(i) = app.click(10, 2) else { assert false; return }
+    s.receive(app.rt.view.msgs[i])
+    assert s.selected == 0
+}
+
+/// Finds nothing, in as many documents as `root` has entries.
+priv layer CountEntries(root: str): Checker needs { std.sys.Fs } {
+    fn check() -> Report fails { CheckFailed } {
+        let entries = std.sys.Fs.list(root) catch { _ => { fail CheckFailed { message: "gone" } } }
+        Report { targets: entries.len(), shown: [], took_ns: 0 }
+    }
+}
+
+/// The entry count of the next finished check that differs from `than`. Several events may each
+/// bring a check, so equal ones are skipped.
+priv fn next_count(inbox: std.sync.Channel<Msg>, than: u64) -> Option<u64> {
+    for _ in 0..50 {
+        match inbox.recv_timeout(10_000_000_000) {
+            .Ok(.Finished(.Checked(r))) => { if r.targets != than { return .Some(r.targets) } }
+            .Ok(.Finished(.Failed(_))) | .Err(_) => { return .None }
+            .Ok(_) => {}
+        }
+    }
+    .None
+}
+
+test "a saved file brings a check, an ignored one does not, and closing the screen ends the task" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let dir = std.r#test.TempDir.with_prefix("doclint-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.write("$root/a.md", std.bytes.of_str("a"))?
+        std.sys.Fs.write("$root/.gitignore", std.bytes.of_str("*.log\n"))?
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(move inbox)
+        let again = std.sync.Atomic.new(false)
+        let seen: Vec<Option<u64>> = []
+        provide { CountEntries(root) } {
+            scope {
+                let waker = wake.waker()
+                let checking = fork { keep_checking(root, inbox, waker, again) }
+                seen.push(next_count(inbox, 0))
+                let _ = try std.sys.Fs.write("$root/b.md", std.bytes.of_str("b"))
+                seen.push(next_count(inbox, 2))
+                // Nothing says so when the ignored file arrives; asking finds it.
+                let _ = try std.sys.Fs.write("$root/x.log", std.bytes.of_str("x"))
+                std.sys.Clock.sleep(std.time.millis(400))
+                while inbox.try_recv() is .Ok(_) {}
+                std.sys.Clock.sleep(std.time.millis(200))
+                seen.push(if inbox.try_recv() is .Ok(_) { .None } else { .Some(0u64) })
+                again.store(true, .Release)
+                seen.push(next_count(inbox, 3))
+                // New ignore rules count at once.
+                let _ = try std.sys.Fs.write("$root/.gitignore", std.bytes.of_str(""))
+                std.sys.Clock.sleep(std.time.millis(400))
+                let _ = try std.sys.Fs.write("$root/y.log", std.bytes.of_str("y"))
+                seen.push(next_count(inbox, 4))
+                std.sync.Channel.close(inbox)
+                std.tasks.Task.join_ok(move checking)
+            }
+        }
+        assert seen == [.Some(2u64), .Some(3u64), .Some(0u64), .Some(4u64), .Some(5u64)]
+    }
+}

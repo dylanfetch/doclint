@@ -1,0 +1,104 @@
+/// The screen of `doclint watch`.
+namespace doclint.live
+
+/// Rows of the detail pane, with its rule.
+priv const DETAIL: u16 = 8
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let height = v.height()
+    // One row each for the header, the rule below it, and the keys.
+    let room = if height > DETAIL + 3 { height - DETAIL - 3 } else { 0 }
+    v.col(width: .Fill, height: .Fill) { v =>
+        draw_header(s, mut v, th)
+        v.divider(foreground: th.border, border: .Single)
+        v.col(width: .Fill, height: .fixed(room), clip: true) { v => draw_list(mut s, mut v, th, room) }
+        v.divider(foreground: th.border, border: .Single)
+        v.col(width: .Fill, height: .fixed(DETAIL - 1), padding: .x(1), clip: true) { v => draw_detail(s, mut v, th) }
+        tui.kit.key_hints(mut v, "keys", [
+            tui.kit.KeyHint { key: "↑↓", label: "select" }, tui.kit.KeyHint { key: "n", label: "next new" },
+            tui.kit.KeyHint { key: "r", label: "check again" }, tui.kit.KeyHint { key: "q", label: "quit" },
+        ])
+    }
+}
+
+priv fn draw_header(s: State, mut v: tui.View<Msg>, th: tui.Theme) {
+    let (errors, warnings) = s.counts()
+    let (text, pen) = if s.failure.is_some() { ("✗ cannot check", th.danger) }
+        else if !s.has_checked { ("… first check", th.quiet) }
+        else if errors > 0 { ("✗ ${tally_text(errors, warnings)}", th.danger) }
+        else if warnings > 0 { ("! ${tally_text(errors, warnings)}", th.warn) }
+        else { ("✓ clean", th.ok) }
+    v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
+        v.text(text, foreground: pen.foreground, bold: true)
+        if s.has_checked {
+            let (fixed, brought) = s.tally()
+            if fixed > 0 { v.text("−$fixed fixed", foreground: th.ok.foreground) }
+            if brought > 0 { v.text("+$brought new", foreground: th.danger.foreground) }
+        }
+        v.text_untrusted(s.notice ?? s.root, foreground: th.quiet.foreground, width: .Fill, cut: .Middle)
+        let work = if s.is_checking { "checking…" } else if s.has_checked { "${doclint.text.counted(s.targets, "document")} in ${took(s.took_ns)}" } else { "" }
+        v.text(work, foreground: th.quiet.foreground)
+    }
+}
+
+priv fn tally_text(errors: u64, warnings: u64) -> str {
+    if warnings == 0 { return doclint.text.counted(errors, "error") }
+    if errors == 0 { return doclint.text.counted(warnings, "warning") }
+    "${doclint.text.counted(errors, "error")}, ${doclint.text.counted(warnings, "warning")}"
+}
+
+priv fn took(ns: u64) -> str {
+    let us = ns / 1000
+    if us < 1000 { "$us µs" } else if us < 1_000_000 { "${us / 1000} ms" } else { "${us / 1_000_000}.${us / 100_000 % 10} s" }
+}
+
+priv fn draw_list(mut s: State, mut v: tui.View<Msg>, th: tui.Theme, room: u16) {
+    if s.rows.is_empty() {
+        if s.has_checked { v.text("Nothing to fix. Edits are checked as you save.", foreground: th.quiet.foreground) }
+        return
+    }
+    let (first, end) = s.window(room.to_u64())
+    let places = [doclint.format_location(s.rows[i].shown.finding.file, s.rows[i].shown.finding.position) for i in first..end]
+    let widest: u64 = 0
+    for p in places { widest = std.num.max<u64>(widest, p.str_width()) }
+    let column = std.num.min<u64>(widest, v.width().to_u64() / 2).to_u16()
+    for i in first..end {
+        let row = s.rows[i]
+        let f = row.shown.finding
+        let pen = if f.severity == .Error { th.danger } else { th.warn }
+        v.indexed(i) { v =>
+            let back = if i == s.selected { th.selected } else { tui.Color {} }
+            v.row_keyed("row", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: back) { v =>
+                // Said first, so it belongs to the row and not to its last text.
+                v.on_click(.Pick(i))
+                match row.mark {
+                    .New => v.text("new  ", foreground: th.accent.foreground, bold: true),
+                    .Fixed => v.text("fixed", foreground: th.ok.foreground, bold: true),
+                    .Standing => v.text(if f.severity == .Error { "error" } else { "warn " }, foreground: pen.foreground),
+                }
+                let is_fixed = row.mark == .Fixed
+                v.text_untrusted(places[i - first], foreground: th.link.foreground, width: .fixed(column), cut: .Left, strike: is_fixed, dim: is_fixed)
+                v.text_untrusted(f.message, width: .Fill, strike: is_fixed, dim: is_fixed)
+            }
+        }
+    }
+}
+
+priv fn draw_detail(s: State, mut v: tui.View<Msg>, th: tui.Theme) {
+    if s.failure is .Some(why) {
+        // Compiler-style messages keep their lines.
+        for line in why.split("\n") { v.text_untrusted(line, foreground: th.danger.foreground) }
+        return
+    }
+    if s.selected >= s.rows.len() { return }
+    let row = s.rows[s.selected]
+    let f = row.shown.finding
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text(f.code.code(), foreground: th.accent.foreground, bold: true)
+        v.text_untrusted(doclint.format_location(f.file, f.position), foreground: th.link.foreground, width: .Fill, cut: .Left)
+    }
+    if !row.shown.excerpt.is_empty() { v.text_untrusted("  ${row.shown.excerpt}", foreground: th.quiet.foreground, width: .Fill) }
+    v.text_untrusted(f.message, width: .Fill, wrap: true)
+    v.text_untrusted("→ ${f.remedy}", foreground: th.ok.foreground, width: .Fill, wrap: true)
+}

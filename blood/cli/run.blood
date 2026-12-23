@@ -26,7 +26,7 @@ pub fn write_error(text: str) needs { std.sys.Stdio } {
 
 priv fn failed(message: str) -> CliError { CliError { message: message.clone() } }
 
-pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
+pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { CliError } {
     match command {
         .Schema { section, all, format } => {
             let view: doclint.config.SchemaView = if section is .Some(name) { .Section(name.clone()) } else if all { .All } else { .Overview }
@@ -46,6 +46,7 @@ pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks } fai
         .Check { args } => run_check(args)?,
         .History { args } => run_history(args)?,
         .Mv { args } => run_mv(args)?,
+        .Watch { args } => Done { stdout: "", exit: run_watch(args)? },
         .LintRubric { args } => run_rubric(args)?,
         .Models { config, format } => {
             let _ = load_policy(".", config.config)?

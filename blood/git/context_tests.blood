@@ -2,14 +2,14 @@ namespace doclint.git
 
 priv fn repo_path(raw: str) -> doclint.RepoPath fails { doclint.RepoPathError } { doclint.RepoPath.parse(raw)? }
 
-priv fn write_file(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+pub fn write_file(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
     let at = on_disk(root, path)
     std.sys.Fs.make_dir_all(std.path.parent(at)?)?
     std.sys.write_text(at, text)?
 }
 
 /// Runs a fixture command with a fixed identity.
-priv fn fixture_git(root: str, args: Vec<str>) needs { std.sys.Process } fails { GitError } {
+pub fn fixture_git(root: str, args: Vec<str>) needs { std.sys.Process } fails { GitError } {
     let all: Vec<str> = [
         "-c", "user.name=doclint", "-c", "user.email=doclint@example.com", "-c", "commit.gpgsign=false",
         "-c", "core.hooksPath=.no-hooks", "-c", "init.defaultBranch=main",
