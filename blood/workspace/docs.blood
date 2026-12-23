@@ -153,7 +153,7 @@ priv fn add_fact_extras(check: doclint.config.FactCheck, d: LoadedDocs, targets:
     match check {
         .ForbidTargetFrontmatter { .. } => for i in targets { add_linked_documents(d.docs[i], policy, .None, mut out) }
         .DateWithinLinked { targets: globs, .. } => for i in targets { add_linked_documents(d.docs[i], policy, .Some(globs.clone()), mut out) }
-        .RequireInboundFrom { sources } => for path in ix.all {
+        .RequireInboundFrom { sources } => for path in ix.known() {
             if sources.matches(path) && is_document(policy.settings, path) { out.push(path.clone()) }
         }
         _ => {}
@@ -253,7 +253,7 @@ priv fn holding_unit(doc: LoadedDoc, bytes: doclint.text.Range) -> Option<u64> {
 /// `shared_entity_pair` rule pairs, unresolved links included.
 pub fn entity_members(ix: PathIndex, policy: doclint.config.CompiledPolicy, rule: u64) -> Vec<doclint.RepoPath> {
     let out: Vec<doclint.RepoPath> = []
-    for path in ix.all {
+    for path in ix.known() {
         if is_document(policy.settings, path) && policy.for_doc(path).custom_applies(policy, rule, path) { out.push(path.clone()) }
     }
     out

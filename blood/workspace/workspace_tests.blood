@@ -172,7 +172,7 @@ test "the index reports disk state beyond the inventory" {
         assert ix.kind(test_path("vendor/x.md")?)? == .File && ix.kind(test_path("vendor")?)? == .Directory
         assert ix.kind(test_path("gone.md")?)? == .Missing && ix.kind(test_path("docs/guide.md/below")?)? == .Missing
         assert (try ix.kind(test_path("loops/self.md")?)).is_err()
-        assert shown(ix.files_and_unresolved()) == "docs/guide.md loops/self.md"
+        assert ix.known().len() == 2 && ix.known()[0].as_str() == "docs/guide.md" && ix.known()[1].as_str() == "loops/self.md"
         // Only a lookup that depends on the unresolved link fails.
         assert shown(ix.files_matching({ p => p.as_str() == "docs/guide.md" })?) == "docs/guide.md"
         assert (try ix.files_matching({ _p => true })).is_err()

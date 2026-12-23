@@ -13,14 +13,17 @@ priv fn source_noun(s: doclint.config.RegistrySource) -> str { match s { .File {
 priv fn require_matches(rule: doclint.config.RegistryRule, ix: doclint.workspace.PathIndex) fails { doclint.config.ConfigError } {
     let .Each(globs) = rule.index else { return }
     let context = "rules.registry (`${rule.header.id}`)"
-    let files = ix.files_and_unresolved()
+    let files: [doclint.RepoPath] = ix.known()
     let indexes: Vec<u64> = []
     for i in 0..files.len() { if rule.is_index(files[i]) { indexes.push(i) } }
     if indexes.is_empty() {
         fail doclint.config.invalid("$context.index_glob", "no file that is not ignored matches `${std.text.join(globs.patterns, ", ")}`")
     }
-    let places = if rule.source is .Directory { directories_of(files) } else { files.clone() }
-    for path in places { for i in indexes { if rule.matches_source(files[i], path) { return } } }
+    if rule.source is .Directory {
+        for path in directories_of(files) { for i in indexes { if rule.matches_source(files[i], path) { return } } }
+    } else {
+        for path in files { for i in indexes { if rule.matches_source(files[i], path) { return } } }
+    }
     let first: view doclint.RepoPath = files[indexes[0]]
     let key = if rule.source is .Directory { "source_dir_glob" } else { "source_glob" }
     fail doclint.config.invalid(
@@ -30,7 +33,7 @@ priv fn require_matches(rule: doclint.config.RegistryRule, ix: doclint.workspace
 }
 
 /// Every directory below the lint root that holds one of `files` at any depth, sorted.
-priv fn directories_of(files: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> {
+priv fn directories_of(files: [doclint.RepoPath]) -> Vec<doclint.RepoPath> {
     let dirs: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
     for file in files {
         let next = file.parent()

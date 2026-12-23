@@ -12,10 +12,11 @@ pub struct PathIndex {
     pub files: Vec<doclint.RepoPath>
     /// Non-ignored symbolic links whose target the walk could not examine.
     pub unresolved: Vec<doclint.RepoPath>
-    /// `files` and `unresolved` merged in order; the tables below hold positions in it.
-    priv all: Vec<doclint.RepoPath>
+    /// `files` and `unresolved` merged in order, or empty when that is just `files`.
+    priv merged: Vec<doclint.RepoPath>
     /// Directories that hold a file of `files` at any depth.
     priv dirs: Vec<doclint.RepoPath>
+    /// The two tables hold positions in `known`.
     priv by_name: std.Map<str, Vec<u64>>
     /// `.md` files alone, so an extensionless wikilink never lands on an asset or source file.
     priv markdown_by_stem: std.Map<str, Vec<u64>>
@@ -34,15 +35,21 @@ pub enum WikiMatch {
 
 /// `inventory` and `unresolved` are sorted.
 pub fn PathIndex.new(root: str, move inventory: Vec<doclint.RepoPath>, move unresolved: Vec<doclint.RepoPath>) -> PathIndex {
-    let all = merge_paths(inventory, unresolved)
-    let by_name: std.Map<str, Vec<u64>> = Map.new()
-    let markdown_by_stem: std.Map<str, Vec<u64>> = Map.new()
-    for i in 0..all.len() {
-        by_name.push_entry(all[i].file_name(), i)
-        if is_markdown(all[i]) { markdown_by_stem.push_entry(all[i].file_stem(), i) }
-    }
     let dirs = directories_of(inventory).to_vec_cloned()
-    PathIndex { root: root.clone(), files: inventory, unresolved, all, dirs, by_name, markdown_by_stem }
+    let merged = if unresolved.is_empty() { [] } else { merge_paths(inventory, unresolved) }
+    let ix = PathIndex { root: root.clone(), files: inventory, unresolved, merged, dirs, by_name: Map.new(), markdown_by_stem: Map.new() }
+    for i in 0..ix.known().len() {
+        let name = ix.known()[i].file_name()
+        let stem: Option<str> = if is_markdown(ix.known()[i]) { .Some(ix.known()[i].file_stem()) } else { .None }
+        ix.by_name.push_entry(name, i)
+        if stem is .Some(s) { ix.markdown_by_stem.push_entry(s, i) }
+    }
+    ix
+}
+
+/// Files and unresolved links in order.
+pub fn PathIndex.known(ix: PathIndex) -> [doclint.RepoPath] {
+    if ix.merged.is_empty() { ix.files.view_of() } else { ix.merged.view_of() }
 }
 
 pub fn PathIndex.contains(ix: PathIndex, path: doclint.RepoPath) -> bool { has_path(ix.files, path) }
@@ -63,9 +70,6 @@ pub fn PathIndex.kind(ix: PathIndex, path: doclint.RepoPath) -> PathKind needs {
     if kind is .Dir { .Directory } else { .File }
 }
 
-/// Files and unresolved links merged in order, for a caller that loads what it selects.
-pub fn PathIndex.files_and_unresolved(ix: PathIndex) -> Vec<doclint.RepoPath> { ix.all.clone() }
-
 /// `true` for an indexed file. Only an unresolved link is looked up on disk, and one that
 /// still cannot be examined is an error.
 priv fn is_indexed_file(ix: PathIndex, path: doclint.RepoPath) -> bool needs { std.sys.Fs } fails { WorkspaceError } {
@@ -76,7 +80,7 @@ priv fn is_indexed_file(ix: PathIndex, path: doclint.RepoPath) -> bool needs { s
 /// and the lookup fails when that is still impossible.
 pub fn PathIndex.files_matching(ix: PathIndex, wanted: doclint.RepoPath -> bool) -> Vec<doclint.RepoPath> needs { std.sys.Fs } fails { WorkspaceError } {
     let out: Vec<doclint.RepoPath> = []
-    for path in ix.all {
+    for path in ix.known() {
         if wanted(path) && is_indexed_file(ix, path)? { out.push(path.clone()) }
     }
     out
@@ -121,8 +125,8 @@ pub fn PathIndex.remedy_files_named(ix: PathIndex, name: str) -> Vec<u64> {
     let out: Vec<u64> = []
     if ix.by_name.get_view(name) is .Some(named) {
         for i in named.view_of() {
-            if !is_suggestable(ix.all[i]) { continue }
-            if find_path(ix.files, ix.all[i]) is .Some(at) { out.push(at) }
+            if !is_suggestable(ix.known()[i]) { continue }
+            if find_path(ix.files, ix.known()[i]) is .Some(at) { out.push(at) }
         }
     }
     out
@@ -135,7 +139,7 @@ priv fn first_indexed(ix: PathIndex, candidates: Vec<doclint.RepoPath>) -> Optio
     .None
 }
 
-priv fn is_known(ix: PathIndex, path: doclint.RepoPath) -> bool { has_path(ix.all, path) }
+priv fn is_known(ix: PathIndex, path: doclint.RepoPath) -> bool { has_path(ix.known(), path) }
 
 /// Resolves the file part of a wikilink written in `source`.
 ///
@@ -164,7 +168,7 @@ pub fn PathIndex.resolve_wikilink(ix: PathIndex, source: doclint.RepoPath, targe
     let candidates: Vec<doclint.RepoPath> = []
     for s in spellings { if is_known(ix, s) { candidates.push(s.clone()) } }
     if !exact_only {
-        for i in suffix_matches(ix, source, named.file_name(), spellings) { candidates.push(ix.all[i].clone()) }
+        for i in suffix_matches(ix, source, named.file_name(), spellings) { candidates.push(ix.known()[i].clone()) }
     }
     let files: Vec<doclint.RepoPath> = []
     for path in candidates {
@@ -181,10 +185,10 @@ priv fn suffix_matches(ix: PathIndex, source: doclint.RepoPath, leaf: str, spell
         let table = if i == 0 { ix.by_name.get_view(leaf) } else { ix.markdown_by_stem.get_view(leaf) }
         if table is .Some(positions) {
             for at in positions.view_of() {
-                let raw = ix.all[at].as_str()
+                let raw = ix.known()[at].as_str()
                 let ends = false
                 for s in spellings { if raw.ends_with("/${s.as_str()}") { ends = true } }
-                if ends { ranked.push((distance(source, ix.all[at]), at)) }
+                if ends { ranked.push((distance(source, ix.known()[at]), at)) }
             }
         }
     }

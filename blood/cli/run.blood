@@ -138,7 +138,7 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
     }
     // A scoped run may have nothing to do; a run of the whole tree never should.
     if a.files.is_empty() && a.diff_base.is_none() { selection.require_targets(policy) catch { e => { fail failed(e.message()) } } }
-    let index = doclint.workspace.PathIndex.new(root, selection.inventory.clone(), selection.unresolved.clone())
+    let index = doclint.workspace.PathIndex.new(root, std.mem.replace(mut selection.inventory, []), std.mem.replace(mut selection.unresolved, []))
     let docs = doclint.workspace.LoadedDocs.load(selection, index, policy) catch { e => { fail failed(e.message()) } }
     let extras = docs.check_extras(selection, index, policy)
     docs.load_extras(extras, index, policy) catch { e => { fail failed(e.message()) } }

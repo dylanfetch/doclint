@@ -131,29 +131,36 @@ pub fn RegistryRule.is_index(r: RegistryRule, path: doclint.RepoPath) -> bool {
     match r.index { .One(index) => index == path, .Each(globs) => globs.matches(path) }
 }
 
-/// `path` relative to where `index` anchors the source glob; `None` outside it.
-priv fn below_anchor(r: RegistryRule, index: doclint.RepoPath, path: doclint.RepoPath) -> Option<str> {
-    if r.index is .Each(_) {
-        if index.parent_str() is .Some(section) { return doclint.text.strip_prefix(path.as_str(), "$section/") }
-    }
-    .Some(path.as_str().to_owned())
+/// Where the part of `path` that the source globs match starts: past the directory of `index` for
+/// an `index_glob` rule. `None` outside that directory.
+priv fn anchor_end(r: RegistryRule, index: doclint.RepoPath, path: doclint.RepoPath) -> Option<u64> {
+    if !(r.index is .Each(_)) { return .Some(0) }
+    let whole: view str = index.as_str()
+    let len = whole.len()
+    while len > 0 && whole.byte(len - 1) != '/' { len -= 1 }
+    if path.as_str().starts_with(whole[..len]) { .Some(len) } else { .None }
 }
 
 pub fn RegistryRule.matches_source(r: RegistryRule, index: doclint.RepoPath, path: doclint.RepoPath) -> bool {
-    match below_anchor(r, index, path) { .Some(below) => r.sources.matches_str(below), .None => false }
+    let .Some(from) = anchor_end(r, index, path) else { return false }
+    let whole: view str = path.as_str()
+    r.sources.matches_str(whole[from..])
 }
 
 /// `true` when `index` must list `path`: matched, not excluded, and neither the index itself
 /// nor a directory that contains it.
 pub fn RegistryRule.is_source(r: RegistryRule, index: doclint.RepoPath, path: doclint.RepoPath) -> bool {
-    if index == path || index.as_str().starts_with("${path.as_str()}/") { return false }
+    let inner: view str = index.as_str()
+    let outer: view str = path.as_str()
+    if inner.starts_with(outer) && (inner.len() == outer.len() || inner.byte(outer.len()) == '/') { return false }
     r.matches_source(index, path) && !r.exclude.matches(path)
 }
 
 /// `false` when the source glob of `index` can match nothing below `dir`. A segment with any
 /// glob syntax is taken to match.
 pub fn RegistryRule.may_match_below(r: RegistryRule, index: doclint.RepoPath, dir: doclint.RepoPath) -> bool {
-    let .Some(below) = below_anchor(r, index, dir) else { return false }
+    let .Some(from) = anchor_end(r, index, dir) else { return false }
+    let below = doclint.text.tail(dir.as_str(), from)
     for glob in r.sources.patterns { if reaches(glob.split("/"), below.split("/")) { return true } }
     false
 }

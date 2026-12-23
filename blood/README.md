@@ -1,6 +1,6 @@
 # doclint in Blood
 
-A port of the Rust crate at the repository root to [Blood](https://blood-lang.org/). The Rust build is the reference: for the same input, both must print the same bytes and exit with the same status. The local gate does not build or test this port.
+A port of the Rust crate at the repository root to [Blood](https://blood-lang.org/). The Rust build is the reference: for the same documents and config, both must report the same bytes and exit with the same status. The local gate does not build or test this port.
 
 ## Build and test
 
@@ -30,14 +30,17 @@ blood build -o ./doclint
 ## Known differences
 
 - **Not ported:** the in-memory Rust library, its WebAssembly adapter, and builds with fewer features.
-- **HTTPS needs `sh`, `dd`, `curl`, and `/dev/fd`.** Semantic checks, `models`, and `auth login` stop before sending anything if one is missing. Requests use `curl` with its certificates and proxy settings.
+- **Command line:** `std.cli` words help and usage errors its own way. It also takes the word after an option as its value even when that word starts with `-`.
+- **`.gitignore`:** the `walk` package skips a line it cannot read, as Git does. The Rust build stops with an error.
+- **Requests need `sh`, `dd`, `curl`, and `/dev/fd`.** Semantic checks, `models`, and `auth login` stop before sending anything if one is missing. `curl` applies its own certificates and proxy settings.
 - **`--version`** prints the version without a commit.
 - **Malformed TOML, regexes, and YAML** can be worded differently. YAML that breaks the indentation rules in ways `saphyr` tolerates is an error here.
-- **Names that are not UTF-8:** an empty directory with such a name is an error here, and so is any argument that is not UTF-8.
+- **Names that are not UTF-8:** an empty directory with such a name is an error here, and so is such a ROOT or `--file`.
 
 ## Porting rules
 
-- **Same behavior.** Keep messages, remedies, ordering, and identities byte for byte. A difference you cannot remove belongs in the pull request, not in a comment.
+- **Blood first.** Use `std` or one of Blood's packages before writing a helper. `blood/config/glob.blood` is an exception: `walk.Glob` reads a malformed pattern as plain text, and a config error must be reported.
+- **Same behavior.** Keep messages, remedies, ordering, and identities byte for byte, except for the known differences above.
 - **Names.** Rust `Type::method` becomes `Type.method`, in the namespace of its module. A child namespace does not see its parent's names: write `doclint.RepoPath` and `doclint.text.cut`.
 - **Ownership.** `s[a..b]` is a borrowed view. To store or return text, use `doclint.text.cut` or `.clone()`. Structs do not hold borrows, so refer to a list item by index.
 - **Private names are per namespace.** Two files in one namespace cannot both declare `priv fn helper`.

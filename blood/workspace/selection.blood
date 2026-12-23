@@ -3,7 +3,7 @@
 namespace doclint.workspace
 
 /// Position of `path` in the sorted `paths`.
-priv fn find_path(paths: Vec<doclint.RepoPath>, path: doclint.RepoPath) -> Option<u64> {
+priv fn find_path(paths: [doclint.RepoPath], path: doclint.RepoPath) -> Option<u64> {
     let lo: u64 = 0
     let hi = paths.len()
     while lo < hi {
@@ -17,7 +17,7 @@ priv fn find_path(paths: Vec<doclint.RepoPath>, path: doclint.RepoPath) -> Optio
     .None
 }
 
-priv fn has_path(paths: Vec<doclint.RepoPath>, path: doclint.RepoPath) -> bool { find_path(paths, path).is_some() }
+priv fn has_path(paths: [doclint.RepoPath], path: doclint.RepoPath) -> bool { find_path(paths, path).is_some() }
 
 /// Sorted union of two sorted lists.
 priv fn merge_paths(a: Vec<doclint.RepoPath>, b: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> {
@@ -44,7 +44,7 @@ priv fn sort_unique(move paths: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> 
 }
 
 /// Every directory below the lint root that holds one of `files` at any depth.
-priv fn directories_of(files: Vec<doclint.RepoPath>) -> std.BTreeSet<doclint.RepoPath> {
+priv fn directories_of(files: [doclint.RepoPath]) -> std.BTreeSet<doclint.RepoPath> {
     let dirs: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
     for file in files {
         let next = file.parent()
@@ -101,23 +101,33 @@ priv fn in_scope(s: doclint.config.Settings, files: Option<Vec<doclint.RepoPath>
 
 /// Selection from gathered evidence; every list is sorted.
 priv fn Selection.from_inventory(policy: doclint.config.CompiledPolicy, move inventory: Vec<doclint.RepoPath>, move unresolved: Vec<doclint.RepoPath>, files: Option<Vec<doclint.RepoPath>>, move diff: DiffScope, gitignored: Vec<doclint.RepoPath>) -> Selection {
-    let all = merge_paths(inventory, unresolved)
-    let targets: Vec<doclint.RepoPath> = []
-    let frozen_changed: Vec<doclint.RepoPath> = []
-    let changed: Option<Vec<doclint.RepoPath>> = match diff { .Changed(c) => .Some(c.paths.clone()), .NotRequested => .None }
-    for path in all {
-        let hit = match changed { .Some(list) => has_path(list, path), .None => true }
-        if hit && in_scope(policy.settings, files, path) { targets.push(path.clone()) }
+    let s = Selection { inventory, unresolved, targets: [], diff, frozen_changed: [], registries: std.BTreeMap.new() }
+    // Links nobody could examine are rare, so the merged list is only built for them.
+    if s.unresolved.is_empty() {
+        s.targets = lint_targets(policy, s.inventory, files, s.diff)
+        s.registries = select_registries(policy, s.inventory, s.inventory, files, s.diff, gitignored)
+    } else {
+        let all = merge_paths(s.inventory, s.unresolved)
+        s.targets = lint_targets(policy, all, files, s.diff)
+        s.registries = select_registries(policy, all, s.inventory, files, s.diff, gitignored)
     }
     // Not intersected with the inventory, so deleted frozen files stay reportable.
-    if changed is .Some(list) {
-        for path in list {
+    if s.diff is .Changed(c) {
+        for path in c.paths {
             if in_scope(policy.settings, files, path) && !has_path(gitignored, path)
-                && policy.for_doc(path).scope(policy) == .Frozen { frozen_changed.push(path.clone()) }
+                && policy.for_doc(path).scope(policy) == .Frozen { s.frozen_changed.push(path.clone()) }
         }
     }
-    let registries = select_registries(policy, all, inventory, files, diff, gitignored)
-    Selection { inventory, unresolved, targets, diff, frozen_changed, registries }
+    s
+}
+
+priv fn lint_targets(policy: doclint.config.CompiledPolicy, all: Vec<doclint.RepoPath>, files: Option<Vec<doclint.RepoPath>>, diff: DiffScope) -> Vec<doclint.RepoPath> {
+    let out: Vec<doclint.RepoPath> = []
+    for path in all {
+        let hit = match diff { .Changed(c) => has_path(c.paths, path), .NotRequested => true }
+        if hit && in_scope(policy.settings, files, path) { out.push(path.clone()) }
+    }
+    out
 }
 
 /// Indexes each registry rule is evaluated on, in path order. Without a diff base that is
