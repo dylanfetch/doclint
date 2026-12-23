@@ -1,0 +1,260 @@
+/// Deterministic Tier 3 context (`src/semantic/context.rs`): turns loaded documents, stored
+/// links, claim units, and Git hunks into the items a run decides, one model input per item.
+///
+/// Items name documents by index and serialize their state one at a time, so no copy of a
+/// document pair is kept. They are ordered by rule declaration, then by the document a finding
+/// would land in, then by source order within it.
+namespace doclint.semantic
+
+/// Typed model input of one item. Documents are indexes into `LoadedDocs.docs`.
+pub enum Input {
+    Doc { doc: u64 }
+    /// One changed hunk: `patch` runs from its `@@` header through its last line.
+    Diff { doc: u64, comparison: str, patch: str }
+    LinkedPair { source: u64, linked: u64 }
+    /// Two documents with the same value of a frontmatter field, in path order.
+    SharedEntityPair { entity_field: str, left: u64, right: u64 }
+    /// One paragraph or list item of `doc` and one document it cites.
+    ClaimCitation { doc: u64, claim: doclint.text.Range, cited: u64 }
+}
+
+priv fn document_json(d: doclint.workspace.LoadedDoc) -> str {
+    "{\"path\":${quote(d.path.as_str())},\"content\":${quote(d.source)}}"
+}
+
+/// Deterministic JSON sent as the request state.
+pub fn Input.state(in_: Input, docs: Vec<doclint.workspace.LoadedDoc>) -> str {
+    match in_ {
+        .Doc { doc } => "{\"mode\":\"doc\",\"document\":${document_json(docs[doc])}}",
+        .Diff { doc, comparison, patch } =>
+            "{\"mode\":\"diff\",\"path\":${quote(docs[doc].path.as_str())},\"comparison\":${quote(comparison)},\"patch\":${quote(patch)}}",
+        .LinkedPair { source, linked } =>
+            "{\"mode\":\"linked_pair\",\"source\":${document_json(docs[source])},\"linked\":${document_json(docs[linked])}}",
+        .SharedEntityPair { entity_field, left, right } =>
+            "{\"mode\":\"shared_entity_pair\",\"entity_field\":${quote(entity_field)},\"documents\":[${document_json(docs[left])},${document_json(docs[right])}]}",
+        .ClaimCitation { doc, claim, cited } =>
+            "{\"mode\":\"claim_citation\",\"path\":${quote(docs[doc].path.as_str())},\"claim\":${quote(docs[doc].source[claim.from..claim.to])},\"cited\":${document_json(docs[cited])}}",
+    }
+}
+
+/// Fixed instructions of the mode; part of the replay key, so rewording one invalidates the
+/// cached decisions of that mode.
+pub fn Input.instructions(in_: Input) -> str {
+    match in_ {
+        .Doc { .. } => "The state is a JSON object. Judge the Markdown document in `document` against the criteria.",
+        .Diff { .. } => "The state is a JSON object. Judge the change that the unified diff hunk in `patch` makes to the Markdown document at `path` against the criteria.",
+        .LinkedPair { .. } => "The state is a JSON object. The Markdown document in `source` links to the document in `linked`. Judge the pair against the criteria.",
+        .SharedEntityPair { .. } => "The state is a JSON object. Both Markdown documents in `documents` hold the same value of the frontmatter field named by `entity_field`. Judge the pair against the criteria.",
+        .ClaimCitation { .. } => "The state is a JSON object. `claim` is one paragraph or list item of the Markdown document at `path`, and it cites the document in `cited`. Judge the claim against the cited document and the criteria.",
+    }
+}
+
+/// One unit of Tier 3 work. `rule` indexes `policy.custom_rules`; `file` and `also` index the
+/// loaded documents. `also` is the second lint target of an entity pair, for which calibration
+/// counts the result as well. `subject` identifies the finding and never holds a line number.
+pub struct Item {
+    pub rule: u64
+    pub mode: doclint.SemanticMode
+    pub file: u64
+    pub also: Option<u64>
+    pub position: doclint.Position
+    pub subject: str
+    pub input: Input
+}
+
+/// First line of `text`, cut to 60 characters, with `…` when anything was left out.
+pub fn excerpt(text: str) -> str {
+    let shown = ""
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < text.len() && count < 60 {
+        if text.byte(i) == '\n' || std.text.matches_at(text, i, "\r\n") { break }
+        let d = std.text.decode_char(text, i)
+        shown.push_scalar(d.c)
+        i += d.len
+        count += 1
+    }
+    if shown.len() < text.len() { shown.push("…") }
+    shown
+}
+
+/// The range header of a hunk, without the section text Git appends to it.
+priv fn hunk_header(patch: str) -> str {
+    let line = doclint.text.cut(patch, 0, doclint.text.find(patch, "\n") ?? patch.len())
+    let .Some(first) = doclint.text.find(line, "@@") else { return line }
+    let .Some(second) = doclint.text.find_from(line, "@@", first + 2) else { return line }
+    doclint.text.cut(line, 0, second + 2)
+}
+
+/// Finding for an item the model judged defective.
+pub fn Item.finding(item: Item, rule: doclint.config.SemanticRule, docs: Vec<doclint.workspace.LoadedDoc>) -> doclint.Finding {
+    let (subject, fix): (str, str) = match item.input {
+        .Doc { .. } => ("this document", "Revise the document"),
+        .Diff { comparison, patch, .. } => ("the $comparison change `${hunk_header(patch)}`", "Amend the change"),
+        .LinkedPair { linked, .. } =>
+            ("this document and the linked `${docs[linked].path.as_str()}`", "Reconcile the two documents"),
+        .SharedEntityPair { entity_field, .. } =>
+            ("this document and `${item.subject}`, which share `$entity_field`,", "Reconcile the two documents"),
+        .ClaimCitation { doc, claim, cited } =>
+            ("the claim `${excerpt(docs[doc].source[claim.from..claim.to])}` citing `${docs[cited].path.as_str()}`", "Correct the claim or its citation"),
+    }
+    doclint.Finding {
+        code: .Custom(rule.header.id.clone()),
+        severity: rule.header.severity,
+        file: docs[item.file].path.clone(),
+        position: item.position,
+        message: rule.header.message.clone() ?? "semantic rule `${rule.header.id}` judged $subject defective: ${rule.when_true}",
+        remedy: rule.header.remedy.clone() ?? "$fix until this holds: ${rule.when_false}",
+        identity: .SemanticItem { mode: item.mode, subject: item.subject.clone() },
+    }
+}
+
+/// Every item of the semantic rules numbered `rules`, in that order. Loads the peers they read
+/// beside the targets and, when a `diff` rule applies to some target, asks Git once for the
+/// hunks since `diff_base`. A `diff` rule without a diff base assembles nothing.
+pub fn assemble(root: str, policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, mut docs: doclint.workspace.LoadedDocs, rules: Vec<u64>, diff_base: Option<str>) -> Vec<Item> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
+    let extras = docs.rubric_extras(ix, policy, rules)
+    docs.load_extras(extras, ix, policy)?
+    let hunks: std.BTreeMap<doclint.RepoPath, Vec<doclint.git.Hunk>> = std.BTreeMap.new()
+    if diff_base is .Some(base) {
+        let changed: Vec<doclint.RepoPath> = []
+        for i in 0..docs.docs.len() {
+            if !docs.is_target[i] { continue }
+            let doc = policy.for_doc(docs.docs[i].path)
+            for r in rules {
+                let .Semantic(rule) = policy.custom_rules[r] else { continue }
+                if rule.context is .Diff && doc.custom_applies(policy, r, docs.docs[i].path) {
+                    changed.push(docs.docs[i].path.clone())
+                    break
+                }
+            }
+        }
+        if !changed.is_empty() {
+            hunks = try { doclint.git.GitContext.require(root)?.diff_hunks(base, changed)? } catch {
+                e => { fail doclint.workspace.WorkspaceError.Git(e) },
+            }
+        }
+    }
+    let items: Vec<Item> = []
+    for r in rules {
+        let .Semantic(rule) = policy.custom_rules[r] else { continue }
+        let mode = rule.context.mode()
+        if rule.context is .SharedEntityPair { entity_field } {
+            let members: Vec<(u64, Entity)> = []
+            for path in doclint.workspace.entity_members(ix, policy, r) {
+                let .Some(at) = docs.find(path) else { continue }
+                let .Some(entry) = docs.docs[at].parsed.frontmatter.find(entity_field) else { continue }
+                let .Parsed { entries, .. } = docs.docs[at].parsed.frontmatter else { continue }
+                if Entity.of(entries[entry].value) is .Some(entity) { members.push((at, entity)) }
+            }
+            items.append_move(entity_pairs(docs, r, entity_field, members))
+            continue
+        }
+        for i in 0..docs.docs.len() {
+            if !docs.is_target[i] || !policy.for_doc(docs.docs[i].path).custom_applies(policy, r, docs.docs[i].path) { continue }
+            match rule.context {
+                .Doc => items.push(Item { rule: r, mode, file: i, also: .None, position: .Document, subject: "document", input: .Doc { doc: i } }),
+                .Diff => {
+                    if hunks.get_view(docs.docs[i].path) is .Some(changes) { items.append_move(diff_items(r, i, changes)) }
+                },
+                .LinkedPair { .. } | .ClaimCitation { .. } => {
+                    let peers = doclint.workspace.semantic_peers(ix, policy, docs.docs[i], rule.context)
+                    items.append_move(peer_items(docs, r, mode, i, peers))
+                },
+                .SharedEntityPair { .. } => {},
+            }
+        }
+    }
+    items
+}
+
+/// Hunk coordinates describe intermediate states that can differ from the file on disk, so a
+/// hunk is reported on the document and identified by its comparison and the lines below its
+/// header.
+pub fn diff_items(rule: u64, doc: u64, hunks: Vec<doclint.git.Hunk>) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for h in hunks {
+        let comparison = h.comparison.name()
+        let body = match doclint.text.split_once(h.patch, "\n") { .Some(parts) => parts.1.clone(), .None => "" }
+        items.push(Item {
+            rule, mode: .Diff, file: doc, also: .None, position: .Document, subject: digest([comparison.clone(), body]),
+            input: .Diff { doc, comparison, patch: h.patch.clone() },
+        })
+    }
+    items
+}
+
+/// Items of a `linked_pair` or `claim_citation` rule for the document at `doc`.
+pub fn peer_items(docs: doclint.workspace.LoadedDocs, rule: u64, mode: doclint.SemanticMode, doc: u64, peers: Vec<doclint.workspace.SemanticPeer>) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for p in peers {
+        let .Some(path) = docs.docs[doc].links[p.link].outcome.target_file() else { continue }
+        // Every peer was loaded for these same rules.
+        let .Some(linked) = docs.find(path) else { continue }
+        items.push(peer_item(docs.docs, rule, mode, doc, linked, p))
+    }
+    items
+}
+
+pub fn peer_item(docs: Vec<doclint.workspace.LoadedDoc>, rule: u64, mode: doclint.SemanticMode, doc: u64, linked: u64, p: doclint.workspace.SemanticPeer) -> Item {
+    let path = docs[linked].path.as_str()
+    if p.unit is .Some(u) {
+        let span = docs[doc].parsed.claim_units[u].span
+        let claim = doclint.text.cut(docs[doc].source, span.bytes.from, span.bytes.to)
+        return Item {
+            rule, mode, file: doc, also: .None, position: span.position(), subject: digest([claim, path.to_owned()]),
+            input: .ClaimCitation { doc, claim: span.bytes, cited: linked },
+        }
+    }
+    Item {
+        rule, mode, file: doc, also: .None, position: docs[doc].links[p.link].span.position(), subject: path.to_owned(),
+        input: .LinkedPair { source: doc, linked },
+    }
+}
+
+/// Typed scalar an entity rule groups documents by. YAML types stay distinct, so the string
+/// `"1"` never pairs with the integer `1`. Declaration order is the sort order.
+@derive(Eq, Ord)
+pub enum Entity { Bool(bool), Int(i64), Float(u64), Text(str) }
+
+/// Key of a scalar that is not blank; `None` for null, blank text, lists, maps, and NaN.
+pub fn Entity.of(v: doclint.markdown.FrontmatterValue) -> Option<Entity> {
+    match v {
+        .Bool(b) => .Some(.Bool(b)),
+        .Int(n) => .Some(.Int(n)),
+        // Adding zero folds `-0.0` into `0.0`.
+        .Float(f) => if f == f { .Some(.Float((f + 0.0).to_bits())) } else { .None },
+        .String(s) => if doclint.text.is_blank(s) { .None } else { .Some(.Text(s.clone())) },
+        .Null | .List(_) | .Map(_) => .None,
+    }
+}
+
+/// Items of a `shared_entity_pair` rule: every unordered pair of `members`, given in path order,
+/// with an equal value that touches a lint target. A pair is reported on its first member that
+/// is a target, with the other as the subject, and is sent in path order whichever that is.
+pub fn entity_pairs(docs: doclint.workspace.LoadedDocs, rule: u64, entity_field: str, members: Vec<(u64, Entity)>) -> Vec<Item> {
+    let pairs: Vec<Item> = []
+    for a in 0..members.len() {
+        for b in a + 1..members.len() {
+            if members[a].1 != members[b].1 { continue }
+            let left = members[a].0
+            let right = members[b].0
+            if !docs.is_target[left] && !docs.is_target[right] { continue }
+            let first = docs.is_target[left]
+            let file = if first { left } else { right }
+            let other = if first { right } else { left }
+            pairs.push(Item {
+                rule, mode: .SharedEntityPair, file, position: .Document,
+                also: if first && docs.is_target[right] { .Some(right) } else { .None },
+                subject: docs.docs[other].path.as_str().to_owned(),
+                input: .SharedEntityPair { entity_field: entity_field.clone(), left, right },
+            })
+        }
+    }
+    // Documents are in path order, so their indexes sort like their paths.
+    pairs.sort_by { a, b =>
+        let by_file = a.file.cmp(b.file)
+        if by_file != .Equal { by_file } else { std.text.cmp(a.subject, b.subject) }
+    }
+    pairs
+}

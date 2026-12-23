@@ -1,0 +1,267 @@
+/// Text shapes shared by the semantic layer: JSON tokens as `serde_json` prints and reads them,
+/// and I/O failures as Rust prints them.
+namespace doclint.semantic
+
+/// `s` as a JSON string token: the escapes `serde_json` writes, and nothing else escaped.
+pub fn quote(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 2)
+    out.push("\"")
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 12 { out.push("\\f") }
+        else if c < 32 {
+            out.push(if c < 16 { "\\u000" } else { "\\u001" })
+            out.push_byte(hex_char((c % 16).to_u8()))
+        }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// Lowercase hexadecimal digit of a value below 16.
+priv fn hex_char(v: u8) -> u8 { if v < 10 { v + '0' } else { v - 10 + 'a' } }
+
+/// Lowercase hexadecimal text of `bytes`.
+pub fn hex(bytes: [u8]) -> str {
+    let out = std.text.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        out.push_byte(hex_char(bytes[i] / 16))
+        out.push_byte(hex_char(bytes[i] % 16))
+    }
+    out
+}
+
+/// `compact` as `serde_json::to_string_pretty` lays it out.
+pub fn pretty(compact: str) -> str { std.json.format_pretty(compact) ?? compact.clone() }
+
+/// Shortest decimal digits of `x`, without trailing zeros, and the power of ten of the first
+/// one. `x` is finite and not negative; zero is `("0", 0)`.
+priv fn shortest_digits(x: f64) -> (str, i64) {
+    if x == 0.0 { return ("0", 0) }
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, x)
+    let digits = ""
+    // Digits before the point, counted from the first digit that is not zero.
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '.' {
+            seen_point = true
+        } else if b == 'e' {
+            exponent = std.num.parse_i64(doclint.text.tail(raw, i + 1)) ?? 0
+            break
+        } else if digits.is_empty() && b == '0' {
+            if seen_point { point -= 1 }
+        } else {
+            digits.push_byte(b)
+            if !seen_point { point += 1 }
+        }
+    }
+    (doclint.text.trim_end_matches(digits, "0"), point - 1 + exponent)
+}
+
+/// `x` as Rust's `Display` prints it: shortest digits, never an exponent, `1` for `1.0`.
+pub fn plain_f64(x: f64) -> str {
+    let (digits, exp) = shortest_digits(x)
+    let out = ""
+    if exp < 0 {
+        out.push("0.")
+        for _ in 0..(- exp - 1).to_u64() { out.push("0") }
+        out.push(digits)
+        return out
+    }
+    let whole = exp.to_u64() + 1
+    if digits.len() <= whole {
+        out.push(digits)
+        for _ in digits.len()..whole { out.push("0") }
+        return out
+    }
+    out.push(digits[..whole])
+    out.push(".")
+    out.push(digits[whole..])
+    out
+}
+
+/// `x` as `serde_json` prints it: `1.0`, `0.00001`, `1e-6`, `1e+16`.
+pub fn json_f64(x: f64) -> str {
+    let (digits, exp) = shortest_digits(x)
+    if exp >= - 5 && exp <= 15 {
+        let out = plain_f64(x)
+        if !out.contains(".") { out.push(".0") }
+        return out
+    }
+    let out = doclint.text.cut(digits, 0, 1)
+    if digits.len() > 1 {
+        out.push(".")
+        out.push(digits[1..])
+    }
+    out.push(if exp < 0 { "e-" } else { "e+" })
+    out.push_u64((if exp < 0 { - exp } else { exp }).to_u64())
+    out
+}
+
+/// A JSON number as `serde_json` holds it: an integer that fits 64 bits, or a float.
+pub enum JsonNumber { Unsigned(u64), Negative(i64), Float(f64) }
+
+/// 10^n for `n <= 308`, correctly rounded.
+priv fn pow10(n: u64) -> f64 { std.num.parse_f64("1e$n") ?? 1.0 }
+
+/// Reads a valid JSON number token exactly as `serde_json` does without `float_roundtrip`: the
+/// digits that fit 64 bits, then one multiplication or division by a power of ten. A cached
+/// score must mean the same float in both builds. `None` when it is out of range.
+pub fn read_number(token: str) -> Option<JsonNumber> {
+    let negative = token.starts_with("-")
+    let i: u64 = if negative { 1 } else { 0 }
+    let significand: u64 = 0
+    let exponent: i64 = 0
+    let full = false
+    let float = false
+    while i < token.len() {
+        let b = token.byte(i)
+        if b == '.' {
+            float = true
+            // Digits dropped before the point only scale; digits after it start again.
+            full = false
+        } else if b == 'e' || b == 'E' {
+            break
+        } else {
+            let digit = (b - '0').to_u64()
+            if full || significand > (std.u64.MAX - digit) / 10 {
+                full = true
+                if !float { exponent += 1 }
+            } else {
+                significand = significand * 10 + digit
+                if float { exponent -= 1 }
+            }
+        }
+        i += 1
+    }
+    let has_exponent = i < token.len()
+    if !float && !has_exponent && exponent == 0 {
+        if !negative { return .Some(.Unsigned(significand)) }
+        if significand > 0 && significand <= 9223372036854775808 {
+            return .Some(.Negative(if significand == 9223372036854775808 { std.i64.MIN } else { - significand.to_i64() }))
+        }
+        return .Some(.Float(- significand.to_f64()))
+    }
+    if has_exponent {
+        let text = doclint.text.tail(token, i + 1)
+        let down = text.starts_with("-")
+        let e: i64 = 0
+        for j in 0..text.len() {
+            let b = text.byte(j)
+            if b == '+' || b == '-' { continue }
+            e = e * 10 + (b - '0').to_i64()
+            if e > 2147483647 {
+                if significand != 0 && !down { return .None }
+                return .Some(.Float(if negative { - 0.0 } else { 0.0 }))
+            }
+        }
+        exponent = if down { exponent - e } else { exponent + e }
+    }
+    let f = significand.to_f64()
+    while exponent < - 308 {
+        if f == 0.0 { break }
+        f = f / pow10(308)
+        exponent += 308
+    }
+    if f != 0.0 {
+        if exponent > 308 { return .None }
+        f = if exponent >= 0 { f * pow10(exponent.to_u64()) } else { f / pow10((- exponent).to_u64()) }
+        if f > std.f64.MAX { return .None }
+    }
+    .Some(.Float(if negative { - f } else { f }))
+}
+
+/// One whole JSON document, or `None`. Parser messages may quote the text, so they are dropped.
+pub fn parse_json(bytes: [u8]) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_value_bytes(bytes, std.json.MAX_DEPTH)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Member `key` of an object. The last duplicate wins, as in a `serde_json` map.
+pub fn member(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i = keys.len()
+            while i > 0 {
+                i -= 1
+                if keys[i] == key { return .Some(values[i]) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Member `key` of an object that names it once, as a derived `serde` struct demands.
+pub fn sole_member(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let at: Option<u64> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    if at.is_some() { return .None }
+                    at = .Some(i)
+                }
+            }
+            match at { .Some(i) => .Some(values[i]), .None => .None }
+        },
+        _ => .None,
+    }
+}
+
+/// How many members an object has; zero for anything else.
+pub fn member_count(v: std.json.Value) -> u64 { match v { .Object { keys, .. } => keys.len(), _ => 0 } }
+
+pub fn text_of(v: std.json.Value) -> Option<str> { match v { .Str { value } => .Some(value.clone()), _ => .None } }
+
+pub fn u64_of(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => match read_number(value.text) { .Some(.Unsigned(n)) => .Some(n), _ => .None },
+        _ => .None,
+    }
+}
+
+pub fn f64_of(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => match read_number(value.text) {
+            .Some(.Unsigned(n)) => .Some(n.to_f64()),
+            .Some(.Negative(n)) => .Some(n.to_f64()),
+            .Some(.Float(f)) => .Some(f),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// An I/O failure as Rust's `io::Error` prints it.
+pub fn io_text(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .UnexpectedEof => { return "failed to fill whole buffer" },
+        .Other { code } => code,
+    }
+    "${kind.message()} (os error $code)"
+}
+
+/// Rust's `Path::join` for a relative `rest`.
+pub fn join_path(base: str, rest: str) -> str {
+    if base.is_empty() || base.ends_with("/") { "$base$rest" } else { "$base/$rest" }
+}

@@ -1,0 +1,197 @@
+/// Ports of the budget and stop tests in `src/semantic/execution_tests.rs`, over hand-built
+/// items and the scripted transport.
+namespace doclint.semantic
+
+/// Free without a context length; priced per token with a 1000-token window, so one request
+/// reserves 1000 * 0.000001 + 1000 * 0.000002 + 0.0001 = 0.0031 USD; and three models whose
+/// prices cannot bound a request.
+priv const MODELS: str = """
+    {"data":[
+    {"id":"local/free","architecture":{"output_modalities":["decisions"]},"pricing":{"prompt":"0","completion":"0"}},
+    {"id":"local/paid","context_length":1000,"architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0.000001","completion":"0.000002","request":"0.0001"}},
+    {"id":"local/unbounded","architecture":{"output_modalities":["decisions"]},"pricing":{"prompt":"0.000001","completion":"0"}},
+    {"id":"local/unpriced","context_length":1000,"architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0","completion":"0","input_cache_write":"0.1"}},
+    {"id":"local/huge","context_length":18446744073709551615,"architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"100000000","completion":"0"}}
+    ]}
+    """
+
+/// An answer that meters 10 input tokens and 1 output token: 0.000112 USD on `local/paid`.
+priv fn metered(noul: str, cost: str) -> Result<str, Failure> {
+    let reported = if cost.is_empty() { "" } else { ",\"cost\":\"$cost\"" }
+    .Ok("{\"answers\":{\"defect\":{\"type\":\"noul\",\"noul\":$noul}},\"usage\":{\"input_tokens\":10,\"output_tokens\":1$reported}}")
+}
+
+/// Runs a `doc` rule over `count` documents in `root`, after scripting the catalog.
+priv fn run_docs(root: str, count: u64, model: str, cap: str, answers: Vec<Result<str, Failure>>) -> Decided needs { Transport, ScriptControl, std.sys.Fs } fails { SemanticError } {
+    ScriptControl.reply(.Ok(MODELS))
+    for a in answers { ScriptControl.reply(a) }
+    let docs: Vec<doclint.workspace.LoadedDoc> = []
+    let items: Vec<Item> = []
+    for i in 0..count {
+        docs.push(doc_of("d${i + 1}.md", "Document ${i + 1}.\n"))
+        items.push(Item { rule: 0, mode: .Doc, file: i, also: .None, position: .Document, subject: "document", input: .Doc { doc: i } })
+    }
+    let setup = Setup.from_flags(model, .Some(cap.clone()), .Some("http://127.0.0.1:9"))?
+    execute(root, setup, DecisionClient { credential: .Missing }, [rule_of("tone", .Doc)], docs, items)
+}
+
+test "a request is reserved at the catalog worst case before it is sent" {
+    provide { std.sys.Host } {
+        // Exact fit: the reservation equals the cap, and the metered surplus is released.
+        let fit = std.r#test.TempDir.with_prefix("budget-fit")?
+        defer std.r#test.TempDir.close_quiet(move fit)
+        provide { Transport.Scripted } {
+            let run = run_docs(fit.path(), 1, "local/paid", "0.0031", [metered("0.9", "")])?
+            let want = Accounting.new(usd("0.0031"))
+            want.fresh = 1
+            want.catalog_cost = usd("0.000112")
+            want.reported = .Partial { total: usd("0"), omitted: 1 }
+            want.settled = usd("0.000112")
+            assert run.report.is_complete() && run.report.cost == want && run.scores == [score_of(0.9)]
+            let sent = ScriptControl.sent()
+            assert sent.len() == 2 && sent[1].url == "http://127.0.0.1:9/api/v1/decisions" && sent[1].bearer.is_empty()
+            assert sent[1].body.contains("\"state\":\"{\\\"mode\\\":\\\"doc\\\",\\\"document\\\":{\\\"path\\\":\\\"d1.md\\\",\\\"content\\\":\\\"Document 1.\\\\n\\\"}}\"")
+        }
+        // One picodollar short: the catalog is read, and no request is sent.
+        let short = std.r#test.TempDir.with_prefix("budget-short")?
+        defer std.r#test.TempDir.close_quiet(move short)
+        provide { Transport.Scripted } {
+            let run = run_docs(short.path(), 1, "local/paid", "0.003099999999", [])?
+            assert ScriptControl.sent().len() == 1
+            let .Some(stop) = run.report.stop else { assert false; return }
+            assert stop.reason == .BudgetExhausted && !stop.billing_uncertain
+            assert stop.detail == "the next request may cost up to 0.0031 USD, but 0.003099999999 USD of `--max-cost 0.003099999999` is left; raise `--max-cost` to finish"
+        }
+        // A reported cost above the catalog cost is what is charged, and what is left no longer
+        // covers a second worst case.
+        let twice = std.r#test.TempDir.with_prefix("budget-cumulative")?
+        defer std.r#test.TempDir.close_quiet(move twice)
+        provide { Transport.Scripted } {
+            let run = run_docs(twice.path(), 2, "local/paid", "0.0032", [metered("0.9", "0.0005")])?
+            assert ScriptControl.sent().len() == 2 && run.scores.len() == 1
+            let .Some(stop) = run.report.stop else { assert false; return }
+            assert stop.reason == .BudgetExhausted && stop.detail.contains("but 0.0027 USD of") && stop.remaining_items == .Some(1)
+            let site = FailureSite { rule: "tone", file: path_of("d2.md"), position: .Document, mode: .Doc, subject: "document" }
+            assert stop.failed_item == .Some(site)
+            assert run.report.cost.settled == usd("0.0005") && run.report.cost.reported == .Complete(usd("0.0005"))
+        }
+    }
+}
+
+test "reported costs are summed apart from omitted ones and a warm run is free" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("budget-reported")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { Transport.Scripted } {
+            let cold = run_docs(dir.path(), 3, "local/paid", "0.01", [metered("0.9", "0.0002"), metered("0.1", ""), metered("0.1", "0.00005")])?
+            assert cold.report.is_complete()
+            assert cold.report.cost.text() == "3 fresh, 0 replayed; settled 0.000424 USD of --max-cost 0.01 USD (catalog 0.000336 USD; reported 0.00025 USD, 1 response(s) reported no cost)"
+        }
+        // No credential, catalog read, reservation, or request, even under a zero cap.
+        provide { Transport.Scripted } {
+            let warm = run_docs(dir.path(), 3, "local/paid", "0", [])?
+            assert warm.report.is_complete() && ScriptControl.sent().is_empty() && warm.scores.len() == 3
+            assert warm.report.cost.replayed == 3 && warm.report.cost.reported == .NoFreshCalls
+        }
+        let stored = std.sys.Fs.read_text("${dir.path()}/$CACHE_FILE")?
+        for plaintext in ["Document", "local/paid", "DEFECT", "127.0.0.1"] { assert !stored.contains(plaintext) }
+    }
+}
+
+test "a model without a cost bound stops before any request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("budget-unpriced")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for row in [("local/unbounded", "no context length"), ("local/unpriced", "no usable price"), ("local/huge", "too large to represent"), ("local/absent", "does not list this model")] {
+            provide { Transport.Scripted } {
+                let run = run_docs(dir.path(), 1, row.0, "1000", [])?
+                let .Some(stop) = run.report.stop else { assert false; return }
+                assert ScriptControl.sent().len() == 1 && stop.reason == .PreconditionFailed && !stop.billing_uncertain
+                assert stop.detail.starts_with("decision request not sent: ") && stop.detail.contains(row.1)
+                assert run.report.cost.unresolved == .None
+            }
+        }
+    }
+}
+
+test "an answer that contradicts its bound or never arrives is uncertain and final" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("budget-uncertain")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let oversized: Result<str, Failure> = .Ok("{\"answers\":{\"defect\":{\"type\":\"noul\",\"noul\":0.9}},\"usage\":{\"input_tokens\":1001,\"output_tokens\":1}}")
+        let rows: Vec<(str, str, Result<str, Failure>, str, IncompleteReason)> = [
+            // A free model that reports a charge, and a metered model that exceeds its window.
+            ("local/free", "0", metered("0.9", "0.01"), "0", .UpstreamError),
+            ("local/paid", "1", oversized, "0.0031", .UpstreamError),
+            ("local/paid", "1", .Err(.Transport), "0.0031", .TransportError),
+        ]
+        for r in rows {
+            provide { Transport.Scripted } {
+                let run = run_docs(dir.path(), 2, r.0, r.1, [r.2.clone()])?
+                let .Some(stop) = run.report.stop else { assert false; return }
+                // The second document is never sent, and nothing is retried.
+                assert ScriptControl.sent().len() == 2 && run.scores.is_empty()
+                assert stop.billing_uncertain && stop.reason == r.4 && stop.remaining_items == .Some(2)
+                assert run.report.cost.fresh == 0 && run.report.cost.unresolved == .Some(usd(r.3))
+                assert !std.sys.Fs.exists("${dir.path()}/$CACHE_FILE")?
+            }
+        }
+    }
+}
+
+test "a corrupt cache stops the run before anything is sent" {
+    provide { std.sys.Host, Transport.Scripted } {
+        let dir = std.r#test.TempDir.with_prefix("cache-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/.doclint/cache")?
+        std.sys.write_text("${dir.path()}/$CACHE_FILE", "not a record\n")?
+        let run = run_docs(dir.path(), 2, "local/paid", "1", [])?
+        let .Some(stop) = run.report.stop else { assert false; return }
+        assert ScriptControl.sent().is_empty() && stop.reason == .PreconditionFailed
+        assert stop.failed_item == .None && stop.remaining_items == .Some(2)
+    }
+}
+
+test "a decision that cannot be cached is kept and ends the run without resending" {
+    provide { std.sys.Host, Transport.Scripted } {
+        let dir = std.r#test.TempDir.with_prefix("cache-unwritable")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.create_dir_mode("${dir.path()}/.doclint", 365)?
+        let run = run_docs(dir.path(), 2, "local/paid", "1", [metered("0.9", "")])?
+        let .Some(stop) = run.report.stop else { assert false; return }
+        assert ScriptControl.sent().len() == 2 && run.scores.len() == 1 && run.report.cost.fresh == 1
+        assert stop.reason == .PreconditionFailed && !stop.billing_uncertain && stop.remaining_items == .Some(1)
+        assert stop.detail.ends_with("Permission denied (os error 13); the decision was kept, and nothing more was sent because it could not be replayed")
+        assert run.report.cost.unresolved == .None
+    }
+}
+
+test "execution flags are validated without echoing them" {
+    let local = Setup.from_flags("local/paid", .Some("0.01"), .Some("http://LOCALHOST:8080/"))?
+    assert local.endpoint.origin() == "http://localhost:8080" && local.cap == usd("0.01")
+    let plain = Setup.from_flags("local/paid", .None, .None)?
+    assert plain.endpoint == Endpoint.openrouter() && plain.cap.is_zero()
+    for cap in ["0.0000000000001", "-1", "1e30", "ten"] {
+        let refused = try Setup.from_flags("local/paid", .Some(cap.clone()), .None)
+        let .Err(e) = refused else { assert false; return }
+        assert e.message == "invalid `--max-cost`: write a non-negative decimal USD amount with at most 12 fractional digits, such as `0.01`"
+    }
+    for origin in ["https://decisions.example.com", "https://user:SECRETSENTINEL@localhost"] {
+        let refused = try Setup.from_flags("local/paid", .None, .Some(origin.clone()))
+        let .Err(e) = refused else { assert false; return }
+        assert e.message.starts_with("invalid `--endpoint`: ") && !e.message.contains("SECRETSENTINEL") && !e.message.contains("example.com")
+    }
+}
+
+test "models prints the catalog of a loopback origin only" {
+    provide { Transport.Scripted } {
+        ScriptControl.reply(.Ok(MODELS))
+        assert list_models(.Some("http://127.0.0.1:9"), false)?.contains("local/free")
+        let refused = try list_models(.Some("https://example.com"), false)
+        assert refused == .Err(SemanticError { message: "invalid `DOCLINT_MODELS_ORIGIN`: only `127.0.0.1`, `localhost`, and `[::1]` origins are allowed here" })
+        assert ScriptControl.sent().len() == 1
+    }
+}

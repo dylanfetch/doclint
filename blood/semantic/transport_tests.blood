@@ -1,0 +1,142 @@
+/// The two live layers against a loopback server in this process. The `curl` tests run the
+/// system `curl` over plain HTTP, so nothing here leaves the machine and no TLS is exercised.
+namespace doclint.semantic
+
+/// Accepts one connection, reads one request, writes `reply`, and returns the request.
+priv fn serve_one(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { _ => { return "" } }
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got)
+        if text.contains("\r\n\r\n") {
+            let parts = doclint.text.split_once(text, "\r\n\r\n") ?? ("", "")
+            let head = doclint.text.ascii_lower(parts.0)
+            let length: u64 = if doclint.text.split_once(head, "content-length: ") is .Some(f) { std.num.parse_u64(f.1.split("\r\n")[0]) ?? 0 } else { 0 }
+            if parts.1.len() >= length { break }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0
+        if n == 0 { break }
+    }
+    let _ = try std.sys.Net.send(fd, reply)
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(got)
+}
+
+priv fn local_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+/// Sends `out` to a server that answers `reply`, and returns the outcome and the request.
+priv fn round_trip(path: str, body: Option<str>, bearer: Option<str>, reply: str, limit: u64, curl: bool) -> (Result<str, Failure>, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = local_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let key: Option<ApiKey> = if bearer is .Some(k) { ApiKey.new(k) } else { .None }
+    let out = Outbound { url: "http://127.0.0.1:$port$path", bearer: move key, body: body.clone(), loopback: true }
+    scope {
+        let server = fork { serve_one(listener, reply) }
+        let answer = if curl { try send_curl(out, limit, "=http") } else {
+            provide { Transport.Loopback } { try Transport.send(out, limit) }
+        }
+        let request = std.tasks.Task.join_ok(move server)
+        let text: Result<str, Failure> = match answer { .Ok(b) => .Ok(std.text.from_utf8_lossy(b)), .Err(f) => .Err(f) }
+        (text, request)
+    }
+}
+
+priv fn http(status: str, headers: str, body: str) -> str { "HTTP/1.1 $status\r\n$headers\r\n$body" }
+
+/// The behavior both layers share.
+priv fn check_exchanges(curl: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let ok = http("200 OK", "content-length: 5\r\nconnection: close\r\n", "hello")
+    let (got, request) = round_trip("/a?b=c", .None, .None, ok, 100, curl)?
+    assert got == .Ok("hello") && request.starts_with("GET /a?b=c HTTP/1.1\r\n")
+    let head = doclint.text.ascii_lower(request)
+    assert head.contains("\r\naccept: application/json\r\n") && head.contains("\r\nuser-agent: doclint/0.3.0\r\n")
+
+    // Quotes, escapes, a leading `@`, and non-ASCII text arrive byte for byte.
+    let body = "@{\"k\":\"a\\\"b\\\\n é $$x\"}"
+    let (got, request) = round_trip("/post", .Some(body.clone()), .Some("sk-\"key\\"), ok, 5, curl)?
+    assert got == .Ok("hello") && request.starts_with("POST /post HTTP/1.1\r\n") && request.ends_with("\r\n\r\n$body")
+    let head = doclint.text.ascii_lower(request)
+    assert head.contains("\r\ncontent-type: application/json\r\n") && !head.contains("expect:")
+    assert !head.contains("content-type: application/x-www-form-urlencoded")
+
+    let (got, _) = round_trip("/", .None, .None, http("200 OK", "transfer-encoding: chunked\r\nconnection: close\r\n", "3\r\nhel\r\n2;x=1\r\nlo\r\n0\r\n\r\n"), 5, curl)?
+    assert got == .Ok("hello")
+    // No length: the body ends with the connection.
+    let (got, _) = round_trip("/", .None, .None, http("200 OK", "connection: close\r\n", "hello"), 5, curl)?
+    assert got == .Ok("hello")
+    let (got, _) = round_trip("/", .None, .None, http("204 No Content", "connection: close\r\n", ""), 5, curl)?
+    assert got == .Ok("")
+
+    let failures: Vec<(str, Failure)> = [
+        (http("200 OK", "content-length: 6\r\nconnection: close\r\n", "hello!"), .ResponseTooLarge),
+        (http("200 OK", "connection: close\r\n", "hello!"), .ResponseTooLarge),
+        (http("200 OK", "content-length: 5\r\nconnection: close\r\n", "hel"), .Transport),
+        (http("500 Oops", "content-length: 4\r\nconnection: close\r\n", "LEAK"), .Status(500)),
+        (http("401 No", "content-length: 0\r\nconnection: close\r\n", ""), .Status(401)),
+        (http("302 Found", "location: http://127.0.0.1:1/x\r\ncontent-length: 0\r\nconnection: close\r\n", ""), .Status(302)),
+        ("", .Transport),
+    ]
+    for f in failures {
+        let (got, _) = round_trip("/", .None, .None, f.0, 5, curl)?
+        assert got == .Err(f.1)
+    }
+}
+
+test "the loopback layer speaks plain HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_exchanges(false)?
+        let (got, _) = round_trip("/", .None, .None, "HTTP/1.1 BODYSENTINEL\r\n\r\n", 5, false)?
+        assert got == .Err(.Transport)
+        let (_, request) = round_trip("/", .None, .None, http("200 OK", "content-length: 0\r\n", ""), 5, false)?
+        assert !doclint.text.ascii_lower(request).contains("authorization")
+    }
+}
+
+test "curl gets the exchange on stdin and classifies failures alike" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_exchanges(true)?
+        let ok = http("200 OK", "content-length: 0\r\nconnection: close\r\n", "")
+        let (_, request) = round_trip("/", .Some("{}"), .Some("sk-\"key\\"), ok, 5, true)?
+        assert request.contains("\r\nAuthorization: Bearer sk-\"key\\\r\n")
+        // A body longer than one config line arrives whole, although a part would start with `@`.
+        let long = "{"
+        while long.len() < 200000 { long.push("@é") }
+        let (got, request) = round_trip("/", .Some(long.clone()), .None, ok, 5, true)?
+        assert got == .Ok("") && request.ends_with("\r\n\r\n$long")
+    }
+}
+
+test "a refused connection is a transport failure" {
+    provide { std.sys.Host } {
+        let listener = local_listener()?
+        let found = try std.sys.Net.local_port(listener)
+        std.sys.Net.close_quiet(move listener)
+        let port = found?
+        let out = Outbound { url: "http://127.0.0.1:$port/", bearer: .None, body: .None, loopback: true }
+        provide { Transport.Loopback, Transport.Curl } { assert (try Transport.send(out, 5)) == .Err(.Transport) }
+        // The proto list keeps `curl` from ever sending in plain text.
+        assert (try send_curl(out, 5, "=https")) == .Err(.Transport)
+    }
+}
+
+test "the curl config pins the policy of the exchange" {
+    let out = Outbound { url: "https://openrouter.ai/x", bearer: ApiKey.new("sk-1"), body: .Some("{}"), loopback: false }
+    let config = curl_config(out, "=https")
+    assert config == "url = \"https://openrouter.ai/x\"\nproto = \"=https\"\nmax-redirs = 0\nmax-time = 120\nsilent\nhttp1.1\nfail\nuser-agent = \"doclint/0.3.0\"\nwrite-out = \"\\n%{http_code}\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer sk-1\"\nheader = \"Content-Type: application/json\"\nheader = \"Expect:\"\ndata-raw = \"{}\"\n"
+    out.loopback = true
+    assert curl_config(out, "=https").contains("\nnoproxy = \"*\"\n")
+}
+
+test "curl exit statuses map to the shared failures" {
+    let said = std.bytes.Bytes.new()
+    said.push_str("body\n000")
+    assert (try curl_result(.Code { code: 28 }, said, 10)) == .Err(.Timeout)
+    assert (try curl_result(.Code { code: 35 }, said, 10)) == .Err(.Transport)
+    assert (try curl_result(.Signal { number: 9 }, said, 10)) == .Err(.Transport)
+    let refused = std.bytes.Bytes.new()
+    refused.push_str("\n403")
+    assert (try curl_result(.Code { code: 22 }, refused, 10)) == .Err(.Status(403))
+}

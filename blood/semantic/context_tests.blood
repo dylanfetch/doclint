@@ -1,0 +1,81 @@
+/// States, subjects, and findings of the context modes. The parts of `assemble` that ask the
+/// config, workspace, and Git modules are left to the tests of the whole program.
+namespace doclint.semantic
+
+priv fn loaded(docs: Vec<doclint.workspace.LoadedDoc>, targets: Vec<bool>) -> doclint.workspace.LoadedDocs {
+    doclint.workspace.LoadedDocs { docs: docs.clone(), is_target: targets.clone() }
+}
+
+priv fn finding_of(item: Item, context: doclint.config.SemanticContext, docs: Vec<doclint.workspace.LoadedDoc>) -> doclint.Finding {
+    let made = rule_of("r", context)
+    let .Semantic(rule) = made else { return finding_of(item, context, docs) }
+    item.finding(rule, docs)
+}
+
+test "a hunk is identified by its content and shown by its range" {
+    let docs: Vec<doclint.workspace.LoadedDoc> = [doc_of("log/a.md", "x\n")]
+    let hunk = doclint.git.Hunk {
+        comparison: .Unstaged, old: doclint.git.LineRange { start: 13, count: 7 }, new: doclint.git.LineRange { start: 13, count: 7 },
+        patch: "@@ -13,7 +13,7 @@ section @@\n-a\n+b\n",
+    }
+    let items = diff_items(0, 0, [hunk])
+    assert items[0].subject == digest(["unstaged", "-a\n+b\n"])
+    assert items[0].input.state(docs) == "{\"mode\":\"diff\",\"path\":\"log/a.md\",\"comparison\":\"unstaged\",\"patch\":\"@@ -13,7 +13,7 @@ section @@\\n-a\\n+b\\n\"}"
+    let f = finding_of(items[0], .Diff, docs)
+    assert f.message == "semantic rule `r` judged the unstaged change `@@ -13,7 +13,7 @@` defective: DEFECT"
+    assert f.remedy == "Amend the change until this holds: CLEAN"
+    assert f.identity.canonical() == "semantic:diff:${items[0].subject}"
+}
+
+test "a linked pair and a claim name their peer" {
+    let source = "See [one](one.md).\n"
+    let from = doc_of("p.md", source)
+    let link = doclint.markdown.SourceSpan { bytes: doclint.text.range(4, 17), line: 1, col: 5, end_line: 1 }
+    let claim = doclint.markdown.SourceSpan { bytes: doclint.text.range(0, 18), line: 1, col: 1, end_line: 1 }
+    from.links.push(doclint.workspace.LinkOccurrence { origin: .BodyLink, kind: .Link, raw: "one.md", span: link, outcome: .MalformedUrl })
+    from.parsed.claim_units.push(doclint.markdown.ClaimUnit { kind: .Paragraph, span: claim })
+    let docs: Vec<doclint.workspace.LoadedDoc> = [doc_of("one.md", "One.\n"), from]
+
+    let pair = peer_item(docs, 0, .LinkedPair, 1, 0, doclint.workspace.SemanticPeer { link: 0, unit: .None })
+    assert pair.position == doclint.Position.at(1, 5) && pair.subject == "one.md"
+    assert pair.input.state(docs) == "{\"mode\":\"linked_pair\",\"source\":{\"path\":\"p.md\",\"content\":\"See [one](one.md).\\n\"},\"linked\":{\"path\":\"one.md\",\"content\":\"One.\\n\"}}"
+    let f = finding_of(pair, .LinkedPair { targets: .None }, docs)
+    assert f.message == "semantic rule `r` judged this document and the linked `one.md` defective: DEFECT"
+    assert f.file.as_str() == "p.md" && f.remedy == "Reconcile the two documents until this holds: CLEAN"
+
+    let cited = peer_item(docs, 0, .ClaimCitation, 1, 0, doclint.workspace.SemanticPeer { link: 0, unit: .Some(0) })
+    assert cited.position == doclint.Position.at(1, 1) && cited.subject == digest(["See [one](one.md).", "one.md"])
+    assert cited.input.state(docs) == "{\"mode\":\"claim_citation\",\"path\":\"p.md\",\"claim\":\"See [one](one.md).\",\"cited\":{\"path\":\"one.md\",\"content\":\"One.\\n\"}}"
+    let g = finding_of(cited, .ClaimCitation { targets: .None }, docs)
+    assert g.message == "semantic rule `r` judged the claim `See [one](one.md).` citing `one.md` defective: DEFECT"
+}
+
+test "entity pairs touch a target once and are reported on it" {
+    let docs: Vec<doclint.workspace.LoadedDoc> = [doc_of("a.md", "A"), doc_of("b.md", "B"), doc_of("c.md", "C"), doc_of("d.md", "D"), doc_of("e.md", "E")]
+    let members: Vec<(u64, Entity)> = [(0, .Text("core")), (1, .Text("core")), (2, .Text("1")), (3, .Int(1)), (4, .Int(1))]
+    let items = entity_pairs(loaded(docs, [false, true, false, true, true]), 0, "team", members)
+    assert items.len() == 2
+    // Sent in path order whichever member is the target, and reported on the target.
+    assert items[0].file == 1 && items[0].subject == "a.md" && items[0].also == .None
+    assert items[0].input.state(docs) == "{\"mode\":\"shared_entity_pair\",\"entity_field\":\"team\",\"documents\":[{\"path\":\"a.md\",\"content\":\"A\"},{\"path\":\"b.md\",\"content\":\"B\"}]}"
+    assert items[1].file == 3 && items[1].subject == "e.md" && items[1].also == .Some(4)
+    let f = finding_of(items[0], .SharedEntityPair { entity_field: "team" }, docs)
+    assert f.message == "semantic rule `r` judged this document and `a.md`, which share `team`, defective: DEFECT"
+}
+
+test "only scalars that are not blank name an entity" {
+    assert Entity.of(.String("1")) == .Some(.Text("1")) && Entity.of(.Int(1)) == .Some(.Int(1))
+    assert Entity.of(.Float(- 0.0)) == Entity.of(.Float(0.0)) && Entity.of(.Float(0.0 / 0.0)) == .None
+    assert Entity.of(.String(" ")) == .None && Entity.of(.Null) == .None && Entity.of(.List([])) == .None
+}
+
+test "excerpts stay on one short line" {
+    assert excerpt("TODO") == "TODO" && excerpt("first\nsecond") == "first…" && excerpt("first\r\nsecond") == "first…"
+    let long = ""
+    let want = ""
+    for i in 0..80u64 {
+        long.push("é")
+        if i < 60 { want.push("é") }
+    }
+    assert excerpt(long) == "$want…"
+}

@@ -1,0 +1,110 @@
+/// Ports of the tests in `src/semantic/catalog.rs`.
+namespace doclint.semantic
+
+test "amounts parse and render decimal USD exactly" {
+    let rows: Vec<(str, u64, str)> = [
+        ("0.000000042", 42000, "0.000000042"), ("4.2e-8", 42000, "0.000000042"), ("1.5E+2", 150000000000000, "150"),
+        ("0", 0, "0"), ("0.000", 0, "0"), ("007.50", 7500000000000, "7.5"), ("0.000000000001", 1, "0.000000000001"),
+        // Finer than a picodollar: rounded up, never down to free.
+        ("0.0000000000001", 1, "0.000000000001"), ("0.0000000000011", 2, "0.000000000002"), ("1e-400", 1, "0.000000000001"),
+        ("0e-400", 0, "0"),
+    ]
+    for r in rows { assert Picodollars.parse(r.0) is .Some(p) && p == Picodollars.of(r.1) && p.text() == r.2 }
+    for exact in ["0", "0.01", "1e-12", "2.50"] { assert Picodollars.parse_exact(exact) == Picodollars.parse(exact) }
+    for inexact in ["0.0000000000001", "1e-13", "1e-400", "-1", "", "1e30"] { assert Picodollars.parse_exact(inexact) == .None }
+    let digits = "9999999999999999999999999999999999999999"
+    for bad in ["", "-1", "+1", "abc", ".5", "1.", "1e", "1e+", "0x10", " 1", "NaN", "1e30", digits] {
+        assert Picodollars.parse(bad) == .None
+    }
+    // Wider than 64 bits, as in the Rust build.
+    assert usd("340282366920938463463374607.431768211455").text() == "340282366920938463463374607.431768211455"
+    assert Picodollars.parse("340282366920938463463374607.431768211456") == .None
+}
+
+priv const CATALOG: str = """
+    {"data":[
+    {"id":"typesafe/jev-1.13","context_length":32768,"architecture":{"output_modalities":["decisions"]},
+     "endpoints":["/api/v1/decisions"],"pricing":{"prompt":"0.000000042","completion":"0.000000002","request":"0.0001",
+     "input_cache_read":"0.000000042","image":"0","web_search":"0.01","audio":null}},
+    {"id":"respan/span-01","context_length":0,"architecture":{"output_modalities":["text","decisions"]},
+     "pricing":{"prompt":4.2e-8,"completion":0}},
+    {"id":"nace-ai/drex-max","architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0.000001","completion":"0.000001","input_cache_write":"0.00000125"}},
+    {"id":"acme/sentinel","architecture":{"output_modalities":["decisions"]},"pricing":{"prompt":"-1","completion":"0"}},
+    {"id":"acme/partial","architecture":{"output_modalities":["decisions"]},"pricing":{"prompt":"0.000001"}},
+    {"id":"acme/null-request","architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0","completion":"0","request":null}},
+    {"id":"acme/pricey-cache","architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0.000001","completion":"0","input_cache_read":"0.000002"}},
+    {"id":"acme/unpriced","architecture":{"output_modalities":["decisions"]}},
+    {"id":"acme/twin","architecture":{"output_modalities":["decisions"]},"pricing":{"prompt":"0","completion":"0"}},
+    {"id":"acme/twin","architecture":{"output_modalities":["decisions"]},"pricing":{"prompt":"1","completion":"1"}},
+    {"id":"acme/huge","architecture":{"output_modalities":["decisions"]},"pricing":{"prompt":"100000000","completion":"0"}},
+    {"id":"cloudflare/clairic","architecture":{"output_modalities":["decisions"]},
+     "endpoints":["/api/alpha/extractions"],"pricing":{"prompt":"0","completion":"0"}},
+    {"id":"acme/chat","architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0","completion":"0"}},
+    {"id":"github-copilot/decider","architecture":{"output_modalities":["decisions"]},"pricing":{"prompt":"0","completion":"0"}}
+    ]}
+    """
+
+/// The price state of one listed model, as text.
+priv fn state_of(c: Catalog, id: str) -> str {
+    let at = c.find(model_of(id)) catch { e => { return e.message() } }
+    match c.models[at].pricing {
+        .Quotable(r) => "${r.prompt.text()}/${r.completion.text()}/${r.request.text()}",
+        .Unavailable(gap) => gap.message(),
+    }
+}
+
+test "the catalog keeps guarded decision models and isolates unquotable prices" {
+    let .Some(c) = Catalog.decode(CATALOG) else { assert false; return }
+    let ids: Vec<str> = []
+    for m in c.models { ids.push(m.id.as_str().to_owned()) }
+    assert std.text.join(ids, " ") == "acme/huge acme/null-request acme/partial acme/pricey-cache acme/sentinel acme/twin acme/twin acme/unpriced nace-ai/drex-max respan/span-01 typesafe/jev-1.13"
+    assert state_of(c, "typesafe/jev-1.13") == "0.000000042/0.000000002/0.0001"
+    assert state_of(c, "respan/span-01") == "0.000000042/0/0"
+    assert state_of(c, "nace-ai/drex-max") == "the \"input_cache_write\" charge is not covered by a cost bound"
+    assert state_of(c, "acme/pricey-cache") == "the \"input_cache_read\" charge is not covered by a cost bound"
+    assert state_of(c, "acme/sentinel") == "the \"prompt\" rate is not a non-negative amount"
+    assert state_of(c, "acme/partial") == "the `completion` rate is missing"
+    assert state_of(c, "acme/null-request") == "the \"request\" rate is not a non-negative amount"
+    assert state_of(c, "acme/unpriced") == "the catalog lists no pricing"
+    assert state_of(c, "acme/twin") == "the catalog lists this model ID more than once"
+    assert state_of(c, "acme/chat") == "the catalog does not list this model; see `doclint models`"
+    assert c.models[10].context_length == .Some(32768) && c.models[9].context_length == .None
+
+    let jev = Rates { prompt: usd("0.000000042"), completion: usd("0.000000002"), request: usd("0.0001") }
+    assert jev.quote(1000, 10)? == Picodollars.of(142020000)
+    let huge = Rates { prompt: usd("100000000"), completion: usd("0"), request: usd("0") }
+    assert (try huge.quote(std.u64.MAX, 0)) == .Err(.Overflow)
+}
+
+test "the catalog prints like the Rust build" {
+    let .Some(c) = Catalog.decode("{\"data\":[{\"id\":\"b/one\",\"context_length\":32768,\"architecture\":{\"output_modalities\":[\"decisions\"]},\"pricing\":{\"prompt\":\"0.000000042\",\"completion\":2e-9,\"request\":\"0.0001\"}},{\"id\":\"a/longer-id\",\"architecture\":{\"output_modalities\":[\"decisions\"]},\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\",\"x\\\"y\\u0001\\né\":\"1\"}}]}") else { assert false; return }
+    assert c.to_text() == "a/longer-id  context=unknown  pricing=unavailable (the \"x\\\"y\\u{1}\\né\" charge is not covered by a cost bound)\nb/one        context=32768 tokens  prompt=0.000000042 USD/token  completion=0.000000002 USD/token  request=0.0001 USD\n"
+    let want = """
+        [
+          {
+            "id": "a/longer-id",
+            "context_length": null,
+            "pricing": {
+              "status": "unavailable",
+              "reason": "the \\"x\\\\\\"y\\\\u{1}\\\\né\\" charge is not covered by a cost bound"
+            }
+          },
+          {
+            "id": "b/one",
+            "context_length": 32768,
+            "pricing": {
+              "status": "quotable",
+              "prompt_usd_per_token": "0.000000042",
+              "completion_usd_per_token": "0.000000002",
+              "request_usd": "0.0001"
+            }
+          }
+        ]
+        """
+    assert c.to_json().trim() == want.trim()
+    assert (Catalog { models: [] }).to_json() == "[]\n"
+    for bad in ["x", "{\"data\":{}}", "{\"data\":[{\"name\":\"x\"}]}"] { assert Catalog.decode(bad).is_none() }
+}

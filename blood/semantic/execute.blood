@@ -1,0 +1,61 @@
+/// The budgeted run that `check --semantic` and `lint-rubric` share (`src/semantic/mod.rs`).
+namespace doclint.semantic
+
+/// What a run finished before it completed or stopped. Items finish in order, so `scores` is a
+/// prefix of the items given to `execute`, and all of them when the run completed.
+pub struct Decided { pub scores: Vec<Score>, pub report: Report }
+
+/// Decides `items` in order, replaying the cache under `root` and dispatching each miss once
+/// within the budget of `setup`.
+///
+/// The cache is opened only when there is work, and credentials, the catalog, and a reservation
+/// only on a miss. The first item that cannot finish stops the run; a decision that was obtained
+/// but could not be cached is kept and stops it as well, so nothing is ever sent twice.
+pub fn execute(root: str, setup: Setup, client: DecisionClient, rules: Vec<doclint.config.CustomRule>, docs: Vec<doclint.workspace.LoadedDoc>, items: Vec<Item>) -> Decided needs { Transport, std.sys.Fs } {
+    let budget = Budget.new(setup.cap)
+    let scores: Vec<Score> = []
+    let stop: Option<Stop> = try {
+        drive(root, setup, client, rules, docs, items, mut budget, mut scores)?
+        .None
+    } catch { s => .Some(s) }
+    Decided { scores, report: Report { stop, cost: budget.accounting } }
+}
+
+/// Attaches the failing item and the number of unfinished items to a stop.
+priv fn at_item(move s: Stop, rule: doclint.config.SemanticRule, docs: Vec<doclint.workspace.LoadedDoc>, item: Item, remaining: u64) -> Stop {
+    let site = FailureSite {
+        rule: rule.header.id.clone(), file: docs[item.file].path.clone(), position: item.position, mode: item.mode, subject: item.subject.clone(),
+    }
+    Stop { failed_item: .Some(site), remaining_items: .Some(remaining), ..s }
+}
+
+/// Pushes one validated score per finished item until one cannot finish.
+priv fn drive(root: str, setup: Setup, client: DecisionClient, rules: Vec<doclint.config.CustomRule>, docs: Vec<doclint.workspace.LoadedDoc>, items: Vec<Item>, mut budget: Budget, mut scores: Vec<Score>) needs { Transport, std.sys.Fs } fails { Stop } {
+    if items.is_empty() { return }
+    let cache = DecisionCache.open(root) catch {
+        e => { fail Stop { remaining_items: .Some(items.len()), ..Stop.precondition(e.message()) } },
+    }
+    for item in items {
+        let .Semantic(rule) = rules[item.rule] else { fail Stop.precondition("an item names no semantic rule") }
+        let request = DecisionRequest {
+            endpoint: setup.endpoint.clone(), model: setup.model.clone(), instructions: item.input.instructions(),
+            when_true: rule.when_true.clone(), when_false: rule.when_false.clone(), state: item.input.state(docs),
+        }
+        let key = request.inference_key()
+        if cache.lookup(key) is .Some(score) {
+            scores.push(score)
+            budget.accounting.replayed += 1
+            continue
+        }
+        let decision = budget.decide(setup, client, request) catch {
+            s => { fail at_item(s, rule, docs, item, items.len() - scores.len()) },
+        }
+        scores.push(decision.score)
+        cache.record(key, decision.score) catch {
+            e => {
+                let stop = Stop.precondition("${e.message()}; the decision was kept, and nothing more was sent because it could not be replayed")
+                fail at_item(stop, rule, docs, item, items.len() - scores.len())
+            },
+        }
+    }
+}

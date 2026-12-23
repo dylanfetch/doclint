@@ -1,0 +1,116 @@
+/// Hard `--max-cost` cap (`src/semantic/budget.rs`): the worst-case price of a request is
+/// reserved before it is dispatched and settled against what the answer metered.
+///
+/// Nothing is estimated from text length. A request is priced from the catalog alone: the whole
+/// context window for input and again for output, plus the request fee.
+namespace doclint.semantic
+
+/// Validated execution settings of one Tier 3 run.
+pub struct Setup { pub endpoint: Endpoint, pub model: ModelId, pub cap: Picodollars }
+
+/// Validates the flags without any I/O. The cap defaults to zero, so paid work needs an explicit
+/// allowance, and an endpoint override must be a loopback origin. No message carries a rejected
+/// value, which may hold credentials.
+pub fn Setup.from_flags(model: str, max_cost: Option<str>, endpoint: Option<str>) -> Setup fails { SemanticError } {
+    let target = Endpoint.openrouter()
+    if endpoint is .Some(origin) {
+        target = Endpoint.parse_loopback(origin) catch { e => { fail SemanticError { message: "invalid `--endpoint`: ${e.message()}" } } }
+    }
+    let id = ModelId.parse(model) catch { e => { fail SemanticError { message: "invalid `--model`: ${e.message()}" } } }
+    let cap = Picodollars.zero()
+    if max_cost is .Some(amount) {
+        let .Some(limit) = Picodollars.parse_exact(amount) else {
+            fail SemanticError { message: "invalid `--max-cost`: write a non-negative decimal USD amount with at most 12 fractional digits, such as `0.01`" }
+        }
+        cap = limit
+    }
+    Setup { endpoint: target, model: id, cap }
+}
+
+/// Catalog facts that bound one request. `window` is `None` only for a model without per-token
+/// charges, and `reserve` is the worst case of one request.
+@derive(Copy)
+priv struct Price { rates: Rates, window: Option<u64>, reserve: Picodollars }
+
+priv fn unpriced(e: QuoteError) -> Stop { Stop.precondition("decision request not sent: ${e.message()}") }
+
+/// Bounds a request from the catalog entry, or says why no bound exists.
+priv fn price_of(setup: Setup) -> Price needs { Transport } fails { Stop } {
+    let catalog = read_catalog(setup.endpoint) catch { e => { fail e.stop() } }
+    let at = catalog.find(setup.model) catch { e => { fail unpriced(e) } }
+    let window = catalog.models[at].context_length
+    let rates = match catalog.models[at].pricing {
+        .Quotable(r) => r,
+        .Unavailable(gap) => { fail unpriced(QuoteError.Unavailable(gap.clone())) },
+    }
+    if (!rates.prompt.is_zero() || !rates.completion.is_zero()) && window.is_none() {
+        fail Stop.precondition("decision request not sent: the catalog gives this per-token model no context length, so no request to it has a cost bound; pick another model from `doclint models`")
+    }
+    let tokens = window ?? 0
+    let reserve = rates.quote(tokens, tokens) catch { e => { fail unpriced(e) } }
+    Price { rates, window, reserve }
+}
+
+/// Catalog cost of `usage` and the amount to charge for it, or `None` when the answer
+/// contradicts the bound that was reserved.
+priv fn charge_of(p: Price, usage: Usage) -> Option<(Picodollars, Picodollars)> {
+    let window = p.window ?? std.u64.MAX
+    if usage.input_tokens > window || usage.output_tokens > window { return .None }
+    let .Ok(catalog) = (try p.rates.quote(usage.input_tokens, usage.output_tokens)) else { return .None }
+    let reported = usage.cost ?? Picodollars.zero()
+    let charge = if reported > catalog { reported } else { catalog }
+    if charge > p.reserve { .None } else { .Some((catalog, charge)) }
+}
+
+/// Remaining budget and accounting of one sequential run. The catalog is read once, on the first
+/// cache miss, after the credential check: a run answered from the cache needs neither.
+pub struct Budget { priv price: Option<Price>, priv remaining: Picodollars, pub accounting: Accounting }
+
+pub fn Budget.new(cap: Picodollars) -> Budget { Budget { price: .None, remaining: cap, accounting: Accounting.new(cap) } }
+
+/// Every sum here is bounded by the cap or by a reservation, so it fits.
+priv fn sum(a: Picodollars, b: Picodollars) -> Picodollars { a.plus(b) ?? Picodollars { raw: uint.U128.MAX } }
+
+/// Cache-miss path: reserves the worst case, sends `request` once, and settles. A request whose
+/// reservation exceeds the remaining budget is never sent. A failure after dispatch keeps its
+/// reservation, because the provider may have billed it.
+pub fn Budget.decide(mut b: Budget, setup: Setup, client: DecisionClient, request: DecisionRequest) -> Decision needs { Transport } fails { Stop } {
+    if b.price.is_none() {
+        client.preflight(setup.endpoint) catch { e => { fail e.stop() } }
+        b.price = .Some(price_of(setup)?)
+    }
+    let .Some(price) = b.price else { fail Stop.precondition("decision request not sent") }
+    let .Some(left) = b.remaining.minus(price.reserve) else {
+        let stop = Stop.precondition("the next request may cost up to ${price.reserve.text()} USD, but ${b.remaining.text()} USD of `--max-cost ${b.accounting.max_cost.text()}` is left; raise `--max-cost` to finish")
+        stop.reason = .BudgetExhausted
+        fail stop
+    }
+    b.remaining = left
+    let decision = client.decide(request) catch {
+        e => {
+            if e.billing_uncertain() { b.accounting.unresolved = .Some(price.reserve) } else { b.remaining = sum(left, price.reserve) }
+            fail e.stop()
+        },
+    }
+    let .Some(charged) = charge_of(price, decision.usage) else {
+        b.accounting.unresolved = .Some(price.reserve)
+        let stop = Stop.precondition("the answer metered more than the ${price.reserve.text()} USD the catalog bounds one request to; it was not cached and nothing more was sent")
+        stop.reason = .UpstreamError
+        stop.billing_uncertain = true
+        fail stop
+    }
+    // Releases the proven surplus of the reservation and records the evidence.
+    let (catalog, charge) = charged
+    b.remaining = sum(left, price.reserve.minus(charge) ?? Picodollars.zero())
+    b.accounting.fresh += 1
+    b.accounting.catalog_cost = sum(b.accounting.catalog_cost, catalog)
+    b.accounting.settled = sum(b.accounting.settled, charge)
+    let (total, omitted): (Picodollars, u64) = match b.accounting.reported {
+        .NoFreshCalls => (Picodollars.zero(), 0),
+        .Complete(total) => (total, 0),
+        .Partial { total, omitted } => (total, omitted),
+    }
+    if decision.usage.cost is .Some(cost) { total = sum(total, cost) } else { omitted += 1 }
+    b.accounting.reported = if omitted == 0 { .Complete(total) } else { .Partial { total, omitted } }
+    decision
+}
