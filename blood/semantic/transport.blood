@@ -285,26 +285,8 @@ priv fn config_quote(s: str) -> str {
     "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
 }
 
-/// Longest body part on one config line: `curl` before 8.3 refuses lines over 100 KB.
-priv const MAX_CONFIG_PART: u64 = 48000
-
-/// Offsets where the parts of `body` start. `curl` joins repeated `json` values without a
-/// separator, but reads a value that starts with `@` as a file name, so no part may.
-priv fn body_parts(body: str) -> Vec<u64> {
-    let starts: Vec<u64> = [0]
-    let at = MAX_CONFIG_PART
-    while at < body.len() {
-        let cut = body.floor_char_boundary(at)
-        while body.byte(cut) == '@' { cut = body.floor_char_boundary(cut - 1) }
-        // A run of `@` as long as a part cannot be split; keep it on one line.
-        if cut <= starts[starts.len() - 1] { return [0] }
-        starts.push(cut)
-        at = cut + MAX_CONFIG_PART
-    }
-    starts
-}
-
-/// The whole request as a `curl` config. The JSON body holds no raw control characters.
+/// The request as a `curl` config, which keeps the key out of the process list. `curl` reads a
+/// body from descriptor 3, since its own line limits differ by version.
 pub fn curl_config(out: Outbound, proto: str) -> str {
     let c = ""
     c.push("url = ${config_quote(out.url)}\nproto = \"$proto\"\nmax-redirs = 0\nmax-time = $TIMEOUT_SECS\n")
@@ -312,26 +294,23 @@ pub fn curl_config(out: Outbound, proto: str) -> str {
     if out.loopback { c.push("noproxy = \"*\"\n") }
     c.push("header = \"Accept: application/json\"\n")
     if out.bearer is .Some(key) { c.push("header = ${config_quote("Authorization: Bearer ${key.reveal()}")}\n") }
-    if out.body is .Some(body) {
+    if out.body.is_some() {
         c.push("header = \"Content-Type: application/json\"\nheader = \"Expect:\"\n")
-        let starts = body_parts(body)
-        if starts.len() == 1 {
-            c.push("data-raw = ${config_quote(body)}\n")
-        } else {
-            for i in 0..starts.len() {
-                let to = if i + 1 < starts.len() { starts[i + 1] } else { body.len() }
-                c.push("json = ${config_quote(body[starts[i]..to])}\n")
-            }
-        }
+        c.push("data-binary = \"@/dev/fd/3\"\n")
     }
     c
 }
 
+/// Splits standard input into the first `$1` bytes, the `curl` config, and the rest, the body.
+/// `dd` reads one byte at a time so that it takes none of the body. `--disable` comes first: no
+/// `~/.curlrc` may add a redirect, a proxy, or a trace file.
+priv const CURL_SCRIPT: str = "exec 3<&0; dd bs=1 count=\"$$1\" 2>/dev/null <&3 | curl --disable --config -"
+
 /// Runs `curl` once. `proto` is the only scheme it may use.
 pub fn send_curl(out: Outbound, limit: u64, proto: str) -> Vec<u8> needs { std.sys.Process } fails { Failure } {
-    let cmd = std.sys.command("curl")
-    // `--disable` first: no `~/.curlrc` may add a redirect, a proxy, or a trace file.
-    cmd.args = ["--disable", "--config", "-"]
+    let config = curl_config(out, proto)
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", CURL_SCRIPT, "sh", "${config.len()}"]
     // `curl` enforces its own deadline; this one only catches a `curl` that hangs.
     cmd.timeout_ns = (TIMEOUT_SECS + 5) * NS
     let options = std.sys.SpawnOptions.piped()
@@ -341,7 +320,9 @@ pub fn send_curl(out: Outbound, limit: u64, proto: str) -> Vec<u8> needs { std.s
     // The body, then a line end and three status digits.
     let most = limit + 4
     let failed: Option<Failure> = try {
-        child.write_all(curl_config(out, proto))?
+        // A `curl` that stops reading says why in its exit status.
+        let sent = try child.write_all("$config${out.body ?? ""}")
+        if sent is .Err(e) { if !(e.kind is .BrokenPipe) { fail e } }
         child.close_stdin()
         while answer.len() <= most && child.read_stdout_some(mut answer)? > 0 {}
         if answer.len() > most { .Some(.ResponseTooLarge) } else { .None }
@@ -371,6 +352,8 @@ pub fn curl_result(exit: std.sys.Exit, answer: std.bytes.Bytes, limit: u64) -> V
     }
     // The status decides before the body does, as in the Rust client.
     if status >= 300 { fail .Status(status) }
+    // What a shell reports for a command it cannot find.
+    if code == 127 { fail .NoCurl }
     if code == 28 { fail .Timeout }
     if code != 0 || status < 200 { fail .Transport }
     if body_len > limit { fail .ResponseTooLarge }

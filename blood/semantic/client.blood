@@ -101,10 +101,12 @@ pub fn Decision.decode(body: [u8]) -> Option<Decision> {
     let .Some(output) = sole_member(usage, "output_tokens") else { return .None }
     let .Some(output_tokens) = u64_of(output) else { return .None }
     let cost: Option<Picodollars> = .None
-    if member(usage, "cost") is .Some(reported) && !(reported is .Null) {
+    if member(usage, "cost").is_some() {
         let .Some(one) = sole_member(usage, "cost") else { return .None }
-        cost = Picodollars.from_json(one)
-        if cost.is_none() { return .None }
+        if !(one is .Null) {
+            cost = Picodollars.from_json(one)
+            if cost.is_none() { return .None }
+        }
     }
     .Some(Decision { score, usage: Usage { input_tokens, output_tokens, cost } })
 }

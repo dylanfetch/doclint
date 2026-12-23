@@ -1,9 +1,10 @@
 /// Repository globs with `globset` semantics under `literal_separator`: `*` and `?` stay in one
-/// segment, `**` spans directories, `{a,b}` alternates, `[...]` never matches `/`.
+/// segment, `**` spans directories, `{a,b}` alternates, `[...]` never matches `/`. As in `globset`
+/// and Git, `?` and `[...]` match one byte, so neither matches a whole non-ASCII character.
 namespace doclint.config
 
 priv enum GlobTok {
-    Lit(u32)
+    Lit(u8)
     Any
     Star
     /// `**/` at the start: any number of leading directories.
@@ -12,7 +13,7 @@ priv enum GlobTok {
     SuffixDirs
     /// `/**/`: one separator, or a separator, directories, and a separator.
     MidDirs
-    Class { negated: bool, ranges: Vec<(u32, u32)> }
+    Class { negated: bool, ranges: Vec<(u8, u8)> }
 }
 
 /// Patterns compiled once. `alts` holds the brace-free expansions of all patterns.
@@ -59,6 +60,33 @@ pub fn GlobList.matches_str(g: GlobList, path: str) -> bool {
 
 priv struct GlobBad { why: str }
 
+/// Character ranges as a byte-wise regex class reads them: each end is spelled in UTF-8, and only
+/// the bytes beside the `-` form a range.
+priv fn byte_ranges(ranges: Vec<(u32, u32)>) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = []
+    for r in ranges {
+        let lo = std.text.from_scalar(r.0)
+        let hi = std.text.from_scalar(r.1)
+        for i in 0..lo.len() - 1 { out.push((lo.byte(i), lo.byte(i))) }
+        for i in 1..hi.len() { out.push((hi.byte(i), hi.byte(i))) }
+        let last = lo.byte(lo.len() - 1)
+        out.push((last, if r.0 == r.1 { last } else { hi.byte(0) }))
+    }
+    out
+}
+
+/// End of the class that opens at `at`, or `None` when nothing closes it. A class with another
+/// defect ends right away, for `compile` to report.
+pub fn glob_class_end(pattern: str, at: u64) -> Option<u64> {
+    let class = try class_at(pattern, at)
+    match class {
+        .Ok(c) => .Some(c.end),
+        .Err(e) => if e.why == UNCLOSED { .None } else { .Some(at + 1) },
+    }
+}
+
+priv const UNCLOSED: str = "unclosed character class; missing ']'"
+
 priv struct ClassAt { tok: GlobTok, end: u64 }
 
 /// The class that opens at `at`, and the offset past its `]`.
@@ -75,7 +103,7 @@ priv fn class_at(p: str, at: u64) -> ClassAt fails { GlobBad } {
         i += d.len
         if c == ']' && !first {
             if in_range { ranges.push(('-', '-')) }
-            return ClassAt { tok: .Class { negated, ranges }, end: i }
+            return ClassAt { tok: .Class { negated, ranges: byte_ranges(ranges) }, end: i }
         }
         if c == '-' && !first && !in_range { in_range = true; continue }
         if in_range {
@@ -93,7 +121,7 @@ priv fn class_at(p: str, at: u64) -> ClassAt fails { GlobBad } {
         in_range = false
         first = false
     }
-    fail GlobBad { why: "unclosed character class; missing ']'" }
+    fail GlobBad { why: UNCLOSED }
 }
 
 /// Ranges and end of a `[:name:]` at `at`.
@@ -178,7 +206,7 @@ priv fn tokenize(p: str) -> Vec<GlobTok> fails { GlobBad } {
         } else if d.c == '\\' {
             if i + 1 >= p.len() { fail GlobBad { why: "dangling '\\'" } }
             let e = std.text.decode_char(p, i + 1)
-            out.push(.Lit(e.c))
+            for k in 0..e.len { out.push(.Lit(p.byte(i + 1 + k))) }
             i += 1 + e.len
         } else if d.c == '?' {
             out.push(.Any)
@@ -207,7 +235,7 @@ priv fn tokenize(p: str) -> Vec<GlobTok> fails { GlobBad } {
                 i = j
             }
         } else {
-            out.push(.Lit(d.c))
+            for k in 0..d.len { out.push(.Lit(p.byte(i + k))) }
             i += d.len
         }
     }
@@ -222,29 +250,27 @@ priv fn match_from(toks: Vec<GlobTok>, start: u64, path: str, from: u64) -> bool
     while t < toks.len() {
         match toks[t] {
             .Lit(want) => {
-                if i >= path.len() { return false }
-                let d = std.text.decode_char(path, i)
-                if d.c != want { return false }
-                i += d.len
+                if i >= path.len() || path.byte(i) != want { return false }
+                i += 1
             }
             .Any => {
                 if i >= path.len() || path.byte(i) == '/' { return false }
-                i += std.text.decode_char(path, i).len
+                i += 1
             }
             .Class { negated, ranges } => {
                 if i >= path.len() || path.byte(i) == '/' { return false }
-                let d = std.text.decode_char(path, i)
+                let b = path.byte(i)
                 let hit = false
-                for r in ranges { if d.c >= r.0 && d.c <= r.1 { hit = true } }
+                for r in ranges { if b >= r.0 && b <= r.1 { hit = true } }
                 if hit == negated { return false }
-                i += d.len
+                i += 1
             }
             .Star => {
                 let k = i
                 loop {
                     if match_from(toks, t + 1, path, k) { return true }
                     if k >= path.len() || path.byte(k) == '/' { return false }
-                    k += std.text.decode_char(path, k).len
+                    k += 1
                 }
             }
             .PrefixDirs => {
@@ -264,7 +290,7 @@ priv fn match_from(toks: Vec<GlobTok>, start: u64, path: str, from: u64) -> bool
                 loop {
                     if match_from(toks, t + 1, path, k) { return true }
                     if k >= path.len() { return false }
-                    k += std.text.decode_char(path, k).len
+                    k += 1
                 }
             }
             .MidDirs => {
@@ -292,7 +318,7 @@ test "globs follow globset with literal separators" {
     assert hit("a/**/b", "a/b")? && hit("a/**/b", "a/x/y/b")? && !hit("a/**/b", "ab")?
     assert hit("{a,b/{c,d}}.md", "b/d.md")? && !hit("{a,b}.md", "c.md")?
     assert hit("[!a-c]x", "dx")? && !hit("[!a-c]x", "bx")? && !hit("a[/]b", "a/b")?
-    assert hit("a?c", "aéc")? && !hit("a?c", "a/c")? && hit("**", "x/y")?
+    assert !hit("a?c", "aéc")? && hit("a??c", "aéc")? && !hit("[é].md", "é.md")? && hit("é*", "éa")? && !hit("a?c", "a/c")? && hit("**", "x/y")?
     assert hit("a/**/**/b", "a/b")? && hit("**/**/a", "a")? && hit("[[:alpha:]]", "x")? && !hit("[[:alpha:]]", "1")?
     assert !hit("{a,*}{b,*}", "x/y")? && hit("{x/**,a}", "x/y/z")? && !hit("a{,b}", "a")?
     assert hit("\\*.md", "*.md")? && !hit("\\*.md", "a.md")?

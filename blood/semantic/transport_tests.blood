@@ -101,7 +101,7 @@ test "curl gets the exchange on stdin and classifies failures alike" {
         let ok = http("200 OK", "content-length: 0\r\nconnection: close\r\n", "")
         let (_, request) = round_trip("/", .Some("{}"), .Some("sk-\"key\\"), ok, 5, true)?
         assert request.contains("\r\nAuthorization: Bearer sk-\"key\\\r\n")
-        // A body longer than one config line arrives whole, although a part would start with `@`.
+        // A body larger than a pipe holds arrives whole.
         let long = "{"
         while long.len() < 200000 { long.push("@é") }
         let (got, request) = round_trip("/", .Some(long.clone()), .None, ok, 5, true)?
@@ -125,7 +125,7 @@ test "a refused connection is a transport failure" {
 test "the curl config pins the policy of the exchange" {
     let out = Outbound { url: "https://openrouter.ai/x", bearer: ApiKey.new("sk-1"), body: .Some("{}"), loopback: false }
     let config = curl_config(out, "=https")
-    assert config == "url = \"https://openrouter.ai/x\"\nproto = \"=https\"\nmax-redirs = 0\nmax-time = 120\nsilent\nhttp1.1\nfail\nuser-agent = \"doclint/0.3.0\"\nwrite-out = \"\\n%{http_code}\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer sk-1\"\nheader = \"Content-Type: application/json\"\nheader = \"Expect:\"\ndata-raw = \"{}\"\n"
+    assert config == "url = \"https://openrouter.ai/x\"\nproto = \"=https\"\nmax-redirs = 0\nmax-time = 120\nsilent\nhttp1.1\nfail\nuser-agent = \"doclint/0.3.0\"\nwrite-out = \"\\n%{http_code}\"\nheader = \"Accept: application/json\"\nheader = \"Authorization: Bearer sk-1\"\nheader = \"Content-Type: application/json\"\nheader = \"Expect:\"\ndata-binary = \"@/dev/fd/3\"\n"
     out.loopback = true
     assert curl_config(out, "=https").contains("\nnoproxy = \"*\"\n")
 }
@@ -135,6 +135,7 @@ test "curl exit statuses map to the shared failures" {
     said.push_str("body\n000")
     assert (try curl_result(.Code { code: 28 }, said, 10)) == .Err(.Timeout)
     assert (try curl_result(.Code { code: 35 }, said, 10)) == .Err(.Transport)
+    assert (try curl_result(.Code { code: 127 }, std.bytes.Bytes.new(), 10)) == .Err(.NoCurl)
     assert (try curl_result(.Signal { number: 9 }, said, 10)) == .Err(.Transport)
     let refused = std.bytes.Bytes.new()
     refused.push_str("\n403")

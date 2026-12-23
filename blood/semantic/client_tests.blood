@@ -31,6 +31,8 @@ test "an answer is one noul score with whole token counts" {
         answer_of("1.5", usage), answer_of("-0.1", usage), answer_of("\"0.5\"", usage), answer_of("0.5", "null"),
         answer_of("0.5", "{\"input_tokens\":-1,\"output_tokens\":1}"), answer_of("0.5", "{\"input_tokens\":1.5,\"output_tokens\":1}"),
         answer_of("0.5", "{\"input_tokens\":1,\"output_tokens\":1,\"cost\":-1}"),
+        answer_of("0.5", "{\"input_tokens\":1,\"output_tokens\":1,\"cost\":null,\"cost\":2}"),
+        answer_of("0.5", "{\"input_tokens\":1,\"output_tokens\":1,\"cost\":2,\"cost\":null}"),
         answer_of("0.5", "{\"input_tokens\":1,\"input_tokens\":1,\"output_tokens\":1}"),
     ] { assert Decision.decode(bad).is_none() }
 }

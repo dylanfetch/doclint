@@ -197,6 +197,8 @@ priv fn add_rule(mut rules: Vec<IgnoreRule>, raw: str) fails { IgnoreError } {
         line = doclint.text.cut(line, 0, line.len() - 1)
         if line.ends_with("\\") { line = doclint.text.cut(line, 0, line.len() - 1) }
     }
+    // `//` names nothing.
+    if anchored && line.is_empty() { return }
     // Without a slash the pattern matches at any depth.
     if !anchored && !line.contains("/") && line != "**" { line = "**/$line" }
     // `dir/**` matches what is inside, not the directory.
@@ -219,15 +221,11 @@ priv fn is_plain(s: str) -> bool {
 }
 
 priv fn compile_rule(raw: str) -> IgnorePattern fails { IgnoreError } {
-    // `globset` reads repeated `**` segments as one; `GlobList` does not.
-    let glob = raw.clone()
-    while glob.contains("/**/**/") { glob = glob.replace("/**/**/", "/**/") }
-    while glob.starts_with("**/**/") { glob = doclint.text.tail(glob, 3) }
-    if doclint.text.strip_prefix(glob, "**/") is .Some(name) {
+    if doclint.text.strip_prefix(raw, "**/") is .Some(name) {
         if is_plain(name) { return .Name(name.clone()) }
         if name.starts_with("*") && is_plain(name[1..]) { return .Suffix(doclint.text.tail(name, 1)) }
     }
-    .Glob(compile_glob(git_classes(glob)?)?)
+    .Glob(compile_glob(literal_brackets(raw))?)
 }
 
 /// Compiles one glob; a failure keeps only what follows `error parsing glob '…': `.
@@ -239,72 +237,21 @@ priv fn compile_glob(glob: str) -> doclint.config.GlobList fails { IgnoreError }
     } }
 }
 
-/// `glob` with every `[` that no `]` closes escaped, since Git reads it literally, and with
-/// `[:name:]` inside a class spelled as ranges.
-priv fn git_classes(glob: str) -> str fails { IgnoreError } {
+/// `glob` with every `[` that no `]` closes escaped, since Git reads it literally.
+priv fn literal_brackets(glob: str) -> str {
     let out = ""
     let i: u64 = 0
     while i < glob.len() {
-        let d = std.text.decode_char(glob, i)
-        if d.c == '\\' && i + 1 < glob.len() {
-            let next = std.text.decode_char(glob, i + 1)
-            out.push(glob[i..i + 1 + next.len])
-            i += 1 + next.len
-        } else if d.c == '[' {
-            let class = read_class(glob, i)
-            if class is .Some(c) { out.push(c.0); i = c.1 } else {
-                // A reversed range is an error even where nothing closes the class. The last
-                // scalar keeps an empty class or an open range valid.
-                let _ = compile_glob("${doclint.text.tail(glob, i)}\u{10ffff}]")?
-                out.push("\\[")
-                i += 1
-            }
-        } else {
-            out.push(glob[i..i + d.len])
-            i += d.len
-        }
-    }
-    out
-}
-
-/// The class that opens at `at`, with its names expanded, and the offset past its `]`.
-priv fn read_class(glob: str, at: u64) -> Option<(str, u64)> {
-    let out = "["
-    let i = at + 1
-    if i < glob.len() && (glob.byte(i) == '!' || glob.byte(i) == '^') { out.push(glob[i..i + 1]); i += 1 }
-    let first = true
-    // A `]` is only literal at the start of a class, so one from `[:punct:]` goes there.
-    let head = out.len()
-    while i < glob.len() {
-        if glob.byte(i) == ']' && !first { out.push("]"); return .Some((out, i + 1)) }
-        first = false
-        if std.text.matches_at(glob, i, "[:") {
-            if doclint.text.find_from(glob, ":]", i + 2) is .Some(end) {
-                let ranges = class_ranges(glob[i + 2..end])
-                if ranges is .Some(r) {
-                    if r.1 { out = "${doclint.text.cut(out, 0, head)}]${doclint.text.tail(out, head)}" }
-                    out.push(r.0)
-                    i = end + 2
-                    continue
-                }
-            }
-        }
         let len = std.text.decode_char(glob, i).len
+        if glob.byte(i) == '\\' && i + 1 < glob.len() { len = 1 + std.text.decode_char(glob, i + 1).len }
+        if glob.byte(i) == '[' {
+            let end = doclint.config.glob_class_end(glob, i)
+            if end is .Some(e) { len = e - i } else { out.push("\\") }
+        }
         out.push(glob[i..i + len])
         i += len
     }
-    .None
-}
-
-/// Ranges of a POSIX class, and whether it holds `]`, which the ranges then leave out.
-priv fn class_ranges(name: str) -> Option<(str, bool)> {
-    let r = match name {
-        "alnum" => "0-9A-Za-z", "alpha" => "A-Za-z", "blank" => "\t-\t -  ", "cntrl" => "\u{1}-\u{1f}\u{7f}-\u{7f}",
-        "digit" => "0-9", "graph" => "!-\\^-~", "lower" => "a-z", "print" => " -\\^-~",
-        "punct" => "!-/:-@[-\\^-`{-~", "space" => "\t-\r - ", "upper" => "A-Z", "xdigit" => "0-9A-Fa-f",
-        _ => { return .None }
-    }
-    .Some((r.clone(), name == "graph" || name == "print" || name == "punct"))
+    out
 }
 
 /// Global rules, matched from the repository root. A defective line is skipped, as Git's own

@@ -30,10 +30,9 @@ blood build -o ./doclint
 ## Known differences
 
 - **Not ported:** the in-memory Rust library, its WebAssembly adapter, and builds with fewer features.
-- **Semantic checks need `curl`.** HTTPS requests run the system `curl`, with its certificates and proxy settings.
+- **Semantic checks need `sh` and `curl`.** HTTPS requests run the system `curl`, with its certificates and proxy settings.
 - **`--version`** prints the version without a commit.
 - **Malformed TOML, regexes, and YAML** can be worded differently. YAML that breaks the indentation rules in ways `saphyr` tolerates is an error here.
-- **Globs:** a class such as `[é]` matches the character here and never matches in the Rust build.
 - **Names that are not UTF-8:** an empty directory with such a name is an error here.
 
 ## Porting rules
@@ -46,3 +45,5 @@ blood build -o ./doclint
 - **Errors** are typed: `fails { E }`, `f()?`, and `f() catch { e => ... }`.
 - **`std.Ord` by hand** also needs `fn unordered(_x: T) -> bool { false }`. A derived `Default` on an enum needs `@std.Default(default)` on one variant.
 - **`"$name"` interpolates.** Write `$$` for a dollar sign.
+
+Code ported from other projects is listed in `blood/THIRD_PARTY_LICENSES`.

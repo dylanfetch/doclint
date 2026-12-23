@@ -90,7 +90,7 @@ test "respect_gitignore applies nested rules, the exclude file, and the nearest 
         defer std.r#test.TempDir.close_quiet(move t)
         let root = std.sys.Fs.resolve(t.path())?
         write_test_file(root, ".git/info/exclude", "/personal/\n")?
-        write_test_file(root, ".gitignore", "docs/gen/*\n!docs/gen/keep.md\n*.tmp.md\n")?
+        write_test_file(root, ".gitignore", "//\ndocs/gen/*\n!docs/gen/keep.md\n*.tmp.md\n")?
         write_test_file(root, "docs/sub/.gitignore", "skip.md\n")?
         write_test_file(root, "nested/.git/HEAD", "")?
         for f in ["docs/gen/a.md", "docs/gen/keep.md", "docs/sub/skip.md", "docs/b.md", "personal/n.md", "x.tmp.md", "nested/x.tmp.md"] {
