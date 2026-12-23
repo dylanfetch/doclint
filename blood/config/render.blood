@@ -1,0 +1,152 @@
+/// `doclint schema`: text and JSON Schema views of the section table (`src/schema.rs`).
+namespace doclint.config
+
+/// What to print: `None` is the table of contents.
+pub enum SchemaView { Overview, All, Section(str) }
+
+pub struct UnknownSection { pub message: str }
+
+priv fn find_section(all: Vec<Section>, name: str) -> u64 fails { UnknownSection } {
+    let names: Vec<str> = []
+    for i in 0..all.len() {
+        if all[i].name == name { return i }
+        names.push(all[i].name.clone())
+    }
+    fail UnknownSection { message: "unknown schema section `$name`; expected one of: ${std.text.join(names, ", ")}" }
+}
+
+/// Text padded with spaces to `width` bytes.
+pub fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    for _ in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out
+}
+
+pub fn schema_text(view: SchemaView) -> str fails { UnknownSection } {
+    let all = sections()
+    let out = ""
+    match view {
+        .Section(name) => {
+            let i = find_section(all, name)?
+            out.push("${keys_text(all[i])}\n${example_text(all[i])}")
+        }
+        .Overview => {
+            let width: u64 = 0
+            for s in all { width = std.num.max(width, s.name.len()) }
+            out.push("doclint.toml sections:\n\n")
+            for s in all { out.push("  ${pad(s.name, width)}  ${s.summary}\n") }
+            out.push("\nRun `doclint schema <section>` for a section's keys and an example,\n`doclint schema --all` for every section's keys and examples,\nor `doclint schema --format json` for the JSON Schema of every section at once.\n")
+        }
+        .All => {
+            for s in all {
+                if !out.is_empty() { out.push("\n") }
+                out.push("${keys_text(s)}\n")
+                let first = s.name.clone()
+                for other in all {
+                    if other.example == s.example { first = other.name.clone(); break }
+                }
+                if first != s.name { out.push("Example: see `$first`.\n") } else { out.push(example_text(s)) }
+            }
+        }
+    }
+    out
+}
+
+pub fn KeyType.label(t: KeyType) -> str {
+    match t {
+        .Bool => "bool", .Text => "string", .Regex => "regex", .Glob => "glob",
+        .RepoPath => "repo path", .Texts => "list of strings", .Globs => "list of globs",
+        .Selectors => "list of rule selectors",
+        .Enum(rows) => std.text.join(row_names(rows), " | "),
+        .TextMap => "table of strings", .TextListMap => "table of string lists",
+        .Table(s) => "table, see `$s`", .Tables(s) => "array of tables, see `$s`",
+        .TableMap(s) => "table keyed by name, see `$s`",
+    }
+}
+
+pub fn row_names(rows: Vec<doclint.VocabRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { out.push(r.name.clone()) }
+    out
+}
+
+priv fn keys_text(s: Section) -> str {
+    let out = "${s.header} — ${s.summary}\n"
+    for k in s.keys {
+        let presence = if k.required { "required" } else if k.default_text.is_empty() { "optional" } else { "default ${k.default_text}" }
+        out.push("\n  ${k.name}  (${k.ty.label()}; $presence)\n      ${k.doc}\n")
+        if k.ty is .Enum(rows) {
+            for r in rows { out.push("        ${r.name}: ${r.description}\n") }
+        }
+    }
+    out
+}
+
+priv fn example_text(s: Section) -> str {
+    let out = "Example:\n\n"
+    for line in s.example.split("\n") { out.push(if line.is_empty() { "\n" } else { "  $line\n" }) }
+    out
+}
+
+/// JSON Schema of the whole file, or of one section's table. Keys are sorted, as `serde_json`
+/// keeps them.
+pub fn schema_json(view: SchemaView) -> str fails { UnknownSection } {
+    let all = sections()
+    let v = match view {
+        .Section(name) => section_json(all, find_section(all, name)?, false),
+        _ => section_json(all, 0, true),
+    }
+    "${v.render()}\n"
+}
+
+priv fn typed(kind: str) -> Vec<(str, doclint.json.Value)> { [("type", doclint.json.string(kind))] }
+
+priv fn nested(all: Vec<Section>, name: str) -> doclint.json.Value {
+    let i = find_section(all, name) catch { UnknownSection { .. } => { return .Null } }
+    section_json(all, i, false)
+}
+
+/// Members of a key's schema, without its description, in sorted order.
+priv fn type_json(all: Vec<Section>, t: KeyType) -> Vec<(str, doclint.json.Value)> {
+    match t {
+        .Bool => typed("boolean"),
+        .Text | .Glob | .RepoPath => typed("string"),
+        .Regex => [("format", doclint.json.string("regex")), ("type", doclint.json.string("string"))],
+        .Texts | .Globs | .Selectors => [("items", .Object(typed("string"))), ("type", doclint.json.string("array"))],
+        .Enum(rows) => [("enum", doclint.json.strings(row_names(rows))), ("type", doclint.json.string("string"))],
+        .TextMap => [("additionalProperties", .Object(typed("string"))), ("type", doclint.json.string("object"))],
+        .TextListMap => [("additionalProperties", .Object([("items", .Object(typed("string"))), ("type", doclint.json.string("array"))])), ("type", doclint.json.string("object"))],
+        .Table(s) => match nested(all, s) { .Object(members) => members.clone(), _ => [] },
+        .Tables(s) => [("items", nested(all, s)), ("type", doclint.json.string("array"))],
+        .TableMap(s) => [("additionalProperties", nested(all, s)), ("type", doclint.json.string("object"))],
+    }
+}
+
+priv fn section_json(all: Vec<Section>, at: u64, root: bool) -> doclint.json.Value {
+    let props: Vec<(str, doclint.json.Value)> = []
+    let required: Vec<str> = []
+    for k in all[at].keys {
+        let members: Vec<(str, doclint.json.Value)> = []
+        let described = false
+        for m in type_json(all, k.ty) {
+            if !described && std.text.cmp(m.0, "description") != .Less {
+                members.push(("description", doclint.json.string(k.doc)))
+                described = true
+                if m.0 == "description" { continue }
+            }
+            members.push(m.clone())
+        }
+        props.push((k.name.clone(), .Object(members)))
+        if k.required { required.push(k.name.clone()) }
+    }
+    props.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let out: Vec<(str, doclint.json.Value)> = []
+    if root { out.push(("$$schema", doclint.json.string("https://json-schema.org/draft/2020-12/schema"))) }
+    out.push(("additionalProperties", .Bool(false)))
+    out.push(("description", doclint.json.string(all[at].summary)))
+    out.push(("properties", .Object(props)))
+    out.push(("required", doclint.json.strings(required)))
+    if root { out.push(("title", doclint.json.string(SCHEMA_ROOT))) }
+    out.push(("type", doclint.json.string("object")))
+    .Object(out)
+}

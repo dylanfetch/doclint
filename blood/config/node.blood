@@ -1,0 +1,396 @@
+/// TOML as a tree with source spans, and its validation against the section table. Errors are
+/// worded and framed like `toml::from_str` with serde's derived types, which visit the keys of
+/// a table in sorted order and stop at the first error.
+namespace doclint.config
+
+pub struct Node { pub span: doclint.text.Range, pub val: NodeVal }
+
+pub enum NodeVal {
+    Str(str)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    Date
+    List(Vec<Node>)
+    /// Members in document order; keys are unique.
+    Table(Vec<Member>)
+}
+
+pub struct Member { pub key: str, pub key_span: doclint.text.Range, pub node: Node }
+
+priv struct Bad { span: doclint.text.Range, msg: str }
+
+/// Parses `source` and checks every key and type of it.
+pub fn parse_config(source: str) -> Node fails { ConfigError } {
+    let cst = toml.parse_cst_bytes_with(source, .V1_1) catch { e => {
+        fail framed(source, Bad { span: doclint.text.range(e.offset, lexeme_end(source, e.offset)), msg: syntax_message(e.msg) })
+    } }
+    let root: Vec<Member> = []
+    for s in cst.sections {
+        let list = s.kind is .ArrayTable
+        let path: Vec<(str, doclint.text.Range)> = []
+        for k in s.header_keys { path.push((k.name.clone(), doclint.text.range(k.span.start, k.span.end))) }
+        let body: Vec<Member> = []
+        for item in s.items {
+            if item is .Entry(e) { insert(mut body, key_path(e.keys), 0, value_node(source, e.value)) }
+        }
+        if path.is_empty() {
+            for m in move body { root.push(move m) }
+            continue
+        }
+        let from = s.header_indent_span.end
+        let to = path[path.len() - 1].1.to
+        while to < source.len() && (source.byte(to) == ' ' || source.byte(to) == '\t') { to += 1 }
+        to += if list { 2 } else { 1 }
+        open_table(mut root, path, 0, list, doclint.text.range(from, to), move body)
+    }
+    let whole = Node { span: doclint.text.range(0, source.len()), val: .Table(move root) }
+    check_table(whole, sections(), SCHEMA_ROOT) catch { bad => { fail framed(source, bad) } }
+    whole
+}
+
+/// A repeated table or key is one message in the crate and several in Blood's parser. Other
+/// syntax errors keep Blood's wording.
+priv fn syntax_message(msg: str) -> str {
+    if msg.contains("defined more than once") || msg.contains("duplicate") { "duplicate key" } else { msg.clone() }
+}
+
+/// End of the bare or quoted word at `at`, at least one character long.
+priv fn lexeme_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && (doclint.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_' || s.byte(i) == '-') { i += 1 }
+    if i == at && at < s.len() { at + std.text.decode_char(s, at).len } else { i }
+}
+
+/// `toml::de::Error`'s display: position, the first line of the span underlined, message.
+priv fn framed(source: str, bad: Bad) -> ConfigError {
+    let at = std.num.min(bad.span.from, source.len())
+    let start: u64 = 0
+    let line: u64 = 1
+    for i in 0..at { if source.byte(i) == '\n' { start = i + 1; line += 1 } }
+    let end = doclint.text.find_from(source, "\n", at) ?? source.len()
+    let content = doclint.text.cut(source, start, end)
+    if content.ends_with("\r") { content = doclint.text.cut(content, 0, content.len() - 1) }
+    let before = doclint.text.char_count(source, start, at)
+    // Bytes less characters, as the crate counts it.
+    let room = if content.len() > before { content.len() - before } else { 0 }
+    let marked = std.num.min(std.num.max(bad.span.to, at) - at, room)
+    let gutter = std.text.repeat(" ", "$line".len())
+    let carets = std.text.repeat("^", std.num.max(marked, 1))
+    let msg = "TOML parse error at line $line, column ${before + 1}\n$gutter |\n$line | $content\n$gutter | ${std.text.repeat(" ", before)}$carets\n${bad.msg}\n"
+    .Parse { message: msg }
+}
+
+priv fn key_path(keys: Vec<toml.KeySegment>) -> Vec<(str, doclint.text.Range)> {
+    let out: Vec<(str, doclint.text.Range)> = []
+    for k in keys { out.push((k.name.clone(), doclint.text.range(k.span.start, k.span.end))) }
+    out
+}
+
+priv fn member_index(t: Vec<Member>, key: str) -> Option<u64> {
+    for i in 0..t.len() { if t[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Adds `node` at the dotted path `path[at..]`, creating the tables between.
+priv fn insert(mut t: Vec<Member>, path: Vec<(str, doclint.text.Range)>, at: u64, move node: Node) {
+    let (key, span) = path[at].clone()
+    if at + 1 == path.len() {
+        t.push(Member { key, key_span: span, node: move node })
+        return
+    }
+    let i = member_index(t, key) ?? t.len()
+    if i == t.len() { t.push(Member { key, key_span: span, node: Node { span, val: .Table([]) } }) }
+    if t[i].node.val is .Table(_) {
+        let inner = take_table(mut t[i].node)
+        insert(mut inner, path, at + 1, move node)
+        t[i].node.val = .Table(move inner)
+    }
+}
+
+priv fn take_table(mut n: Node) -> Vec<Member> {
+    let old = std.mem.replace(mut n.val, .Date)
+    match move old { .Table(m) => move m, _ => [] }
+}
+
+priv fn take_list(mut n: Node) -> Vec<Node> {
+    let old = std.mem.replace(mut n.val, .Date)
+    match move old { .List(m) => move m, _ => [] }
+}
+
+/// Opens the table of a `[header]` or `[[header]]` and moves `body` into it. A path through an
+/// array of tables continues in its last element.
+priv fn open_table(mut t: Vec<Member>, path: Vec<(str, doclint.text.Range)>, at: u64, list: bool, span: doclint.text.Range, move body: Vec<Member>) {
+    let (key, key_span) = path[at].clone()
+    let last = at + 1 == path.len()
+    let i = member_index(t, key) ?? t.len()
+    if i == t.len() {
+        let val: NodeVal = if last && list { .List([]) } else { .Table([]) }
+        t.push(Member { key, key_span, node: Node { span: if last { span } else { key_span }, val: move val } })
+    }
+    if last && list {
+        let items = take_list(mut t[i].node)
+        items.push(Node { span, val: .Table(move body) })
+        t[i].node.val = .List(move items)
+        return
+    }
+    if t[i].node.val is .List(_) {
+        let items = take_list(mut t[i].node)
+        let end = items.len() - 1
+        let inner = take_table(mut items[end])
+        open_table(mut inner, path, at + 1, list, span, move body)
+        items[end].val = .Table(move inner)
+        t[i].node.val = .List(move items)
+        return
+    }
+    let inner = take_table(mut t[i].node)
+    if last {
+        t[i].node.span = span
+        for m in move body { inner.push(move m) }
+    } else {
+        open_table(mut inner, path, at + 1, list, span, move body)
+    }
+    t[i].node.val = .Table(move inner)
+}
+
+priv fn value_node(source: str, v: toml.CstValue) -> Node {
+    match v {
+        .Scalar(span) => {
+            let r = doclint.text.range(span.start, span.end)
+            Node { span: r, val: scalar(doclint.text.cut(source, r.from, r.to)) }
+        }
+        .Array(arr) => {
+            let items: Vec<Node> = []
+            for it in arr.items { items.push(value_node(source, it.value)) }
+            Node { span: doclint.text.range(arr.span.start, arr.span.end), val: .List(items) }
+        }
+        .InlineTable(table) => {
+            let members: Vec<Member> = []
+            for e in table.entries { insert(mut members, key_path(e.keys), 0, value_node(source, e.value)) }
+            Node { span: doclint.text.range(table.span.start, table.span.end), val: .Table(members) }
+        }
+    }
+}
+
+/// The scalar was validated by the document parse, so parsing it alone cannot fail.
+priv fn scalar(raw: str) -> NodeVal {
+    let doc = toml.parse("v = $raw") catch { _ => { return .Date } }
+    let .Table(entries) = doc else { return .Date }
+    match entries[0].value {
+        .Str(v) => .Str(v.clone()),
+        .Int(v) => .Int(v),
+        .Float(v) => .Float(v),
+        .Bool(v) => .Bool(v),
+        _ => .Date,
+    }
+}
+
+/// serde's `Unexpected` display.
+priv fn unexpected(v: NodeVal) -> str {
+    match v {
+        .Str(s) => "string ${debug_str(s)}",
+        .Int(n) => "integer `$n`",
+        .Float(x) => "floating point `${float_text(x)}`",
+        .Bool(b) => "boolean `$b`",
+        .Date | .Table(_) => "map",
+        .List(_) => "sequence",
+    }
+}
+
+priv fn float_text(x: f64) -> str {
+    let s = "$x"
+    if s.contains(".") || s.contains("e") || s.contains("n") { s } else { "$s.0" }
+}
+
+/// Rust's `{:?}` for a string, for the characters TOML text can hold.
+pub fn debug_str(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if doclint.is_control(c) { out.push("\\u{${hex(c)}}") }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    if c >= 16 { out.push_byte(digits.byte((c >> 4).to_u64())) }
+    out.push_byte(digits.byte((c & 15).to_u64()))
+    out
+}
+
+/// serde's list of accepted names: `` `a` ``, `` `a` or `b` ``, or `` one of `a`, `b`, `c` ``.
+priv fn one_of(names: Vec<str>) -> str {
+    if names.len() == 1 { return "`${names[0]}`" }
+    if names.len() == 2 { return "`${names[0]}` or `${names[1]}`" }
+    "one of `${std.text.join(names, "`, `")}`"
+}
+
+/// Rust type behind a section, as serde names it in "expected struct …".
+priv fn struct_name(section: str) -> str {
+    let names = [
+        ("settings", "RawSettings"), ("kinds", "RawKind"), ("kinds.frontmatter", "RawFrontmatter"),
+        ("kinds.frontmatter.fields", "RawField"), ("kinds.frontmatter.conditionals", "RawConditional"),
+        ("rules", "RawRules"), ("rules.pattern", "RawPattern"), ("rules.vocabulary", "RawVocabulary"),
+        ("rules.vocabulary.terms", "RawTerm"), ("rules.path_refs", "RawPathRefs"),
+        ("rules.registry", "RawRegistry"), ("rules.generated", "RawGenerated"), ("rules.facts", "RawFacts"),
+        ("rules.facts.foreign_key", "RawForeignKey"),
+        ("rules.facts.date_within_linked", "RawDateWithinLinked"), ("rules.semantic", "RawSemantic"),
+        ("rules.semantic.criteria", "RawCriteria"),
+    ]
+    for n in names { if n.0 == section { return n.1.clone() } }
+    "RawConfig"
+}
+
+/// Declaration order of the facts keys in the parser, which differs from the documented order.
+const FACTS_ORDER: [str; 10] = [
+    "foreign_key", "require_links_to", "forbid_links_to", "allow_links_to",
+    "forbid_target_frontmatter", "target_replacement_field", "require_inbound_from",
+    "date_order", "date_within_linked", "",
+]
+
+priv fn key_names(s: Section) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.keys {
+        if s.name == "rules.facts" && out.len() >= 7 { break }
+        out.push(k.name.clone())
+    }
+    if s.name == "rules.facts" { for n in FACTS_ORDER { if !n.is_empty() { out.push(n.clone()) } } }
+    out
+}
+
+priv fn wrong(n: Node, expected: str) -> Bad {
+    Bad { span: n.span, msg: "invalid type: ${unexpected(n.val)}, expected $expected" }
+}
+
+priv fn check_table(n: Node, all: Vec<Section>, name: str) fails { Bad } {
+    let at: u64 = 0
+    for i in 0..all.len() { if all[i].name == name { at = i } }
+    let .Table(members) = n.val else { fail wrong(n, "struct ${struct_name(name)}") }
+    for i in sorted_members(members) {
+        let m = members[i].clone()
+        let found = false
+        for k in all[at].keys {
+            if k.name == m.key { check_value(m.node, all, k.ty)?; found = true }
+        }
+        if !found {
+            fail Bad { span: m.key_span, msg: "unknown field `${m.key}`, expected ${one_of(key_names(all[at]))}" }
+        }
+    }
+    for k in all[at].keys {
+        if k.required && member_index(members, k.name).is_none() {
+            fail Bad { span: n.span, msg: "missing field `${k.name}`" }
+        }
+    }
+}
+
+/// Member positions in key order.
+pub fn sorted_members(members: Vec<Member>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..members.len() { out.push(i) }
+    out.sort_by { a, b => std.text.cmp(members[a].key, members[b].key) }
+    out
+}
+
+priv fn check_value(n: Node, all: Vec<Section>, ty: KeyType) fails { Bad } {
+    match ty {
+        .Bool => if !(n.val is .Bool(_)) { fail wrong(n, "a boolean") },
+        .Text | .Regex | .Glob | .RepoPath => check_text(n)?,
+        .Texts | .Globs | .Selectors => check_texts(n)?,
+        .Enum(rows) => {
+            let names = row_names(rows)
+            let .Str(s) = n.val else { fail wrong(n, "one of: ${std.text.join(names, ", ")}") }
+            if doclint.vocab_index(rows, s).is_none() {
+                fail Bad { span: n.span, msg: "unknown variant `$s`, expected ${one_of(names)}" }
+            }
+        }
+        .TextMap | .TextListMap | .TableMap(_) => {
+            let .Table(members) = n.val else { fail wrong(n, "a map") }
+            for i in sorted_members(members) {
+                match ty {
+                    .TextMap => check_text(members[i].node)?,
+                    .TextListMap => check_texts(members[i].node)?,
+                    .TableMap(s) => check_table(members[i].node, all, s)?,
+                    _ => {}
+                }
+            }
+        }
+        .Table(s) => check_table(n, all, s)?,
+        .Tables(s) => {
+            let .List(items) = n.val else { fail wrong(n, "a sequence") }
+            for it in items { check_table(it, all, s)? }
+        }
+    }
+}
+
+priv fn check_text(n: Node) fails { Bad } { if !(n.val is .Str(_)) { fail wrong(n, "a string") } }
+
+priv fn check_texts(n: Node) fails { Bad } {
+    let .List(items) = n.val else { fail wrong(n, "a sequence") }
+    for it in items { check_text(it)? }
+}
+
+// Typed reads of a tree `check_table` accepted. A key of another type cannot occur.
+
+pub fn Node.get(n: Node, key: str) -> Option<Node> {
+    let .Table(members) = n.val else { return .None }
+    let .Some(i) = member_index(members, key) else { return .None }
+    .Some(members[i].node.clone())
+}
+
+pub fn Node.items(n: Node) -> Vec<Node> { match n.val { .List(items) => items.clone(), _ => [] } }
+
+/// Members in key order, as a `BTreeMap` iterates.
+pub fn Node.members(n: Node) -> Vec<Member> {
+    let .Table(members) = n.val else { return [] }
+    let out: Vec<Member> = []
+    for i in sorted_members(members) { out.push(members[i].clone()) }
+    out
+}
+
+pub fn Node.as_text(n: Node) -> str { match n.val { .Str(s) => s.clone(), _ => "" } }
+
+pub fn Node.as_texts(n: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    if n.val is .List(items) { for it in items { out.push(it.as_text()) } }
+    out
+}
+
+pub fn Node.text(n: Node, key: str) -> Option<str> { match n.get(key) { .Some(v) => .Some(v.as_text()), .None => .None } }
+pub fn Node.texts(n: Node, key: str) -> Option<Vec<str>> { match n.get(key) { .Some(v) => .Some(v.as_texts()), .None => .None } }
+pub fn Node.list(n: Node, key: str) -> Vec<str> { n.texts(key) ?? [] }
+pub fn Node.tables(n: Node, key: str) -> Vec<Node> { match n.get(key) { .Some(v) => v.items(), .None => [] } }
+pub fn Node.flag(n: Node, key: str, unset: bool) -> bool {
+    match n.get(key) { .Some(v) => match v.val { .Bool(b) => b, _ => unset }, .None => unset }
+}
+
+priv fn parse_error(source: str) -> str {
+    let r = try parse_config(source)
+    match r { .Err(e) => e.message(), .Ok(_) => "ok" }
+}
+
+test "errors are framed like toml and serde" {
+    assert parse_error("x = 1") == "invalid config: TOML parse error at line 1, column 1\n  |\n1 | x = 1\n  | ^\nunknown field `x`, expected one of `settings`, `kinds`, `rules`"
+    assert parse_error("[settings]\ninclude = \"a\"") == "invalid config: TOML parse error at line 2, column 11\n  |\n2 | include = \"a\"\n  |           ^^^\ninvalid type: string \"a\", expected a sequence"
+    assert parse_error("[[kinds]]\nname = \"a\"") == "invalid config: TOML parse error at line 1, column 1\n  |\n1 | [[kinds]]\n  | ^^^^^^^^^\nmissing field `files`"
+    assert parse_error("[settings]\n[settings]").ends_with("2 | [settings]\n  |  ^^^^^^^^\nduplicate key")
+}
+
+test "nested headers land in the last array element" {
+    let n = parse_config("[[kinds]]\nname='a'\nfiles=['x']\n[kinds.frontmatter]\nrequired_block=true\n[[kinds]]\nname='b'\nfiles=['y']\nfrontmatter.fields.t.csv = true\n")?
+    let kinds = n.tables("kinds")
+    assert kinds.len() == 2 && kinds[1].text("name") == .Some("b")
+    assert (kinds[0].get("frontmatter") ?? n).flag("required_block", false)
+}
+
+test "every schema example passes its own validation" {
+    for s in sections() { assert parse_error(s.example) == "ok" }
+}

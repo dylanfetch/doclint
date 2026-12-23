@@ -1,0 +1,239 @@
+/// Compiles the `[[rules.*]]` families in declaration order (`src/config/custom.rs`,
+/// `facts.rs`, `semantic.rs`).
+namespace doclint.config
+
+pub fn CustomRule.header(r: CustomRule) -> RuleHeader {
+    match r {
+        .Pattern(x) => x.header.clone(), .Vocabulary(x) => x.header.clone(), .PathRefs(x) => x.header.clone(),
+        .Registry(x) => x.header.clone(), .Generated(x) => x.header.clone(), .Facts(x) => x.header.clone(),
+        .Semantic(x) => x.header.clone(),
+    }
+}
+
+priv fn compile_header(raw: Node, context: str) -> RuleHeader fails { ConfigError } {
+    let id = raw.text("id") ?? ""
+    doclint.check_custom_id(id) catch { e => { fail invalid("$context.id", e.message()) } }
+    for key in ["description", "message", "remedy"] {
+        if raw.text(key) is .Some(t) { require_non_blank(t, "$context.$key")? }
+    }
+    RuleHeader {
+        id, severity: doclint.Severity.parse_name(raw.text("severity") ?? "") ?? .Error,
+        description: raw.text("description"), message: raw.text("message"), remedy: raw.text("remedy"),
+    }
+}
+
+priv fn compile_rules(raw: Node) -> Vec<CustomRule> fails { ConfigError } {
+    let out: Vec<CustomRule> = []
+    for family in ["pattern", "vocabulary", "path_refs", "registry", "generated", "facts", "semantic"] {
+        let rules = raw.tables(family)
+        for i in 0..rules.len() {
+            let header = compile_header(rules[i], "rules.$family[$i]")?
+            let context = "rules.$family[$i] (`${header.id}`)"
+            for other in out {
+                if other.header().id == header.id { fail invalid(context, "duplicate rule ID; every custom rule needs a unique `id`") }
+            }
+            out.push(compile_rule(family, rules[i], move header, context)?)
+        }
+    }
+    out
+}
+
+priv fn compile_rule(family: str, raw: Node, move header: RuleHeader, context: str) -> CustomRule fails { ConfigError } {
+    if family == "pattern" {
+        let docs = compile_docs(raw, context)?
+        let source = raw.text("pattern") ?? ""
+        let regex = compile_regex(source, "$context.pattern")?
+        return .Pattern(PatternRule {
+            header: move header, docs, source, regex, require: raw.flag("require", false),
+            exclude_code_blocks: raw.flag("exclude_code_blocks", true),
+            exclude_inline_code: raw.flag("exclude_inline_code", true),
+            exclude_urls: raw.flag("exclude_urls", true),
+        })
+    }
+    if family == "vocabulary" { return .Vocabulary(compile_vocabulary(raw, move header, context)?) }
+    if family == "path_refs" { return .PathRefs(compile_path_refs(raw, move header, context)?) }
+    if family == "registry" { return .Registry(compile_registry(raw, move header, context)?) }
+    if family == "generated" { return .Generated(compile_generated(raw, move header, context)?) }
+    if family == "facts" { return .Facts(compile_facts(raw, move header, context)?) }
+    .Semantic(compile_semantic(raw, move header, context)?)
+}
+
+priv fn compile_vocabulary(raw: Node, move header: RuleHeader, context: str) -> VocabularyRule fails { ConfigError } {
+    let terms = raw.tables("terms")
+    let glossary = raw.text("from_markdown")
+    if terms.is_empty() && glossary.is_none() { fail invalid(context, "declare inline `terms` or a `from_markdown` glossary") }
+    if !terms.is_empty() && glossary.is_some() { fail invalid(context, "`terms` and `from_markdown` are mutually exclusive; split them into two rules") }
+    let entries: Vec<VocabEntry> = []
+    for i in 0..terms.len() {
+        entries.push(VocabEntry.compile(terms[i].text("prefer") ?? "", terms[i].list("avoid"), "$context.terms[$i]")?)
+    }
+    let source: VocabularySource = .Inline(move entries)
+    if glossary is .Some(path) { source = .Glossary(repo_path(path, "$context.from_markdown")?) }
+    let docs = compile_docs(raw, context)?
+    let skip: std.BTreeSet<str> = std.BTreeSet.new()
+    for t in raw.list("skip") {
+        require_non_blank(t, "$context.skip")?
+        let _ = skip.insert(lowercase(doclint.text.trim(t)))
+    }
+    VocabularyRule {
+        header: move header, docs, source: move source, skip,
+        exclude_code_blocks: raw.flag("exclude_code_blocks", true),
+        exclude_inline_code: raw.flag("exclude_inline_code", true),
+    }
+}
+
+priv fn compile_path_refs(raw: Node, move header: RuleHeader, context: str) -> PathRefsRule fails { ConfigError } {
+    let prefix_roots: Vec<PrefixRoot> = []
+    if raw.get("prefix_roots") is .Some(table) {
+        for m in table.members() {
+            let entry = "$context.prefix_roots.\"${m.key}\""
+            require_non_blank(m.key, entry)?
+            prefix_roots.push(PrefixRoot { prefix: m.key.clone(), root: repo_path(m.node.as_text(), entry)? })
+        }
+    }
+    prefix_roots.sort_by { a, b => longest_first(a.prefix, b.prefix) }
+    let flags = raw.list("fenced_flags")
+    for flag in flags {
+        let spaced = flag.is_empty()
+        for c in flag.chars() { if doclint.text.is_space(c) { spaced = true } }
+        if spaced { fail invalid("$context.fenced_flags", "`$flag` must be one info-string word without whitespace") }
+    }
+    let docs = compile_docs(raw, context)?
+    PathRefsRule {
+        header: move header, docs, prefix_roots,
+        check_dirs: raw.flag("check_dirs", false), doc_relative: raw.flag("doc_relative", false),
+        ignore_paths: GlobList.compile(raw.list("ignore_paths"), "$context.ignore_paths")?,
+        fenced_flags: set_of(flags),
+    }
+}
+
+priv fn climbs(glob: str) -> bool {
+    let unified = glob.replace("{", "/").replace(",", "/").replace("}", "/")
+    for part in unified.split("/") { if part == ".." { return true } }
+    glob.starts_with("/")
+}
+
+priv fn compile_registry(raw: Node, move header: RuleHeader, context: str) -> RegistryRule fails { ConfigError } {
+    let one = raw.text("index")
+    let each = raw.text("index_glob")
+    if one.is_some() == each.is_some() { fail invalid(context, "set exactly one of `index` and `index_glob`") }
+    let index: RegistryIndex = if one is .Some(path) { .One(repo_path(path, "$context.index")?) } else {
+        .Each(GlobList.compile([each ?? ""], "$context.index_glob")?)
+    }
+    let files = raw.text("source_glob")
+    let dirs = raw.text("source_dir_glob")
+    if files.is_some() == dirs.is_some() { fail invalid(context, "set exactly one of `source_glob` and `source_dir_glob`") }
+    let by_dir = dirs.is_some()
+    let by_stem = raw.flag("match_by_stem", false)
+    // A directory path never ends in `/`, so the slash would match nothing.
+    let glob = if dirs is .Some(d) { doclint.text.trim_end_matches(d, "/") } else { files ?? "" }
+    let key = if by_dir { "$context.source_dir_glob" } else { "$context.source_glob" }
+    if index is .Each(_) && climbs(glob) {
+        fail invalid(key, "glob `$glob` must stay below the directory of each index, which it is relative to under `index_glob`")
+    }
+    if by_dir && by_stem { fail invalid("$context.match_by_stem", "compares file stems, so it cannot be used with `source_dir_glob`") }
+    let exclude: Vec<str> = []
+    for g in raw.list("exclude") { exclude.push(if by_dir { doclint.text.trim_end_matches(g, "/") } else { g.clone() }) }
+    RegistryRule {
+        header: move header, index: move index,
+        source: if by_dir { .Directory } else { .File { match_by_stem: by_stem } },
+        sources: GlobList.compile([glob], key)?,
+        exclude: GlobList.compile(exclude, "$context.exclude")?,
+    }
+}
+
+priv fn compile_generated(raw: Node, move header: RuleHeader, context: str) -> GeneratedRule fails { ConfigError } {
+    let start_marker = raw.text("start_marker") ?? ""
+    let end_marker = raw.text("end_marker") ?? ""
+    require_non_blank(start_marker, "$context.start_marker")?
+    require_non_blank(end_marker, "$context.end_marker")?
+    if start_marker == end_marker { fail invalid(context, "`start_marker` and `end_marker` must differ") }
+    let docs = compile_docs(raw, context)?
+    let sources: Option<GlobList> = .None
+    if raw.text("source_glob") is .Some(g) { sources = .Some(GlobList.compile([g], "$context.source_glob")?) }
+    GeneratedRule { header: move header, docs, start_marker, end_marker, sources }
+}
+
+priv fn named(value: str, context: str) -> str fails { ConfigError } {
+    require_non_blank(value, context)?
+    value.clone()
+}
+
+priv fn compile_facts(raw: Node, move header: RuleHeader, context: str) -> FactsRule fails { ConfigError } {
+    if raw.text("target_replacement_field").is_some() && raw.get("forbid_target_frontmatter").is_none() {
+        fail invalid(context, "`target_replacement_field` only applies together with `forbid_target_frontmatter`")
+    }
+    let checks: Vec<FactCheck> = []
+    if raw.get("foreign_key") is .Some(key) {
+        checks.push(.ForeignKey {
+            field: named(key.text("field") ?? "", "$context.foreign_key.field")?,
+            targets: GlobList.compile_non_empty(key.list("targets"), "$context.foreign_key.targets")?,
+        })
+    }
+    if raw.texts("require_links_to") is .Some(g) { checks.push(.RequireLinks { targets: GlobList.compile_non_empty(g, "$context.require_links_to")? }) }
+    if raw.get("forbid_target_frontmatter") is .Some(table) {
+        let fields: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+        let blank = false
+        for m in table.members() {
+            if m.node.as_texts().is_empty() { blank = true }
+            fields.insert(m.key.clone(), m.node.as_texts())
+        }
+        if fields.is_empty() || blank {
+            fail invalid("$context.forbid_target_frontmatter", "must map at least one field to a non-empty list of forbidden values")
+        }
+        let replacement_field = raw.text("target_replacement_field")
+        if replacement_field is .Some(f) { require_non_blank(f, "$context.target_replacement_field")? }
+        checks.push(.ForbidTargetFrontmatter { fields, replacement_field })
+    }
+    if raw.texts("forbid_links_to") is .Some(g) { checks.push(.ForbidLinksTo { targets: GlobList.compile_non_empty(g, "$context.forbid_links_to")? }) }
+    if raw.texts("allow_links_to") is .Some(g) { checks.push(.AllowLinksTo { targets: GlobList.compile_non_empty(g, "$context.allow_links_to")? }) }
+    if raw.texts("require_inbound_from") is .Some(g) { checks.push(.RequireInboundFrom { sources: GlobList.compile_non_empty(g, "$context.require_inbound_from")? }) }
+    if raw.texts("date_order") is .Some(fields) {
+        if fields.len() < 2 || set_of(fields).len() != fields.len() {
+            fail invalid("$context.date_order", "must list at least two distinct date fields, earliest first")
+        }
+        require_all_non_blank(fields, "$context.date_order")?
+        checks.push(.DateOrder { fields: fields.clone() })
+    }
+    if raw.get("date_within_linked") is .Some(w) {
+        let at = "$context.date_within_linked"
+        checks.push(.DateWithinLinked {
+            field: named(w.text("field") ?? "", "$at.field")?,
+            targets: GlobList.compile_non_empty(w.list("targets"), "$at.targets")?,
+            start: named(w.text("start") ?? "", "$at.start")?,
+            end: named(w.text("end") ?? "", "$at.end")?,
+        })
+    }
+    if checks.is_empty() { fail invalid(context, "declare at least one check (see `doclint schema rules.facts`)") }
+    let docs = compile_docs(raw, context)?
+    FactsRule { header: move header, docs, checks }
+}
+
+priv fn compile_semantic(raw: Node, move header: RuleHeader, context: str) -> SemanticRule fails { ConfigError } {
+    let criteria = raw.get("criteria") ?? raw.clone()
+    let when_true = named(criteria.text("true") ?? "", "$context.criteria.true")?
+    let when_false = named(criteria.text("false") ?? "", "$context.criteria.false")?
+    let docs = compile_docs(raw, context)?
+    let mode = doclint.SemanticMode.parse_name(raw.text("mode") ?? "") ?? .Doc
+    let globs = raw.texts("targets")
+    let entity = raw.text("entity_field")
+    if globs.is_some() && mode != .LinkedPair && mode != .ClaimCitation {
+        fail invalid(context, "`targets` does not apply to mode `${mode.name()}`; it is only read by `linked_pair` and `claim_citation`")
+    }
+    if entity.is_some() && mode != .SharedEntityPair {
+        fail invalid(context, "`entity_field` does not apply to mode `${mode.name()}`; it is only read by `shared_entity_pair`")
+    }
+    let targets: Option<GlobList> = .None
+    if globs is .Some(g) { targets = .Some(GlobList.compile_non_empty(g, "$context.targets")?) }
+    if mode == .SharedEntityPair {
+        let .Some(field) = entity else { fail invalid(context, "mode `shared_entity_pair` needs `entity_field`") }
+        require_non_blank(field, "$context.entity_field")?
+    }
+    let ctx: SemanticContext = match mode {
+        .Doc => .Doc, .Diff => .Diff,
+        .LinkedPair => .LinkedPair { targets },
+        .ClaimCitation => .ClaimCitation { targets },
+        .SharedEntityPair => .SharedEntityPair { entity_field: entity ?? "" },
+    }
+    SemanticRule { header: move header, docs, when_true, when_false, context: move ctx }
+}

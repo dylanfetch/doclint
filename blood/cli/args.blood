@@ -1,0 +1,249 @@
+/// Command-line parsing with the option forms and error texts of the Rust build's `clap`.
+namespace doclint.cli
+
+priv struct Flag { name: str, value: str, many: bool, required: bool, conflicts: Vec<str> }
+
+/// One command: its path, its positional placeholder (`""` for none), and its flags.
+priv struct Spec { path: str, positional: str, optional: bool, flags: Vec<Flag> }
+
+/// Parsed arguments. `values` holds every `(flag, value)` in order; a switch has value `""`.
+pub struct Args { pub command: str, pub positional: Option<str>, pub values: Vec<(str, str)> }
+
+/// What `main` prints instead of running a command.
+pub struct Usage { pub message: str, pub to_stdout: bool }
+
+priv fn valued(name: str, value: str) -> Flag { Flag { name: name.clone(), value: value.clone(), many: false, required: false, conflicts: [] } }
+priv fn switch(name: str, move conflicts: Vec<str>) -> Flag { Flag { name: name.clone(), value: "", many: false, required: false, conflicts } }
+priv fn repeated(name: str, required: bool) -> Flag { Flag { name: name.clone(), value: "PATH", many: true, required, conflicts: [] } }
+
+priv fn spec_of(path: str) -> Option<Spec> {
+    let p = path.clone()
+    if p == "schema" { return .Some(Spec { path: p, positional: "SECTION", optional: true, flags: [switch("all", ["SECTION"]), valued("format", "FORMAT")] }) }
+    if p == "rules" || p == "models" { return .Some(Spec { path: p, positional: "", optional: true, flags: [valued("config", "PATH"), valued("format", "FORMAT")] }) }
+    if p == "init" { return .Some(Spec { path: p, positional: "", optional: true, flags: [valued("path", "PATH")] }) }
+    if p == "auth login" { return .Some(Spec { path: p, positional: "", optional: true, flags: [switch("no-browser", [])] }) }
+    if p == "auth status" { return .Some(Spec { path: p, positional: "", optional: true, flags: [valued("format", "FORMAT")] }) }
+    if p == "auth logout" { return .Some(Spec { path: p, positional: "", optional: true, flags: [] }) }
+    if p == "check" {
+        let baseline = valued("baseline", "PATH")
+        baseline.conflicts = ["write-baseline"]
+        let report: Vec<str> = ["summary", "deny-warnings", "baseline", "write-baseline"]
+        return .Some(Spec { path: p, positional: "ROOT", optional: true, flags: [
+            valued("config", "PATH"), valued("format", "FORMAT"), valued("diff-base", "REV"), repeated("file", false),
+            switch("summary", []), switch("deny-warnings", []), baseline, valued("write-baseline", "PATH"),
+            switch("list-files", report.clone()), switch("explain", report.clone()), switch("semantic", []),
+            valued("model", "ID"), valued("max-cost", "USD"), valued("endpoint", "ORIGIN"),
+        ] })
+    }
+    if p == "lint-rubric" {
+        let rule = valued("rule", "ID")
+        rule.required = true
+        return .Some(Spec { path: p, positional: "ROOT", optional: true, flags: [
+            valued("config", "PATH"), rule, repeated("pass", true), repeated("fail", true), valued("diff-base", "REV"),
+            valued("format", "FORMAT"), valued("model", "ID"), valued("max-cost", "USD"), valued("endpoint", "ORIGIN"),
+        ] })
+    }
+    .None
+}
+
+pub fn Args.get(a: Args, name: str) -> Option<str> {
+    for v in a.values { if v.0 == name { return .Some(v.1.clone()) } }
+    .None
+}
+pub fn Args.has(a: Args, name: str) -> bool { a.get(name).is_some() }
+pub fn Args.all(a: Args, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in a.values { if v.0 == name { out.push(v.1.clone()) } }
+    out
+}
+pub fn Args.json(a: Args) -> bool { a.get("format") == .Some("json") }
+
+priv fn Flag.shown(f: Flag) -> str { if f.value.is_empty() { "--${f.name}" } else { "--${f.name} <${f.value}>" } }
+
+priv fn usage_error(body: str, usage: str) -> Usage {
+    let line = if usage.is_empty() { "" } else { "Usage: $usage\n\n" }
+    Usage { message: "error: $body\n\n${line}For more information, try '--help'.\n", to_stdout: false }
+}
+
+priv fn full_usage(s: Spec) -> str {
+    let out = "doclint ${s.path}"
+    if s.path == "lint-rubric" { out.push(" [OPTIONS] --rule <ID> --pass <PATH> --fail <PATH>") } else if !s.flags.is_empty() || s.path == "auth logout" { out.push(if s.path == "auth logout" { "" } else { " [OPTIONS]" }) }
+    if !s.positional.is_empty() { out.push(" [${s.positional}]") }
+    out
+}
+
+/// Usage line naming only the flags involved, as clap prints for a conflict.
+priv fn narrow_usage(s: Spec, shown: str) -> str {
+    let out = "doclint ${s.path}"
+    if s.path == "lint-rubric" { out.push(" --rule <ID> --pass <PATH> --fail <PATH>") }
+    out.push(" $shown")
+    if !s.positional.is_empty() && shown != "<${s.positional}>" { out.push(" [${s.positional}]") }
+    out
+}
+
+const ROOT_COMMANDS: [str; 8] = ["schema", "rules", "init", "check", "lint-rubric", "models", "auth", "help"]
+const AUTH_COMMANDS: [str; 4] = ["login", "status", "logout", "help"]
+
+priv fn unknown_command(raw: str, known: [str], prefix: str) -> Usage {
+    if raw.starts_with("-") && raw.len() > 1 { return usage_error("unexpected argument '${flag_part(raw)}' found", "doclint $prefix<COMMAND>") }
+    let near: Vec<(f64, str)> = []
+    for k in known {
+        let score = jaro(raw, k)
+        if score > 0.7 { near.push((score, k.clone())) }
+    }
+    near.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+    let body = "unrecognized subcommand '$raw'"
+    if near.len() == 1 { body.push("\n\n  tip: a similar subcommand exists: '${near[0].1}'") }
+    if near.len() > 1 {
+        let names: Vec<str> = []
+        for n in near { names.push("'${n.1}'") }
+        body.push("\n\n  tip: some similar subcommands exist: ${std.text.join(names, ", ")}")
+    }
+    usage_error(body, "doclint $prefix<COMMAND>")
+}
+
+/// `-xyz` is reported as `-x`, `--name=value` as `--name`.
+priv fn flag_part(raw: str) -> str {
+    if raw.starts_with("--") { return match doclint.text.split_once(raw, "=") { .Some(p) => p.0.clone(), .None => raw.clone() } }
+    doclint.text.cut(raw, 0, 1 + std.text.decode_char(raw, 1).len)
+}
+
+/// Reads the arguments after the program name.
+pub fn parse_args(argv: Vec<str>) -> Args fails { Usage } {
+    if argv.is_empty() { fail Usage { message: help_text("", true), to_stdout: false } }
+    let first = argv[0].clone()
+    if first == "--help" || first == "-h" { fail Usage { message: help_text("", first == "--help"), to_stdout: true } }
+    if first == "--version" || first == "-V" { fail Usage { message: "doclint ${doclint.VERSION}\n", to_stdout: true } }
+    if first == "help" { fail help_command(argv) }
+    let at: u64 = 1
+    let path = first.clone()
+    if first == "auth" {
+        if argv.len() == 1 { fail Usage { message: help_text("auth", true), to_stdout: false } }
+        let sub = argv[1].clone()
+        if sub == "--help" || sub == "-h" { fail Usage { message: help_text("auth", sub == "--help"), to_stdout: true } }
+        if sub == "help" { fail Usage { message: help_text(if argv.len() > 2 { "auth ${argv[2]}" } else { "auth" }, true), to_stdout: true } }
+        path = "auth $sub"
+        at = 2
+        if spec_of(path).is_none() { fail unknown_command(sub, AUTH_COMMANDS, "auth ") }
+    }
+    let .Some(s) = spec_of(path) else { fail unknown_command(first, ROOT_COMMANDS, "") }
+    parse_flags(s, argv, at)?
+}
+
+priv fn help_command(argv: Vec<str>) -> Usage {
+    if argv.len() == 1 { return Usage { message: help_text("", true), to_stdout: true } }
+    let path = if argv.len() > 2 { "${argv[1]} ${argv[2]}" } else { argv[1].clone() }
+    let body = help_text(path, true)
+    if body.is_empty() { return usage_error("unrecognized subcommand '${argv[argv.len() - 1]}'", "doclint <COMMAND>") }
+    Usage { message: body, to_stdout: true }
+}
+
+priv fn parse_flags(s: Spec, argv: Vec<str>, from: u64) -> Args fails { Usage } {
+    let out = Args { command: s.path.clone(), positional: .None, values: [] }
+    let literal = false
+    let i = from
+    while i < argv.len() {
+        let raw = argv[i].clone()
+        i += 1
+        if !literal && raw == "--" { literal = true; continue }
+        if literal || !raw.starts_with("-") || raw == "-" {
+            if s.positional.is_empty() || out.positional.is_some() { fail usage_error("unexpected argument '$raw' found", full_usage(s)) }
+            out.positional = .Some(raw)
+            continue
+        }
+        if raw == "--help" || raw == "-h" { fail Usage { message: help_text(s.path, raw == "--help"), to_stdout: true } }
+        let (name, attached): (str, Option<str>) = match doclint.text.split_once(raw, "=") {
+            .Some(p) => (p.0.clone(), .Some(p.1.clone())),
+            .None => (raw.clone(), .None),
+        }
+        let found: Option<Flag> = .None
+        for f in s.flags { if "--${f.name}" == name { found = .Some(f.clone()) } }
+        let .Some(flag) = found else { fail unknown_flag(s, name) }
+        if flag.value.is_empty() {
+            if attached is .Some(v) { fail usage_error("unexpected value '$v' for '--${flag.name}' found; no more were expected", narrow_usage(s, flag.shown())) }
+            if out.has(flag.name) { fail usage_error("the argument '${flag.shown()}' cannot be used multiple times", full_usage(s)) }
+            out.values.push((flag.name.clone(), ""))
+            continue
+        }
+        let value = match attached { .Some(v) => v.clone(), .None => "" }
+        if attached.is_none() {
+            if i >= argv.len() || (argv[i].starts_with("-") && argv[i] != "-") {
+                let choices = if flag.name == "format" { "\n  [possible values: text, json]" } else { "" }
+                fail usage_error("a value is required for '${flag.shown()}' but none was supplied$choices", "")
+            }
+            value = argv[i].clone()
+            i += 1
+        }
+        if flag.name == "format" && value != "text" && value != "json" {
+            fail usage_error("invalid value '$value' for '${flag.shown()}'\n  [possible values: text, json]", "")
+        }
+        if !flag.many && out.has(flag.name) { fail usage_error("the argument '${flag.shown()}' cannot be used multiple times", full_usage(s)) }
+        out.values.push((flag.name.clone(), value.clone()))
+    }
+    check_conflicts(s, out)?
+    let missing: Vec<str> = []
+    for f in s.flags { if f.required && !out.has(f.name) { missing.push(f.shown()) } }
+    if !missing.is_empty() {
+        fail usage_error("the following required arguments were not provided:\n  ${std.text.join(missing, "\n  ")}", "doclint ${s.path} --rule <ID> --pass <PATH> --fail <PATH> [ROOT]")
+    }
+    out
+}
+
+priv fn check_conflicts(s: Spec, a: Args) fails { Usage } {
+    if s.path == "schema" && a.has("all") && a.positional.is_some() {
+        fail usage_error("the argument '[SECTION]' cannot be used with '--all'", "doclint schema <SECTION>")
+    }
+    for given in a.values {
+        for f in s.flags {
+            if f.name != given.0 { continue }
+            let hits: Vec<str> = []
+            for later in a.values {
+                for other in s.flags {
+                    if other.name == later.0 && (f.conflicts.contains(other.name) || other.conflicts.contains(f.name)) { hits.push(other.shown()) }
+                }
+            }
+            if hits.is_empty() { continue }
+            let body = if hits.len() == 1 { "the argument '${f.shown()}' cannot be used with '${hits[0]}'" } else { "the argument '${f.shown()}' cannot be used with:\n  ${std.text.join(hits, "\n  ")}" }
+            fail usage_error(body, narrow_usage(s, f.shown()))
+        }
+    }
+}
+
+priv fn unknown_flag(s: Spec, name: str) -> Usage {
+    let shown = flag_part(name)
+    let best = 0.7
+    let near: Option<Flag> = .None
+    if name.starts_with("--") {
+        for f in s.flags {
+            let score = jaro(doclint.text.tail(name, 2), f.name)
+            if score > best { best = score; near = .Some(f.clone()) }
+        }
+    }
+    if near is .Some(f) {
+        return usage_error("unexpected argument '$shown' found\n\n  tip: a similar argument exists: '--${f.name}'", narrow_usage(s, f.shown()))
+    }
+    let tip = if s.positional.is_empty() { "" } else { "\n\n  tip: to pass '$shown' as a value, use '-- $shown'" }
+    usage_error("unexpected argument '$shown' found$tip", full_usage(s))
+}
+
+/// Jaro similarity over bytes; option names are ASCII.
+priv fn jaro(a: str, b: str) -> f64 {
+    if a.is_empty() || b.is_empty() { return if a == b { 1.0 } else { 0.0 } }
+    let longest = std.num.max(a.len(), b.len())
+    let reach = if longest / 2 > 0 { longest / 2 - 1 } else { 0 }
+    let used: Vec<bool> = []
+    for _ in 0..b.len() { used.push(false) }
+    let hits: Vec<u8> = []
+    for i in 0..a.len() {
+        let lo = if i > reach { i - reach } else { 0 }
+        for j in lo..std.num.max(lo, std.num.min(b.len(), i + reach + 1)) {
+            if !used[j] && b.byte(j) == a.byte(i) { used[j] = true; hits.push(a.byte(i)); break }
+        }
+    }
+    if hits.is_empty() { return 0.0 }
+    let swaps: u64 = 0
+    let k: u64 = 0
+    for j in 0..b.len() { if used[j] { if b.byte(j) != hits[k] { swaps += 1 }; k += 1 } }
+    let m = hits.len().to_f64()
+    (m / a.len().to_f64() + m / b.len().to_f64() + (m - (swaps / 2).to_f64()) / m) / 3.0
+}

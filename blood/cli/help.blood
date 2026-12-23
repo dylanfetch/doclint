@@ -1,0 +1,143 @@
+/// Help texts captured from the Rust build's `clap` output by command path; regenerate them
+/// when a flag changes.
+namespace doclint.cli
+
+/// `long` is `--help` and `doclint help`; otherwise `-h`.
+priv fn help_text(command: str, long: bool) -> str {
+    if command == "" { return r#"Fast, agent-first Markdown linter and typechecker
+
+Usage: doclint <COMMAND>
+
+Commands:
+  schema       Describe `doclint.toml`: an overview, one section, or every section with `--all`
+  rules        List built-in and custom rules with their effective state under the config
+  init         Write a starter `doclint.toml`; never overwrites an existing file
+  check        Lint the Markdown documents below ROOT with the active built-in and custom rules
+  lint-rubric  Calibrate one semantic rule: check that its criteria decide labeled documents as labeled
+  models       List the pay-as-you-go decision models of the catalog with context length and prices
+  auth         Authenticate with OpenRouter for Tier 3 semantic checks
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+"# }
+    if command == "schema" { return r#"Describe `doclint.toml`: an overview, one section, or every section with `--all`
+
+Usage: doclint schema [OPTIONS] [SECTION]
+
+Arguments:
+  [SECTION]  Section to describe, such as `settings` or `rules.pattern`
+
+Options:
+      --all              Print every section with its keys and example
+      --format <FORMAT>  Output format; `json` prints JSON Schema [default: text] [possible values: text, json]
+  -h, --help             Print help
+"# }
+    if command == "rules" { return r#"List built-in and custom rules with their effective state under the config
+
+Usage: doclint rules [OPTIONS]
+
+Options:
+      --config <PATH>    Config file to read instead of `<ROOT>/doclint.toml` (ROOT is `.` for a command without a ROOT argument); a relative PATH starts at the working directory
+      --format <FORMAT>  Output format [default: text] [possible values: text, json]
+  -h, --help             Print help
+"# }
+    if command == "init" { return r#"Write a starter `doclint.toml`; never overwrites an existing file
+
+Usage: doclint init [OPTIONS]
+
+Options:
+      --path <PATH>  Where to create the config [default: doclint.toml]
+  -h, --help         Print help
+"# }
+    if command == "check" { return r#"Lint the Markdown documents below ROOT with the active built-in and custom rules
+
+Usage: doclint check [OPTIONS] [ROOT]
+
+Arguments:
+  [ROOT]  Lint root holding the documents and `doclint.toml` [default: .]
+
+Options:
+      --config <PATH>          Config file to read instead of `<ROOT>/doclint.toml` (ROOT is `.` for a command without a ROOT argument); a relative PATH starts at the working directory
+      --format <FORMAT>        Output format [default: text] [possible values: text, json]
+      --diff-base <REV>        Lint only files changed since the merge base with this revision. A registry rule also checks an unchanged index when a file or directory it must list changed
+      --file <PATH>            Lint only this file, relative to ROOT; repeatable
+      --summary                Report only the counts and the verdict
+      --deny-warnings          Exit 1 instead of 2 when warnings are the only findings
+      --baseline <PATH>        Hide the findings this baseline file accepts, instead of the `[settings] baseline`
+      --write-baseline <PATH>  Record every current finding in this baseline file and exit 0
+      --list-files             Print the files that would be linted, without parsing them. An index that only a registry rule checks is not one of them; `--explain` shows it
+      --explain                Describe the selected files, their kinds, and what every rule runs on
+      --semantic               Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`
+      --model <ID>             Decision model ID, as listed by `doclint models`
+      --max-cost <USD>         Hard spending cap of this run in USD [default: 0, which only free models and cache replays fit]
+      --endpoint <ORIGIN>      Loopback decision server to use instead of OpenRouter, such as `http://127.0.0.1:8080`
+  -h, --help                   Print help
+"# }
+    if command == "lint-rubric" { return r#"Calibrate one semantic rule: check that its criteria decide labeled documents as labeled
+
+Usage: doclint lint-rubric [OPTIONS] --rule <ID> --pass <PATH> --fail <PATH> [ROOT]
+
+Arguments:
+  [ROOT]  Lint root holding the documents and `doclint.toml` [default: .]
+
+Options:
+      --config <PATH>      Config file to read instead of `<ROOT>/doclint.toml` (ROOT is `.` for a command without a ROOT argument); a relative PATH starts at the working directory
+      --rule <ID>          ID of the `[[rules.semantic]]` rule to calibrate
+      --pass <PATH>        Document the rule must judge free of the defect, relative to ROOT; repeatable
+      --fail <PATH>        Document the rule must judge defective, relative to ROOT; repeatable
+      --diff-base <REV>    Changed hunks since the merge base with this revision; for a `diff` rule only
+      --format <FORMAT>    Output format [default: text] [possible values: text, json]
+      --model <ID>         Decision model ID, as listed by `doclint models`
+      --max-cost <USD>     Hard spending cap of this run in USD [default: 0, which only free models and cache replays fit]
+      --endpoint <ORIGIN>  Loopback decision server to use instead of OpenRouter, such as `http://127.0.0.1:8080`
+  -h, --help               Print help
+"# }
+    if command == "models" { return r#"List the pay-as-you-go decision models of the catalog with context length and prices
+
+Usage: doclint models [OPTIONS]
+
+Options:
+      --config <PATH>    Config file to read instead of `<ROOT>/doclint.toml` (ROOT is `.` for a command without a ROOT argument); a relative PATH starts at the working directory
+      --format <FORMAT>  Output format [default: text] [possible values: text, json]
+  -h, --help             Print help
+"# }
+    if command == "auth" { return r#"Authenticate with OpenRouter for Tier 3 semantic checks
+
+Usage: doclint auth <COMMAND>
+
+Commands:
+  login   Authenticate with OpenRouter via browser OAuth PKCE and store the API key locally
+  status  Show whether OpenRouter authentication is configured and which source is active
+  logout  Remove locally stored OpenRouter credentials
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+"# }
+    if command == "auth login" { return r#"Authenticate with OpenRouter via browser OAuth PKCE and store the API key locally
+
+Usage: doclint auth login [OPTIONS]
+
+Options:
+      --no-browser  Print the authorization URL without attempting to open a browser
+  -h, --help        Print help
+"# }
+    if command == "auth status" { return r#"Show whether OpenRouter authentication is configured and which source is active
+
+Usage: doclint auth status [OPTIONS]
+
+Options:
+      --format <FORMAT>  Output format [default: text] [possible values: text, json]
+  -h, --help             Print help
+"# }
+    if command == "auth logout" { return r#"Remove locally stored OpenRouter credentials
+
+Usage: doclint auth logout
+
+Options:
+  -h, --help  Print help
+"# }
+    ""
+}

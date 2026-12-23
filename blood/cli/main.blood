@@ -1,0 +1,17 @@
+/// Entry point: commands of `src/main.rs` and `src/native.rs`.
+namespace doclint
+
+pub const VERSION: str = "0.3.0"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = cli.parse_args(std.os.args()) catch { usage => {
+        if usage.to_stdout { return cli.write_output(usage.message, 0) }
+        cli.write_error(usage.message)
+        return 1
+    } }
+    let done = try { provide { std.tasks.PoolTasks } { cli.run(args)? } } catch { e => {
+        cli.write_error("doclint: error: ${e.message}\n")
+        return 1
+    } }
+    cli.write_output(done.stdout, done.exit)
+}

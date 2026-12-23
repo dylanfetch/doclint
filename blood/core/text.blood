@@ -63,6 +63,13 @@ pub fn strip_suffix(s: str, suffix: str) -> Option<str> {
     if s.ends_with(suffix) { .Some(cut(s, 0, s.len() - suffix.len())) } else { .None }
 }
 
+/// Characters in `s[from..to]`; `0` when the range is empty or reversed.
+pub fn char_count(s: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..std.num.max(from, to) { if (s.byte(i) & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
 /// Unicode `White_Space`, the set Rust's `char::is_whitespace` uses.
 pub fn is_space(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680

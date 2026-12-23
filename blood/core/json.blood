@@ -1,0 +1,101 @@
+/// Pretty JSON exactly as `serde_json::to_string_pretty` prints it: two-space indents,
+/// `": "` after keys, and `[]` / `{}` for empty containers.
+namespace doclint.json
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Num(u64)
+    Str(str)
+    /// Already rendered JSON whose nested lines are indented from depth 0.
+    Raw(str)
+    List(Vec<Value>)
+    /// Members in output order.
+    Object(Vec<(str, Value)>)
+}
+
+pub fn string(s: str) -> Value { .Str(s.clone()) }
+pub fn strings(items: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for s in items { out.push(.Str(s.clone())) }
+    .List(out)
+}
+
+pub fn quote(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 2)
+    out.push("\"")
+    let hex = "0123456789abcdef"
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 12 { out.push("\\f") }
+        else if c < 32 {
+            out.push("\\u00")
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn Value.render(v: Value) -> str {
+    let out = ""
+    write(v, 0, mut out)
+    out
+}
+
+priv fn newline(depth: u64, mut out: str) {
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+priv fn write(v: Value, depth: u64, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(n) => out.push("$n"),
+        .Str(s) => out.push(quote(s)),
+        .Raw(s) => {
+            let lines = s.split("\n")
+            for i in 0..lines.len() {
+                if i > 0 { newline(depth, mut out) }
+                out.push(lines[i])
+            }
+        }
+        .List(items) => {
+            if items.is_empty() { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                newline(depth + 1, mut out)
+                write(items[i], depth + 1, mut out)
+            }
+            newline(depth, mut out)
+            out.push("]")
+        }
+        .Object(members) => {
+            if members.is_empty() { out.push("{}"); return }
+            out.push("{")
+            for i in 0..members.len() {
+                if i > 0 { out.push(",") }
+                newline(depth + 1, mut out)
+                out.push(quote(members[i].0))
+                out.push(": ")
+                write(members[i].1, depth + 1, mut out)
+            }
+            newline(depth, mut out)
+            out.push("}")
+        }
+    }
+}
+
+test "pretty JSON matches serde_json" {
+    let v: Value = .Object([("a", .List([.Num(1), .Str("x\"\u{1}é")])), ("b", .List([])), ("c", .Raw("{\n  \"d\": 1\n}"))])
+    assert v.render() == "{\n  \"a\": [\n    1,\n    \"x\\\"\\u0001é\"\n  ],\n  \"b\": [],\n  \"c\": {\n    \"d\": 1\n  }\n}"
+}

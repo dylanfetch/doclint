@@ -1,0 +1,86 @@
+/// Occurrence-counted baselines (`src/baseline.rs`): one `code|file|identity` record per
+/// accepted finding, each hiding one occurrence.
+namespace doclint.cli
+
+/// Accepted occurrences by canonical record.
+pub struct Baseline { priv accepted: std.Map<str, u64> }
+
+priv fn record_of(f: doclint.Finding) -> str {
+    "${f.code.code()}|${doclint.encode_component(f.file.as_str())}|${f.identity.canonical()}"
+}
+
+/// Checks one record, accepting only the canonical spelling.
+priv fn check_record(line: str) fails { CliError } {
+    let fields = line.split("|")
+    if fields.len() != 3 { fail CliError { message: "expected `code|file|identity`, found ${fields.len()} field(s)" } }
+    let _ = doclint.RuleId.parse(fields[0]) catch { e => { fail CliError { message: e.message() } } }
+    let file = fields[1].clone()
+    let decoded = doclint.decode_component(file) catch { _ => { fail CliError { message: "file `$file` is not canonically percent-escaped" } } }
+    let path = doclint.RepoPath.parse(decoded) catch { e => { fail CliError { message: e.message() } } }
+    if path.as_str() != decoded { fail CliError { message: "file `$file` is not a normalized repository path" } }
+    let _ = doclint.FindingIdentity.parse_canonical(fields[2]) catch { e => { fail CliError { message: e.message() } } }
+}
+
+pub fn Baseline.parse(path: str, source: str) -> Baseline fails { CliError } {
+    let accepted: std.Map<str, u64> = Map.new()
+    let lines = source.split("\n")
+    // As `str::lines`: a final newline ends the last record instead of starting one.
+    if lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    for i in 0..lines.len() {
+        let line = if doclint.text.strip_suffix(lines[i], "\r") is .Some(s) { s.clone() } else { lines[i].clone() }
+        check_record(line) catch { e => {
+            fail CliError { message: "malformed baseline `$path`, record ${i + 1}: ${e.message}; regenerate it with `--write-baseline`" }
+        } }
+        let seen = accepted.get_cloned(line) ?? 0
+        accepted.insert(line, seen + 1)
+    }
+    Baseline { accepted }
+}
+
+pub fn Baseline.read(path: str) -> Baseline needs { std.sys.Fs } fails { CliError } {
+    let source = read_text(path) catch { e => { fail CliError { message: "cannot read baseline `$path`: ${e.message}" } } }
+    Baseline.parse(path, source)?
+}
+
+/// Drops accepted findings, keeping order, and returns the rest with how many were hidden.
+pub fn Baseline.suppress(b: Baseline, findings: Vec<doclint.Finding>) -> (Vec<doclint.Finding>, u64) {
+    let left = b.accepted.clone()
+    let out: Vec<doclint.Finding> = []
+    let hidden: u64 = 0
+    for f in findings {
+        let key = record_of(f)
+        let n = left.get_cloned(key) ?? 0
+        if n > 0 { left.insert(key, n - 1); hidden += 1 } else { out.push(f.clone()) }
+    }
+    (out, hidden)
+}
+
+/// Stages the records in a sibling file and renames it over `path`, so a failed write never
+/// leaves a truncated baseline.
+pub fn write_baseline(path: str, findings: Vec<doclint.Finding>) needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let out = ""
+    for f in findings { out.push("${record_of(f)}\n") }
+    let staged = "$path.tmp-${std.sys.Clock.now()}"
+    let wrote = try std.sys.write_text(staged, out)
+    if wrote is .Err(e) {
+        std.sys.Fs.remove(staged) catch { std.sys.IoError { .. } => () }
+        fail CliError { message: "cannot write baseline `$staged`: ${os_error(e)}" }
+    }
+    let moved = try std.sys.Fs.rename(staged, path)
+    if moved is .Err(e) {
+        std.sys.Fs.remove(staged) catch { std.sys.IoError { .. } => () }
+        fail CliError { message: "cannot write baseline `$path`: ${os_error(e)}" }
+    }
+}
+
+test "each record hides one occurrence" {
+    let f = doclint.Finding {
+        code: .Builtin(.Lnk001), severity: .Error, file: doclint.RepoPath.parse("a.md")?,
+        message: "m", remedy: "r", identity: .LinkTarget("gone.md"),
+    }
+    let b = Baseline.parse("b", "LNK001|a.md|link:gone.md\n")?
+    let (rest, hidden) = b.suppress([f.clone(), f.clone()])
+    assert rest.len() == 1 && hidden == 1
+    assert (try Baseline.parse("b", "LNK001|a.md\n")).is_err()
+    assert (try Baseline.parse("b", "LNK001|./a.md|doc")).is_err()
+}

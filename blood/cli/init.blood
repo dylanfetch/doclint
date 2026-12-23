@@ -1,0 +1,56 @@
+/// `doclint init`: a starter config that never replaces an existing file (`src/init.rs`).
+namespace doclint.cli
+
+/// Compiles to the zero-config defaults.
+const STARTER_CONFIG: str = r#"# doclint configuration — https://doclint.dev
+#
+# `doclint schema` lists every section, `doclint schema <section>` shows its keys with an
+# example, `doclint schema --all` shows every section that way, and `doclint rules` shows the
+# effective state of every rule under this file.
+
+[settings]
+# Markdown files to lint, relative to the lint root (the directory `doclint check` runs on).
+include = ["**/*.md"]
+# Report duplicate automatic heading slugs instead of adding numeric suffixes.
+# duplicate_heading_slugs = "error"
+# Parse Markdown inside admonitions, tabs or JSX components. Add "**/*.mdx"
+# to include above to lint MDX files directly.
+# admonition_tab_files = ["docs/**/*.md"]
+# jsx_component_files = ["**/*.mdx"]
+# Added to the default ignores (.git, .doclint, node_modules, target, .venv, dist, build,
+# .obsidian, .trash, ...).
+extend_ignore = []
+# Also skip files ignored by Git (.gitignore, .git/info/exclude, global Git excludes).
+# respect_gitignore = true
+# Rules switched off everywhere: rule IDs or ID prefixes such as "LNK".
+ignore_rules = []
+# Accepted findings to hide on every check, relative to the lint root. Create the file
+# first with `doclint check --write-baseline doclint-baseline.txt`, then uncomment.
+# baseline = "doclint-baseline.txt"
+# Custom URL schemes to accept as external links beside http, https, mailto, tel, and ftp.
+# extend_external_schemes = ["app"]
+# Allow missing build outputs. Existing files are still checked.
+# generated_targets = ["docs/reference/*.md"]
+# Resolve published links against indexed sources, in order.
+# link_fallback_extensions = [".md", ".mdx"]
+# link_index_files = ["index.md", "README.md"]
+# link_extension_aliases = { ".html" = [".md", ".mdx"] }
+"#
+
+/// Creates `path` with the starter config, failing if anything already exists there.
+pub fn write_starter(path: str) needs { std.sys.Fs } fails { CliError } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => {
+        if e.kind is .Exists { fail CliError { message: "`$path` already exists; not overwriting it (delete it first to start over)" } }
+        fail CliError { message: "cannot write `$path`: ${os_error(e)}" }
+    } }
+    let written = try std.sys.Fs.write_all(fd, STARTER_CONFIG)
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+    if written is .Err(e) { fail CliError { message: "cannot write `$path`: ${os_error(e)}" } }
+}
+
+test "the starter config is the zero-config default" {
+    let p = doclint.config.compile(STARTER_CONFIG, ".")?
+    assert p.settings.include_set.patterns == doclint.config.default_include()
+    assert p.settings.ignore_set.patterns == doclint.config.default_ignore()
+    assert p.kinds.is_empty() && p.custom_rules.is_empty()
+}
