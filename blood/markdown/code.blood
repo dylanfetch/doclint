@@ -1,0 +1,45 @@
+/// Whether a fenced code block was closed (`src/markdown/code.rs`).
+namespace doclint.markdown
+
+/// Reads closure from the source, since the parser ends a block alike at a closing fence, the end
+/// of its container, and the end of the document. `block` starts at the opening fence. Only a
+/// closing fence can follow `content_end`, where the last content line ends.
+priv fn fence_is_closed(block: str, content_end: Option<u64>) -> bool {
+    let b: [u8] = block
+    let open: u64 = 0
+    while open < b.len() && b[open] == ' ' { open += 1 }
+    if open >= b.len() || (b[open] != '`' && b[open] != '~') { return false }
+    let c = b[open]
+    let length = fence_run(b, open, c)
+    let i: u64 = 0
+    if content_end is .Some(end) {
+        i = end
+    } else {
+        let .Some(end) = doclint.text.find_byte(block, '\n', 0) else { return false }
+        i = end + 1
+    }
+    while i < b.len() {
+        let run = fence_run(b, i, c)
+        if run >= length { return true }
+        i += run + 1
+    }
+    false
+}
+
+priv fn fence_run(b: [u8], from: u64, c: u8) -> u64 {
+    let i = from
+    while i < b.len() && b[i] == c { i += 1 }
+    i - from
+}
+
+/// Index into `code_blocks` of the first unclosed fence that only whitespace follows (`STR005`).
+/// A fence that its block quote or list item ends does not swallow the rest of the document.
+pub fn ParsedDoc.unclosed_fence_at_eof(d: ParsedDoc, source: str) -> Option<u64> {
+    for i in 0..d.code_blocks.len() {
+        if d.code_blocks[i].kind is .Fenced { closed: false, .. } {
+            let end = d.code_blocks[i].span.bytes.to
+            if doclint.text.skip_space(source, end, source.len()) == source.len() { return .Some(i) }
+        }
+    }
+    .None
+}

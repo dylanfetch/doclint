@@ -1,0 +1,22 @@
+namespace doclint.markdown
+
+test "a closing fence after content closes the block" {
+    assert fence_is_closed("```rust\nfn a() {}\n```", .Some(18))
+    assert fence_is_closed("~~~\nx\n~~~~~", .Some(6))
+    assert fence_is_closed("```\n```", .None)
+    assert fence_is_closed("```\r\ncr\r\n```", .Some(9))
+    // The closing fence may follow a container prefix.
+    assert fence_is_closed("```\n> quoted\n> ```", .Some(13))
+}
+
+test "blocks ended by the document or a container are unclosed" {
+    assert !fence_is_closed("```\ncode\n", .Some(9))
+    assert !fence_is_closed("```", .None)
+    assert !fence_is_closed("```\n", .None)
+    assert !fence_is_closed("~~~\ncode\n\n\n", .Some(11))
+    // A shorter fence is content of the longer one and never closes it.
+    assert !fence_is_closed("````\na ``` b\n```\n", .Some(13))
+    assert !fence_is_closed("````\ncode\n```", .Some(10))
+    assert !fence_is_closed("```\ncode\n~~~", .Some(9))
+    assert !fence_is_closed("not a fence", .None)
+}

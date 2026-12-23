@@ -1,0 +1,85 @@
+/// Paragraph and list-item claim units (`src/markdown/claims.rs`). Prose belongs to at most one
+/// unit: an item covers its own paragraphs, and nested items form units of their own.
+namespace doclint.markdown
+
+priv struct ItemClaim {
+    start: u64
+    /// Start of the first nested list, where the item's own text ends.
+    own_end: Option<u64>
+    has_prose: bool
+}
+
+priv struct ClaimTracker {
+    /// Open paragraph outside any item, and whether it holds prose.
+    paragraph: Option<doclint.text.Range>
+    paragraph_has_prose: bool
+    items: Vec<ItemClaim>
+    units: Vec<ClaimUnitSpan>
+}
+
+@derive(Copy)
+priv struct ClaimUnitSpan { kind: ClaimUnitKind, bytes: doclint.text.Range }
+
+priv fn new_claims() -> ClaimTracker {
+    ClaimTracker { paragraph: .None, paragraph_has_prose: false, items: [], units: [] }
+}
+
+/// Whether the innermost open item still collects its own text.
+priv fn item_covers(c: ClaimTracker) -> bool {
+    let n = c.items.len()
+    n > 0 && c.items[n - 1].own_end.is_none()
+}
+
+priv fn start_paragraph_claim(mut c: ClaimTracker, bytes: doclint.text.Range) {
+    if item_covers(c) { return }
+    c.paragraph = .Some(bytes)
+    c.paragraph_has_prose = false
+}
+
+priv fn end_paragraph_claim(mut c: ClaimTracker) {
+    if c.paragraph is .Some(bytes) {
+        if c.paragraph_has_prose { c.units.push(ClaimUnitSpan { kind: .Paragraph, bytes }) }
+    }
+    c.paragraph = .None
+}
+
+priv fn start_list_claim(mut c: ClaimTracker, start: u64) {
+    if item_covers(c) { c.items[c.items.len() - 1].own_end = .Some(start) }
+}
+
+priv fn start_item_claim(mut c: ClaimTracker, start: u64) {
+    c.items.push(ItemClaim { start, own_end: .None, has_prose: false })
+}
+
+/// Marks the open unit as prose when `text` holds a letter or digit.
+priv fn text_claim(mut c: ClaimTracker, text: str) {
+    let covered = item_covers(c)
+    if c.paragraph.is_none() && !covered { return }
+    let found = false
+    for ch in text.chars() {
+        if std.text.is_alphanumeric(std.text.Char(ch)) {
+            found = true
+            break
+        }
+    }
+    if !found { return }
+    if c.paragraph.is_some() { c.paragraph_has_prose = true } else { c.items[c.items.len() - 1].has_prose = true }
+}
+
+priv fn end_item_claim(mut c: ClaimTracker, end: u64) {
+    let n = c.items.len()
+    if n == 0 { return }
+    if c.items[n - 1].has_prose {
+        let bytes = doclint.text.range(c.items[n - 1].start, c.items[n - 1].own_end ?? end)
+        c.units.push(ClaimUnitSpan { kind: .ListItem, bytes })
+    }
+    c.items.truncate(n - 1)
+}
+
+/// The units in document order.
+priv fn finish_claims(mut c: ClaimTracker, source: str, index: LineIndex) -> Vec<ClaimUnit> {
+    c.units.sort_by { a, b => a.bytes.from.cmp(b.bytes.from) }
+    let out: Vec<ClaimUnit> = Vec.with_capacity(c.units.len())
+    for u in c.units { out.push(ClaimUnit { kind: u.kind, span: index.span(source, trim_range_end(source, u.bytes)) }) }
+    out
+}

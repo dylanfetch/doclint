@@ -1,0 +1,59 @@
+namespace doclint.markdown
+
+priv fn line_col(source: str, offset: u64) -> str {
+    match LineIndex.new(source).position(source, offset) {
+        .At { line, col } => "$line:$col",
+        _ => "none",
+    }
+}
+
+priv fn range(from: u64, to: u64) -> doclint.text.Range { doclint.text.Range { from, to } }
+
+test "offsets map to 1-based lines and columns" {
+    let source = "ab\ncd\n"
+    assert line_col(source, 0) == "1:1"
+    assert line_col(source, 1) == "1:2"
+    // The line feed belongs to the line it ends.
+    assert line_col(source, 2) == "1:3"
+    assert line_col(source, 3) == "2:1"
+    assert line_col(source, 6) == "3:1"
+    assert line_col(source, 99) == "3:1"
+}
+
+test "CRLF is one break and a lone CR is its own" {
+    let crlf = "ab\r\ncd\r\nef"
+    assert line_col(crlf, 4) == "2:1"
+    assert line_col(crlf, 8) == "3:1"
+    assert line_col(crlf, 9) == "3:2"
+    assert line_col("ab\rcd", 3) == "2:1"
+}
+
+test "columns count characters, not bytes" {
+    let source = "é😀x\nyz"
+    assert line_col(source, 0) == "1:1"
+    assert line_col(source, 2) == "1:2"
+    assert line_col(source, 6) == "1:3"
+    // An offset inside a character rounds up.
+    assert line_col(source, 4) == "1:3"
+    assert line_col(source, 8) == "2:1"
+}
+
+test "spans report their start and last line" {
+    let source = "one\ntwo\nthree\n"
+    let index = LineIndex.new(source)
+    let multi = index.span(source, range(4, 13))
+    assert placed(source, multi) == "2:1 two\nthree"
+    assert multi.end_line == 3
+    // The end is exclusive.
+    assert index.span(source, range(0, 4)).end_line == 1
+    let empty = index.span(source, range(4, 4))
+    assert empty.line == 2
+    assert empty.end_line == 2
+    assert text_at(source, range(0, 99)) == ""
+}
+
+test "trimming a range drops trailing line breaks only" {
+    let source = "  text \r\n\nnext"
+    assert trim_range_end(source, range(0, 10)) == range(0, 6)
+    assert trim_range_end(source, range(10, 14)) == range(10, 14)
+}

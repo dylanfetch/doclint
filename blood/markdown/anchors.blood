@@ -1,0 +1,266 @@
+/// Link-fragment anchors (`src/markdown/anchors.rs`): explicit heading IDs and the IDs of HTML
+/// elements.
+namespace doclint.markdown
+
+@derive(Eq)
+priv struct HeadingLabel {
+    text: str
+    id: Option<str>
+}
+
+/// Splits a trailing attribute list off the text of a heading.
+///
+/// `literal` is the source of the heading's final run of plain text, `""` when it ends in other
+/// markup. The list only counts when that source ends with it unescaped, so `` `{#id}` `` and
+/// `\{#id}` stay visible text.
+priv fn split_custom_id(text: str, literal: str) -> HeadingLabel {
+    let end = doclint.text.rskip_space(text, 0, text.len())
+    if attribute_list_start(text, end) is .Some(open) {
+        let list: view str = text[open..end]
+        let source_end = doclint.text.rskip_space(literal, 0, literal.len())
+        let written: view str = literal[..source_end]
+        if heading_attributes(text[open + 1..end - 1]) is .Some(found) {
+            if written.ends_with(list) && !is_escaped(written, source_end - list.len()) {
+                return HeadingLabel { text: doclint.text.trim(text[..open]), id: found.id.clone() }
+            }
+        }
+    }
+    HeadingLabel { text: doclint.text.trim(text), id: .None }
+}
+
+/// Offset of the `{` that a `}` before `end` closes. Braces in quoted values do not count.
+priv fn attribute_list_start(text: str, end: u64) -> Option<u64> {
+    if end == 0 || text.byte(end - 1) != '}' { return .None }
+    let quote: u8 = 0
+    let i = end - 1
+    while i > 0 {
+        i -= 1
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '{' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A well-formed list; it may hold only classes and key-value pairs.
+priv struct HeadingAttributes { id: Option<str> }
+
+priv fn heading_attributes(s: str) -> Option<HeadingAttributes> {
+    let end = doclint.text.rskip_space(s, 0, s.len())
+    let i = doclint.text.skip_space(s, 0, end)
+    if i < end && s.byte(i) == ':' { i = doclint.text.skip_space(s, i + 1, end) }
+    if i >= end || doclint.text.find_byte(s, '\\', i).is_some() { return .None }
+    let id: Option<str> = .None
+    while i < end {
+        let c = s.byte(i)
+        if c == '#' || c == '.' {
+            let start = i + 1
+            i = next_space(s, start, end)
+            let value: view str = s[start..i]
+            if value.is_empty() { return .None }
+            for b in value.chars() { if b == '#' || b == '}' || b == '=' || b == '"' || b == '\'' { return .None } }
+            if c == '#' {
+                if id.is_some() { return .None }
+                id = .Some(value.to_owned())
+            }
+        } else {
+            let .Some(equals) = doclint.text.find_byte(s, '=', i) else { return .None }
+            if !is_attribute_key(s, i, equals) { return .None }
+            let .Some((_, after)) = attribute_value(s, equals + 1, end, true) else { return .None }
+            i = after
+        }
+        let next = doclint.text.skip_space(s, i, end)
+        if next < end && next == i { return .None }
+        i = next
+    }
+    .Some(HeadingAttributes { id })
+}
+
+priv fn next_space(s: str, from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end {
+        let d = std.text.decode_char(s, i)
+        if doclint.text.is_space(d.c) { return i }
+        i += d.len
+    }
+    end
+}
+
+priv fn is_attribute_key(s: str, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let first = s.byte(from)
+    if !(doclint.text.is_ascii_alpha(first) || first == '_' || first == ':') { return false }
+    for i in from..to {
+        let c = s.byte(i)
+        if !(doclint.text.is_ascii_alnum(c) || c == '_' || c == ':' || c == '.' || c == '-') { return false }
+    }
+    true
+}
+
+/// Quoted or bare value at `from`: its range and the offset after it.
+priv fn attribute_value(s: str, from: u64, end: u64, heading: bool) -> Option<(doclint.text.Range, u64)> {
+    if from >= end { return .None }
+    let quote = s.byte(from)
+    if quote == '"' || quote == '\'' {
+        let .Some(close) = doclint.text.find_byte(s, quote, from + 1) else { return .None }
+        return .Some((doclint.text.range(from + 1, close), close + 1))
+    }
+    let i = from
+    while i < end {
+        let d = std.text.decode_char(s, i)
+        if doclint.text.is_space(d.c) || d.c == '>' { break }
+        if d.c == '"' || d.c == '\'' || d.c == '=' || d.c == '<' || d.c == '`' || (heading && d.c == '}') { return .None }
+        i += d.len
+    }
+    if i == from { .None } else { .Some((doclint.text.range(from, i), i)) }
+}
+
+/// One declaration and the range of its tag within the scanned HTML.
+@derive(Eq)
+priv struct HtmlAnchor {
+    id: str
+    tag: doclint.text.Range
+}
+
+/// Name of the element whose raw text the HTML events are inside, `""` outside one. Inline
+/// elements can span several events.
+priv struct RawText { element: str }
+
+/// Collects the `id` of every opening tag and the `name` of every `a`.
+priv fn scan_html_anchors(html: str, mut raw: RawText) -> Vec<HtmlAnchor> {
+    let anchors: Vec<HtmlAnchor> = []
+    let cursor: u64 = 0
+    while doclint.text.find_byte(html, '<', cursor) is .Some(open) {
+        cursor = open + 1
+        if !raw.element.is_empty() {
+            if cursor < html.len() && html.byte(cursor) == '/' {
+                if doclint.text.find_byte(html, '>', cursor) is .Some(close) {
+                    let name_end = doclint.text.rskip_space(html, cursor + 1, close)
+                    if std.text.eq_ignore_ascii_case(html[cursor + 1..name_end], raw.element) {
+                        raw.element = ""
+                        cursor = close + 1
+                    }
+                }
+            }
+            continue
+        }
+        let close = if std.text.matches_at(html, cursor, "!--") { "-->" }
+            else if std.text.matches_at(html, cursor, "![CDATA[") { "]]>" }
+            else if std.text.matches_at(html, cursor, "?") { "?>" }
+            else { "" }
+        if !close.is_empty() {
+            cursor = match doclint.text.find_from(html, close, cursor) { .Some(at) => at + close.len(), .None => html.len() }
+            continue
+        }
+        let .Some(tag) = opening_tag(html, cursor) else { continue }
+        cursor = tag.end
+        let name: view str = html[tag.name.from..tag.name.to]
+        for a in tag.attributes {
+            let key: view str = html[a.key.from..a.key.to]
+            let names = std.text.eq_ignore_ascii_case(key, "id")
+                || (std.text.eq_ignore_ascii_case(name, "a") && std.text.eq_ignore_ascii_case(key, "name"))
+            if names && !a.value.is_empty() {
+                anchors.push(HtmlAnchor { id: decode_entities(html[a.value.from..a.value.to]), tag: doclint.text.range(open, cursor) })
+            }
+        }
+        if !tag.self_closing {
+            for element in ["script", "style", "textarea", "title", "iframe", "xmp", "noembed", "noframes"] {
+                if std.text.eq_ignore_ascii_case(name, element) { raw.element = element.clone() }
+            }
+        }
+    }
+    anchors
+}
+
+@derive(Copy)
+priv struct TagAttribute { key: doclint.text.Range, value: doclint.text.Range }
+
+/// One syntactically complete opening tag.
+priv struct OpeningTag {
+    name: doclint.text.Range
+    /// Offset after its `>`.
+    end: u64
+    self_closing: bool
+    attributes: Vec<TagAttribute>
+}
+
+priv fn is_tag_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+
+priv fn skip_tag_blanks(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_tag_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Reads the opening tag whose `<` ends at `from`. A `>` in a quoted value does not end it.
+priv fn opening_tag(s: str, from: u64) -> Option<OpeningTag> {
+    let i = from
+    while i < s.len() && (s.byte(i) == '-' || doclint.text.is_ascii_alnum(s.byte(i))) { i += 1 }
+    if i == s.len() || i == from || !doclint.text.is_ascii_alpha(s.byte(from)) { return .None }
+    let name = doclint.text.range(from, i)
+    let attributes: Vec<TagAttribute> = []
+    loop {
+        let at = skip_tag_blanks(s, i)
+        let self_closing = std.text.matches_at(s, at, "/>")
+        if self_closing || std.text.matches_at(s, at, ">") {
+            return .Some(OpeningTag { name, end: if self_closing { at + 2 } else { at + 1 }, self_closing, attributes })
+        }
+        if at == i { return .None }
+        let end = at
+        while end < s.len() && !is_tag_space(s.byte(end)) && s.byte(end) != '=' && s.byte(end) != '>' && s.byte(end) != '/' { end += 1 }
+        if end == s.len() || !is_attribute_key(s, at, end) { return .None }
+        i = end
+        let equals = skip_tag_blanks(s, end)
+        if equals < s.len() && s.byte(equals) == '=' {
+            let .Some((value, after)) = attribute_value(s, skip_tag_blanks(s, equals + 1), s.len(), false) else { return .None }
+            attributes.push(TagAttribute { key: doclint.text.range(at, end), value })
+            i = after
+        }
+    }
+}
+
+/// Decodes the named and numeric character references that end in `;`, as the `html-escape`
+/// crate does. References to surrogates and to most control characters stay as written.
+priv fn decode_entities(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let mark: u64 = 0
+    let i: u64 = 0
+    while doclint.text.find_byte(s, '&', i) is .Some(from) {
+        let end = from + 1
+        while end < s.len() && s.byte(end) != '&' && s.byte(end) != ';' { end += 1 }
+        i = end
+        if end == s.len() || s.byte(end) == '&' { continue }
+        if decode_reference(s[from + 1..end]) is .Some(value) {
+            out.push(s[mark..from])
+            out.push(value)
+            mark = end + 1
+        }
+        i = end + 1
+    }
+    out.push(s[mark..])
+    out
+}
+
+priv fn decode_reference(name: str) -> Option<str> {
+    if !name.starts_with("#") { return doclint.cmark.named_entity(name) }
+    let hex = name.len() > 1 && (name.byte(1) == 'x' || name.byte(1) == 'X')
+    let start: u64 = if hex { 2 } else { 1 }
+    let digits: view str = name[start..]
+    if digits.is_empty() { return .None }
+    let c: u64 = 0
+    for d in digits.chars() {
+        let v: u64 = if d >= '0' && d <= '9' { (d - '0').to_u64() }
+            else if hex && d >= 'a' && d <= 'f' { (d - 'a').to_u64() + 10 }
+            else if hex && d >= 'A' && d <= 'F' { (d - 'A').to_u64() + 10 }
+            else { return .None }
+        c = c * (if hex { 16 } else { 10 }) + v
+        if c > 0x10FFFF { return .None }
+    }
+    if (c >= 0xD800 && c <= 0xDFFF) || (c < 32 && c != '\t' && c != '\n' && c != 12 && c != '\r') { return .None }
+    .Some(std.text.from_scalar(c.to_u32()))
+}

@@ -1,0 +1,204 @@
+namespace doclint.markdown
+
+/// One value on one line; items and entries carry `@line`.
+priv fn shown_value(v: FrontmatterValue) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => "$b",
+        .Int(i) => "int $i",
+        .Float(x) => "float $x",
+        .String(s) => "'$s'",
+        .List(items) => {
+            let out = "["
+            for i in items { out.push("${shown_value(i.value)}@${i.line} ") }
+            out.push("]")
+            out
+        },
+        .Map(entries) => {
+            let out = "{"
+            for e in entries { out.push("${e.key}: ${shown_value(e.value)}@${e.line} ") }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// The state on one line per top-level entry, or a single line when nothing parsed.
+priv fn state_rows(source: str) -> Vec<str> {
+    match parsed(source).frontmatter {
+        .Absent => ["absent"],
+        .Invalid { message, line, body_start } => ["invalid $line $body_start $message"],
+        .Parsed { entries, .. } => {
+            let out: Vec<str> = []
+            for e in entries { out.push("${e.line} ${e.key} ${shown_value(e.value)}") }
+            out
+        },
+    }
+}
+
+/// `key line:column covered text`, with `~` before a link known only by its value.
+priv fn front_links(source: str) -> Vec<str> {
+    let .Parsed { wikilinks, .. } = parsed(source).frontmatter else { return ["not parsed"] }
+    let out: Vec<str> = []
+    for w in wikilinks { out.push("${w.key} ${if w.provenance is .Exact { "" } else { "~" }}${placed(source, w.link.span)}") }
+    out
+}
+
+test "documents without a leading delimiter line have no frontmatter" {
+    let cases: Vec<str> = [
+        "", "# Title\n\n---\nkey: value\n---\n", "\n---\nkey: value\n---\n", "----\nkey: value\n----\n",
+        "--- title\nkey: value\n---\n", "---",
+    ]
+    for source in cases {
+        assert lines(state_rows(source)) == lines(["absent"])
+        assert parsed(source).body.from == 0
+    }
+}
+
+test "YAML core schema types map to values with key lines" {
+    let source = lines([
+        "---", "title: Plain text", "quoted: \"123\"", "count: 42", "octal: 0o14", "hex: 0x1F", "ratio: 1.5", "exp: 1e3",
+        "draft: true", "yaml11_bool: yes", "nothing: ~", "empty:", "created: 2024-02-29", "tagged: !custom value", "---",
+    ])
+    assert lines(state_rows(source)) == lines([
+        "2 title 'Plain text'", "3 quoted '123'", "4 count int 42", "5 octal int 12", "6 hex int 31",
+        "7 ratio float 1.5", "8 exp float 1000.0", "9 draft true", "10 yaml11_bool 'yes'", "11 nothing null",
+        "12 empty null", "13 created '2024-02-29'", "14 tagged 'value'",
+    ])
+}
+
+test "lists and maps keep a line per node" {
+    let source = "---\ntags:\n  - alpha\n  - 2\nflow: [a, b]\nmeta:\n  owner: docs\n  nested:\n    deep: true\n---\n"
+    assert lines(state_rows(source)) == lines([
+        "2 tags ['alpha'@3 int 2@4 ]", "5 flow ['a'@5 'b'@5 ]", "6 meta {owner: 'docs'@7 nested: {deep: true@9 }@8 }",
+    ])
+    let state = parsed(source).frontmatter
+    assert state.find("flow") == .Some(1)
+    assert state.find("missing").is_none()
+}
+
+test "the body starts after the closing delimiter in every line ending" {
+    let cases: Vec<(str, u64)> = [
+        ("---\na: 1\n---\nbody\n", 13), ("---\r\na: 1\r\n---\r\nbody\r\n", 16), ("---  \na: 1\n--- \t\nbody", 17),
+        ("---\n---\nbody", 8), ("---\n# only a comment\n---\n", 25), ("---\na: 1\n---", 12),
+        ("\u{feff}---\na: 1\n---\nbody", 16),
+    ]
+    for (source, start) in cases {
+        let d = parsed(source)
+        assert d.frontmatter is .Parsed { .. }
+        assert d.body.from == start
+    }
+    assert lines(state_rows("---\n---\nbody")) == lines([])
+    assert lines(state_rows("---\n# only a comment\n---\n")) == lines([])
+}
+
+test "broken frontmatter reports its line and still finds the body" {
+    let cases: Vec<(str, str, u64)> = [
+        ("---\nok: 1\nbad: [1, 2\nnext: 3\n---\nbody\n", "invalid YAML", 4),
+        ("---\nü: \"é\"\nbad: \"open\n---\nbody\n", "invalid YAML", 3),
+        ("---\na: 1\nb: 2\na: 3\n---\nbody\n", "duplicated key", 4),
+        ("---\n- a\n- b\n---\nbody\n", "must be a YAML mapping", 2),
+        ("---\njust text\n---\nbody\n", "must be a YAML mapping", 2),
+        ("---\nok: 1\n2: two\n---\nbody\n", "keys must be strings", 3),
+        ("---\nok: 1\n? [a]\n: b\n---\nbody\n", "keys must be strings", 3),
+        ("---\nmeta:\n  true: x\n---\nbody\n", "keys must be strings", 3),
+        ("---\na: *missing\n---\nbody\n", "invalid YAML", 2),
+    ]
+    for (source, fragment, at) in cases {
+        let d = parsed(source)
+        let .Invalid { message, line, .. } = d.frontmatter else {
+        assert false
+        return
+    }
+        assert message.contains(fragment)
+        assert line == at
+        assert text_at(source, d.body) == "body\n"
+    }
+}
+
+test "unclosed frontmatter recovers the body after the opening line" {
+    let cases: Vec<(str, u64)> = [
+        ("---\ntitle: x\n\n# Heading\n", 4), ("---\r\ntitle: x\r\n", 5), ("\u{feff}---\ntitle: x\n", 7), ("---\n", 4),
+    ]
+    for (source, start) in cases {
+        let .Invalid { message, line, body_start } = parsed(source).frontmatter else {
+        assert false
+        return
+    }
+        assert message.contains("never closed")
+        assert line == 1
+        assert body_start == start
+    }
+}
+
+test "dates must exist in the calendar" {
+    let real: Vec<str> = ["2024-02-29", "2000-02-29", "2025-02-28", "2025-12-31", "0001-01-01"]
+    for s in real {
+        assert is_calendar_date(s)
+        assert FrontmatterValue.String(s.clone()).matches_type(.Date)
+    }
+    let unreal: Vec<str> = [
+        "2025-02-29", "1900-02-29", "2024-02-30", "2024-04-31", "2024-13-01", "2024-00-10", "2024-01-00", "2024-1-01",
+        "24-01-01", "2024/01/01", "2024-01-01T00:00:00", " 2024-01-01", "2024-0१-01", "",
+    ]
+    for s in unreal { assert !is_calendar_date(s) }
+    assert !FrontmatterValue.Int(20240229).matches_type(.Date)
+}
+
+test "each value matches only its own schema types" {
+    let cases: Vec<(FrontmatterValue, str)> = [
+        (.String("text"), "string "), (.Int(1), "int number "), (.Float(1.5), "float number "), (.Bool(false), "bool "),
+        (.List([]), "list "), (.Map([]), "map "), (.Null, ""),
+    ]
+    let types: Vec<doclint.FrontmatterType> = [.String, .Int, .Float, .Number, .Bool, .List, .Map, .Date]
+    for (value, want) in cases {
+        let got = ""
+        for t in types { if value.matches_type(t) { got.push("${t.name()} ") } }
+        assert got == want
+    }
+}
+
+test "wikilinks in strings and lists keep exact spans" {
+    let source = lines([
+        "---", "dq: \"Çà [[Düble#H|alias]] and ![[Embed.png]]\"", "sq: 'it''s [[Single]]'", "plain: see [[Plain]] ok",
+        "escaped: \"tab\\t\\u00e9 [[After Escape]]\"", "block: |", "  first line", "  indented [[Block]]", "related:",
+        "  - \"[[One]]\"", "  - text [[Two#^blk]]", "flow: [\"[[Three]]\", 'x']", "---", "[[Body]]",
+    ])
+    assert lines(front_links(source)) == lines([
+        "dq 2:9 [[Düble#H|alias]]", "dq 2:31 ![[Embed.png]]", "sq 3:12 [[Single]]", "plain 4:12 [[Plain]]",
+        "escaped 5:23 [[After Escape]]", "block 8:12 [[Block]]", "related 10:6 [[One]]", "related 11:10 [[Two#^blk]]",
+        "flow 12:9 [[Three]]",
+    ])
+}
+
+test "links seen only after decoding fall back to their value" {
+    let source = lines([
+        "---", "anchor: &a \"[[Shared]]\"", "alias: *a", "list: &l", "  - \"[[Item]]\"", "list_alias: *l",
+        "escape: \"[[Caf\\u00e9]]\"", "folded: >-", "  [[Split", "  Target]]", "mixed: \"[[A\\x42]] then [[Literal]]\"", "---",
+    ])
+    assert lines(front_links(source)) == lines([
+        "anchor 2:13 [[Shared]]", "alias ~3:8 *a", "list 5:6 [[Item]]", "list_alias ~6:13 *l",
+        "escape ~7:9 \"[[Caf\\u00e9]]\"", "folded ~8:9 >-\n  [[Split\n  Target]]\n",
+        "mixed ~11:8 \"[[A\\x42]] then [[Literal]]\"", "mixed 11:24 [[Literal]]",
+    ])
+    let .Parsed { wikilinks, .. } = parsed(source).frontmatter else {
+        assert false
+        return
+    }
+    let targets: Vec<str> = []
+    for w in wikilinks { targets.push(w.link.target.clone()) }
+    assert lines(targets) == lines(["Shared", "Shared", "Item", "Item", "Café", "Split Target", "AB", "Literal"])
+}
+
+test "escaped openers do not shift repeated links" {
+    let source = "---\nlink: \"\\u005c[[AB]] then [[AB]]\"\nother: \"\\u005c[[AB]] then \\u005b[AB]]\"\n---\n"
+    assert lines(front_links(source)) == lines(["link 2:26 [[AB]]", "other ~3:8 \"\\u005c[[AB]] then \\u005b[AB]]\""])
+}
+
+test "values other than strings and lists of strings yield no wikilinks" {
+    let source = lines([
+        "---", "nested_list: [[Unquoted]]", "map:", "  inner: \"[[In Map]]\"", "escaped: '\\[[Not A Link]]'", "number: 3",
+        "repeated: \"[[Twice]] [[Twice]]\"", "---",
+    ])
+    assert lines(front_links(source)) == lines(["repeated 7:12 [[Twice]]", "repeated 7:22 [[Twice]]"])
+}

@@ -1,0 +1,886 @@
+/// First pass (`firstpass.rs`): block structure, with candidate inline markup left in the tree.
+namespace doclint.cmark
+
+priv struct Definition {
+    destination: str
+    title: str
+    span: doclint.text.Range
+}
+
+/// State of both passes.
+priv struct Parser {
+    tree: Tree
+    links: Vec<Link>
+    strings: Vec<str>
+    /// Reference definitions in document order; `by_label` maps folded labels to them.
+    definitions: Vec<Definition>
+    by_label: Map<str, u64>
+    footnotes: Set<str>
+
+    /// Where the content of an empty list item could start.
+    begin_list_item: Option<u64>
+    last_line_blank: bool
+
+    guard: HtmlGuard
+    /// Bytes that reference links may still copy, so that they cannot grow quadratically.
+    expansion_left: u64
+}
+
+priv fn parse_blocks(s: str) -> Parser {
+    let p = Parser {
+        tree: new_tree(s.len() / 32 + 128),
+        links: [], strings: [], definitions: [], by_label: Map.new(), footnotes: Set.new(),
+        begin_list_item: .None, last_line_blank: false,
+        guard: HtmlGuard {}, expansion_left: if s.len() > 100_000 { s.len() } else { 100_000 },
+    }
+    let ix: u64 = 0
+    while ix < s.len() { ix = parse_block(mut p, s, ix) }
+    while !p.tree.spine.is_empty() { close_block(mut p, ix) }
+    p
+}
+
+priv fn keep_string(mut p: Parser, move s: str) -> u64 {
+    p.strings.push(s)
+    p.strings.len() - 1
+}
+
+/// Adds a childless block and returns the offset after it.
+priv fn leaf(mut p: Parser, start: u64, end: u64, body: Body) -> u64 {
+    let _ = tree_append(mut p.tree, node(start, end, body))
+    end
+}
+
+/// Opens a block whose end is set when it closes.
+priv fn open_block(mut p: Parser, start: u64, body: Body) -> u64 {
+    let ix = tree_append(mut p.tree, node(start, 0, body))
+    tree_push(mut p.tree)
+    ix
+}
+
+/// Closes the innermost open block at `end`.
+priv fn close_block(mut p: Parser, end: u64) {
+    let ix = tree_pop(mut p.tree)
+    p.tree.nodes[ix].end = end
+    if p.tree.nodes[ix].body is .List { tight: true, .. } {
+        tighten_items(mut p.tree, ix)
+        p.begin_list_item = .None
+    }
+}
+
+/// Paragraphs directly in the items of a tight list yield no events.
+priv fn tighten_items(mut t: Tree, list: u64) {
+    let item = t.nodes[list].child
+    while item != 0 {
+        let n = t.nodes[item].child
+        while n != 0 {
+            if t.nodes[n].body is .Paragraph { t.nodes[n].body = .TightParagraph }
+            n = t.nodes[n].next
+        }
+        item = t.nodes[item].next
+    }
+}
+
+priv fn loosen(mut t: Tree, list: u64) {
+    if t.nodes[list].body is .List { last_line_empty, ch, index, .. } {
+        t.nodes[list].body = .List { tight: false, last_line_empty, ch, index }
+    }
+}
+
+/// Closes a directly open list, and marks the enclosing one loose after a blank line.
+priv fn finish_list(mut p: Parser, end: u64) {
+    finish_empty_item(mut p)
+    if p.tree.nodes[tree_up(p.tree)].body is .List { .. } { close_block(mut p, end) }
+    if !p.last_line_blank { return }
+    let n = p.tree.spine.len()
+    if n >= 2 { loosen(mut p.tree, p.tree.spine[n - 2]) }
+    p.last_line_blank = false
+}
+
+/// A list item can begin with at most one blank line.
+priv fn finish_empty_item(mut p: Parser) {
+    if p.begin_list_item is .Some(begin) {
+        if p.last_line_blank && p.tree.nodes[tree_up(p.tree)].body is .ListItem(_) { close_block(mut p, begin) }
+    }
+    p.begin_list_item = .None
+}
+
+/// Continues the open list when it has the same marker, or starts one.
+priv fn continue_list(mut p: Parser, start: u64, m: ListMarker) {
+    finish_empty_item(mut p)
+    let up = tree_up(p.tree)
+    if up != 0 {
+        if p.tree.nodes[up].body is .List { ch, .. } {
+            if ch == m.ch {
+                if p.last_line_blank {
+                    loosen(mut p.tree, up)
+                    p.last_line_blank = false
+                }
+                return
+            }
+        }
+        finish_list(mut p, start)
+    }
+    let _ = open_block(mut p, start, .List { tight: true, last_line_empty: false, ch: m.ch, index: m.index })
+    p.last_line_blank = false
+}
+
+/// Parses the block that starts on the line at `from` and returns the offset after it.
+priv fn parse_block(mut p: Parser, s: str, from: u64) -> u64 {
+    let b: [u8] = s
+    let start = from
+    let line = line_start(start)
+    let continued = scan_containers(mut p.tree, mut line, b, true)
+    while p.tree.spine.len() > continued { close_block(mut p, start) }
+
+    // New containers.
+    loop {
+        let save = line
+        let indent = scan_space_upto(mut line, b, 4)
+        if indent >= 4 {
+            line = save
+            break
+        }
+        let at_marker = line.ix
+        if open_footnote(mut p, s, at_marker) is .Some(after) {
+            start = after
+            line = line_start(after)
+            continue
+        }
+        if scan_list_marker(mut line, b, indent) is .Some(m) {
+            let after = line.ix
+            continue_list(mut p, at_marker - indent, m)
+            let item = open_block(mut p, at_marker - indent, .ListItem(m.indent))
+            p.tree.nodes[item].end = after
+            if after_blank_line(b, after) is .Some(next) {
+                p.begin_list_item = .Some(next)
+                return next
+            }
+            if scan_task_marker(mut line, b) is .Some(done) {
+                let task = node(after, line.ix, .TaskListMarker(done))
+                if after_blank_line(b, line.ix) is .Some(next) {
+                    let _ = tree_append(mut p.tree, task)
+                    p.begin_list_item = .Some(next)
+                    return next
+                }
+                scan_all_space(mut line, b)
+                return parse_paragraph(mut p, s, line.ix, .Some(task))
+            }
+        } else if scan_quote_marker(mut line, b) {
+            finish_list(mut p, start)
+            let _ = open_block(mut p, at_marker, .BlockQuote)
+        } else {
+            line = save
+            break
+        }
+    }
+
+    if after_blank_line(b, line.ix) is .Some(next) {
+        let up = tree_up(p.tree)
+        match p.tree.nodes[up].body {
+            .BlockQuote => (),
+            .ListItem(_) if p.begin_list_item.is_some() => {
+                p.last_line_blank = true
+                // A blank item can hold nothing else, so later lines keep their indentation.
+                p.tree.nodes[up].body = .ListItem(0)
+            },
+            _ => { p.last_line_blank = true },
+        }
+        return next
+    }
+
+    let held = line.spaces
+    let indent = scan_space_upto(mut line, b, 4)
+    let ix = line.ix
+    if indent == 4 {
+        finish_list(mut p, start)
+        return parse_indented_code(mut p, s, ix, line.spaces)
+    }
+    if b[ix] == '<' {
+        let end_tag = html_end_tag(b, ix + 1)
+        let is_html = end_tag.is_some() || opens_html_block(b, ix + 1) || opens_tag_block(mut p.tree, b, ix)
+        if is_html {
+            finish_list(mut p, start)
+            return parse_html_block(mut p, s, ix, end_tag, if held > indent { held } else { indent })
+        }
+    }
+    let (is_rule, rule_end) = scan_rule(b, ix)
+    if is_rule {
+        finish_list(mut p, start)
+        return leaf(mut p, ix, rule_end, .Rule)
+    }
+    if scan_atx_heading(b, ix) is .Some(level) {
+        finish_list(mut p, start)
+        return parse_atx_heading(mut p, s, ix, level)
+    }
+    if scan_code_fence(b, ix) is .Some(length) {
+        finish_list(mut p, start)
+        return parse_fenced_code(mut p, s, ix, indent, length)
+    }
+    while parse_definition(mut p, s, line.ix) is .Some(after) {
+        // A definition continues lazily, as if it were a paragraph.
+        let .Some(next) = after_blank_line(b, after) else {
+            finish_list(mut p, start)
+            return after
+        }
+        let .Some(lazy) = lazy_line(mut p.tree, s, next) else {
+            finish_list(mut p, start)
+            return next
+        }
+        line = lazy
+        start = next
+    }
+    parse_paragraph(mut p, s, line.ix, .None)
+}
+
+/// Whether a complete tag stands alone on the line at `from`.
+priv fn opens_tag_block(mut t: Tree, b: [u8], from: u64) -> bool {
+    match scan_html_tag(mut t, b, from, false) {
+        .Some(end) => after_blank_line(b, end).is_some(),
+        .None => false,
+    }
+}
+
+/// The line at `from` past its containers and indentation, when it continues a paragraph.
+priv fn lazy_line(mut t: Tree, s: str, from: u64) -> Option<LineStart> {
+    let b: [u8] = s
+    let line = line_start(from)
+    let same = scan_containers(mut t, mut line, b, false) == t.spine.len()
+    if !scan_space(mut line, b, 4) && interrupts_paragraph(mut t, s, line.ix, same) { return .None }
+    if after_blank_line(b, line.ix).is_some() { return .None }
+    scan_all_space(mut line, b)
+    .Some(line)
+}
+
+/// Whether the text at `from` starts a block that ends a paragraph. `same` tells whether the
+/// line continues every open container.
+priv fn interrupts_paragraph(mut t: Tree, s: str, from: u64, same: bool) -> bool {
+    interrupts_table(mut t, s, from, same) || starts_table(mut t, s, from)
+}
+
+/// Like `interrupts_paragraph`, for places where a table cannot start.
+priv fn interrupts_table(mut t: Tree, s: str, from: u64, same: bool) -> bool {
+    let b: [u8] = s
+    if after_eol(b, from).is_some() { return true }
+    let c = b[from]
+    if c == '>' { return true }
+    if c == '*' || c == '-' || c == '_' {
+        let (is_rule, _) = scan_rule(b, from)
+        if is_rule { return true }
+    }
+    if scan_atx_heading(b, from).is_some() || scan_code_fence(b, from).is_some() { return true }
+    if scan_list_item(b, from) is .Some(item) {
+        if !same || in_table(t) { return true }
+        // Neither an empty item nor a number other than 1 interrupts.
+        let (content, ch, index) = item
+        if (ch == '*' || ch == '-' || ch == '+' || index == 1) && after_blank_line(b, content).is_none() { return true }
+    }
+    if c == '<' { return html_end_tag(b, from + 1).is_some() || opens_html_block(b, from + 1) }
+    if c == '[' && at(b, from + 1) == '^' {
+        if scan_label(mut t, s, from + 2, .Refuse) is .Some(label) { return at(b, label.end) == ':' }
+    }
+    false
+}
+
+/// Whether a table whose header starts with `|` is at `from`.
+priv fn starts_table(mut t: Tree, s: str, from: u64) -> bool {
+    let b: [u8] = s
+    if at(b, from) != '|' { return false }
+    let pipes: u64 = 0
+    let last_pipe = from
+    let escaped = false
+    let i = from
+    while i < b.len() && b[i] != '\n' && b[i] != '\r' {
+        if b[i] == '\\' {
+            escaped = true
+        } else {
+            if b[i] == '|' && !escaped {
+                pipes += 1
+                last_pipe = i
+            }
+            escaped = false
+        }
+        i += 1
+    }
+    if i >= b.len() { return false }
+    let line = line_start(after_eol(b, i) ?? i)
+    if scan_containers(mut t, mut line, b, false) != t.spine.len() { return false }
+    match scan_table_head(b, line.ix) {
+        .Some((_, columns)) => columns == header_columns(b, pipes, from, last_pipe),
+        .None => false,
+    }
+}
+
+/// Columns of a header row with `pipes` pipes, the outer ones not counted.
+priv fn header_columns(b: [u8], pipes: u64, from: u64, last_pipe: u64) -> u64 {
+    let inner = if at(b, skip_blanks(b, from)) == '|' { pipes - 1 } else { pipes }
+    if after_blank_line(b, last_pipe + 1).is_some() { inner } else { inner + 1 }
+}
+
+/// Parses a paragraph, a setext heading, or a table.
+priv fn parse_paragraph(mut p: Parser, s: str, from: u64, task: Option<Node>) -> u64 {
+    let b: [u8] = s
+    finish_list(mut p, from)
+    let paragraph = open_block(mut p, from, .Paragraph)
+    if task is .Some(marker) { let _ = tree_append(mut p.tree, marker) }
+    let ix = from
+    loop {
+        let (next, stop) = parse_line(mut p, s, ix, if ix == from { .Scan } else { .Off })
+        if stop is .Some(Node { body: .Table(columns), .. }) {
+            p.tree.nodes[paragraph].body = .Table(columns)
+            // The cells are parsed again, one by one.
+            p.tree.nodes[paragraph].child = 0
+            p.tree.cur = 0
+            if parse_table(mut p, s, columns, ix, next) is .Some(end) { return end }
+        }
+        ix = next
+        let line = line_start(ix)
+        let same = scan_containers(mut p.tree, mut line, b, false) == p.tree.spine.len()
+        // A backslash is a line break only when the paragraph goes on.
+        let backslash: Option<u64> = match stop {
+            .Some(Node { body: .HardBreak(true), start, .. }) => .Some(start),
+            _ => .None,
+        }
+        if !scan_space(mut line, b, 4) {
+            if same {
+                if parse_setext(mut p, b, line.ix, paragraph, backslash.is_some()) is .Some(end) {
+                    if backslash is .Some(i) { tree_append_text(mut p.tree, i, i + 1, false) }
+                    close_block(mut p, end)
+                    return end
+                }
+            }
+            if interrupts_paragraph(mut p.tree, s, line.ix, same) {
+                if backslash is .Some(i) { tree_append_text(mut p.tree, i, i + 1, false) }
+                break
+            }
+        }
+        scan_all_space(mut line, b)
+        if at_eol(line, b) {
+            if backslash is .Some(i) { tree_append_text(mut p.tree, i, i + 1, false) }
+            break
+        }
+        ix = line.ix
+        if stop is .Some(item) { let _ = tree_append(mut p.tree, item) }
+    }
+    close_block(mut p, ix)
+    ix
+}
+
+/// Turns the paragraph above the underline at `from` into a heading and returns its end.
+priv fn parse_setext(mut p: Parser, b: [u8], from: u64, paragraph: u64, keep_blanks: bool) -> Option<u64> {
+    let .Some((end, level)) = scan_setext(b, from) else { return .None }
+    let last = p.tree.cur
+    if last != 0 && !keep_blanks {
+        let text_end = p.tree.nodes[last].end
+        p.tree.nodes[last].end = text_end - trailing_blanks(b, p.tree.nodes[paragraph].start, text_end)
+    }
+    p.tree.nodes[paragraph].body = .Heading(level)
+    .Some(end)
+}
+
+/// Parses the rows of the open table. `head` is its header row and `from` its first body row.
+priv fn parse_table(mut p: Parser, s: str, columns: u64, head: u64, from: u64) -> Option<u64> {
+    let filled: u64 = 0
+    let .Some((_, head_row)) = parse_table_row(mut p, s, head, columns, mut filled) else { return .None }
+    p.tree.nodes[head_row].body = .TableHead
+    let b: [u8] = s
+    let ix = from
+    loop {
+        let line = line_start(ix)
+        if scan_containers(mut p.tree, mut line, b, false) != p.tree.spine.len() { break }
+        scan_all_space(mut line, b)
+        if interrupts_table(mut p.tree, s, line.ix, true) { break }
+        let .Some((next, _)) = parse_table_row(mut p, s, line.ix, columns, mut filled) else { break }
+        ix = next
+    }
+    close_block(mut p, ix)
+    .Some(ix)
+}
+
+/// Parses one row and returns the offset after it and its node. Missing cells are filled in up
+/// to a limit for the whole table, against quadratic output.
+priv fn parse_table_row(mut p: Parser, s: str, from: u64, columns: u64, mut filled: u64) -> Option<(u64, u64)> {
+    let b: [u8] = s
+    let ix = from
+    let cells: u64 = 0
+    let last_cell: u64 = 0
+    let before = p.tree.cur
+    let row = open_block(mut p, ix, .TableRow)
+    loop {
+        if at(b, ix) == '|' { ix += 1 }
+        let start = ix
+        ix = skip_blanks(b, ix)
+        if after_eol(b, ix) is .Some(next) {
+            ix = next
+            break
+        }
+        let cell = open_block(mut p, start, .TableCell)
+        let (next, _) = parse_line(mut p, s, ix, .Active)
+        p.tree.nodes[cell].end = next
+        let _ = tree_pop(mut p.tree)
+        ix = next
+        cells += 1
+        if cells == columns { last_cell = cell }
+    }
+    if before != 0 && cells == 0 {
+        close_block(mut p, ix)
+        p.tree.nodes[before].next = 0
+        return .None
+    }
+    while cells < columns {
+        if filled >= 0x40000 { return .None }
+        filled += 1
+        cells += 1
+        let _ = leaf(mut p, ix, ix, .TableCell)
+    }
+    if last_cell != 0 { p.tree.nodes[last_cell].next = 0 }
+    close_block(mut p, ix)
+    .Some((ix, row))
+}
+
+/// How a line treats pipes.
+@derive(Copy, Eq)
+priv enum TableMode {
+    /// The first line of a paragraph, which may be a table header.
+    Scan
+    /// A table row.
+    Active
+    Off
+}
+
+@inline
+priv fn is_special(c: u8) -> bool {
+    match c {
+        '\n' => true, '\r' => true, '*' => true, '_' => true, '&' => true, '\\' => true, '[' => true,
+        ']' => true, '<' => true, '!' => true, '`' => true, '|' => true, '~' => true, _ => false,
+    }
+}
+
+/// Adds the text and candidate markup of one line or table cell. Returns the offset after it and
+/// the line break, which belongs to the tree only if the paragraph goes on.
+priv fn parse_line(mut p: Parser, s: str, from: u64, mode: TableMode) -> (u64, Option<Node>) {
+    let b: [u8] = s
+    let pipes: u64 = 0
+    let last_pipe = from
+    // Start of the text not added yet, and whether a backslash precedes it.
+    let text = from
+    let escaped = false
+    let ix = from
+    while ix < b.len() {
+        let c = b[ix]
+        if !is_special(c) {
+            ix += 1
+            continue
+        }
+        if c == '\n' || c == '\r' {
+            if mode is .Active { break }
+            let end = after_eol(b, ix) ?? ix
+            let backslashes: u64 = 0
+            while backslashes < ix && b[ix - 1 - backslashes] == '\\' { backslashes += 1 }
+            if backslashes % 2 == 1 && end < b.len() {
+                tree_append_text(mut p.tree, text, ix - 1, escaped)
+                return (end, .Some(node(ix - 1, end, .HardBreak(true))))
+            }
+            if mode is .Scan && pipes > 0 {
+                let line = line_start(end)
+                if scan_containers(mut p.tree, mut line, b, false) == p.tree.spine.len() {
+                    if scan_table_head(b, line.ix) is .Some((head_end, columns)) {
+                        if columns == header_columns(b, pipes, from, last_pipe) {
+                            return (head_end, .Some(node(ix, head_end, .Table(columns))))
+                        }
+                    }
+                }
+            }
+            let blanks = trailing_blanks(b, 0, ix)
+            tree_append_text(mut p.tree, text, ix - blanks, escaped)
+            return if blanks >= 2 {
+                (end, .Some(node(ix - blanks, end, .HardBreak(false))))
+            } else {
+                (end, .Some(node(ix, end, .SoftBreak)))
+            }
+        }
+        if c == '\\' {
+            let next = at(b, ix + 1)
+            if !is_punct(next) {
+                ix += 1
+                continue
+            }
+            tree_append_text(mut p.tree, text, ix, escaped)
+            if next == '`' {
+                let count = run_length(b, ix + 1, '`')
+                let _ = leaf(mut p, ix + 1, ix + 1 + count, .MaybeCode { count, escaped: true })
+                ix += 1 + count
+                text = ix
+                escaped = false
+            } else if next == '|' && mode is .Active {
+                // Tables drop the backslash of `\|` before inline markup is read.
+                text = ix + 1
+                escaped = false
+                ix += 2
+            } else if next == '\\' && at(b, ix + 2) == '|' && mode is .Active {
+                text = ix + 2
+                escaped = true
+                ix += 3
+            } else {
+                text = ix + 1
+                escaped = true
+                ix += 2
+            }
+            continue
+        }
+        if c == '*' || c == '_' || c == '~' {
+            let count = run_length(b, ix, c)
+            let can_open = can_open_run(s, from, ix, count, mode)
+            let can_close = can_close_run(s, from, ix, count, mode)
+            if (can_open || can_close) && (c != '~' || count <= 2) {
+                tree_append_text(mut p.tree, text, ix, escaped)
+                escaped = false
+                for i in 0..count {
+                    let _ = leaf(mut p, ix + i, ix + i + 1, .MaybeEmphasis { count: count - i, can_open, can_close })
+                }
+                text = ix + count
+            }
+            ix += count
+            continue
+        }
+        if c == '|' {
+            if ix != 0 && b[ix - 1] == '\\' {
+                ix += 1
+                continue
+            }
+            if mode is .Active { break }
+            last_pipe = ix
+            pipes += 1
+            ix += 1
+            continue
+        }
+        // The rest add one node each.
+        let found: Option<Node> = if c == '`' {
+            let count = run_length(b, ix, '`')
+            .Some(node(ix, ix + count, .MaybeCode { count, escaped: false }))
+        } else if c == '<' {
+            if at(b, ix + 1) == '\\' { .None } else { .Some(node(ix, ix + 1, .MaybeHtml)) }
+        } else if c == '!' {
+            if at(b, ix + 1) == '[' { .Some(node(ix, ix + 2, .MaybeImage)) } else { .None }
+        } else if c == '[' {
+            .Some(node(ix, ix + 1, .MaybeLinkOpen))
+        } else if c == ']' {
+            .Some(node(ix, ix + 1, .MaybeLinkClose(true)))
+        } else if scan_entity(b, ix) is .Some(e) {
+            let decoded = ""
+            push_entity(mut decoded, e)
+            .Some(node(ix, e.end, .SynthesizedText(keep_string(mut p, move decoded))))
+        } else {
+            .None
+        }
+        if found is .Some(n) {
+            tree_append_text(mut p.tree, text, ix, escaped)
+            escaped = false
+            let _ = tree_append(mut p.tree, n)
+            ix = n.end
+            text = ix
+        } else {
+            ix += 1
+        }
+    }
+    let end = ix - trailing_blanks(b, text, ix)
+    tree_append_text(mut p.tree, text, end, escaped)
+    (ix, .None)
+}
+
+/// Whether the character at `ix` follows a pipe that separates cells.
+priv fn after_cell_pipe(b: [u8], from: u64, ix: u64) -> bool {
+    ix > from && b[ix - 1] == '|' && !(ix > from + 1 && b[ix - 2] == '\\')
+}
+
+/// Whether the delimiter run of `count` bytes at `ix` can open emphasis. `from` is the start of
+/// the line or cell.
+priv fn can_open_run(s: str, from: u64, ix: u64, count: u64, mode: TableMode) -> bool {
+    if ix + count >= s.len() { return false }
+    let next = std.text.scalar_at(s, ix + count)
+    if doclint.text.is_space(next) { return false }
+    if ix == from { return true }
+    if mode is .Active {
+        if after_cell_pipe(s, from, ix) { return true }
+        if next == '|' { return false }
+    }
+    let c = s.byte(ix)
+    if c == '*' && !is_punctuation(next) { return true }
+    if c == '~' && count > 1 { return true }
+    let previous = std.text.scalar_at(s, std.text.char_start_before(s, ix))
+    if c == '~' && previous == '~' && !is_punctuation(next) { return true }
+    doclint.text.is_space(previous) || is_punctuation(previous)
+}
+
+priv fn can_close_run(s: str, from: u64, ix: u64, count: u64, mode: TableMode) -> bool {
+    if ix == from { return false }
+    let previous = std.text.scalar_at(s, std.text.char_start_before(s, ix))
+    if doclint.text.is_space(previous) { return false }
+    if ix + count >= s.len() { return true }
+    let next = std.text.scalar_at(s, ix + count)
+    if mode is .Active {
+        if after_cell_pipe(s, from, ix) { return false }
+        if next == '|' { return true }
+    }
+    let c = s.byte(ix)
+    if (c == '*' || (c == '~' && count > 1)) && !is_punctuation(previous) { return true }
+    if c == '~' && previous == '~' { return true }
+    doclint.text.is_space(next) || is_punctuation(next)
+}
+
+priv fn parse_atx_heading(mut p: Parser, s: str, from: u64, level: u8) -> u64 {
+    let b: [u8] = s
+    let ix = from + level.to_u64()
+    if after_eol(b, ix) is .Some(end) { return leaf(mut p, from, end, .Heading(level)) }
+    let start = skip_blanks(b, ix)
+    let heading = open_block(mut p, from, .Heading(level))
+    let (end, stop) = parse_line(mut p, s, start, .Off)
+    if stop is .Some(Node { body: .HardBreak(true), start, end, .. }) {
+        tree_append_text(mut p.tree, start, end, false)
+    }
+    p.tree.nodes[heading].end = end
+    let last = p.tree.cur
+    if last == 0 {
+        let _ = tree_pop(mut p.tree)
+        return end
+    }
+    // Drop the closing `#` run and the blanks around it.
+    let limit = end
+    while limit > start && (b[limit - 1] == '\n' || b[limit - 1] == '\r' || b[limit - 1] == ' ') { limit -= 1 }
+    let closer = limit
+    while closer > start && b[closer - 1] == '#' { closer -= 1 }
+    let spaces = closer
+    while spaces > start && b[spaces - 1] == ' ' { spaces -= 1 }
+    if closer == start { limit = start } else if spaces < closer { limit = spaces }
+    p.tree.nodes[last].end = limit
+    let _ = tree_pop(mut p.tree)
+    if limit == start {
+        p.tree.nodes.truncate(p.tree.nodes.len() - 1)
+        p.tree.nodes[heading].child = 0
+    }
+    end
+}
+
+/// Parses an HTML block. One with an `end_tag` runs through the line that holds it, any other
+/// ends at a blank line.
+priv fn parse_html_block(mut p: Parser, s: str, from: u64, end_tag: Option<str>, spaces: u64) -> u64 {
+    let b: [u8] = s
+    let _ = open_block(mut p, from, .HtmlBlock)
+    let ix = from
+    let indent = spaces
+    let end: u64 = 0
+    loop {
+        let start = ix
+        ix = next_line(b, ix)
+        append_content(mut p, b, indent, start, ix, true)
+        let line = line_start(ix)
+        end = ix
+        if scan_containers(mut p.tree, mut line, b, false) < p.tree.spine.len() { break }
+        let next = line.ix
+        if end_tag is .Some(tag) {
+            if std.text.find_sub_in(s, start, ix, tag).is_some() { break }
+            if next == b.len() {
+                end = next
+                break
+            }
+        } else {
+            if at_eol(line, b) { break }
+            if after_blank_line(b, next).is_some() {
+                end = next
+                break
+            }
+        }
+        ix = next
+        indent = line.spaces
+    }
+    close_block(mut p, end)
+    ix
+}
+
+priv fn parse_indented_code(mut p: Parser, s: str, from: u64, spaces: u64) -> u64 {
+    let b: [u8] = s
+    let _ = open_block(mut p, from, .Indented)
+    p.last_line_blank = false
+    let ix = from
+    let indent = spaces
+    let last: u64 = 0
+    let end: u64 = 0
+    loop {
+        let start = ix
+        ix = next_line(b, ix)
+        append_content(mut p, b, indent, start, ix, false)
+        if !p.last_line_blank {
+            last = p.tree.cur
+            end = ix
+        }
+        let line = line_start(ix)
+        if scan_containers(mut p.tree, mut line, b, false) < p.tree.spine.len() { break }
+        if !(scan_space(mut line, b, 4) || at_eol(line, b)) { break }
+        if line.ix == b.len() { break }
+        ix = line.ix
+        indent = line.spaces
+        p.last_line_blank = after_blank_line(b, ix).is_some()
+    }
+    // Trailing blank lines are not content.
+    if last != 0 {
+        p.tree.nodes[last].next = 0
+        p.tree.nodes[last].end = end
+    }
+    close_block(mut p, end)
+    ix
+}
+
+priv fn parse_fenced_code(mut p: Parser, s: str, from: u64, indent: u64, length: u64) -> u64 {
+    let b: [u8] = s
+    let c = b[from]
+    let info_start = skip_blanks(b, from + length)
+    let ix = next_line(b, info_start)
+    let info_end = ix
+    while info_end > info_start && is_ws(b[info_end - 1]) { info_end -= 1 }
+    let info = unescape(s, doclint.text.range(info_start, info_end), in_table(p.tree))
+    let kept = keep_string(mut p, move info)
+    let _ = open_block(mut p, from, .Fenced(kept))
+    loop {
+        let line = line_start(ix)
+        if scan_containers(mut p.tree, mut line, b, false) < p.tree.spine.len() {
+            close_block(mut p, ix)
+            return ix
+        }
+        let _ = scan_space(mut line, b, indent)
+        let close = line
+        if !scan_space(mut close, b, 4 - indent) {
+            if scan_closing_fence(b, close.ix, c, length) is .Some(end) {
+                close_block(mut p, end)
+                return after_blank_line(b, end) ?? end
+            }
+        }
+        ix = next_line(b, line.ix)
+        append_content(mut p, b, line.spaces, line.ix, ix, false)
+    }
+}
+
+/// Adds a line of code or HTML behind `spaces` columns of a split tab, with CRLF read as LF.
+priv fn append_content(mut p: Parser, b: [u8], spaces: u64, start: u64, end: u64, html: bool) {
+    if spaces > 0 {
+        let kept = keep_string(mut p, std.text.repeat(" ", spaces))
+        let _ = leaf(mut p, start, start, .SynthesizedText(kept))
+    }
+    let crlf = end >= 2 && b[end - 2] == '\r'
+    let middle = if crlf { end - 2 } else { end }
+    if html {
+        let _ = leaf(mut p, start, middle, .Html)
+        if crlf { let _ = leaf(mut p, end - 1, end, .Html) }
+    } else {
+        tree_append_text(mut p.tree, start, middle, false)
+        if crlf { tree_append_text(mut p.tree, end - 1, end, false) }
+    }
+}
+
+/// Opens the footnote definition at `from` and returns the offset after its `[^label]:`.
+priv fn open_footnote(mut p: Parser, s: str, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    if at(b, from) != '[' || at(b, from + 1) != '^' { return .None }
+    let .Some(label) = scan_label(mut p.tree, s, from + 2, .Refuse) else { return .None }
+    if at(b, label.end) != ':' { return .None }
+    finish_list(mut p, from)
+    if p.tree.nodes[tree_up(p.tree)].body is .FootnoteDefinition(_) { close_block(mut p, from) }
+    let _ = p.footnotes.insert(fold_label(label.text))
+    let after = skip_blanks(b, label.end + 1)
+    let kept = keep_string(mut p, label.text.clone())
+    let _ = open_block(mut p, from, .FootnoteDefinition(kept))
+    .Some(after)
+}
+
+/// Records the reference definition at `from` and returns the offset after it. The first
+/// definition of a label wins.
+priv fn parse_definition(mut p: Parser, s: str, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    if at(b, from) != '[' { return .None }
+    let .Some(label) = scan_label(mut p.tree, s, from + 1, .ContinueParagraph) else { return .None }
+    if at(b, label.end) != ':' { return .None }
+    let table = in_table(p.tree)
+    let .Some((start, _)) = definition_space(mut p.tree, s, label.end + 1) else { return .None }
+    let .Some((after, written)) = scan_destination(b, start) else { return .None }
+    if after == start { return .None }
+    let end = after
+    let title = ""
+    if definition_space(mut p.tree, s, after) is .Some((next, breaks)) {
+        let lines = if after == s.len() { breaks + 1 } else { breaks }
+        if next == after && lines == 0 { return .None }
+        if lines <= 1 {
+            let found = false
+            if definition_title(mut p.tree, s, next) is .Some(t) {
+                if after_blank_line(b, t.end).is_some() {
+                    end = t.end
+                    title = unescape(t.text, doclint.text.range(0, t.text.len()), table)
+                    found = true
+                }
+            }
+            if !found && lines == 0 { return .None }
+        }
+    }
+    let key = fold_label(label.text)
+    if !p.by_label.contains(key) {
+        p.by_label.insert(key, p.definitions.len())
+        let destination = unescape(s, written, table)
+        p.definitions.push(Definition { destination, title, span: doclint.text.range(from, end) })
+    }
+    .Some(end)
+}
+
+/// Offset after the whitespace at `from`, which may hold one line break, and the number of
+/// line breaks.
+priv fn definition_space(mut t: Tree, s: str, from: u64) -> Option<(u64, u64)> {
+    let b: [u8] = s
+    let i = from
+    let breaks: u64 = 0
+    loop {
+        i = skip_blanks(b, i)
+        let .Some(next) = after_eol(b, i) else { return .Some((i, breaks)) }
+        breaks += 1
+        if breaks > 1 { return .None }
+        let line = line_start(next)
+        let same = scan_containers(mut t, mut line, b, false) == t.spine.len()
+        if !scan_space(mut line, b, 4) {
+            if interrupts_paragraph(mut t, s, line.ix, same) || scan_setext(b, line.ix).is_some() { return .None }
+        }
+        i = line.ix
+    }
+}
+
+/// Reads the title of a reference definition at `from`, still escaped.
+priv fn definition_title(mut t: Tree, s: str, from: u64) -> Option<Label> {
+    let b: [u8] = s
+    let open = at(b, from)
+    if open != '\'' && open != '"' && open != '(' { return .None }
+    let close: u8 = if open == '(' { ')' } else { open }
+    let text = ""
+    let mark = from + 1
+    let i = from + 1
+    while i < b.len() {
+        let c = b[i]
+        if c == '(' && open == '(' { return .None }
+        if c == close {
+            text.push(s[mark..i])
+            return .Some(Label { end: i + 1, text })
+        }
+        if after_eol(b, i) is .Some(next) {
+            text.push(s[mark..i])
+            text.push("\n")
+            let line = line_start(next)
+            let same = scan_containers(mut t, mut line, b, false) == t.spine.len()
+            if !scan_space(mut line, b, 4) {
+                if interrupts_paragraph(mut t, s, line.ix, same) || scan_setext(b, line.ix).is_some() { return .None }
+            }
+            scan_all_space(mut line, b)
+            i = line.ix
+            mark = i
+            if after_blank_line(b, i).is_some() { return .None }
+        } else if c == '\\' {
+            i += 1
+            if i < b.len() && b[i] != '\r' && b[i] != '\n' { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
