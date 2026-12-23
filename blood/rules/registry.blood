@@ -102,7 +102,7 @@ priv fn registry_entries(rule: doclint.config.RegistryRule, settings: doclint.co
         if !leads_nowhere(link.outcome) { continue }
         let entry = written(link)
         // An excused entry is hidden later, so it must not stand for its repeats.
-        if !excuses(doc, rule.header.id, link.span.position()) && !broken.insert(entry.clone()) { continue }
+        if !doc.excuses(rule.header.id, link.span.position()) && !broken.insert(entry.clone()) { continue }
         out.push(custom(rule.header, doc.path, Report {
             position: link.span.position(), identity: .RegistryEntry(entry.clone()),
             message: "index entry `$entry` leads to no existing $noun",

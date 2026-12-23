@@ -21,7 +21,7 @@ priv fn apply_exceptions(policy: doclint.config.CompiledPolicy, docs: doclint.wo
     for f in move findings {
         if docs.find(f.file) is .Some(at) {
             let code = f.code.code()
-            if excuses(docs.docs[at], code, f.position) {
+            if docs.docs[at].excuses(code, f.position) {
                 if f.position is .At { line, .. } { used.insert(use_key(at, code, line)) }
                 excused += 1
                 continue

@@ -182,8 +182,8 @@ test "exceptions excuse one rule on one line" {
     let source = "x <!-- e -->\ny\n"
     let doc = plain_doc("a.md", source)
     doc.exceptions = [exception_at(source, "<!-- e -->", "terms", .Some(2))]
-    assert excuses(doc, "terms", doclint.Position.at(2, 9)) && !excuses(doc, "terms", doclint.Position.at(3, 1))
-    assert !excuses(doc, "other", doclint.Position.at(2, 1)) && !excuses(doc, "terms", .Document)
+    assert doc.excuses("terms", doclint.Position.at(2, 9)) && !doc.excuses("terms", doclint.Position.at(3, 1))
+    assert !doc.excuses("other", doclint.Position.at(2, 1)) && !doc.excuses("terms", .Document)
     assert exception_problem(doc.exceptions[0]) == ("exception for `terms` excuses nothing on line 2", "delete it, or move it to the line above the finding")
     let last = exception_at(source, "<!-- e -->", "terms", .None)
     assert exception_problem(last).0 == "exception for `terms` excuses nothing: no text follows it"

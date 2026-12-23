@@ -55,15 +55,6 @@ priv fn trailing_slash(o: doclint.workspace.LinkOutcome) -> bool {
     }
 }
 
-/// `true` when an inline exception of `doc` hides a finding of the rule `code` at `position`.
-priv fn excuses(doc: doclint.workspace.LoadedDoc, code: str, position: doclint.Position) -> bool {
-    let .At { line, .. } = position else { return false }
-    for e in doc.exceptions {
-        if e.excuse is .Valid { rule, line: at } { if at == .Some(line) && rule.code() == code { return true } }
-    }
-    false
-}
-
 /// Position of a frontmatter line; YAML entries carry a line but no column.
 priv fn at_line(line: u64) -> doclint.Position { doclint.Position.at(line, 1) }
 

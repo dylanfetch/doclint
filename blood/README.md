@@ -33,7 +33,7 @@ blood build -o ./doclint
 - **Semantic checks need `sh` and `curl`.** HTTPS requests run the system `curl`, with its certificates and proxy settings.
 - **`--version`** prints the version without a commit.
 - **Malformed TOML, regexes, and YAML** can be worded differently. YAML that breaks the indentation rules in ways `saphyr` tolerates is an error here.
-- **Names that are not UTF-8:** an empty directory with such a name is an error here.
+- **Names that are not UTF-8:** an empty directory with such a name is an error here, and so is any argument that is not UTF-8.
 
 ## Porting rules
 

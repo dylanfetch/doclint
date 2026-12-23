@@ -14,15 +14,31 @@ priv enum GlobTok {
     /// `/**/`: one separator, or a separator, directories, and a separator.
     MidDirs
     Class { negated: bool, ranges: Vec<(u8, u8)> }
+    Alternates(Vec<Vec<GlobTok>>)
 }
 
-/// Patterns compiled once. `alts` holds the brace-free expansions of all patterns.
+/// One step of a compiled glob. Each reads a byte and goes on to the next step, except `Split`
+/// and `Jump`, which only name the steps to go on with.
+priv enum GlobStep {
+    Byte(u8)
+    NotSlash
+    AnyByte
+    OneOf { negated: bool, ranges: Vec<(u8, u8)> }
+    Split(u64, u64)
+    Jump(u64)
+}
+
+/// A compiled pattern. Every match ends with the literal bytes `tail`, which rules out most paths
+/// before the steps run.
+priv struct GlobProgram { steps: Vec<GlobStep>, tail: Vec<u8> }
+
+/// Patterns compiled once, one program each.
 pub struct GlobList {
     pub patterns: Vec<str>
-    priv alts: Vec<Vec<GlobTok>>
+    priv programs: Vec<GlobProgram>
 }
 
-pub fn GlobList.empty() -> GlobList { GlobList { patterns: [], alts: [] } }
+pub fn GlobList.empty() -> GlobList { GlobList { patterns: [], programs: [] } }
 pub fn GlobList.is_empty(g: GlobList) -> bool { g.patterns.is_empty() }
 
 /// Compiles `patterns`, rejecting empty, absolute, and malformed globs.
@@ -33,14 +49,13 @@ pub fn GlobList.compile(patterns: Vec<str>, context: str) -> GlobList fails { Co
         if pattern.is_empty() || pattern.starts_with("/") {
             fail invalid(context, "glob `$raw` must be a non-empty path relative to the lint root")
         }
-        let expanded = expand(pattern) catch { why => {
+        let parsed = parse_glob(pattern, 0, 0) catch { why => {
             fail invalid(context, "invalid glob: error parsing glob '$pattern': ${why.why}")
         } }
-        for alt in expanded {
-            out.alts.push(tokenize(alt) catch { why => {
-                fail invalid(context, "invalid glob: error parsing glob '$pattern': ${why.why}")
-            } })
-        }
+        let program: Vec<GlobStep> = []
+        // `**` alone matches everything.
+        if parsed.toks.len() == 1 && parsed.toks[0] is .PrefixDirs { push_any_bytes(mut program) } else { push_steps(mut program, parsed.toks) }
+        out.programs.push(GlobProgram { steps: program, tail: literal_tail(parsed.toks) })
         out.patterns.push(pattern)
     }
     out
@@ -54,7 +69,7 @@ pub fn GlobList.compile_non_empty(patterns: Vec<str>, context: str) -> GlobList 
 pub fn GlobList.matches(g: GlobList, path: doclint.RepoPath) -> bool { g.matches_str(path.as_str()) }
 
 pub fn GlobList.matches_str(g: GlobList, path: str) -> bool {
-    for alt in g.alts { if match_from(alt, 0, path, 0) { return true } }
+    for program in g.programs { if ends_in(path, program.tail) && runs_through(program.steps, path) { return true } }
     false
 }
 
@@ -147,165 +162,195 @@ priv fn posix_at(p: str, at: u64) -> Option<(Vec<(u32, u32)>, u64)> {
     .Some((ranges, end + 2))
 }
 
-/// Mark the edges of an expanded alternative, where `**` still counts as a whole segment.
-priv const OPEN: u8 = 1
-priv const CLOSE: u8 = 2
+priv struct GlobSeq { toks: Vec<GlobTok>, end: u64 }
 
-/// Expands `{a,b}` groups, nested ones included, into plain patterns. An empty alternative is
-/// dropped.
-priv fn expand(p: str) -> Vec<str> fails { GlobBad } {
-    let depth: u64 = 0
-    let open: u64 = 0
-    let cuts: Vec<u64> = []
-    let i: u64 = 0
+/// The tokens from `from` to the end of the pattern or, inside `depth` brace groups, to the `,`
+/// or `}` that ends this alternative.
+priv fn parse_glob(p: str, from: u64, depth: u64) -> GlobSeq fails { GlobBad } {
+    let out: Vec<GlobTok> = []
+    let i = from
     while i < p.len() {
         let b = p.byte(i)
         if b == '\\' {
             if i + 1 >= p.len() { fail GlobBad { why: "dangling '\\'" } }
-            i += 1 + std.text.decode_char(p, i + 1).len
-            continue
-        }
-        if b == '[' { i = class_at(p, i)?.end; continue }
-        if b == '{' {
-            if depth == 0 { open = i; cuts = [i] }
-            depth += 1
-        } else if b == ',' && depth == 1 {
-            cuts.push(i)
-        } else if b == '}' {
-            if depth == 0 { fail GlobBad { why: "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)" } }
-            depth -= 1
-            if depth == 0 {
-                cuts.push(i)
-                let heads: Vec<str> = []
-                for k in 0..cuts.len() - 1 {
-                    if cuts[k] + 1 == cuts[k + 1] { continue }
-                    heads.push("\u{1}${doclint.text.cut(p, cuts[k] + 1, cuts[k + 1])}\u{2}")
-                }
-                if heads.is_empty() { heads.push("") }
-                let out: Vec<str> = []
-                for piece in heads {
-                    let whole = "${doclint.text.cut(p, 0, open)}$piece${doclint.text.tail(p, i + 1)}"
-                    for one in expand(whole)? { out.push(one.clone()) }
-                }
-                return out
-            }
-        }
-        i += 1
-    }
-    if depth > 0 { fail GlobBad { why: "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)" } }
-    [p.clone()]
-}
-
-priv fn tokenize(p: str) -> Vec<GlobTok> fails { GlobBad } {
-    let out: Vec<GlobTok> = []
-    let i: u64 = 0
-    while i < p.len() {
-        let d = std.text.decode_char(p, i)
-        if d.c == OPEN || d.c == CLOSE {
-            i += 1
-        } else if d.c == '\\' {
-            if i + 1 >= p.len() { fail GlobBad { why: "dangling '\\'" } }
-            let e = std.text.decode_char(p, i + 1)
-            for k in 0..e.len { out.push(.Lit(p.byte(i + 1 + k))) }
-            i += 1 + e.len
-        } else if d.c == '?' {
+            out.push(.Lit(p.byte(i + 1)))
+            i += 2
+        } else if b == '?' {
             out.push(.Any)
             i += 1
-        } else if d.c == '[' {
+        } else if b == '[' {
             let class = class_at(p, i)?
             out.push(class.tok.clone())
             i = class.end
-        } else if d.c == '*' {
-            if i + 1 >= p.len() || p.byte(i + 1) != '*' { out.push(.Star); i += 1; continue }
+        } else if b == '{' {
+            let parts: Vec<Vec<GlobTok>> = []
+            loop {
+                let part = parse_glob(p, i + 1, depth + 1)?
+                parts.push(part.toks.clone())
+                i = part.end
+                if p.byte(i) == '}' { break }
+            }
+            out.push(.Alternates(parts))
+            i += 1
+        } else if b == '}' && depth == 0 {
+            fail GlobBad { why: "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)" }
+        } else if depth > 0 && (b == ',' || b == '}') {
+            return GlobSeq { toks: out, end: i }
+        } else if b == '*' && i + 1 < p.len() && p.byte(i + 1) == '*' {
             let j = i + 2
-            let fresh = i == 0 || p.byte(i - 1) == OPEN
-            let segment = j == p.len() || p.byte(j) == '/'
-            let past = if j < p.len() && segment { j + 1 } else { j }
-            if fresh && segment {
+            let slash = j < p.len() && p.byte(j) == '/'
+            let ends = j == p.len() || (depth > 0 && (p.byte(j) == ',' || p.byte(j) == '}'))
+            if out.is_empty() && (slash || j == p.len()) {
                 out.push(.PrefixDirs)
-                i = past
-            } else if !fresh && p.byte(i - 1) == '/' && (segment || p.byte(j) == CLOSE) {
+            } else if !out.is_empty() && p.byte(i - 1) == '/' && (slash || ends) {
                 // Takes over the `/`, or the `**/`, before it.
                 let last = out.pop() ?? .Star
-                let suffix = j == p.len() || p.byte(j) == CLOSE
-                out.push(if last is .PrefixDirs { .PrefixDirs } else if suffix { .SuffixDirs } else { .MidDirs })
-                i = past
+                out.push(if last is .PrefixDirs { .PrefixDirs } else if ends { .SuffixDirs } else { .MidDirs })
             } else {
                 out.push(.Star)
-                i = j
+                slash = false
             }
+            i = if slash { j + 1 } else { j }
+        } else if b == '*' {
+            out.push(.Star)
+            i += 1
         } else {
-            for k in 0..d.len { out.push(.Lit(p.byte(i + k))) }
-            i += d.len
+            out.push(.Lit(b))
+            i += 1
         }
     }
-    // `**` alone matches everything.
-    if out.len() == 1 && out[0] is .PrefixDirs { out.push(.SuffixDirs) }
+    if depth > 0 { fail GlobBad { why: "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)" } }
+    GlobSeq { toks: out, end: i }
+}
+
+/// The literal bytes that end the pattern, last one first.
+priv fn literal_tail(toks: Vec<GlobTok>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = toks.len()
+    while i > 0 {
+        i -= 1
+        let .Lit(b) = toks[i] else { break }
+        out.push(b)
+    }
     out
 }
 
-priv fn match_from(toks: Vec<GlobTok>, start: u64, path: str, from: u64) -> bool {
-    let t = start
-    let i = from
-    while t < toks.len() {
-        match toks[t] {
-            .Lit(want) => {
-                if i >= path.len() || path.byte(i) != want { return false }
-                i += 1
-            }
-            .Any => {
-                if i >= path.len() || path.byte(i) == '/' { return false }
-                i += 1
-            }
-            .Class { negated, ranges } => {
-                if i >= path.len() || path.byte(i) == '/' { return false }
-                let b = path.byte(i)
-                let hit = false
-                for r in ranges { if b >= r.0 && b <= r.1 { hit = true } }
-                if hit == negated { return false }
-                i += 1
-            }
+priv fn ends_in(path: str, tail: Vec<u8>) -> bool {
+    if path.len() < tail.len() { return false }
+    for i in 0..tail.len() { if path.byte(path.len() - 1 - i) != tail[i] { return false } }
+    true
+}
+
+/// Any number of bytes.
+priv fn push_any_bytes(mut out: Vec<GlobStep>) {
+    let at = out.len()
+    out.push(.Split(at + 1, at + 3))
+    out.push(.AnyByte)
+    out.push(.Jump(at))
+}
+
+/// Nothing, or anything up to and including a `/`.
+priv fn push_dirs(mut out: Vec<GlobStep>) {
+    let at = out.len()
+    out.push(.Split(at + 1, at + 5))
+    push_any_bytes(mut out)
+    out.push(.Byte('/'))
+}
+
+priv fn push_steps(mut out: Vec<GlobStep>, toks: Vec<GlobTok>) {
+    for tok in toks {
+        match tok {
+            .Lit(b) => out.push(.Byte(b)),
+            .Any => out.push(.NotSlash),
+            .Class { negated, ranges } => out.push(.OneOf { negated, ranges: ranges.clone() }),
             .Star => {
-                let k = i
-                loop {
-                    if match_from(toks, t + 1, path, k) { return true }
-                    if k >= path.len() || path.byte(k) == '/' { return false }
-                    k += 1
-                }
+                let at = out.len()
+                out.push(.Split(at + 1, at + 3))
+                out.push(.NotSlash)
+                out.push(.Jump(at))
             }
-            .PrefixDirs => {
-                let k = i
-                loop {
-                    if match_from(toks, t + 1, path, k) { return true }
-                    let .Some(next) = doclint.text.find_byte(path, '/', k) else { return false }
-                    k = next + 1
-                }
-            }
-            .SuffixDirs => {
-                // Alone it matches anything; after a prefix it needs a separator and a rest.
-                if t == 1 && toks[0] is .PrefixDirs { return true }
-                if i >= path.len() || path.byte(i) != '/' { return false }
-                if t + 1 == toks.len() { return i + 1 < path.len() }
-                let k = i + 1
-                loop {
-                    if match_from(toks, t + 1, path, k) { return true }
-                    if k >= path.len() { return false }
-                    k += 1
-                }
-            }
-            .MidDirs => {
-                if i >= path.len() || path.byte(i) != '/' { return false }
-                let k = i + 1
-                loop {
-                    if match_from(toks, t + 1, path, k) { return true }
-                    let .Some(next) = doclint.text.find_byte(path, '/', k) else { return false }
-                    k = next + 1
-                }
-            }
+            .PrefixDirs => push_dirs(mut out),
+            .MidDirs => { out.push(.Byte('/')); push_dirs(mut out) }
+            .SuffixDirs => { out.push(.Byte('/')); push_any_bytes(mut out) }
+            .Alternates(parts) => push_alternates(mut out, parts),
         }
-        t += 1
     }
-    i == path.len()
+}
+
+/// One branch for each alternative that is not empty.
+priv fn push_alternates(mut out: Vec<GlobStep>, parts: Vec<Vec<GlobTok>>) {
+    let exits: Vec<u64> = []
+    let last: Option<u64> = .None
+    for part in parts {
+        let split = out.len()
+        out.push(.Jump(0))
+        push_steps(mut out, part)
+        if out.len() == split + 1 { out.truncate(split); continue }
+        exits.push(out.len())
+        out.push(.Jump(0))
+        out[split] = .Split(split + 1, out.len())
+        last = .Some(split)
+    }
+    // The last branch has nothing to fall back to.
+    if last is .Some(split) { out[split] = .Jump(split + 1) }
+    for exit in exits { out[exit] = .Jump(out.len()) }
+}
+
+/// Whether `program` reads all of `path`. It follows every branch at once, so the time grows with
+/// the two lengths and not with the number of ways to match.
+priv fn runs_through(program: Vec<GlobStep>, path: str) -> bool {
+    let from: u64 = 0
+    while from < program.len() {
+        let .Byte(want) = program[from] else { break }
+        if from >= path.len() || path.byte(from) != want { return false }
+        from += 1
+    }
+    let seen: Vec<u64> = []
+    for _ in 0..program.len() + 1 { seen.push(0) }
+    let now: Vec<u64> = []
+    reach(program, from, 1, mut seen, mut now)
+    let turn: u64 = 1
+    for i in from..path.len() {
+        let b = path.byte(i)
+        let next: Vec<u64> = []
+        turn += 1
+        for at in now {
+            if at == program.len() { continue }
+            let reads = match program[at] {
+                .Byte(want) => b == want,
+                .NotSlash => b != '/',
+                .AnyByte => true,
+                .OneOf { negated, ranges } => b != '/' && in_ranges(ranges, b) != negated,
+                .Split(_, _) => false,
+                .Jump(_) => false,
+            }
+            if reads { reach(program, at + 1, turn, mut seen, mut next) }
+        }
+        if next.is_empty() { return false }
+        now = next
+    }
+    seen[program.len()] == turn
+}
+
+priv fn in_ranges(ranges: Vec<(u8, u8)>, b: u8) -> bool {
+    for r in ranges { if b >= r.0 && b <= r.1 { return true } }
+    false
+}
+
+/// Adds to `into` each step that reads a byte, or the end, that `at` leads to.
+priv fn reach(program: Vec<GlobStep>, at: u64, turn: u64, mut seen: Vec<u64>, mut into: Vec<u64>) {
+    let todo: Vec<u64> = [at]
+    while !todo.is_empty() {
+        let step = todo.pop() ?? 0
+        if seen[step] == turn { continue }
+        seen[step] = turn
+        if step == program.len() { into.push(step); continue }
+        match program[step] {
+            .Split(a, b) => { todo.push(b); todo.push(a) }
+            .Jump(a) => todo.push(a),
+            _ => into.push(step),
+        }
+    }
 }
 
 priv fn hit(pattern: str, path: str) -> bool fails { ConfigError } {
@@ -321,6 +366,10 @@ test "globs follow globset with literal separators" {
     assert !hit("a?c", "aéc")? && hit("a??c", "aéc")? && !hit("[é].md", "é.md")? && hit("é*", "éa")? && !hit("a?c", "a/c")? && hit("**", "x/y")?
     assert hit("a/**/**/b", "a/b")? && hit("**/**/a", "a")? && hit("[[:alpha:]]", "x")? && !hit("[[:alpha:]]", "1")?
     assert !hit("{a,*}{b,*}", "x/y")? && hit("{x/**,a}", "x/y/z")? && !hit("a{,b}", "a")?
+    assert !hit("**/{}", "x/y")? && hit("{a,{b,c}/**}/d", "c/x/d")?
+    // Many groups and wildcards stay cheap.
+    assert hit("${std.text.repeat("{a,b}", 40)}.md", "${std.text.repeat("ab", 20)}.md")?
+    assert !hit("${std.text.repeat("*a", 40)}b", std.text.repeat("a", 200))?
     assert hit("\\*.md", "*.md")? && !hit("\\*.md", "a.md")?
 }
 
