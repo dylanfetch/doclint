@@ -11,6 +11,9 @@ pub struct CheckFailed { pub message: str }
 /// How soon the watching task notices a key or the end, in milliseconds.
 priv const HEARTBEAT: u64 = 100
 
+/// The longest pause after a check, in nanoseconds.
+priv const MAX_REST: u64 = 1_000_000_000
+
 /// Shows the findings below `root` until the reader quits; the status is 1 when the terminal was
 /// lost.
 pub fn run(root: str) -> u8 needs { Checker, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
@@ -77,16 +80,21 @@ priv fn keep_checking(root: str, inbox: std.sync.Channel<Msg>, waker: terminal.W
 
 priv fn check_on_change(root: str, inbox: std.sync.Channel<Msg>, waker: terminal.Waker, again: std.sync.Atomic<bool>) needs { Checker, std.sys.Fs, std.sys.Clock, std.os.Libc, terminal.TermWakeSys } fails { std.sys.IoError } {
     while !inbox.is_closed() {
-        // What Git ignores, such as build output, would only wake the check for nothing.
-        let config = watch.Config { ignore: [".git"], gitignore: true, ..watch.Config.new() }
+        // A file that Git ignores may still be checked, or be what a link leads to.
+        let config = watch.Config { ignore: [".git"], ..watch.Config.new() }
         let eye = watch.Watch.open(move config)?
         defer watch.Watch.close(move eye)
         // Attached before the check, so no change falls between the two.
         if eye.attach(root).is_none() || eye.watch_errors() > 0 {
             let _ = tell(inbox, waker, .Notice("some directories cannot be watched; press r to check"))
         }
-        while tell_check(inbox, waker) {
-            if wait_for_change(mut eye, inbox, again)? == .Rules { break }
+        loop {
+            let start = std.sys.Clock.now()
+            if !tell_check(inbox, waker) { break }
+            // A build that writes all the time gets half of the machine's time at most.
+            let took = std.num.min<u64>(std.sys.Clock.now() - start, MAX_REST)
+            std.sys.Clock.sleep(std.time.nanos(took))
+            if !wait_for_change(mut eye, inbox, again)? { break }
         }
     }
 }
@@ -106,23 +114,16 @@ priv fn tell_check(inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> bool 
     tell(inbox, waker, .Finished(move outcome))
 }
 
-@derive(Copy, Eq)
-priv enum Change {
-    Files
-    /// What is ignored changed, which the watcher reads only when it starts.
-    Rules
-}
-
-/// Waits until something is worth another check, or the screen is gone.
-priv fn wait_for_change(mut eye: watch.Watch, inbox: std.sync.Channel<Msg>, again: std.sync.Atomic<bool>) -> Change needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+/// Waits until something is worth another check, or the screen is gone. The answer is `false`
+/// when changes came too fast to follow: that they did is known, but not where, so the watcher
+/// must start afresh.
+priv fn wait_for_change(mut eye: watch.Watch, inbox: std.sync.Channel<Msg>, again: std.sync.Atomic<bool>) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let events: Vec<watch.Event> = []
     let missed: Vec<watch.Overflow> = []
     loop {
-        if inbox.is_closed() || again.compare_exchange(true, false, .AcqRel, .Relaxed).1 { return .Files }
+        if inbox.is_closed() || again.compare_exchange(true, false, .AcqRel, .Relaxed).1 { return true }
         let _ = eye.next_batch(mut events, HEARTBEAT)?
-        // Too many events at once: which files changed is lost, that they did is not.
-        if eye.take_overflow(mut missed) > 0 { return .Rules }
-        for e in events { if e.path.ends_with("/.gitignore") || e.path.ends_with("/.ignore") { return .Rules } }
-        if !events.is_empty() { return .Files }
+        if eye.take_overflow(mut missed) > 0 { return false }
+        if !events.is_empty() { return true }
     }
 }

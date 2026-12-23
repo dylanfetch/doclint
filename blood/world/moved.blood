@@ -23,19 +23,14 @@ pub fn Move.after(m: Move, path: str) -> str { swap_prefix(path, m.from, m.to) ?
 /// The path that the file at `path` had before the move.
 pub fn Move.before(m: Move, path: str) -> str { swap_prefix(path, m.to, m.from) ?? path }
 
-pub fn Move.place(m: Move, path: str, follow: bool) -> Place needs { std.sys.Fs } {
+/// What stands at `path` itself, which no link leads to.
+pub fn Move.entry(m: Move, path: str) -> Place needs { std.sys.Fs } {
     if m.edits.get_view(path) is .Some(text) { return .Text(text.to_owned()) }
     if swap_prefix(path, m.to, m.from) is .Some(old) { return .Disk(old) }
     if doclint.below(path, m.from).is_some() { return .Nothing }
     // The directories that the move creates on the way to `to`.
     if doclint.below(m.to, path) is .Some(rest) {
         if (try std.sys.Fs.lstat(path)).is_err() { return .Directory([m.step(rest)]) }
-    }
-    if follow {
-        let real = std.sys.Fs.resolve(path) catch { _ => path.clone() }
-        // A link that led to what has moved now leads nowhere.
-        if doclint.below(real, m.from).is_some() { return .Nothing }
-        if m.edits.get_view(real) is .Some(text) { return .Text(text.to_owned()) }
     }
     .Disk(path.clone())
 }
@@ -60,12 +55,4 @@ pub fn Move.amend(m: Move, dir: str, mut entries: Vec<std.sys.DirEntry>) needs {
     let step = m.step(rest)
     for e in entries { if e.name == step.name { return } }
     entries.push(step)
-}
-
-pub fn Move.resolve(m: Move, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    match m.place(path, true) {
-        .Disk(at) => m.after(std.sys.Fs.resolve(at)?),
-        .Nothing => { fail std.sys.io(.NotFound, path) }
-        _ => path.clone(),
-    }
 }

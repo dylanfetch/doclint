@@ -27,9 +27,9 @@ All three run the one check in `blood/core/lint.blood`. It reads files through t
 
 - **Git** starts only to say which `core.excludesFile` applies. The rest of the answer to "is this ignored?" comes from the ignore files and the index.
 - **`history`** judges every commit by the config on disk. A commit that cannot be linted is reported and changes nothing.
-- **`mv`** lints the tree as the move would leave it before it writes. It stops if a link would lead elsewhere, a frozen document would change, a new finding would appear, or a document would drop out of the check. `--force` accepts only the last two. If a write fails, every file gets its old bytes back.
+- **`mv`** lints the tree as the move would leave it before it writes. It stops if a link would lead elsewhere, a frozen document would change, a new finding would appear, or a document would drop out of the check. `--force` accepts only the last two. If a write fails, it undoes what it did and names anything it could not put back.
 - **`mv` does not rewrite** HTML links, paths in `doclint.toml`, or links in documents that the config does not include.
-- **`watch`** ignores changes to files that the root's `.gitignore` or `.ignore` excludes, and to a `--config` file outside ROOT. Press `r` to check again.
+- **`watch`** sees every change below ROOT except those in `.git`. After a change to a `--config` file outside ROOT, press `r`.
 
 ## Layout
 

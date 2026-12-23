@@ -43,9 +43,71 @@ pub enum Place {
     Blocked
 }
 
-priv fn World.place(w: World, path: str, follow: bool) -> Place needs { std.sys.Fs } {
-    match w { .Commit(s) => s.place(path, follow), .Moved(m) => m.place(path, follow), .Disk(_) => .Disk(path.clone()) }
+/// Symbolic links followed before a path counts as a loop, as on Linux.
+priv const MAX_LINKS: u64 = 40
+
+/// What this world has at `path` itself. Every directory above it must be a real one.
+priv fn World.entry(w: World, path: str) -> Place needs { std.sys.Fs } {
+    match w { .Commit(s) => s.entry(path), .Moved(m) => m.entry(path), .Disk(_) => .Disk(path.clone()) }
 }
+
+/// What the absolute `path` leads to, and the real path of that. The last segment is followed
+/// only on request.
+priv fn World.find(w: World, path: str, follow: bool) -> (str, Place) needs { std.sys.Fs } {
+    // Real already, so the search starts there.
+    let at = ""
+    match w {
+        // The disk follows its own links.
+        .Disk(_) => { return (path.clone(), .Disk(path.clone())) }
+        // Nothing but a real path is recorded.
+        .Commit(s) => {
+            let here = s.entry(path)
+            if !(here is .Disk(_) | .Nothing) && !(follow && here is .Link(_)) { return (path.clone(), here) }
+            if s.below(path) is .Some(rel) {
+                if s.absent(rel) is .Some(why) { return (path.clone(), why) }
+                at = s.top.clone()
+            }
+        }
+        .Moved(_) => if (try std.sys.Fs.resolve(path)) == .Ok(path.clone()) { return (path.clone(), w.entry(path)) }
+    }
+    // One segment at a time, as the kernel does: `..` leaves the directory that a link led to,
+    // not the one that holds the link.
+    let todo = doclint.text.tail(path, at.len()).split("/")
+    todo.reverse()
+    let hops: u64 = 0
+    while (try todo.pop()).ok() is .Some(name) {
+        if name.is_empty() || name == "." { continue }
+        if name == ".." { at = parent_of(at); continue }
+        let next = "$at/$name"
+        let here = w.entry(next)
+        let target: Option<str> = match here {
+            .Link(to) => .Some(to.clone()),
+            .Disk(real) => match try std.sys.Fs.lstat(real) {
+                .Ok(st) => {
+                    if st.kind is .File && !todo.is_empty() { return (next, .Blocked) }
+                    if st.kind is .Symlink { (try std.sys.Fs.read_link(real)).ok() } else { .None }
+                }
+                // The disk says why itself.
+                .Err(_) => { return if todo.is_empty() { (next, here) } else { (next, .Nothing) } }
+            },
+            .Blob(_) | .Text(_) => { if !todo.is_empty() { return (next, .Blocked) }; .None }
+            .Nothing | .Blocked => { return (next, here) }
+            .Directory(_) => .None,
+        }
+        let .Some(to) = target else { at = next; continue }
+        if todo.is_empty() && !follow { return (next, here) }
+        hops += 1
+        if hops > MAX_LINKS { return (next, .Nothing) }
+        if to.starts_with("/") { at = "" }
+        let steps = to.split("/")
+        steps.reverse()
+        todo.append_move(move steps)
+    }
+    if at.is_empty() { at = "/" }
+    (at, w.entry(at))
+}
+
+priv fn World.place(w: World, path: str, follow: bool) -> Place needs { std.sys.Fs } { w.find(path, follow).1 }
 
 /// The whole offline check of `root` as this world has it. `excludes` is
 /// `doclint.git.excludes_file`.
@@ -54,6 +116,11 @@ pub fn World.lint(w: World, root: str, policy: doclint.config.CompiledPolicy, ex
         let selection = doclint.workspace.Selection.with_diff(root, policy, [], .NotRequested) catch { e => { fail .Workspace(e) } }
         doclint.lint(root, policy, move selection)?
     }
+}
+
+/// Adds documents that `linted` did not select, with their links resolved.
+pub fn World.load(w: World, paths: Vec<doclint.RepoPath>, policy: doclint.config.CompiledPolicy, mut linted: doclint.Linted) needs { std.sys.Fs, Blobs, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
+    provide { Imagined(w) } { linted.docs.load_extras(paths, linted.index, policy)? }
 }
 
 /// Contents of Git objects.
@@ -93,10 +160,11 @@ priv fn stat_at(w: World, path: str, follow: bool) -> std.sys.Stat needs { std.s
 }
 
 priv fn list_at(w: World, path: str) -> std.os.DirListing needs { std.sys.Fs } fails { std.sys.IoError } {
-    match w.place(path, true) {
+    let (real, here) = w.find(path, true)
+    match here {
         .Disk(at) => {
             let listing = std.sys.Fs.list_lossless(at)?
-            if w is .Moved(m) { m.amend(path, mut listing.entries) }
+            if w is .Moved(m) { m.amend(real, mut listing.entries) }
             listing
         }
         .Directory(entries) => std.os.DirListing { entries: entries.clone(), invalid: [] },
@@ -179,7 +247,16 @@ pub layer Imagined(w: World): std.sys.Fs needs { std.sys.Fs, Blobs } {
 }
 
 priv fn World.resolve(w: World, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    match w { .Commit(s) => s.resolve(path)?, .Moved(m) => m.resolve(path)?, .Disk(_) => std.sys.Fs.resolve(path)? }
+    if w is .Disk(_) { return std.sys.Fs.resolve(path)? }
+    let (real, here) = w.find(path, true)
+    match here {
+        // A path that is not there fails here as it would in the kernel.
+        .Disk(at) => { let _ = std.sys.Fs.lstat(at)? }
+        .Nothing | .Link(_) => { fail std.sys.io(.NotFound, path) }
+        .Blocked => { fail std.sys.io(.NotDir, path) }
+        _ => {}
+    }
+    real
 }
 
 /// Ignore answers for files that Git cannot see. They follow `git check-ignore`: a tracked path

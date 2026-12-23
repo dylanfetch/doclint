@@ -127,14 +127,26 @@ priv fn change_doc(r: Request, settings: doclint.config.Settings, moved: doclint
             if written.contains(bytes.from) && leads_to(link.outcome).is_none() { continue }
             // A place that does not spell the destination as it was read stays, and the
             // comparison below reports the link.
-            if text != link.raw && doclint.cmark.plain_destination(doclint.text.cut(doc.source, bytes.from, bytes.to)) == link.raw {
-                written.insert(bytes.from, Patch { bytes, text: text.clone() })
+            let end = path_end(doclint.text.cut(doc.source, bytes.from, bytes.to), link.raw)
+            if text != link.raw && end is .Some(length) {
+                written.insert(bytes.from, Patch { bytes: doclint.text.range(bytes.from, bytes.from + length), text: split_path(text).0 })
                 out.rewrites.push(Rewrite { doc: doc.path.clone(), line: link.span.line, from: link.raw.clone(), to: text.clone() })
             }
         }
     }
     for patch in written.values() { out.patches.push(patch.clone()) }
     out
+}
+
+/// How much of `written` spells the path of the destination `raw`. The query and the fragment
+/// behind it may hold escapes that Markdown needs, so they stay as they are.
+priv fn path_end(written: str, raw: str) -> Option<u64> {
+    let (path, rest) = split_path(raw)
+    for i in 0..written.len() + 1 {
+        if i < written.len() && !std.text.is_char_boundary(written, i) { continue }
+        if doclint.cmark.plain_destination(doclint.text.tail(written, i)) == rest && doclint.cmark.plain_destination(doclint.text.cut(written, 0, i)) == path { return .Some(i) }
+    }
+    .None
 }
 
 priv fn path_of(t: doclint.workspace.RepoTarget) -> Option<doclint.RepoPath> {
@@ -208,7 +220,16 @@ pub fn plan(root: str, policy: doclint.config.CompiledPolicy, r: Request, exclud
 
     let imagined: doclint.world.World = .Moved(change)
     let after = provide { doclint.world.Blobs.Nowhere } {
-        imagined.lint(root, policy, excludes) catch { e => { fail failed("after the move the check itself would fail", e.message()) } }
+        let linted = imagined.lint(root, policy, excludes) catch { e => { fail failed("after the move the check itself would fail", e.message()) } }
+        // A document that leaves the check still has links to keep.
+        let gone: Vec<doclint.RepoPath> = []
+        for i in 0..before.docs.docs.len() {
+            let path = r.after(before.docs.docs[i].path)
+            if before.docs.is_target[i] && linted.docs.find(path).is_none() { gone.push(path) }
+        }
+        gone.sort()
+        imagined.load(gone, policy, mut linted) catch { e => { fail failed("cannot read a document after the move", e.message()) } }
+        move linted
     }
     compare(before, after, mut out)
     out
@@ -257,8 +278,8 @@ priv fn compare(before: doclint.Linted, after: doclint.Linted, mut out: Plan) {
         let old: view doclint.workspace.LoadedDoc = before.docs.docs[i]
         let path = r.after(old.path)
         let there = after.docs.find(path)
-        let .Some(j) = there else { out.unchecked.push(old.path.clone()); continue }
-        if !after.docs.is_target[j] { out.unchecked.push(old.path.clone()); continue }
+        let .Some(j) = there else { out.obstacles.push("`${old.path.as_str()}` could not be read after the move"); continue }
+        if !after.docs.is_target[j] { out.unchecked.push(old.path.clone()) }
         let new: view doclint.workspace.LoadedDoc = after.docs.docs[j]
         if new.links.len() != old.links.len() {
             out.obstacles.push("`${old.path.as_str()}` would no longer have the same links")
@@ -268,6 +289,9 @@ priv fn compare(before: doclint.Linted, after: doclint.Linted, mut out: Plan) {
             renamed.insert((path.as_str().to_owned(), doclint.rules.written(old.links[k])), doclint.rules.written(new.links[k]))
             let .Some(was) = leads_to(old.links[k].outcome) else { continue }
             let wanted = match try doclint.RepoPath.parse(was) { .Ok(p) => r.after(p).as_str().to_owned(), .Err(_) => was.clone() }
+            if old.links[k].origin is .BodyLink && split_path(old.links[k].raw).1 != split_path(new.links[k].raw).1 {
+                out.obstacles.push("${place(old, old.links[k])}: `${old.links[k].raw}` cannot keep its query or fragment")
+            }
             let now = leads_to(new.links[k].outcome)
             if now == .Some(wanted.clone()) { continue }
             let where_ = match now { .Some(p) => "`$p`", .None => "nothing" }

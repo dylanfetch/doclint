@@ -15,12 +15,21 @@ priv fn change(root: str, step: u64) needs { std.sys.Fs, std.sys.Process } fails
     match step {
         0 => {
             std.sys.Fs.make_dir_all("$root/docs")?
-            std.sys.Fs.write("$root/a.md", std.bytes.of_str("# A\n\n[g](docs/g.md#top) [log](docs/x.log) [s](notes/g.md) `docs/g.md` `docs/made.md`\n"))?
+            std.sys.Fs.write("$root/a.md", std.bytes.of_str("# A\n\n[g](docs/g.md#top) [log](docs/x.log) [s](notes/g.md) [up](up.md) `docs/g.md` `docs/made.md`\n"))?
             std.sys.Fs.write("$root/docs/g.md", std.bytes.of_str("# Top\n\n[a](../a.md) [gone](gone.md)\n"))?
         }
         1 => std.sys.Fs.write("$root/docs/g.md", std.bytes.of_str("# Other\n\n[a](../A.md)\n"))?,
         // `notes` leads to `docs`, and `loop` nowhere.
-        2 => { std.sys.Fs.symlink("docs", "$root/notes")?; std.sys.Fs.symlink("loop", "$root/loop")? }
+        2 => {
+            // From `deep`, `..` is `docs/in`, not the root that holds the link.
+            std.sys.Fs.make_dir_all("$root/docs/in/deep")?
+            std.sys.Fs.write("$root/docs/in/deep/x.md", std.bytes.of_str("# X\n"))?
+            std.sys.Fs.write("$root/docs/in/up.md", std.bytes.of_str("# Up\n"))?
+            std.sys.Fs.symlink("docs/in/deep", "$root/deep")?
+            std.sys.Fs.symlink("deep/../up.md", "$root/up.md")?
+            std.sys.Fs.symlink("docs", "$root/notes")?
+            std.sys.Fs.symlink("loop", "$root/loop")?
+        }
         3 => {
             std.sys.Fs.write("$root/.gitignore", std.bytes.of_str("*.log\n"))?
             std.sys.Fs.write("$root/docs/x.log", std.bytes.of_str("ignored\n"))?
@@ -63,6 +72,29 @@ test "history finds in every commit what a check of its checkout finds" {
         // `--last` starts later, but says the same about the commits it covers.
         let recent = doclint.history.read(root, policy, "HEAD~1", 2, excludes)?
         assert recent.commits.len() == 2 && recent.base.is_some() && recent.commits[1].id == line.commits[5].id
+    }
+}
+
+test "a shallow clone shows the commits it has and blames none for what it cannot know" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("doclint-shallow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$root/full")?
+        doclint.git.fixture_git("$root/full", ["init", "--quiet"])?
+        for step in 0..2u64 {
+            std.sys.Fs.write("$root/full/a.md", std.bytes.of_str("[x](gone.md)\n\n$step\n"))?
+            doclint.git.fixture_git("$root/full", ["add", "-A"])?
+            doclint.git.fixture_git("$root/full", ["commit", "--quiet", "-m", "step"])?
+        }
+        doclint.git.fixture_git(root, ["clone", "--quiet", "--depth=1", "file://$root/full", "part"])?
+        let line = doclint.history.read("$root/part", doclint.config.compile("", root)?, "HEAD", 50, .None)?
+        assert line.commits.len() == 1 && line.base.is_some()
+        assert doclint.history.effects(line)[0].introduced.is_empty()
+        assert doclint.history.to_text(line).contains("1")
+        // The whole history knows who it was.
+        let whole = doclint.history.read("$root/full", doclint.config.compile("", root)?, "HEAD", 50, .None)?
+        assert whole.commits.len() == 2 && whole.base.is_none() && doclint.history.effects(whole)[0].introduced.len() == 1
     }
 }
 

@@ -122,6 +122,14 @@ test "only the links that lead to the moved file change" {
     }
 }
 
+test "a query keeps its escapes" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("a.md", "[A](g.md?q=x\\)y \"T\") [B](g.md#a&amp;b)\n"), ("g.md", "# A&b\n")]
+        let .Ok(tree) = moved("", files, "g.md", "h.md") else { assert false; return }
+        assert text_of(tree, "a.md") == "[A](h.md?q=x\\)y \"T\") [B](h.md#a&amp;b)\n"
+    }
+}
+
 test "a directory link names the file once that is no index" {
     provide { std.tasks.PoolTasks } {
         let toml = "[settings]\nlink_index_files = [\"index.md\"]\n"
@@ -129,6 +137,30 @@ test "a directory link names the file once that is no index" {
         let .Ok(tree) = moved(toml, files, "docs/index.md", "docs/start.md") else { assert false; return }
         assert text_of(tree, "a.md") == "[d](docs/start.md) [q](docs/start.md?q=1#i)\n"
         assert text_of(tree, "docs/b.md") == "[up](./start.md)\n"
+    }
+}
+
+test "symbolic links are followed through the tree as it will be" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("doclint-links")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        for d in ["old", "notes"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        // `alias.md` leads nowhere until the move puts a note there.
+        std.sys.Fs.symlink("new/a.md", "$root/alias.md")?
+        std.sys.Fs.write("$root/notes/alias.md", std.bytes.of_str("# Hello\n"))?
+        std.sys.Fs.write("$root/b.md", std.bytes.of_str("[[alias#Hello]]\n"))?
+        std.sys.Fs.write("$root/old/a.md", std.bytes.of_str("# A\n"))?
+        let p = plan(root, doclint.config.compile("", root)?, Request.read(root, "old/a.md", "new/a.md")?, .None)?
+        assert !p.is_clear(true) && p.objections().contains("would lead to `alias.md` instead of `notes/alias.md`")
+
+        // A document that leaves the check keeps its links, forced or not.
+        let policy = doclint.config.compile("[settings]\ninclude = [\"old/**/*.md\"]\n", root)?
+        std.sys.Fs.symlink("old/g.md", "$root/g.md")?
+        std.sys.Fs.write("$root/old/g.md", std.bytes.of_str("# G\n"))?
+        std.sys.Fs.write("$root/old/a.md", std.bytes.of_str("[g](/g.md)\n"))?
+        let p = plan(root, policy, Request.read(root, "old", "archive")?, .None)?
+        assert !p.is_clear(true) && p.objections().contains("`/g.md` would lead to nothing")
     }
 }
 

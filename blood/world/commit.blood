@@ -1,9 +1,6 @@
 /// One commit seen as the work tree a checkout of it would leave.
 namespace doclint.world
 
-/// Symbolic links followed before a path counts as a loop, as on Linux.
-priv const MAX_LINKS: u64 = 40
-
 priv enum Node {
     File(git.Oid)
     Link(str)
@@ -12,10 +9,7 @@ priv enum Node {
 
 /// Every path of one commit. `top` is the canonical root of the work tree, and `.git` in it is
 /// left to the disk, so the repository's own settings still apply.
-pub struct Snapshot { priv top: str, priv nodes: Map<str, Node> }
-
-/// A path leads to a node named by `Here`, or out of the commit, onto the disk.
-priv enum Step { Here(str), Away(str), Nowhere, Blocked }
+pub struct Snapshot { pub top: str, priv nodes: Map<str, Node> }
 
 /// Whether a check that gave a result for `old`, reading only the objects in `read`, must give
 /// it for `new`: the same paths stand in both, and what differs was never opened. This holds
@@ -83,77 +77,35 @@ priv fn Trees.read(mut t: Trees, id: git.Oid) -> Vec<git.object.TreeEntry> needs
 }
 
 /// `path` below `top`, or `.None` for what is left to the disk.
-priv fn Snapshot.below(s: Snapshot, path: str) -> Option<str> {
+pub fn Snapshot.below(s: Snapshot, path: str) -> Option<str> {
     let .Some(rel) = doclint.below(path, s.top) else { return .None }
     if rel == ".git" || rel.starts_with(".git/") { .None } else { .Some(rel) }
 }
 
-/// Where `rel` leads. The last segment is followed only on request.
-priv fn Snapshot.walk(s: Snapshot, rel: str, follow: bool) -> Step {
-    let path = rel.clone()
-    for _hop in 0..MAX_LINKS {
-        // A key names its node without passing a link.
-        if s.nodes.get_view(path) is .Some(node) { if !(follow && node is .Link(_)) { return .Here(path) } }
-        let .Some(jump) = s.first_link(path) else { return s.dead_end(path) }
-        let (target, rest) = jump
-        if target.starts_with("/") { path = std.path.normalize("$target$rest") } else {
-            path = std.path.normalize("${s.top}/$target$rest")
-        }
-        let .Some(next) = s.below(path) else { return .Away(path) }
-        path = next
+/// What the commit has at `path` itself, which no link leads to.
+pub fn Snapshot.entry(s: Snapshot, path: str) -> Place {
+    let .Some(rel) = s.below(path) else { return .Disk(path.clone()) }
+    match s.nodes.get_view(rel) {
+        .Some(.File(id)) => .Blob(id),
+        .Some(.Link(target)) => .Link(target.clone()),
+        .Some(.Directory(entries)) => .Directory(entries.clone()),
+        .None => .Nothing,
     }
-    .Nowhere
 }
 
-/// The first segment of `rel` that is a link: where it points, from `top`, and what follows it.
-priv fn Snapshot.first_link(s: Snapshot, rel: str) -> Option<(str, str)> {
+/// Why nothing stands at `rel`, or `.None` when a link on the way may still lead somewhere. Most
+/// broken links end here, before anything is followed.
+pub fn Snapshot.absent(s: Snapshot, rel: str) -> Option<Place> {
     for i in 1..rel.len() + 1 {
         if i < rel.len() && rel.byte(i) != '/' { continue }
-        let at = doclint.text.cut(rel, 0, i)
-        if s.nodes.get_view(at) is .Some(node) {
-            if node is .Link(target) {
-                let dir = parent_of(at)
-                let to = if target.starts_with("/") || dir.is_empty() { target.clone() } else { "$dir/$target" }
-                return .Some((to, doclint.text.tail(rel, i)))
-            }
+        match s.nodes.get_view(rel[..i]) {
+            .Some(.Directory(_)) => {}
+            .Some(.Link(_)) => { return .None }
+            .Some(.File(_)) => { return .Some(.Blocked) }
+            .None => { return .Some(.Nothing) }
         }
     }
     .None
-}
-
-/// Whether an absent `rel` runs through a file.
-priv fn Snapshot.dead_end(s: Snapshot, rel: str) -> Step {
-    let dir = parent_of(rel)
-    while !dir.is_empty() {
-        if s.nodes.get_view(dir) is .Some(node) { return if node is .Directory(_) { .Nowhere } else { .Blocked } }
-        dir = parent_of(dir)
-    }
-    .Nowhere
-}
-
-pub fn Snapshot.place(s: Snapshot, path: str, follow: bool) -> Place {
-    let .Some(rel) = s.below(path) else { return .Disk(path.clone()) }
-    match s.walk(rel, follow) {
-        .Here(at) => match s.nodes.get_view(at) {
-            .Some(.File(id)) => .Blob(id),
-            .Some(.Link(target)) => .Link(target.clone()),
-            .Some(.Directory(entries)) => .Directory(entries.clone()),
-            .None => .Nothing,
-        },
-        .Away(at) => .Disk(at.clone()),
-        .Nowhere => .Nothing,
-        .Blocked => .Blocked,
-    }
-}
-
-pub fn Snapshot.resolve(s: Snapshot, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(rel) = s.below(path) else { return std.sys.Fs.resolve(path)? }
-    match s.walk(rel, true) {
-        .Here(at) => if at.is_empty() { s.top.clone() } else { "${s.top}/$at" },
-        .Away(at) => std.sys.Fs.resolve(at)?,
-        .Nowhere => { fail std.sys.io(.NotFound, path) }
-        .Blocked => { fail std.sys.io(.NotDir, path) }
-    }
 }
 
 /// Git's objects, with the contents read so far.

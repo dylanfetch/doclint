@@ -57,7 +57,15 @@ pub fn read(root: str, policy: doclint.config.CompiledPolicy, rev: str, last: u6
     let stretches: Vec<Vec<git.rev.Entry>> = []
     let width = std.num.min(std.tasks.Tasks.width(), WORKERS)
     let size = (found.len() + width - 1) / width
-    let is_whole = found.len() <= last && found[found.len() - 1].commit.parents.is_empty()
+    let has_base = found.len() > last
+    let missing: Option<Commit> = .None
+    if !has_base {
+        let oldest = found[found.len() - 1].commit
+        // A shallow clone ends at a commit whose parent it does not have.
+        if !oldest.parents.is_empty() {
+            missing = .Some(Commit { id: oldest.parents[0].to_hex(), date: "", author: "", summary: "", outcome: .Failed("this clone does not have it") })
+        }
+    }
     let ordered = move found
     ordered.reverse()
     for entry in move ordered {
@@ -68,7 +76,7 @@ pub fn read(root: str, policy: doclint.config.CompiledPolicy, rev: str, last: u6
     let linted = std.tasks.par_map_dynamic(stretches, 1) { stretch => lint_stretch(run, stretch) }
     let commits: Vec<Commit> = []
     for part in move linted { commits.append_move(part) }
-    if is_whole { return Line { base: .None, commits } }
+    if !has_base { return Line { base: missing, commits } }
     commits.reverse()
     let base = (try commits.pop()).ok()
     commits.reverse()
