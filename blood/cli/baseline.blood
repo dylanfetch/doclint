@@ -5,10 +5,6 @@ namespace doclint.cli
 /// Accepted occurrences by canonical record.
 pub struct Baseline { priv accepted: std.Map<str, u64> }
 
-priv fn record_of(f: doclint.Finding) -> str {
-    "${f.code.code()}|${doclint.encode_component(f.file.as_str())}|${f.identity.canonical()}"
-}
-
 /// Checks one record, accepting only the canonical spelling.
 priv fn check_record(line: str) fails { CliError } {
     let fields = line.split("|")
@@ -49,7 +45,7 @@ pub fn Baseline.suppress(b: Baseline, findings: Vec<doclint.Finding>) -> (Vec<do
     let out: Vec<doclint.Finding> = []
     let hidden: u64 = 0
     for f in findings {
-        let key = record_of(f)
+        let key = f.record()
         let n = left.get_cloned(key) ?? 0
         if n > 0 { left.insert(key, n - 1); hidden += 1 } else { out.push(f.clone()) }
     }
@@ -59,7 +55,7 @@ pub fn Baseline.suppress(b: Baseline, findings: Vec<doclint.Finding>) -> (Vec<do
 /// Replaces the baseline at `path` in one step, so a failed write keeps the old one.
 pub fn write_baseline(path: std.path.OsPath, findings: Vec<doclint.Finding>) needs { std.sys.Fs } fails { CliError } {
     let out = ""
-    for f in findings { out.push("${record_of(f)}\n") }
+    for f in findings { out.push("${f.record()}\n") }
     std.sys.Fs.write_atomic_os(path, out) catch { e => {
         fail CliError { message: "cannot write baseline `${path.to_str_lossy()}`: ${doclint.git.io_text(e)}" }
     } }

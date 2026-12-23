@@ -54,3 +54,29 @@ test "custom headers replace the family's wording" {
     let f = custom(header, at_path("a.md"), Report { position: .Document, identity: .PathRef("x"), message: "m", remedy: "r" })
     assert f.message == "m" && f.remedy == "ask" && f.severity == .Warning && f.code.code() == "own"
 }
+
+test "prepared names rank like freshly compared ones" {
+    let names = [
+        "guide", "Guide", "guides", "guidance", "install", "installation", "v1.2", "v1.20", "readme", "README", "r\u{e9}sum\u{e9}",
+        "a", "ab", "ba", "docs-index", "index-docs", "", "\u{3a3}\u{391}\u{3a3}",
+    ]
+    let files: Vec<doclint.RepoPath> = []
+    for i in 0..names.len() { for ext in [".md", ".png"] { files.push(at_path("d$i/x${names[i]}$ext")) } }
+    let all: Vec<u64> = [i for i in 0..files.len()]
+    let pool = new_stem_pool(files, all)
+    let stems = [doclint.split_name(f.file_name()).0.clone() for f in files]
+    for wanted in ["xguide", "xinstal", "xv1.2", "XREADME", "xresume", "xab", "xindex", "zzz", "x", "x\u{3c3}\u{3b1}\u{3c2}"] {
+        assert [s.at for s in similar_in(pool, wanted, { _, _ => true })] == similar(wanted, stems)
+    }
+}
+
+test "shared tails count whole trailing components" {
+    let cases: Vec<(str, str, u64, u64)> = [
+        ("a/b/c.md", "x/b/c.md", 2, 1), ("a/b/c.md", "a/b/c.md", 3, 2), ("c.md", "c.md", 1, 0), ("c.md", "a/c.md", 1, 0),
+        ("a/bc.md", "a/c.md", 0, 1), ("ab/c.md", "b/c.md", 1, 0), ("b/c.md", "ab/c.md", 1, 0), ("a/b/x.md", "b/y.md", 0, 1),
+    ]
+    for c in cases {
+        assert shared_tail(at_path(c.0), at_path(c.1), false) == c.2
+        assert shared_tail(at_path(c.0), at_path(c.1), true) == c.3
+    }
+}

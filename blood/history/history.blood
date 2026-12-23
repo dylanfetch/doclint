@@ -1,0 +1,148 @@
+/// Lints past commits as they are stored in Git: nothing is checked out and no `git` runs.
+namespace doclint.history
+
+/// History cannot be read at all; `message` is the whole diagnostic.
+pub struct HistoryError { pub message: str }
+
+/// One commit on the first-parent line.
+pub struct Commit {
+    pub id: str
+    /// `YYYY-MM-DD`, the committer's date in UTC.
+    pub date: str
+    pub author: str
+    pub summary: str
+    pub outcome: Outcome
+}
+
+pub enum Outcome {
+    Linted(Vec<doclint.Finding>)
+    /// Why this commit cannot be linted. It says nothing about its documents.
+    Failed(str)
+}
+
+/// The commits asked for, oldest first. `base` is the one before them, which only serves to
+/// tell what the first of them changed.
+pub struct Line { pub base: Option<Commit>, pub commits: Vec<Commit> }
+
+/// Workers at most. Each holds a whole tree of documents, and one that takes more neighboring
+/// commits can reuse more results.
+priv const WORKERS: u64 = 8
+
+/// What every commit of one run shares.
+priv struct Run {
+    root: str
+    repo: git.Repo
+    policy: doclint.config.CompiledPolicy
+    /// Workers may not read the live environment, so they get this copy.
+    env: std.sys.EnvMap
+}
+
+priv fn unreadable(e: str) -> HistoryError { HistoryError { message: "cannot read the Git history: $e" } }
+
+/// `git.Error` as one line of text.
+priv fn reason(e: git.Error) -> str { "$e" }
+
+/// Lints the last `last` commits up to `rev`, following first parents, all by the same `policy`.
+/// `root` is canonical.
+pub fn read(root: str, policy: doclint.config.CompiledPolicy, rev: str, last: u64) -> Line needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { HistoryError } {
+    let repo = git.discover(root) catch {
+        std.sys.IoError { kind, path } => { fail unreadable(doclint.git.io_text(std.sys.io(kind, path))) }
+        git.Error.NotARepo => { fail HistoryError { message: "`$root` is in no Git repository" } }
+        e => { fail unreadable(reason(e)) }
+    }
+    let found = commits_to(repo, rev, last + 1)?
+    let run = Run { root: root.clone(), repo, policy: policy.clone(), env: std.sys.Env.snapshot() }
+    // Neighbors share most of their objects, so a worker takes a stretch of them.
+    let stretches: Vec<Vec<git.rev.Entry>> = []
+    let width = std.num.min(std.tasks.Tasks.width(), WORKERS)
+    let size = (found.len() + width - 1) / width
+    let is_whole = found.len() <= last && found[found.len() - 1].commit.parents.is_empty()
+    let ordered = move found
+    ordered.reverse()
+    for entry in move ordered {
+        if stretches.is_empty() || stretches[stretches.len() - 1].len() >= size { stretches.push([]) }
+        let at = stretches.len() - 1
+        stretches[at].push(entry)
+    }
+    let linted = std.tasks.par_map_dynamic(stretches, 1) { stretch => lint_stretch(run, stretch) }
+    let commits: Vec<Commit> = []
+    for part in move linted { commits.append_move(part) }
+    if is_whole { return Line { base: .None, commits } }
+    commits.reverse()
+    let base = (try commits.pop()).ok()
+    commits.reverse()
+    Line { base, commits }
+}
+
+/// Newest first, at most `max`.
+priv fn commits_to(repo: git.Repo, rev: str, max: u64) -> Vec<git.rev.Entry> needs { std.sys.Fs } fails { HistoryError } {
+    let store = git.object.Store.open(repo) catch {
+        std.sys.IoError { kind, path } => { fail unreadable(doclint.git.io_text(std.sys.io(kind, path))) }
+        e => { fail unreadable(reason(e)) }
+    }
+    let start = git.rev.rev_parse(repo, mut store, rev) catch { _ => { fail HistoryError { message: "`$rev` does not name a commit" } } }
+    let (tip, _) = store.peel_to_commit(start) catch { _ => { fail HistoryError { message: "`$rev` does not name a commit" } } }
+    let walk = git.rev.Walk.new(git.rev.WalkOptions { first_parent: true, max_count: max, order: .Topo })
+    walk.push(tip)
+    walk.walk(mut store) catch {
+        std.sys.IoError { kind, path } => { fail unreadable(doclint.git.io_text(std.sys.io(kind, path))) }
+        e => { fail unreadable(reason(e)) }
+    }
+}
+
+priv fn lint_stretch(run: Run, stretch: Vec<git.rev.Entry>) -> Vec<Commit> needs { std.sys.Fs, std.tasks.Tasks } {
+    let opened: Result<(doclint.world.Trees, doclint.world.Objects), str> = try {
+        .Ok((doclint.world.Trees.new(git.object.Store.open(run.repo)?), doclint.world.Objects.new(git.object.Store.open(run.repo)?)))
+    } catch {
+        std.sys.IoError { kind, path } => .Err(doclint.git.io_text(std.sys.io(kind, path))),
+        e => .Err(reason(e)),
+    }
+    let (trees, contents) = match move opened {
+        .Ok(both) => both,
+        .Err(why) => { return [described(e, .Failed(why.clone())) for e in stretch] }
+    }
+    let objects = std.sync.Mutex.new(move contents)
+    let out: Vec<Commit> = []
+    let seen: Option<Seen> = .None
+    for entry in stretch {
+        let outcome = lint_commit(run, entry, mut trees, objects, mut seen)
+        out.push(described(entry, move outcome))
+    }
+    let _ = std.sync.Mutex.into_inner(move objects)
+    out
+}
+
+/// The last commit a worker linted, and the objects that its findings rest on.
+priv struct Seen { tree: doclint.world.Snapshot, read: Set<git.Oid>, findings: Vec<doclint.Finding> }
+
+/// The whole check, on a filesystem that answers from one commit. It is skipped when it could
+/// see nothing that `seen` did not.
+priv fn lint_commit(run: Run, entry: git.rev.Entry, mut trees: doclint.world.Trees, objects: std.sync.Mutex<doclint.world.Objects>, mut seen: Option<Seen>) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let tree = doclint.world.Snapshot.read(run.repo.root, entry.commit.tree, mut trees) catch {
+        std.sys.IoError { kind, path } => { return .Failed(doclint.git.io_text(std.sys.io(kind, path))) }
+        e => { return .Failed(reason(e)) }
+    }
+    if seen is .Some(s) { if doclint.world.same_answers(s.tree, tree, s.read) { return .Linted(s.findings.clone()) } }
+    let world: doclint.world.World = .Commit(tree.clone())
+    provide { doclint.world.Blobs.Git(objects), std.sys.Env.Fixed(run.env.clone()) } {
+        let linted = world.lint(run.root, run.policy) catch { e => { return .Failed(e.message()) } }
+        let read = objects.with { mut o => o.take_read() }
+        seen = .Some(Seen { tree, read, findings: linted.findings.clone() })
+        .Linted(linted.findings)
+    }
+}
+
+/// Commit text is written by anyone; its control characters never reach the terminal.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if doclint.is_control(c) { out.push(" ") } else { out.push_scalar(c) } }
+    out
+}
+
+priv fn described(e: git.rev.Entry, move outcome: Outcome) -> Commit {
+    let at = std.time.utc(std.time.Timestamp { ns: e.commit.committer.timestamp * 1_000_000_000 })
+    Commit {
+        id: e.oid.to_hex(), date: std.time.format_date(at.date), author: printable(e.commit.author.name),
+        summary: printable(e.commit.summary), outcome,
+    }
+}

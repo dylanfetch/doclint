@@ -63,7 +63,7 @@ pub fn CheckReport.to_json(r: CheckReport, summary: bool) -> str {
     "${doclint.json.Value.Object(m).render()}\n"
 }
 
-priv fn finding_json(f: doclint.Finding) -> doclint.json.Value {
+pub fn finding_json(f: doclint.Finding) -> doclint.json.Value {
     let m: Vec<(str, doclint.json.Value)> = [
         ("code", doclint.json.string(f.code.code())), ("severity", doclint.json.string(f.severity.name())),
         ("file", doclint.json.string(f.file.as_str().to_owned())),

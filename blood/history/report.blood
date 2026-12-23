@@ -1,0 +1,78 @@
+/// `doclint history` output.
+namespace doclint.history
+
+/// Findings listed for one commit in text; JSON lists them all.
+priv const SHOWN: u64 = 10
+
+priv const BARS: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+
+priv fn short(id: str) -> str { doclint.text.cut(id, 0, 8) }
+
+priv fn count(c: Commit) -> Option<u64> { match c.outcome { .Linted(findings) => .Some(findings.len()), .Failed(_) => .None } }
+
+/// One bar per commit, scaled to the highest count; `?` where a commit could not be linted.
+priv fn bars(line: Line) -> str {
+    let top: u64 = 1
+    for c in line.commits { if count(c) is .Some(n) { if n > top { top = n } } }
+    let out = ""
+    for c in line.commits { out.push(match count(c) { .Some(0) => "·", .Some(n) => BARS[(n * 7) / top], .None => "?" }) }
+    out
+}
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+priv fn list_changes(mut out: str, sign: str, changes: Vec<Change>, introduced: bool) {
+    for i in 0..changes.len() {
+        if i == SHOWN { out.push("  $sign ${changes.len() - SHOWN} more; `--format json` lists all\n"); return }
+        let f: view doclint.Finding = changes[i].finding
+        let fate = match changes[i].other {
+            .Some(id) => if introduced { "fixed in ${short(id)}" } else { "from ${short(id)}" },
+            .None => if introduced { "still there" } else { "older" },
+        }
+        out.push("  $sign ${f.severity.name()}[${f.code.code()}] ${doclint.format_location(f.file, f.position)}: ${f.message} ($fate)\n")
+    }
+}
+
+pub fn to_text(line: Line) -> str {
+    let changes = effects(line)
+    let out = ""
+    let quiet: u64 = 0
+    for i in 0..line.commits.len() {
+        let c: view Commit = line.commits[i]
+        let is_quiet = c.outcome is .Linted(_) && changes[i].introduced.is_empty() && changes[i].fixed.is_empty()
+        if is_quiet { quiet += 1; continue }
+        out.push("${short(c.id)} ${c.date} ${c.author}: ${c.summary}\n")
+        if c.outcome is .Failed(why) { out.push("  ? cannot be linted: $why\n") }
+        list_changes(mut out, "+", changes[i].introduced, true)
+        list_changes(mut out, "-", changes[i].fixed, false)
+        out.push("\n")
+    }
+    let n = line.commits.len()
+    let tip = match count(line.commits[n - 1]) { .Some(k) => plural(k, "finding"), .None => "unknown" }
+    out.push("${bars(line)}  ${plural(n, "commit")}, $quiet without a change; now $tip\n")
+    out
+}
+
+priv fn change_json(c: Change, key: str) -> doclint.json.Value {
+    .Object([
+        ("finding", doclint.cli.finding_json(c.finding)),
+        (key.clone(), match c.other { .Some(id) => doclint.json.string(id), .None => .Null }),
+    ])
+}
+
+pub fn to_json(line: Line) -> str {
+    let changes = effects(line)
+    let commits: Vec<doclint.json.Value> = []
+    for i in 0..line.commits.len() {
+        let c: view Commit = line.commits[i]
+        commits.push(.Object([
+            ("commit", doclint.json.string(c.id)), ("date", doclint.json.string(c.date)),
+            ("author", doclint.json.string(c.author)), ("summary", doclint.json.string(c.summary)),
+            ("findings", match count(c) { .Some(n) => .Num(n), .None => .Null }),
+            ("error", match c.outcome { .Failed(why) => doclint.json.string(why.clone()), .Linted(_) => .Null }),
+            ("introduced", .List([change_json(x, "fixed_in") for x in changes[i].introduced])),
+            ("fixed", .List([change_json(x, "introduced_in") for x in changes[i].fixed])),
+        ]))
+    }
+    "${(doclint.json.Value.Object([("commits", .List(commits))])).render()}\n"
+}

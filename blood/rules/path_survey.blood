@@ -21,6 +21,8 @@ priv struct Survey {
     /// Missing targets that may be files, sorted, and where each could have moved to.
     missing: Vec<doclint.RepoPath>
     moved: Vec<Moved>
+    /// The names to suggest from; empty when nothing is missing.
+    pool: StemPool
 }
 
 /// Reports the gathered references that name nothing, or a file where a directory is spelled.
@@ -31,21 +33,20 @@ priv struct Survey {
 /// all. If Git ignores enough candidates to leave a remedy short, follow-up batches run until every
 /// remedy is complete. Outside a work tree every path is checked and every candidate stands. Only a
 /// confirmed absence is a finding; a failed Git or disk query is an error.
-priv fn settle_refs(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, refs: Vec<PathRef>, mut out: Vec<doclint.Finding>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
+priv fn settle_refs(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, refs: Vec<PathRef>, mut out: Vec<doclint.Finding>) needs { std.sys.Fs, doclint.git.IgnoreRules, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
     let survey = survey_refs(ix, docs, refs)?
     let queries = initial_queries(refs, survey, ix.files)
     if queries.is_empty() { return }
     let flags = IgnoreFlags { known: std.BTreeMap.new() }
-    let found = doclint.git.GitContext.discover(ix.root) catch { e => { fail .Git(e) } }
-    if found is .Some(git) {
-        while !queries.is_empty() {
-            let answers = git.ignored(queries) catch { e => { fail .Git(e) } }
-            for i in 0..queries.len() { flags.known.insert(queries[i].clone(), answers[i]) }
-            fill_similar(mut survey, refs, ix, flags)
-            queries = overflow_queries(refs, survey, ix.files, flags)
-        }
+    let in_tree = false
+    while !queries.is_empty() {
+        let answers = doclint.git.IgnoreRules.answer(ix.root, queries) catch { e => { fail .Git(e) } }
+        let .Some(known) = answers else { break }
+        in_tree = true
+        for i in 0..queries.len() { flags.known.insert(queries[i].clone(), known[i]) }
+        fill_similar(mut survey, refs, ix, flags)
+        queries = overflow_queries(refs, survey, ix.files, flags)
     }
-    let in_tree = found.is_some()
     for i in survey.kept {
         let r: view PathRef = refs[i]
         if settle_ref(r, survey, ix.files, flags, in_tree)? is .Some(report) {
@@ -99,8 +100,9 @@ priv fn survey_refs(ix: doclint.workspace.PathIndex, docs: doclint.workspace.Loa
     }
     let kept = keep_unsettled(refs, anchored, kinds)
     let missing = missing_files(refs, kept, kinds)
-    let moved = std.tasks.par_map_dynamic(missing.view_of(), 1) { path => first_candidates(ix, path) }
-    Survey { kept, kinds, unknown, missing, moved }
+    let pool = if missing.is_empty() { StemPool { stems: [], exts: [] } } else { new_stem_pool(ix.files, ix.remedy_files()) }
+    let moved = std.tasks.par_map_dynamic(missing.view_of(), 1) { path => first_candidates(ix, pool, path) }
+    Survey { kept, kinds, unknown, missing, moved, pool }
 }
 
 /// Whether an unanchored reference starts at an existing directory. One confirmed directory is
@@ -147,10 +149,10 @@ priv fn missing_files(refs: Vec<PathRef>, kept: Vec<u64>, kinds: std.BTreeMap<do
     out.to_vec_cloned()
 }
 
-priv fn first_candidates(ix: doclint.workspace.PathIndex, missing: doclint.RepoPath) -> Moved {
+priv fn first_candidates(ix: doclint.workspace.PathIndex, pool: StemPool, missing: doclint.RepoPath) -> Moved {
     let named = same_name(ix, missing)
     if !named.is_empty() { return Moved { same_name: named, similar_stem: .None } }
-    Moved { same_name: [], similar_stem: .Some(similar_stems(ix.files, ix.remedy_files(), missing, .ExactType)) }
+    Moved { same_name: [], similar_stem: .Some(similar_stems(ix.files, pool, missing, .ExactType)) }
 }
 
 /// The initial ignore batch, sorted: every failing, mismatched, or unreadable place, with its
@@ -226,7 +228,7 @@ priv fn same_names_ignored(files: Vec<doclint.RepoPath>, m: Moved, flags: Ignore
 priv fn fill_similar(mut survey: Survey, refs: Vec<PathRef>, ix: doclint.workspace.PathIndex, flags: IgnoreFlags) {
     for k in active_missing(refs, survey, flags) {
         if survey.moved[k].similar_stem.is_some() || !same_names_ignored(ix.files, survey.moved[k], flags) { continue }
-        survey.moved[k].similar_stem = .Some(similar_stems(ix.files, ix.remedy_files(), survey.missing[k], .ExactType))
+        survey.moved[k].similar_stem = .Some(similar_stems(ix.files, survey.pool, survey.missing[k], .ExactType))
     }
 }
 

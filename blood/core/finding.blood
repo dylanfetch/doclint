@@ -169,6 +169,11 @@ impl std.Ord for Finding {
     fn unordered(_f: Finding) -> bool { false }
 }
 
+/// `code|file|identity`: what makes a finding the same one in a baseline and between commits.
+pub fn Finding.record(f: Finding) -> str {
+    "${f.code.code()}|${encode_component(f.file.as_str())}|${f.identity.canonical()}"
+}
+
 /// `file` or `file:line:col`.
 pub fn format_location(file: RepoPath, position: Position) -> str {
     match position { .Document => file.as_str().to_owned(), .At { line, col } => "${file.as_str()}:$line:$col" }

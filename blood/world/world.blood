@@ -1,0 +1,200 @@
+/// Filesystems that differ from the disk. A `World` says what stands at a path, and the layer
+/// `Imagined` lets any code that reads files through `std.sys.Fs` look at it, unchanged.
+namespace doclint.world
+
+pub enum World {
+    /// The work tree as one commit records it.
+    Commit(Snapshot)
+    /// The disk after a move that has not happened.
+    Moved(Move)
+}
+
+/// What stands at a path.
+pub enum Place {
+    /// Whatever the disk has at this path.
+    Disk(str)
+    Blob(git.Oid)
+    Text(str)
+    Directory(Vec<std.sys.DirEntry>)
+    Link(str)
+    Nothing
+    /// The path leads through something that is no directory.
+    Blocked
+}
+
+priv fn World.place(w: World, path: str, follow: bool) -> Place needs { std.sys.Fs } {
+    match w { .Commit(s) => s.place(path, follow), .Moved(m) => m.place(path, follow) }
+}
+
+/// The whole offline check of `root` as this world has it.
+pub fn World.lint(w: World, root: str, policy: doclint.config.CompiledPolicy) -> doclint.Linted needs { std.sys.Fs, std.sys.Env, Blobs, std.tasks.Tasks } fails { doclint.rules.RulesError } {
+    provide { Imagined(w), Ignores(w) } {
+        let selection = doclint.workspace.Selection.with_diff(root, policy, [], .NotRequested) catch { e => { fail .Workspace(e) } }
+        doclint.lint(root, policy, move selection)?
+    }
+}
+
+/// Contents of Git objects.
+pub shareable service Blobs {
+    fn read(id: git.Oid) -> Vec<u8> fails { std.sys.IoError };
+    fn size(id: git.Oid) -> u64 fails { std.sys.IoError };
+}
+
+/// For a world without commits.
+pub layer Blobs.Nowhere: Blobs {
+    fn read(id: git.Oid) -> Vec<u8> fails { std.sys.IoError } { fail std.sys.io(.NotFound, "$id") }
+    fn size(id: git.Oid) -> u64 fails { std.sys.IoError } { fail std.sys.io(.NotFound, "$id") }
+}
+
+priv fn read_at(w: World, path: str) -> Vec<u8> needs { std.sys.Fs, Blobs } fails { std.sys.IoError } {
+    match w.place(path, true) {
+        .Disk(at) => std.sys.Fs.read(at)?,
+        .Blob(id) => Blobs.read(id)?,
+        .Text(text) => std.bytes.of_str(text),
+        .Directory(_) => { fail std.sys.io(.IsDir, path) }
+        .Blocked => { fail std.sys.io(.NotDir, path) }
+        .Link(_) | .Nothing => { fail std.sys.io(.NotFound, path) }
+    }
+}
+
+priv fn stat_at(w: World, path: str, follow: bool) -> std.sys.Stat needs { std.sys.Fs, Blobs } fails { std.sys.IoError } {
+    let (kind, len) = match w.place(path, follow) {
+        .Disk(at) => { return if follow { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at))? } else { std.sys.Fs.stat(at)? } }
+        .Blob(id) => (std.sys.FileKind.File, Blobs.size(id)?),
+        .Text(text) => (std.sys.FileKind.File, text.len()),
+        .Directory(_) => (std.sys.FileKind.Dir, 0u64),
+        .Link(target) => (std.sys.FileKind.Symlink, target.len()),
+        .Blocked => { fail std.sys.io(.NotDir, path) }
+        .Nothing => { fail std.sys.io(.NotFound, path) }
+    }
+    std.sys.Stat { kind, len, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+}
+
+priv fn list_at(w: World, path: str) -> std.os.DirListing needs { std.sys.Fs } fails { std.sys.IoError } {
+    match w.place(path, true) {
+        .Disk(at) => {
+            let listing = std.sys.Fs.list_lossless(at)?
+            if w is .Moved(m) { m.amend(path, mut listing.entries) }
+            listing
+        }
+        .Directory(entries) => std.os.DirListing { entries: entries.clone(), invalid: [] },
+        .Nothing => { fail std.sys.io(.NotFound, path) }
+        _ => { fail std.sys.io(.NotDir, path) }
+    }
+}
+
+priv fn exists_at(w: World, path: str) -> bool needs { std.sys.Fs, Blobs } fails { std.sys.IoError } {
+    let found = try stat_at(w, path, true)
+    if found is .Err(e) { if !doclint.git.is_absent(e) { fail e.clone() } }
+    found.is_ok()
+}
+
+/// The disk path to open for `path`. A file that only this world has cannot be opened, because
+/// a descriptor would show the disk.
+priv fn openable(w: World, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Disk(at) = w.place(path, true) else { fail std.sys.io_of(std.os.ENOTSUP, path) }
+    at.clone()
+}
+
+priv fn name_of(path: std.path.OsPath) -> str fails { std.sys.IoError } {
+    path.to_str() catch { std.Malformed { .. } => { fail std.sys.io(.Invalid, path.to_str_lossy()) } }
+}
+
+priv fn refused(path: str) -> std.sys.IoError { std.sys.io_of(std.os.EROFS, path) }
+
+/// Reads see the world, and what it leaves to the disk. Nothing can be written.
+pub layer Imagined(w: World): std.sys.Fs needs { std.sys.Fs, Blobs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { read_at(w, path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { into.push_bytes(read_at(w, path)?) }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { into.push_bytes(read_at(w, name_of(path)?)?) }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { read_at(w, path)?.to_str()? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { list_at(w, dir)?.entries }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { list_at(w, dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { stat_at(w, path, false)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { stat_at(w, name_of(path)?, false)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { stat_at(w, name_of(path)?, true)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { exists_at(w, path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { exists_at(w, name_of(path)?)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        match w.place(path, false) {
+            .Disk(at) => std.sys.Fs.read_link(at)?,
+            .Link(target) => target.clone(),
+            .Nothing => { fail std.sys.io(.NotFound, path) }
+            _ => { fail std.sys.io(.Invalid, path) }
+        }
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { w.resolve(path)? }
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is .Read) { fail refused(path) }
+        std.sys.Fs.open(openable(w, path)?, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is .Read) { fail refused(path.to_str_lossy()) }
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(openable(w, name_of(path)?)?), how, mode)?
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(openable(w, name_of(path)?)?))?
+    }
+
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { fail refused(path) }
+    fn write_os(path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } { fail refused(path.to_str_lossy()) }
+    fn remove(path: str) fails { std.sys.IoError } { fail refused(path) }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { fail refused(path.to_str_lossy()) }
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail refused(path) }
+    fn rename(from: str, _to: str) fails { std.sys.IoError } { fail refused(from) }
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail refused(from.to_str_lossy()) }
+    fn exchange(from: str, _to: str) fails { std.sys.IoError } { fail refused(from) }
+    fn copy_file_with(_from: str, to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail refused(to) }
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail refused(to.to_str_lossy()) }
+    fn symlink(_target: str, link: str) fails { std.sys.IoError } { fail refused(link) }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { fail refused(path) }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { fail refused(path) }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } { fail refused(path.to_str_lossy()) }
+    fn set_times(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } { fail refused(path) }
+    fn set_times_nofollow(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } { fail refused(path) }
+    ..
+}
+
+priv fn World.resolve(w: World, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    match w { .Commit(s) => s.resolve(path)?, .Moved(m) => m.resolve(path)? }
+}
+
+/// Ignore answers for files that Git cannot see. They follow `git check-ignore`: a tracked path
+/// is never ignored, nor is one below a symbolic link or inside a submodule.
+pub layer Ignores(w: World): doclint.git.IgnoreRules needs { std.sys.Fs, std.sys.Env } {
+    fn answer(root: str, queries: Vec<doclint.git.IgnoreQuery>) -> Option<Vec<bool>> fails { doclint.git.GitError } {
+        ignored_in(w, root, queries)?
+    }
+}
+
+priv fn ignored_in(w: World, root: str, queries: Vec<doclint.git.IgnoreQuery>) -> Option<Vec<bool>> needs { std.sys.Fs, std.sys.Env } fails { doclint.git.GitError } {
+    let by_rules = doclint.workspace.excluded_by_rules(root, queries) catch { e => { fail doclint.git.GitError { message: e.message() } } }
+    let .Some(flags) = by_rules else { return .None }
+    for i in 0..flags.len() {
+        if flags[i] && w.exempt(root, queries[i].path.as_str().to_owned(), queries[i].as_dir) { flags[i] = false }
+    }
+    .Some(flags)
+}
+
+/// Whether Git leaves the path below `root` alone, whatever the rules say.
+priv fn World.exempt(w: World, root: str, rel: str, as_dir: bool) -> bool needs { std.sys.Fs } {
+    if w.tracks(doclint.git.on_disk(root, rel)) { return true }
+    for i in 0..rel.len() + 1 {
+        if i < rel.len() && rel.byte(i) != '/' { continue }
+        if i == rel.len() && !as_dir { break }
+        let at = doclint.git.on_disk(root, doclint.text.cut(rel, 0, i))
+        if i < rel.len() && w.is_module(at) { return true }
+        if (try std.sys.Fs.stat(at)) is .Ok(st) { if st.kind is .Symlink { return true } }
+    }
+    false
+}
+
+/// Whether Git tracks `path`, or something below it.
+priv fn World.tracks(w: World, path: str) -> bool {
+    match w { .Commit(s) => s.tracks(path), .Moved(m) => m.tracked.contains(m.before(path)) }
+}
+
+priv fn World.is_module(w: World, path: str) -> bool {
+    match w { .Commit(s) => s.is_module(path), .Moved(m) => m.modules.contains(m.before(path)) }
+}

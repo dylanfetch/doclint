@@ -1,0 +1,17 @@
+/// Who says which paths are ignored. The rules ask this service instead of starting `git`, so
+/// linting itself needs no `std.sys.Process`: a check of files that are not on disk brings its
+/// own answers.
+namespace doclint.git
+
+pub service IgnoreRules default IgnoreRules.Git {
+    /// One flag per query, in order; `.None` when `root` is in no repository.
+    fn answer(root: str, queries: Vec<IgnoreQuery>) -> Option<Vec<bool>> fails { GitError };
+}
+
+/// Asks `git check-ignore`, which reads the work tree and the index.
+pub layer IgnoreRules.Git: IgnoreRules needs { std.sys.Process, std.sys.Fs } {
+    fn answer(root: str, queries: Vec<IgnoreQuery>) -> Option<Vec<bool>> fails { GitError } {
+        let .Some(git) = GitContext.discover(root)? else { return .None }
+        .Some(git.ignored(queries)?)
+    }
+}

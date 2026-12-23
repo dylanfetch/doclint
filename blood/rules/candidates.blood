@@ -33,12 +33,27 @@ priv struct Moved {
 
 /// How many trailing `/` components `a` and `b` share; `parents` leaves the file names out.
 priv fn shared_tail(a: doclint.RepoPath, b: doclint.RepoPath, parents: bool) -> u64 {
-    let x = path_text(a).split("/")
-    let y = path_text(b).split("/")
-    let skip: u64 = if parents { 1 } else { 0 }
+    let x: [u8] = a.as_str()
+    let y: [u8] = b.as_str()
+    let i = if parents { parent_end(x) } else { x.len() }
+    let j = if parents { parent_end(y) } else { y.len() }
     let n: u64 = 0
-    while n + skip < x.len() && n + skip < y.len() && x[x.len() - 1 - skip - n] == y[y.len() - 1 - skip - n] { n += 1 }
+    // One component a turn, from the back.
+    while i > 0 && j > 0 {
+        while i > 0 && j > 0 && x[i - 1] != '/' && x[i - 1] == y[j - 1] { i -= 1; j -= 1 }
+        if (i > 0 && x[i - 1] != '/') || (j > 0 && y[j - 1] != '/') { return n }
+        n += 1
+        if i > 0 { i -= 1 }
+        if j > 0 { j -= 1 }
+    }
     n
+}
+
+/// Length of the directory part of `path`, `0` without one.
+priv fn parent_end(path: [u8]) -> u64 {
+    let end = path.len()
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    if end > 0 { end - 1 } else { 0 }
 }
 
 /// Stable: equally deep matches keep their order.
@@ -55,20 +70,12 @@ priv fn same_name(ix: doclint.workspace.PathIndex, missing: doclint.RepoPath) ->
 
 /// Files of `pool` whose extension fits `kind` and whose stem is close to the one of `missing`,
 /// closest first. Files with the very same stem are ranked by their directory.
-priv fn similar_stems(files: Vec<doclint.RepoPath>, pool: Vec<u64>, missing: doclint.RepoPath, kind: CandidateKind) -> Vec<u64> {
+priv fn similar_stems(files: Vec<doclint.RepoPath>, pool: StemPool, missing: doclint.RepoPath, kind: CandidateKind) -> Vec<u64> {
     let (stem, ext) = doclint.split_name(missing.file_name())
-    let at: Vec<u64> = []
-    let stems: Vec<str> = []
-    for i in pool {
-        let (other, suffix) = doclint.split_name(files[i].file_name())
-        if allows(kind, ext, suffix) { at.push(i); stems.push(other) }
-    }
     let exact: Vec<u64> = []
     let rest: Vec<u64> = []
-    let wanted = lowercase(stem)
-    for k in similar(stem, stems) {
-        if rest.is_empty() && lowercase(stems[k]) == wanted { exact.push(at[k]) } else { rest.push(at[k]) }
-    }
+    // Only the very same stem scores a full 1.
+    for s in similar_in(pool, stem, { suffix, _ => allows(kind, ext, suffix) }) { if s.score == 1.0 { exact.push(s.at) } else { rest.push(s.at) } }
     let home = missing.parent_str()
     exact.sort_by { a, b =>
         let near_a = files[a].parent_str() == home
@@ -94,27 +101,18 @@ priv fn same_name_with_fallbacks(ix: doclint.workspace.PathIndex, missing: docli
 
 /// Files of `pool` with a fallback extension whose dotted stem (`0.4.0` in `0.4.0.md`) is close
 /// to the full file name of `missing`.
-priv fn similar_dotted(files: Vec<doclint.RepoPath>, pool: Vec<u64>, missing: doclint.RepoPath, fallbacks: Vec<str>) -> Vec<u64> {
-    let at: Vec<u64> = []
-    let stems: Vec<str> = []
-    for i in pool {
-        let (stem, ext) = doclint.split_name(files[i].file_name())
-        if !ext.is_empty() && fallbacks.contains(ext) && stem.contains(".") { at.push(i); stems.push(stem) }
-    }
-    let out: Vec<u64> = []
-    for k in similar(missing.file_name(), stems) { out.push(at[k]) }
-    out
+priv fn similar_dotted(pool: StemPool, missing: doclint.RepoPath, fallbacks: Vec<str>) -> Vec<u64> {
+    [s.at for s in similar_in(pool, missing.file_name(), { ext, has_dot => has_dot && !ext.is_empty() && fallbacks.contains(ext) })]
 }
 
 /// Candidates for callers without an eligibility filter: skips the full stem scan whenever an
 /// exact file name already matches. `appended` holds the extensions a clean URL may leave out.
-priv fn all_candidates(ix: doclint.workspace.PathIndex, missing: doclint.RepoPath, kind: CandidateKind, appended: Vec<str>) -> Moved {
+priv fn all_candidates(ix: doclint.workspace.PathIndex, pool: StemPool, missing: doclint.RepoPath, kind: CandidateKind, appended: Vec<str>) -> Moved {
     let named = same_name(ix, missing)
     if named.is_empty() && !appended.is_empty() { named = same_name_with_fallbacks(ix, missing, appended) }
     if !named.is_empty() { return Moved { same_name: named, similar_stem: .None } }
-    let pool = ix.remedy_files()
     let close = similar_stems(ix.files, pool, missing, kind)
-    if close.is_empty() && !appended.is_empty() { close = similar_dotted(ix.files, pool, missing, appended) }
+    if close.is_empty() && !appended.is_empty() { close = similar_dotted(pool, missing, appended) }
     Moved { same_name: [], similar_stem: .Some(close) }
 }
 

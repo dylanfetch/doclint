@@ -1,0 +1,116 @@
+/// What each commit changed about the findings.
+namespace doclint.history
+
+/// A finding and the commit that brought it in, or the one that resolved it.
+pub struct Change { pub finding: doclint.Finding, pub other: Option<str> }
+
+/// The effect of the commit at the same place in `Line.commits`.
+pub struct Effect {
+    /// `other` is the commit that later resolved it, or `.None` while it stands.
+    pub introduced: Vec<Change>
+    /// `other` is the commit that introduced it, or `.None` when it is older than the line.
+    pub fixed: Vec<Change>
+}
+
+/// A finding that stands, and where it came in: a commit, and its place in that effect.
+@derive(Copy)
+priv struct Origin { commit: u64, place: u64 }
+
+/// Follows every finding along `line`. Findings are the same by rule, file, and identity, as in
+/// a baseline, so a moved line is no change. A commit that could not be linted changes nothing;
+/// what happened there shows at the next one that could.
+pub fn effects(line: Line) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let standing: Map<str, Vec<Option<Origin>>> = Map.new()
+    let last: Vec<doclint.Finding> = []
+    if line.base is .Some(base) {
+        if base.outcome is .Linted(findings) {
+            last = findings.clone()
+            for f in findings { standing.push_entry(f.record(), .None) }
+        }
+    }
+    // Without a readable base, what the first linted commit has was already there.
+    let known = match line.base { .Some(base) => base.outcome is .Linted(_), .None => true }
+    for at in 0..line.commits.len() {
+        out.push(Effect { introduced: [], fixed: [] })
+        let .Linted(now) = line.commits[at].outcome else { continue }
+        for f in extra(last, now) {
+            let from = pop_origin(mut standing, f.record())
+            let other: Option<str> = .None
+            if from is .Some(o) {
+                out[o.commit].introduced[o.place].other = .Some(line.commits[at].id.clone())
+                other = .Some(line.commits[o.commit].id.clone())
+            }
+            out[at].fixed.push(Change { finding: f.clone(), other })
+        }
+        for f in extra(now, last) {
+            if known {
+                standing.push_entry(f.record(), .Some(Origin { commit: at, place: out[at].introduced.len() }))
+                out[at].introduced.push(Change { finding: f.clone(), other: .None })
+            } else {
+                standing.push_entry(f.record(), .None)
+            }
+        }
+        known = true
+        last = now.clone()
+    }
+    out
+}
+
+/// The oldest standing finding of this record.
+priv fn pop_origin(mut standing: Map<str, Vec<Option<Origin>>>, record: str) -> Option<Origin> {
+    let all = standing.get_cloned(record) ?? []
+    if all.is_empty() { return .None }
+    let first = all[0]
+    standing.insert(record.clone(), all.view_of()[1..].to_vec())
+    first
+}
+
+/// The findings of `of` that `than` does not have, counting repeats.
+priv fn extra(of: Vec<doclint.Finding>, than: Vec<doclint.Finding>) -> Vec<doclint.Finding> {
+    let left: Map<str, u64> = Map.new()
+    for f in than { let n = left.get_cloned(f.record()) ?? 0; left.insert(f.record(), n + 1) }
+    let out: Vec<doclint.Finding> = []
+    for f in of {
+        let key = f.record()
+        let n = left.get_cloned(key) ?? 0
+        if n > 0 { left.insert(key, n - 1) } else { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn finding(target: str, line: u64) -> doclint.Finding fails { doclint.RepoPathError } {
+    doclint.Finding {
+        code: .Builtin(.Lnk001), severity: .Error, file: doclint.RepoPath.parse("a.md")?, position: .At { line, col: 1 },
+        message: "broken", remedy: "fix", identity: .LinkTarget(target.clone()),
+    }
+}
+
+priv fn commit(id: str, move outcome: Outcome) -> Commit { Commit { id: id.clone(), date: "", author: "", summary: "", outcome } }
+
+test "a finding is followed from the commit that brought it in to the one that fixed it" {
+    let line = Line {
+        base: .Some(commit("base", .Linted([finding("old", 1)?]))),
+        commits: [
+            // The old finding moves to another line, which is no change.
+            commit("one", .Linted([finding("old", 9)?, finding("new", 2)?])),
+            commit("two", .Failed("unreadable")),
+            commit("three", .Linted([finding("new", 2)?, finding("new", 3)?])),
+            commit("four", .Linted([])),
+        ],
+    }
+    let e = effects(line)
+    assert e[0].introduced.len() == 1 && e[0].introduced[0].other == .Some("four") && e[0].fixed.is_empty()
+    assert e[1].introduced.is_empty() && e[1].fixed.is_empty()
+    assert e[2].fixed.len() == 1 && e[2].fixed[0].other.is_none() && e[2].introduced.len() == 1
+    assert e[3].fixed.len() == 2 && e[3].fixed[0].other == .Some("one") && e[3].fixed[1].other == .Some("three")
+}
+
+test "an unreadable base blames nobody for what was already there" {
+    let line = Line {
+        base: .Some(commit("base", .Failed("unreadable"))),
+        commits: [commit("one", .Linted([finding("old", 1)?])), commit("two", .Linted([finding("old", 1)?, finding("new", 1)?]))],
+    }
+    let e = effects(line)
+    assert e[0].introduced.is_empty() && e[1].introduced.len() == 1
+}
