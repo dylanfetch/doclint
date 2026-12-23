@@ -219,7 +219,7 @@ priv fn test_span(from: u64) -> doclint.markdown.SourceSpan {
 }
 
 priv fn test_link(destination: str) -> doclint.markdown.Link {
-    .{ destination: destination.clone(), kind: .Link, syntax: .Standard, span: test_span(0) }
+    .{ destination: destination.clone(), kind: .Link, syntax: .Standard, span: test_span(0), written: .None }
 }
 
 /// The files the links below point at, outside the inventory so that each is looked up.

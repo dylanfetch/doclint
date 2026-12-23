@@ -47,9 +47,10 @@ priv fn World.place(w: World, path: str, follow: bool) -> Place needs { std.sys.
     match w { .Commit(s) => s.place(path, follow), .Moved(m) => m.place(path, follow), .Disk(_) => .Disk(path.clone()) }
 }
 
-/// The whole offline check of `root` as this world has it.
-pub fn World.lint(w: World, root: str, policy: doclint.config.CompiledPolicy) -> doclint.Linted needs { std.sys.Fs, std.sys.Env, Blobs, std.tasks.Tasks } fails { doclint.rules.RulesError } {
-    provide { Imagined(w), Ignores(w) } {
+/// The whole offline check of `root` as this world has it. `excludes` is
+/// `doclint.git.excludes_file`.
+pub fn World.lint(w: World, root: str, policy: doclint.config.CompiledPolicy, excludes: Option<str>) -> doclint.Linted needs { std.sys.Fs, std.sys.Env, Blobs, std.tasks.Tasks } fails { doclint.rules.RulesError } {
+    provide { Imagined(w), Ignores(w, excludes) } {
         let selection = doclint.workspace.Selection.with_diff(root, policy, [], .NotRequested) catch { e => { fail .Workspace(e) } }
         doclint.lint(root, policy, move selection)?
     }
@@ -183,14 +184,14 @@ priv fn World.resolve(w: World, path: str) -> str needs { std.sys.Fs } fails { s
 
 /// Ignore answers for files that Git cannot see. They follow `git check-ignore`: a tracked path
 /// is never ignored, nor is one below a symbolic link or inside a submodule.
-pub layer Ignores(w: World): doclint.git.IgnoreRules needs { std.sys.Fs, std.sys.Env } {
+pub layer Ignores(w: World, excludes: Option<str>): doclint.git.IgnoreRules needs { std.sys.Fs, std.sys.Env } {
     fn answer(root: str, queries: Vec<doclint.git.IgnoreQuery>) -> Option<Vec<bool>> fails { doclint.git.GitError } {
-        ignored_in(w, root, queries)?
+        ignored_in(w, root, queries, excludes)?
     }
 }
 
-priv fn ignored_in(w: World, root: str, queries: Vec<doclint.git.IgnoreQuery>) -> Option<Vec<bool>> needs { std.sys.Fs, std.sys.Env } fails { doclint.git.GitError } {
-    let by_rules = doclint.workspace.excluded_by_rules(root, queries) catch { e => { fail doclint.git.GitError { message: e.message() } } }
+priv fn ignored_in(w: World, root: str, queries: Vec<doclint.git.IgnoreQuery>, excludes: Option<str>) -> Option<Vec<bool>> needs { std.sys.Fs, std.sys.Env } fails { doclint.git.GitError } {
+    let by_rules = doclint.workspace.excluded_by_rules(root, queries, excludes) catch { e => { fail doclint.git.GitError { message: e.message() } } }
     let .Some(flags) = by_rules else { return .None }
     for i in 0..flags.len() {
         if flags[i] && w.exempt(root, queries[i].path.as_str().to_owned(), queries[i].as_dir) { flags[i] = false }

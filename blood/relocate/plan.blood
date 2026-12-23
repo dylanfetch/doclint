@@ -98,8 +98,8 @@ priv struct DocChange { patches: Vec<Patch>, rewrites: Vec<Rewrite>, obstacles: 
 priv fn change_doc(r: Request, settings: doclint.config.Settings, moved: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc) -> DocChange needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
     let out = DocChange { patches: [], rewrites: [], obstacles: [] }
     let doc_moves = r.after(doc.path) != doc.path
-    // Markdown links by destination: reference links share one written destination.
-    let written: Map<str, str> = Map.new()
+    // New destinations by the place they are written at, which reference links may share.
+    let written: Map<u64, Patch> = Map.new()
     for link in doc.links {
         let target: Option<doclint.RepoPath> = match link.outcome {
             .Repo { target, .. } => path_of(target),
@@ -118,20 +118,22 @@ priv fn change_doc(r: Request, settings: doclint.config.Settings, moved: doclint
                 .Err(why) => out.obstacles.push("${place(doc, link)}: `${link.raw}` cannot be rewritten: $why"),
             }
         } else {
-            new = markdown_destination(r, settings, doc.path, link.raw, target)
+            new = markdown_destination(r, settings, doc.path, link, target)
         }
         if new is .Some(text) {
-            if text != link.raw {
-                written.insert(link.raw.clone(), text.clone())
+            let .Some(bytes) = link.written else { continue }
+            // Two uses of one definition can differ in what they find: a link may name a page
+            // without its extension, an image may not. The one that leads somewhere decides.
+            if written.contains(bytes.from) && leads_to(link.outcome).is_none() { continue }
+            // A place that does not spell the destination as it was read stays, and the
+            // comparison below reports the link.
+            if text != link.raw && doclint.cmark.plain_destination(doclint.text.cut(doc.source, bytes.from, bytes.to)) == link.raw {
+                written.insert(bytes.from, Patch { bytes, text: text.clone() })
                 out.rewrites.push(Rewrite { doc: doc.path.clone(), line: link.span.line, from: link.raw.clone(), to: text.clone() })
             }
         }
     }
-    if written.is_empty() { return out }
-    for range in doc.parsed.link_destinations {
-        let raw = doclint.cmark.plain_destination(doclint.text.cut(doc.source, range.from, range.to))
-        if written.get_view(raw) is .Some(text) { out.patches.push(Patch { bytes: range, text: text.to_owned() }) }
-    }
+    for patch in written.values() { out.patches.push(patch.clone()) }
     out
 }
 
@@ -189,15 +191,16 @@ priv fn patched(old: str, patches: Vec<Patch>) -> Option<str> {
 
 priv fn failed(what: str, message: str) -> MoveError { MoveError { message: "$what: $message" } }
 
-/// Works out the move and checks the whole tree as it would be.
-pub fn plan(root: str, policy: doclint.config.CompiledPolicy, r: Request) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { MoveError } {
+/// Works out the move and checks the whole tree as it would be. `excludes` is
+/// `doclint.git.excludes_file`.
+pub fn plan(root: str, policy: doclint.config.CompiledPolicy, r: Request, excludes: Option<str>) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { MoveError } {
     check_places(root, r)?
     let index = doclint.world.Index.read(root) catch {
         std.sys.IoError { kind, path } => { fail failed("cannot read the Git index", doclint.git.io_text(std.sys.io(kind, path))) }
         e => { fail failed("cannot read the Git index", "$e") }
     }
     let today: doclint.world.World = .Disk(index.clone())
-    let before = provide { doclint.world.Blobs.Nowhere } { today.lint(root, policy) catch { e => { fail refuse(e.message()) } } }
+    let before = provide { doclint.world.Blobs.Nowhere } { today.lint(root, policy, excludes) catch { e => { fail refuse(e.message()) } } }
     let out = Plan { root: root.clone(), request: r.clone(), edits: [], rewrites: [], obstacles: [], new_findings: [], unchecked: [] }
     let change = doclint.world.Move { from: at(root, r.from), to: at(root, r.to), edits: Map.new(), index }
     rewrite_links(policy, before, mut change, mut out)?
@@ -205,7 +208,7 @@ pub fn plan(root: str, policy: doclint.config.CompiledPolicy, r: Request) -> Pla
 
     let imagined: doclint.world.World = .Moved(change)
     let after = provide { doclint.world.Blobs.Nowhere } {
-        imagined.lint(root, policy) catch { e => { fail failed("after the move the check itself would fail", e.message()) } }
+        imagined.lint(root, policy, excludes) catch { e => { fail failed("after the move the check itself would fail", e.message()) } }
     }
     compare(before, after, mut out)
     out

@@ -58,7 +58,7 @@ priv fn heading(level: u8, shown: str, slug: Option<str>, custom_id: Option<str>
 
 priv fn body_link(raw: str, kind: doclint.workspace.OccurrenceKind, move outcome: doclint.workspace.LinkOutcome) -> doclint.workspace.LinkOccurrence {
     let origin: doclint.workspace.LinkOrigin = if kind is .Wikilink | .Embed { .BodyWikilink } else { .BodyLink }
-    doclint.workspace.LinkOccurrence { origin: move origin, kind, raw: raw.clone(), span: span_at(3, 5, 10, 20), outcome }
+    doclint.workspace.LinkOccurrence { origin: move origin, kind, raw: raw.clone(), written: .None, span: span_at(3, 5, 10, 20), outcome }
 }
 
 priv fn repo_link(raw: str, target: doclint.workspace.RepoTarget) -> doclint.workspace.LinkOccurrence {

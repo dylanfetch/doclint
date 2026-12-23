@@ -47,6 +47,7 @@ pub fn resolve_links(source: doclint.RepoPath, doc: doclint.markdown.ParsedDoc, 
             origin: .BodyLink,
             kind: match link.kind { .Link => .Link, .Image => .Image },
             raw: link.destination.clone(),
+            written: link.written,
             span: link.span,
             outcome: resolve_link(source, ix, settings, link)?,
         })
@@ -65,7 +66,7 @@ priv fn resolve_wikilink(source: doclint.RepoPath, ix: PathIndex, link: doclint.
     let outcome = if link.target.is_empty() { LinkOutcome.Wiki { candidates: [source.clone()], fragment } } else {
         wiki_outcome(source, ix, unescape(link.target, is_body), move fragment)?
     }
-    LinkOccurrence { origin, kind: if link.embed { .Embed } else { .Wikilink }, raw: link.target.clone(), span: link.span, outcome }
+    LinkOccurrence { origin, kind: if link.embed { .Embed } else { .Wikilink }, raw: link.target.clone(), written: .None, span: link.span, outcome }
 }
 
 priv fn wiki_outcome(source: doclint.RepoPath, ix: PathIndex, target: str, move fragment: Option<doclint.markdown.WikilinkFragment>) -> LinkOutcome needs { std.sys.Fs } fails { WorkspaceError } {

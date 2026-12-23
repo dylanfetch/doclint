@@ -2,15 +2,15 @@
 namespace doclint.cli
 
 /// Reads everything from disk each time, and starts no process to do it.
-priv layer DiskChecker(root: str, config: Option<std.path.OsPath>, env: std.sys.EnvMap): doclint.live.Checker needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv layer DiskChecker(root: str, config: Option<std.path.OsPath>, env: std.sys.EnvMap, excludes: Option<str>): doclint.live.Checker needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn check() -> doclint.live.Report fails { doclint.live.CheckFailed } {
         let start = std.sys.Clock.now()
-        let (targets, shown) = findings_on_disk(root, config, env) catch { e => { fail doclint.live.CheckFailed { message: e.message.clone() } } }
+        let (targets, shown) = findings_on_disk(root, config, env, excludes) catch { e => { fail doclint.live.CheckFailed { message: e.message.clone() } } }
         doclint.live.Report { targets, shown, took_ns: std.sys.Clock.now() - start }
     }
 }
 
-priv fn findings_on_disk(root: str, config: Option<std.path.OsPath>, env: std.sys.EnvMap) -> (u64, Vec<doclint.live.Shown>) needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
+priv fn findings_on_disk(root: str, config: Option<std.path.OsPath>, env: std.sys.EnvMap, excludes: Option<str>) -> (u64, Vec<doclint.live.Shown>) needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
     let policy = load_policy(root, config)?
     let index = doclint.world.Index.read(root) catch {
         std.sys.IoError { kind, path } => { fail failed("cannot read the Git index: ${doclint.git.io_text(std.sys.io(kind, path))}") }
@@ -18,7 +18,7 @@ priv fn findings_on_disk(root: str, config: Option<std.path.OsPath>, env: std.sy
     }
     let world: doclint.world.World = .Disk(index)
     let linted = provide { doclint.world.Blobs.Nowhere, std.sys.Env.Fixed(env.clone()) } {
-        world.lint(root, policy) catch { e => { fail failed(e.message()) } }
+        world.lint(root, policy, excludes) catch { e => { fail failed(e.message()) } }
     }
     let standing = linted.findings
     if policy.settings.baseline is .Some(path) {
@@ -42,5 +42,5 @@ pub fn run_watch(a: WatchArgs) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.
     if !(std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)) { fail failed("`watch` needs a terminal; `doclint check` prints the findings once") }
     require_directory(a.root, "`doclint check --file PATH`")?
     let root = real_root(a.root)?
-    provide { DiskChecker(root, a.config.config, std.sys.Env.snapshot()) } { doclint.live.run(root) }
+    provide { DiskChecker(root, a.config.config, std.sys.Env.snapshot(), excludes_file(root)?) } { doclint.live.run(root) }
 }

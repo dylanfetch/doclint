@@ -75,9 +75,10 @@ priv fn split_path(destination: str) -> (str, str) {
     (doclint.text.cut(destination, 0, end), doclint.text.tail(destination, end))
 }
 
-/// The new destination of a Markdown link in `doc` that is `raw` today, or `.None` when it can
+/// The new destination of a Markdown `link` in `doc`, or `.None` when it can
 /// stay. `doc` is the path before the move.
-priv fn markdown_destination(r: Request, settings: doclint.config.Settings, doc: doclint.RepoPath, raw: str, target: Option<doclint.RepoPath>) -> Option<str> {
+priv fn markdown_destination(r: Request, settings: doclint.config.Settings, doc: doclint.RepoPath, link: doclint.workspace.LinkOccurrence, target: Option<doclint.RepoPath>) -> Option<str> {
+    let raw = link.raw.clone()
     let (path, rest) = split_path(raw)
     // `#section` and `?query` name the document itself.
     if path.is_empty() { return .None }
@@ -93,7 +94,9 @@ priv fn markdown_destination(r: Request, settings: doclint.config.Settings, doc:
         let full = match wanted { .Some(w) => "/${w.as_str()}", .None => "/" }
         if doclint.below(full, base) is .Some(below) { spelled = "/$below" }
     }
-    let ends = decoded.ends_with("/") || decoded.ends_with("\\")
+    // `docs/` for `docs/index.md` becomes a file's own name when that is no index any more.
+    let is_file_now = target is .Some(t) && named != target && wanted == .Some(r.after(t))
+    let ends = !is_file_now && (decoded.ends_with("/") || decoded.ends_with("\\"))
     if ends && !spelled.ends_with("/") { spelled.push("/") }
     .Some("${encode_path(spelled, path.contains(" "))}$rest")
 }

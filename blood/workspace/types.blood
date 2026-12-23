@@ -91,6 +91,8 @@ pub struct LinkOccurrence {
     pub kind: OccurrenceKind
     /// Destination as written, before decoding.
     pub raw: str
+    /// `doclint.markdown.Link.written`; `.None` for a wikilink.
+    pub written: Option<doclint.text.Range>
     pub span: doclint.markdown.SourceSpan
     pub outcome: LinkOutcome
 }

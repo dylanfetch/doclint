@@ -25,6 +25,7 @@ blood build -o ./doclint
 
 All three run the one check in `blood/core/lint.blood`. It reads files through the `std.sys.Fs` service, so a caller decides what it sees. `blood/world/` provides the layers: `Imagined` answers from a commit or from a move that has not happened, and refuses every write.
 
+- **Git** starts only to say which `core.excludesFile` applies. The rest of the answer to "is this ignored?" comes from the ignore files and the index.
 - **`history`** judges every commit by the config on disk. A commit that cannot be linted is reported and changes nothing.
 - **`mv`** lints the tree as the move would leave it before it writes. It stops if a link would lead elsewhere, a frozen document would change, a new finding would appear, or a document would drop out of the check. `--force` accepts only the last two. If a write fails, every file gets its old bytes back.
 - **`mv` does not rewrite** HTML links, paths in `doclint.toml`, or links in documents that the config does not include.

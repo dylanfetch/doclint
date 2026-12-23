@@ -32,7 +32,7 @@ test "a linked pair and a claim name their peer" {
     let from = doc_of("p.md", source)
     let link = doclint.markdown.SourceSpan { bytes: doclint.text.range(4, 17), line: 1, col: 5, end_line: 1 }
     let claim = doclint.markdown.SourceSpan { bytes: doclint.text.range(0, 18), line: 1, col: 1, end_line: 1 }
-    from.links.push(doclint.workspace.LinkOccurrence { origin: .BodyLink, kind: .Link, raw: "one.md", span: link, outcome: .MalformedUrl })
+    from.links.push(doclint.workspace.LinkOccurrence { origin: .BodyLink, kind: .Link, raw: "one.md", written: .None, span: link, outcome: .MalformedUrl })
     from.parsed.claim_units.push(doclint.markdown.ClaimUnit { kind: .Paragraph, span: claim })
     let docs: Vec<doclint.workspace.LoadedDoc> = [doc_of("one.md", "One.\n"), from]
 

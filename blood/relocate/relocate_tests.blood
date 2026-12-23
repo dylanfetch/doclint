@@ -34,7 +34,7 @@ priv fn text_of(tree: Vec<(str, str)>, path: str) -> str {
 }
 
 priv fn planned(toml: str, from: str, to: str) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { MoveError, doclint.config.ConfigError } {
-    plan(ROOT, policy(toml)?, Request.read(ROOT, from, to)?)?
+    plan(ROOT, policy(toml)?, Request.read(ROOT, from, to)?, .None)?
 }
 
 /// Moves `from` to `to` in a fresh tree and returns the tree it leaves, or the objections.
@@ -92,10 +92,60 @@ test "published spellings stay published" {
 test "inline exceptions survive a rewrite" {
     provide { std.tasks.PoolTasks } {
         let files: Vec<(str, str)> = [
-            ("a.md", "<!-- doclint-disable-next-line LNK001: later -->\n[x](gone.md)\n\n[g](g.md)\n"), ("g.md", "# G\n"),
+            ("a.md", "<!-- doclint-disable-next-line LNK001 -- later -->\n[x](gone.md)\n\n[g](g.md)\n"), ("g.md", "# G\n"),
         ]
+        // The exception must hold: the check blanks only a valid one out of what it reads.
+        provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), doclint.world.Blobs.Nowhere } {
+            write_tree(files)?
+            let world: doclint.world.World = .Disk(doclint.world.Index { tracked: Set.new(), modules: Set.new() })
+            let linted = world.lint(ROOT, policy("")?, .None)?
+            assert linted.findings.is_empty() && linted.excused == 1
+        }
         let .Ok(tree) = moved("", files, "g.md", "h.md") else { assert false; return }
-        assert text_of(tree, "a.md") == "<!-- doclint-disable-next-line LNK001: later -->\n[x](gone.md)\n\n[g](h.md)\n"
+        assert text_of(tree, "a.md") == "<!-- doclint-disable-next-line LNK001 -- later -->\n[x](gone.md)\n\n[g](h.md)\n"
+    }
+}
+
+test "only the links that lead to the moved file change" {
+    provide { std.tasks.PoolTasks } {
+        let toml = "[settings]\nlink_fallback_extensions = [\".md\"]\n"
+        // An image finds no page without its extension, so these spell a file that is missing.
+        let files: Vec<(str, str)> = [
+            ("a.md", "[note](intro) ![asset](intro) [n][a] ![i][b]\n\n[a]: intro\n[b]: intro\n"), ("intro.md", "# I\n"),
+        ]
+        let .Ok(tree) = moved(toml, files, "intro.md", "guide.md") else { assert false; return }
+        assert text_of(tree, "a.md") == "[note](guide) ![asset](intro) [n][a] ![i][b]\n\n[a]: guide\n[b]: intro\n"
+        // One definition serves both uses, and the link decides.
+        let shared: Vec<(str, str)> = [("a.md", "![i][a] [n][a] ![j][a]\n\n[a]: intro\n"), ("intro.md", "# I\n")]
+        let .Ok(tree) = moved(toml, shared, "intro.md", "guide.md") else { assert false; return }
+        assert text_of(tree, "a.md") == "![i][a] [n][a] ![j][a]\n\n[a]: guide\n"
+    }
+}
+
+test "a directory link names the file once that is no index" {
+    provide { std.tasks.PoolTasks } {
+        let toml = "[settings]\nlink_index_files = [\"index.md\"]\n"
+        let files: Vec<(str, str)> = [("a.md", "[d](docs/) [q](docs/?q=1#i)\n"), ("docs/index.md", "# I\n"), ("docs/b.md", "[up](./)\n")]
+        let .Ok(tree) = moved(toml, files, "docs/index.md", "docs/start.md") else { assert false; return }
+        assert text_of(tree, "a.md") == "[d](docs/start.md) [q](docs/start.md?q=1#i)\n"
+        assert text_of(tree, "docs/b.md") == "[up](./start.md)\n"
+    }
+}
+
+test "a rewritten file keeps its permissions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("doclint-mode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.write("$root/g.md", std.bytes.of_str("# G\n"))?
+        std.sys.Fs.write("$root/a.md", std.bytes.of_str("[g](g.md)\n"))?
+        // More than any usual umask leaves to a new file.
+        let fd = std.sys.Fs.open("$root/a.md", .Read)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o666)?
+        plan(root, doclint.config.compile("", root)?, Request.read(root, "g.md", "h.md")?, .None)?.apply()?
+        assert std.sys.Fs.read_text("$root/a.md")? == "[g](h.md)\n"
+        assert std.sys.Fs.stat("$root/a.md")?.mode.to_u32() & 0o777 == 0o666
     }
 }
 
@@ -125,11 +175,11 @@ test "a frozen or symlinked document is never edited, not even by force" {
         std.sys.Fs.write("$root/g.md", std.bytes.of_str("# G\n"))?
         std.sys.Fs.write("$root/old/a.md", std.bytes.of_str("[g](../g.md)\n"))?
         let frozen = doclint.config.compile("[[kinds]]\nname = \"legal\"\nfiles = [\"old/**\"]\nscope = \"frozen\"\n", root)?
-        let p = plan(root, frozen, Request.read(root, "g.md", "h.md")?)?
+        let p = plan(root, frozen, Request.read(root, "g.md", "h.md")?, .None)?
         assert !p.is_clear(true) && p.objections().contains("`old/a.md` is frozen")
         std.sys.Fs.write("$root/plain.txt", std.bytes.of_str("[g](g.md)\n"))?
         std.sys.Fs.symlink("plain.txt", "$root/b.md")?
-        let p = plan(root, doclint.config.compile("", root)?, Request.read(root, "g.md", "h.md")?)?
+        let p = plan(root, doclint.config.compile("", root)?, Request.read(root, "g.md", "h.md")?, .None)?
         assert !p.is_clear(true) && p.objections().contains("`b.md` is reached through a symbolic link")
     }
 }
@@ -218,7 +268,7 @@ priv fn random_tree(mut t: std.Tape) -> Vec<(str, str)> {
 /// Where every link leads, as the check sees the tree, by document and place in it.
 priv fn graph(p: doclint.config.CompiledPolicy) -> Vec<(str, u64, str)> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { doclint.rules.RulesError } {
     let world: doclint.world.World = .Disk(doclint.world.Index { tracked: Set.new(), modules: Set.new() })
-    let linted = provide { doclint.world.Blobs.Nowhere } { world.lint(ROOT, p)? }
+    let linted = provide { doclint.world.Blobs.Nowhere } { world.lint(ROOT, p, .None)? }
     let out: Vec<(str, u64, str)> = []
     for doc in linted.docs.docs {
         for k in 0..doc.links.len() { out.push((doc.path.as_str().to_owned(), k, leads_to(doc.links[k].outcome) ?? "(nothing)")) }
@@ -251,7 +301,7 @@ priv fn holds(mut t: std.Tape, mut rewritten: u64) -> bool needs { std.tasks.Tas
             let tree = read_tree(ROOT)?
             let old = graph(rules)?
             let request = Request.read(ROOT, from, to) catch { MoveError { .. } => { return true } }
-            let p = plan(ROOT, rules, request) catch { MoveError { .. } => { return read_tree(ROOT)? == tree } }
+            let p = plan(ROOT, rules, request, .None) catch { MoveError { .. } => { return read_tree(ROOT)? == tree } }
             // Planning writes nothing, whatever it decides.
             if read_tree(ROOT)? != tree { return false }
             if !p.is_clear(false) { return true }

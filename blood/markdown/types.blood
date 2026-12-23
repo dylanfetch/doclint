@@ -47,7 +47,15 @@ pub enum LinkKind { Link, Image }
 pub enum LinkSyntax { Standard, Autolink, Email }
 
 @derive(Eq)
-pub struct Link { pub destination: str, pub kind: LinkKind, pub syntax: LinkSyntax, pub span: SourceSpan }
+pub struct Link {
+    pub destination: str
+    pub kind: LinkKind
+    pub syntax: LinkSyntax
+    pub span: SourceSpan
+    /// Where the source spells the destination. Reference links share the place in their
+    /// definition.
+    pub written: Option<doclint.text.Range>
+}
 
 @derive(Eq)
 pub enum WikilinkFragment { Heading(str), Block(str) }

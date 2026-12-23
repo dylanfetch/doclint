@@ -77,12 +77,17 @@ priv fn real_root(root: str) -> str needs { std.sys.Fs } fails { CliError } {
     std.sys.Fs.resolve(root) catch { e => { fail failed("cannot lint `$root`: ${doclint.git.io_text(e)}") } }
 }
 
+priv fn excludes_file(root: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { CliError } {
+    doclint.git.excludes_file(root) catch { e => { fail failed(e.message) } }
+}
+
 /// `doclint mv`: checks the tree as it would be, and only then writes.
 priv fn run_mv(a: MoveArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
     let root = real_root(a.root)?
     let policy = load_policy(root, a.config.config)?
     let request = doclint.relocate.Request.read(root, a.from, a.to) catch { e => { fail failed(e.message) } }
-    let plan = doclint.relocate.plan(root, policy, request) catch { e => { fail failed(e.message) } }
+    let excludes = excludes_file(root)?
+    let plan = doclint.relocate.plan(root, policy, request, excludes) catch { e => { fail failed(e.message) } }
     if !plan.is_clear(a.force) { fail failed(plan.objections()) }
     if !a.dry_run { plan.apply() catch { e => { fail failed(e.message) } } }
     printed(plan.to_text(!a.dry_run))
@@ -94,7 +99,8 @@ priv fn run_history(a: HistoryArgs) -> Done needs { std.sys.Host, std.tasks.Task
     if a.last == 0 { fail failed("`--last` needs at least 1 commit") }
     let root = real_root(a.root)?
     let policy = load_policy(root, a.config.config)?
-    let line = doclint.history.read(root, policy, a.rev, a.last) catch { e => { fail failed(e.message) } }
+    let excludes = excludes_file(root)?
+    let line = doclint.history.read(root, policy, a.rev, a.last, excludes) catch { e => { fail failed(e.message) } }
     printed(match a.format { .Json => doclint.history.to_json(line), .Text => doclint.history.to_text(line) })
 }
 

@@ -1,4 +1,4 @@
-/// Lints past commits as they are stored in Git: nothing is checked out and no `git` runs.
+/// Lints past commits as they are stored in Git: nothing is checked out.
 namespace doclint.history
 
 /// History cannot be read at all; `message` is the whole diagnostic.
@@ -35,6 +35,7 @@ priv struct Run {
     policy: doclint.config.CompiledPolicy
     /// Workers may not read the live environment, so they get this copy.
     env: std.sys.EnvMap
+    excludes: Option<str>
 }
 
 priv fn unreadable(e: str) -> HistoryError { HistoryError { message: "cannot read the Git history: $e" } }
@@ -43,15 +44,15 @@ priv fn unreadable(e: str) -> HistoryError { HistoryError { message: "cannot rea
 priv fn reason(e: git.Error) -> str { "$e" }
 
 /// Lints the last `last` commits up to `rev`, following first parents, all by the same `policy`.
-/// `root` is canonical.
-pub fn read(root: str, policy: doclint.config.CompiledPolicy, rev: str, last: u64) -> Line needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { HistoryError } {
+/// `root` is canonical, and `excludes` is `doclint.git.excludes_file`.
+pub fn read(root: str, policy: doclint.config.CompiledPolicy, rev: str, last: u64, excludes: Option<str>) -> Line needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { HistoryError } {
     let repo = git.discover(root) catch {
         std.sys.IoError { kind, path } => { fail unreadable(doclint.git.io_text(std.sys.io(kind, path))) }
         git.Error.NotARepo => { fail HistoryError { message: "`$root` is in no Git repository" } }
         e => { fail unreadable(reason(e)) }
     }
     let found = commits_to(repo, rev, last + 1)?
-    let run = Run { root: root.clone(), repo, policy: policy.clone(), env: std.sys.Env.snapshot() }
+    let run = Run { root: root.clone(), repo, policy: policy.clone(), env: std.sys.Env.snapshot(), excludes: excludes.clone() }
     // Neighbors share most of their objects, so a worker takes a stretch of them.
     let stretches: Vec<Vec<git.rev.Entry>> = []
     let width = std.num.min(std.tasks.Tasks.width(), WORKERS)
@@ -125,7 +126,7 @@ priv fn lint_commit(run: Run, entry: git.rev.Entry, mut trees: doclint.world.Tre
     if seen is .Some(s) { if doclint.world.same_answers(s.tree, tree, s.read) { return .Linted(s.findings.clone()) } }
     let world: doclint.world.World = .Commit(tree.clone())
     provide { doclint.world.Blobs.Git(objects), std.sys.Env.Fixed(run.env.clone()) } {
-        let linted = world.lint(run.root, run.policy) catch { e => { return .Failed(e.message()) } }
+        let linted = world.lint(run.root, run.policy, run.excludes) catch { e => { return .Failed(e.message()) } }
         let read = objects.with { mut o => o.take_read() }
         seen = .Some(Seen { tree, read, findings: linted.findings.clone() })
         .Linted(linted.findings)

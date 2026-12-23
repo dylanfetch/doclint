@@ -251,20 +251,21 @@ priv fn git_roots(root: str) -> Option<(str, str)> needs { std.sys.Fs } fails { 
 }
 
 priv fn Walker.new(root: str, settings: doclint.config.Settings) -> Walker needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
-    Walker.at(root, settings.respect_gitignore)?
+    Walker.at(root, if settings.respect_gitignore { .Some(.Found) } else { .None })?
 }
 
-priv fn Walker.at(root: str, respect_gitignore: bool) -> Walker needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
+/// Git rules apply when `global` says where the global ones come from.
+priv fn Walker.at(root: str, global: Option<GlobalRules>) -> Walker needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
     let kind = doclint.git.follow_kind(root) catch { e => {
         fail .Root { root: root.clone(), source: doclint.git.io_text(e) }
     } }
     // Rust names this error itself, so it carries no OS code.
     if !(kind is .Dir) { fail .Root { root: root.clone(), source: "not a directory" } }
     let w = Walker { root: root.clone(), below: "", git: false, rules: GitRules.none(), inventory: [], unresolved: [] }
-    if !respect_gitignore { return w }
+    let .Some(source) = global else { return w }
     if git_roots(root)? is .Some(roots) {
         w.root = roots.0.clone()
-        let rules = GitRules.new(roots.1)
+        let rules = GitRules.new(roots.1, source)
         // The rules above the lint root, from the top of its repository down.
         if roots.0 != roots.1 {
             w.below = doclint.text.tail(roots.0, if roots.1 == "/" { 1 } else { roots.1.len() + 1 })
@@ -393,8 +394,9 @@ priv fn tour_excludes(mut t: Tour, path: doclint.RepoPath, is_dir: bool) -> bool
 
 /// Answers `queries` from the ignore files alone, or `.None` when `root` is in no repository.
 /// Unlike Git, this knows no index, so a tracked file that a rule matches counts as ignored.
-pub fn excluded_by_rules(root: str, queries: Vec<doclint.git.IgnoreQuery>) -> Option<Vec<bool>> needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
-    let w = Walker.at(root, true)?
+/// `excludes` is `doclint.git.excludes_file`.
+pub fn excluded_by_rules(root: str, queries: Vec<doclint.git.IgnoreQuery>, excludes: Option<str>) -> Option<Vec<bool>> needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
+    let w = Walker.at(root, .Some(GlobalRules.File(excludes.clone())))?
     if !w.git { return .None }
     let at = w.root.clone()
     let tour = start_tour(w)

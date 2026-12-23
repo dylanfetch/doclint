@@ -15,7 +15,7 @@ priv fn change(root: str, step: u64) needs { std.sys.Fs, std.sys.Process } fails
     match step {
         0 => {
             std.sys.Fs.make_dir_all("$root/docs")?
-            std.sys.Fs.write("$root/a.md", std.bytes.of_str("# A\n\n[g](docs/g.md#top) [log](docs/x.log) [s](notes/g.md) `docs/g.md`\n"))?
+            std.sys.Fs.write("$root/a.md", std.bytes.of_str("# A\n\n[g](docs/g.md#top) [log](docs/x.log) [s](notes/g.md) `docs/g.md` `docs/made.md`\n"))?
             std.sys.Fs.write("$root/docs/g.md", std.bytes.of_str("# Top\n\n[a](../a.md) [gone](gone.md)\n"))?
         }
         1 => std.sys.Fs.write("$root/docs/g.md", std.bytes.of_str("# Other\n\n[a](../A.md)\n"))?,
@@ -39,6 +39,10 @@ test "history finds in every commit what a check of its checkout finds" {
         let root = std.sys.Fs.resolve(dir.path())?
         let policy = doclint.config.compile(RULES, root)?
         doclint.git.fixture_git(root, ["init", "--quiet"])?
+        // Only the repository's own config names this file.
+        std.sys.Fs.write("$root/.git/excludes", std.bytes.of_str("made.md\n"))?
+        doclint.git.fixture_git(root, ["config", "core.excludesFile", "$root/.git/excludes"])?
+        let excludes = doclint.git.excludes_file(root)?
         let real: Vec<Vec<str>> = []
         for step in 0..7u64 {
             change(root, step)?
@@ -49,14 +53,15 @@ test "history finds in every commit what a check of its checkout finds" {
             real.push(on_disk_now(root, policy)?)
             if step == 3 { std.sys.Fs.write("$root/docs/x.log", std.bytes.of_str("ignored\n"))? }
         }
-        let line = doclint.history.read(root, policy, "HEAD", 50)?
+        let line = doclint.history.read(root, policy, "HEAD", 50, excludes)?
+        for f in real[0] { assert !f.contains("made.md") }
         let past: Vec<Vec<str>> = []
         for c in line.commits { if c.outcome is .Linted(findings) { past.push([f.format_text() for f in findings]) } }
         for i in 0..real.len() { assert std.text.join(past[i], "\n") == std.text.join(real[i], "\n") }
         // Neighbors differ, so the commits were told apart.
         for i in 1..past.len() { assert past[i] != past[i - 1] }
         // `--last` starts later, but says the same about the commits it covers.
-        let recent = doclint.history.read(root, policy, "HEAD~1", 2)?
+        let recent = doclint.history.read(root, policy, "HEAD~1", 2, excludes)?
         assert recent.commits.len() == 2 && recent.base.is_some() && recent.commits[1].id == line.commits[5].id
     }
 }
