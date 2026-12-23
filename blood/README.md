@@ -30,7 +30,7 @@ blood build -o ./doclint
 ## Known differences
 
 - **Not ported:** the in-memory Rust library, its WebAssembly adapter, and builds with fewer features.
-- **Semantic checks need `sh` and `curl`.** HTTPS requests run the system `curl`, with its certificates and proxy settings.
+- **HTTPS needs `sh`, `dd`, `curl`, and `/dev/fd`.** Semantic checks, `models`, and `auth login` stop before sending anything if one is missing. Requests use `curl` with its certificates and proxy settings.
 - **`--version`** prints the version without a commit.
 - **Malformed TOML, regexes, and YAML** can be worded differently. YAML that breaks the indentation rules in ways `saphyr` tolerates is an error here.
 - **Names that are not UTF-8:** an empty directory with such a name is an error here, and so is any argument that is not UTF-8.

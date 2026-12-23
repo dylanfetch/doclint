@@ -369,7 +369,7 @@ test "globs follow globset with literal separators" {
     assert !hit("**/{}", "x/y")? && hit("{a,{b,c}/**}/d", "c/x/d")?
     // Many groups and wildcards stay cheap.
     assert hit("${std.text.repeat("{a,b}", 40)}.md", "${std.text.repeat("ab", 20)}.md")?
-    assert !hit("${std.text.repeat("*a", 40)}b", std.text.repeat("a", 200))?
+    assert !hit("${std.text.repeat("*a", 40)}b", "${std.text.repeat("a", 200)}cb")?
     assert hit("\\*.md", "*.md")? && !hit("\\*.md", "a.md")?
 }
 

@@ -35,7 +35,7 @@ pub fn ClientError.stop(e: ClientError) -> Stop {
 }
 
 /// Said when the system `curl` cannot be started.
-pub const NO_CURL: str = "cannot run `curl`, which doclint uses for HTTPS; install it and add it to `PATH`"
+pub const NO_CURL: str = "HTTPS needs `sh`, `dd`, and `curl` on `PATH`, and a readable `/dev/fd`; add what is missing"
 
 pub fn ClientError.message(e: ClientError) -> str {
     let out = match e.stage {

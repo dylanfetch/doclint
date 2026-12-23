@@ -303,8 +303,9 @@ pub fn curl_config(out: Outbound, proto: str) -> str {
 
 /// Splits standard input into the first `$1` bytes, the `curl` config, and the rest, the body.
 /// `dd` reads one byte at a time so that it takes none of the body. `--disable` comes first: no
-/// `~/.curlrc` may add a redirect, a proxy, or a trace file.
-priv const CURL_SCRIPT: str = "exec 3<&0; dd bs=1 count=\"$$1\" 2>/dev/null <&3 | curl --disable --config -"
+/// `~/.curlrc` may add a redirect, a proxy, or a trace file. Status 127 before anything is sent
+/// means a tool is missing or descriptor 3 cannot be opened by name.
+priv const CURL_SCRIPT: str = "command -v dd >/dev/null && command -v curl >/dev/null || exit 127; exec 3<&0; (: </dev/fd/3) 2>/dev/null || exit 127; dd bs=1 count=\"$$1\" 2>/dev/null <&3 | curl --disable --config -"
 
 /// Runs `curl` once. `proto` is the only scheme it may use.
 pub fn send_curl(out: Outbound, limit: u64, proto: str) -> Vec<u8> needs { std.sys.Process } fails { Failure } {
@@ -352,7 +353,7 @@ pub fn curl_result(exit: std.sys.Exit, answer: std.bytes.Bytes, limit: u64) -> V
     }
     // The status decides before the body does, as in the Rust client.
     if status >= 300 { fail .Status(status) }
-    // What a shell reports for a command it cannot find.
+    // `CURL_SCRIPT` sent nothing.
     if code == 127 { fail .NoCurl }
     if code == 28 { fail .Timeout }
     if code != 0 || status < 200 { fail .Transport }
