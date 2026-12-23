@@ -297,7 +297,7 @@ priv fn unknown_keys(schema: doclint.config.FrontmatterSchema, entries: Vec<docl
 /// the key as written; the severity is the canonical field's.
 priv fn renamed_keys(schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>, file: doclint.RepoPath, mut out: Vec<doclint.Finding>) {
     for e in entries {
-        let key: view str = e.key
+        let key = e.key.clone()
         let .Some(name) = schema.canonical_key(key) else { continue }
         let deprecated = match schema.fields.get_view(name) { .Some(spec) => spec.deprecated, .None => false }
         if !deprecated && !schema.aliases.contains(key) { continue }

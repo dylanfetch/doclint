@@ -32,7 +32,7 @@ priv fn missing_queries(docs: doclint.workspace.LoadedDocs, targets: Vec<u64>, a
 
 /// Git supplies optional context for a remedy, never permission to drop a finding, so a failing
 /// Git leaves no flags instead of an error. Without a missing target Git is not started.
-priv fn gather_ignored(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, targets: Vec<u64>) -> IgnoreFlags needs { std.sys.Process } {
+priv fn gather_ignored(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, targets: Vec<u64>) -> IgnoreFlags needs { std.sys.Fs, std.sys.Process } {
     let active: Vec<bool> = []
     for at in targets { active.push(policy.for_doc(docs.docs[at].path).builtin_applies(policy, .Lnk001)) }
     let flags = IgnoreFlags { known: std.BTreeMap.new() }

@@ -113,6 +113,7 @@ priv fn scalars(s: str) -> Vec<u32> {
     out
 }
 
+@derive(Copy)
 priv struct Scored { score: f64, at: u64 }
 
 /// Position of every one of `candidates` whose text is close to `wanted`, closest first. Case is

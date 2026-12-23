@@ -49,6 +49,7 @@ priv fn check_structure(settings: doclint.config.Settings, doc: doclint.workspac
     }
 }
 
+@derive(Copy)
 priv struct FirstUse { line: u64, custom: bool }
 
 /// `STR001`: check each published heading ID against its first use and layout reservations.
