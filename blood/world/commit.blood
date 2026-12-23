@@ -8,8 +8,9 @@ priv enum Node {
 }
 
 /// Every path of one commit. `top` is the canonical root of the work tree, and `.git` in it is
-/// left to the disk, so the repository's own settings still apply.
-pub struct Snapshot { pub top: str, priv nodes: Map<str, Node> }
+/// left to the disk, so the repository's own settings still apply. So is `excludes`, the file that
+/// `core.excludesFile` names, unless the commit has it: a checkout leaves an untracked file alone.
+pub struct Snapshot { pub top: str, priv excludes: Option<str>, priv nodes: Map<str, Node> }
 
 /// Whether a check that gave a result for `old`, reading only the objects in `read`, must give
 /// it for `new`: the same paths stand in both, and what differs was never opened. This holds
@@ -35,8 +36,8 @@ priv fn child_of(dir: str, name: str) -> str { if dir.is_empty() { name.clone() 
 priv fn parent_of(path: str) -> str { doclint.text.cut(path, 0, doclint.text.rfind(path, "/") ?? 0) }
 
 /// Reads the tree of `commit` with every directory below it.
-pub fn Snapshot.read(top: str, tree: git.Oid, mut trees: Trees) -> Snapshot needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let s = Snapshot { top: top.clone(), nodes: Map.new() }
+pub fn Snapshot.read(top: str, tree: git.Oid, mut trees: Trees, excludes: Option<str>) -> Snapshot needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let s = Snapshot { top: top.clone(), excludes: excludes.clone(), nodes: Map.new() }
     let todo: Vec<(str, git.Oid)> = [("", tree)]
     while (try todo.pop()).ok() is .Some(next) {
         let (dir, id) = next
@@ -89,7 +90,7 @@ pub fn Snapshot.entry(s: Snapshot, path: str) -> Place {
         .Some(.File(id)) => .Blob(id),
         .Some(.Link(target)) => .Link(target.clone()),
         .Some(.Directory(entries)) => .Directory(entries.clone()),
-        .None => .Nothing,
+        .None => if s.excludes == .Some(path.clone()) { .Disk(path.clone()) } else { .Nothing },
     }
 }
 

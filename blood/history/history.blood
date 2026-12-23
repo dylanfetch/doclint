@@ -127,7 +127,7 @@ priv struct Seen { tree: doclint.world.Snapshot, read: Set<git.Oid>, findings: V
 /// The whole check, on a filesystem that answers from one commit. It is skipped when it could
 /// see nothing that `seen` did not.
 priv fn lint_commit(run: Run, entry: git.rev.Entry, mut trees: doclint.world.Trees, objects: std.sync.Mutex<doclint.world.Objects>, mut seen: Option<Seen>) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
-    let tree = doclint.world.Snapshot.read(run.repo.root, entry.commit.tree, mut trees) catch {
+    let tree = doclint.world.Snapshot.read(run.repo.root, entry.commit.tree, mut trees, run.excludes) catch {
         std.sys.IoError { kind, path } => { return .Failed(doclint.git.io_text(std.sys.io(kind, path))) }
         e => { return .Failed(reason(e)) }
     }

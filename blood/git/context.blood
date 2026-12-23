@@ -28,27 +28,26 @@ pub fn GitContext.discover(root: str) -> Option<GitContext> needs { std.sys.Proc
 }
 
 /// Like `discover`, for a query that cannot be answered without a repository.
-/// The file with the ignore rules for all repositories, as Git finds it for `root`: from the
-/// repository's config, the user's, the system's, or a file they include.
-pub fn excludes_file(root: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GitError } {
-    if GitContext.discover(root)?.is_none() { return .None }
+pub fn GitContext.require(root: str) -> GitContext needs { std.sys.Process } fails { GitError } {
+    let .Some(git) = GitContext.discover(root)? else { fail not_a_work_tree(root) }
+    git.clone()
+}
+
+/// The file with the ignore rules for all repositories, as Git finds it for the work tree at
+/// `top`: from the repository's config, the user's, the system's, or a file they include.
+pub fn excludes_file(top: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { GitError } {
     // Status 1 means that no config names one.
-    let out = run(root, ["config", "-z", "--type=path", "--get", "core.excludesFile"], .None, [0, 1])?
+    let out = run(top, ["config", "-z", "--type=path", "--get", "core.excludesFile"], .None, [0, 1])?
     let bytes: [u8] = out.view_of()
     if bytes.len() > 0 {
         let path = std.text.from_utf8_lossy(bytes[..bytes.len() - 1])
         if path.is_empty() { return .None }
-        return .Some(if path.starts_with("/") { path } else { on_disk(root, path) })
+        return .Some(std.path.normalize(if path.starts_with("/") { path } else { on_disk(top, path) }))
     }
     let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
     if !config.is_empty() { return .Some("$config/git/ignore") }
     let home = std.sys.Env.var("HOME") ?? ""
     if home.is_empty() { .None } else { .Some("$home/.config/git/ignore") }
-}
-
-pub fn GitContext.require(root: str) -> GitContext needs { std.sys.Process } fails { GitError } {
-    let .Some(git) = GitContext.discover(root)? else { fail not_a_work_tree(root) }
-    git.clone()
 }
 
 priv fn trim_line_end(s: str) -> str {

@@ -29,7 +29,7 @@ All three run the one check in `blood/core/lint.blood`. It reads files through t
 - **`history`** judges every commit by the config on disk. A commit that cannot be linted is reported and changes nothing.
 - **`mv`** lints the tree as the move would leave it before it writes. It stops if a link would lead elsewhere, a frozen document would change, a new finding would appear, or a document would drop out of the check. `--force` accepts only the last two. If a write fails, it undoes what it did and names anything it could not put back.
 - **`mv` does not rewrite** HTML links, paths in `doclint.toml`, or links in documents that the config does not include.
-- **`watch`** sees every change below ROOT except those in `.git`. After a change to a `--config` file outside ROOT, press `r`.
+- **`watch`** sees every change below ROOT except those in `.git`. After a change to a `--config` file outside ROOT, press `r`. After a change to `core.excludesFile` in Git's config, restart it.
 
 ## Layout
 

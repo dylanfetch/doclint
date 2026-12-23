@@ -255,9 +255,11 @@ priv fn add_destination(mut w: Walk, text: str, from: u64, base: u64) -> Option<
         let end = start + 1
         while end < text.len() && text.byte(end) != '>' && text.byte(end) != '\n' { end += 1 }
         if end >= text.len() || text.byte(end) != '>' { return .None }
-        let inner = doclint.text.range(base + start + 1, base + end)
-        w.doc.link_destinations.push(inner)
-        return .Some(inner)
+        w.doc.link_destinations.push(doclint.text.range(base + start + 1, base + end))
+        // `link_destinations` ends where the Rust build ends it, which is at an escaped `>` too.
+        let real = start + 1
+        while real < text.len() && text.byte(real) != '>' { real += if text.byte(real) == '\\' { 2 } else { 1 } }
+        return if real < text.len() { .Some(doclint.text.range(base + start + 1, base + real)) } else { .None }
     }
     let depth: u64 = 0
     let escaped = false

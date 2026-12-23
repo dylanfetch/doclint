@@ -48,9 +48,9 @@ test "history finds in every commit what a check of its checkout finds" {
         let root = std.sys.Fs.resolve(dir.path())?
         let policy = doclint.config.compile(RULES, root)?
         doclint.git.fixture_git(root, ["init", "--quiet"])?
-        // Only the repository's own config names this file.
-        std.sys.Fs.write("$root/.git/excludes", std.bytes.of_str("made.md\n"))?
-        doclint.git.fixture_git(root, ["config", "core.excludesFile", "$root/.git/excludes"])?
+        // Only the repository's own config names this file, which no commit has.
+        std.sys.Fs.write("$root/excludes", std.bytes.of_str("made.md\n/excludes\n"))?
+        doclint.git.fixture_git(root, ["config", "core.excludesFile", "excludes"])?
         let excludes = doclint.git.excludes_file(root)?
         let real: Vec<Vec<str>> = []
         for step in 0..7u64 {
@@ -95,6 +95,28 @@ test "a shallow clone shows the commits it has and blames none for what it canno
         // The whole history knows who it was.
         let whole = doclint.history.read("$root/full", doclint.config.compile("", root)?, "HEAD", 50, .None)?
         assert whole.commits.len() == 2 && whole.base.is_none() && doclint.history.effects(whole)[0].introduced.len() == 1
+    }
+}
+
+test "a relative excludes file belongs to the work tree, also for a lint root below it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("doclint-excludes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        doclint.git.fixture_git(root, ["init", "--quiet"])?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.write("$root/sub/a.md", std.bytes.of_str("See `out/made.md`.\n"))?
+        doclint.git.fixture_git(root, ["add", "-A"])?
+        doclint.git.fixture_git(root, ["commit", "--quiet", "-m", "a"])?
+        std.sys.Fs.write("$root/excludes", std.bytes.of_str("made.md\n"))?
+        doclint.git.fixture_git(root, ["config", "core.excludesFile", "excludes"])?
+        let policy = doclint.config.compile(RULES, "$root/sub")?
+        let excludes = doclint.git.excludes_file(root)?
+        assert excludes == .Some("$root/excludes")
+        for (file, count) in [(excludes, 0u64), (.None, 1)] {
+            let line = doclint.history.read("$root/sub", policy, "HEAD", 1, file)?
+            assert line.commits[0].outcome is .Linted(findings) && findings.len() == count
+        }
     }
 }
 

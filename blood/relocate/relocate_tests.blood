@@ -124,9 +124,9 @@ test "only the links that lead to the moved file change" {
 
 test "a query keeps its escapes" {
     provide { std.tasks.PoolTasks } {
-        let files: Vec<(str, str)> = [("a.md", "[A](g.md?q=x\\)y \"T\") [B](g.md#a&amp;b)\n"), ("g.md", "# A&b\n")]
+        let files: Vec<(str, str)> = [("a.md", "[A](g.md?q=x\\)y \"T\") [B](g.md#a&amp;b) [C](<g.md?q=a\\>b> \"T\")\n"), ("g.md", "# A&b\n")]
         let .Ok(tree) = moved("", files, "g.md", "h.md") else { assert false; return }
-        assert text_of(tree, "a.md") == "[A](h.md?q=x\\)y \"T\") [B](h.md#a&amp;b)\n"
+        assert text_of(tree, "a.md") == "[A](h.md?q=x\\)y \"T\") [B](h.md#a&amp;b) [C](<h.md?q=a\\>b> \"T\")\n"
     }
 }
 

@@ -77,8 +77,11 @@ priv fn real_root(root: str) -> str needs { std.sys.Fs } fails { CliError } {
     std.sys.Fs.resolve(root) catch { e => { fail failed("cannot lint `$root`: ${doclint.git.io_text(e)}") } }
 }
 
-priv fn excludes_file(root: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { CliError } {
-    doclint.git.excludes_file(root) catch { e => { fail failed(e.message) } }
+/// `doclint.git.excludes_file`. Without a repository, `git` need not even be installed.
+priv fn excludes_file(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CliError } {
+    let roots = doclint.workspace.git_roots(root) catch { e => { fail failed(e.message()) } }
+    let .Some(found) = roots else { return .None }
+    doclint.git.excludes_file(found.1) catch { e => { fail failed(e.message) } }
 }
 
 /// `doclint mv`: checks the tree as it would be, and only then writes.

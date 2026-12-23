@@ -64,6 +64,7 @@ priv fn World.find(w: World, path: str, follow: bool) -> (str, Place) needs { st
             let here = s.entry(path)
             if !(here is .Disk(_) | .Nothing) && !(follow && here is .Link(_)) { return (path.clone(), here) }
             if s.below(path) is .Some(rel) {
+                if here is .Disk(_) { return (path.clone(), here) }
                 if s.absent(rel) is .Some(why) { return (path.clone(), why) }
                 at = s.top.clone()
             }

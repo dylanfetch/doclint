@@ -232,7 +232,7 @@ priv struct Walker {
 }
 
 /// Canonical lint root and the nearest directory above it, or itself, that holds `.git`.
-priv fn git_roots(root: str) -> Option<(str, str)> needs { std.sys.Fs } fails { WorkspaceError } {
+pub fn git_roots(root: str) -> Option<(str, str)> needs { std.sys.Fs } fails { WorkspaceError } {
     let canonical = std.sys.Fs.resolve(root) catch { e => {
         fail .Root { root: root.clone(), source: doclint.git.io_text(e) }
     } }
