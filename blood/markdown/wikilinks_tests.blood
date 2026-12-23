@@ -1,0 +1,73 @@
+namespace doclint.markdown
+
+/// `matched text -> target`, then the fragment, alias, and embed marker when present.
+priv fn describe(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in scan_wikilinks(text) {
+        let fragment: str = match l.fragment {
+            .Some(.Heading(h)) => " heading=$h", .Some(.Block(b)) => " block=$b", .None => "",
+        }
+        let alias: str = if l.alias is .Some(a) { " alias=$a" } else { "" }
+        out.push("${text_at(text, l.bytes)} -> ${l.target}$fragment$alias${if l.embed { " embed" } else { "" }}")
+    }
+    out
+}
+
+/// Offset of the first `needle`, or the end of `s`.
+priv fn find_in(s: str, needle: str) -> u64 { s.find(needle) ?? s.len() }
+
+test "a wikilink splits into target, fragment, alias, and embed" {
+    let text = "See [[Note]], [[Folder/Note#Setup|the setup]], ![[img.png]], [[Note#^abc-1]], [[#Local]] and [[ Spaced # H | A ]]."
+    assert lines(describe(text)) == lines([
+        "[[Note]] -> Note",
+        "[[Folder/Note#Setup|the setup]] -> Folder/Note heading=Setup alias=the setup",
+        "![[img.png]] -> img.png embed",
+        "[[Note#^abc-1]] -> Note block=abc-1",
+        "[[#Local]] ->  heading=Local",
+        "[[ Spaced # H | A ]] -> Spaced heading=H alias=A",
+    ])
+    assert lines(describe("| [[Note#A#B\\|alias]] | é [[Ünï]] | [[Empty#|]] |")) == lines([
+        "[[Note#A#B\\|alias]] -> Note heading=A#B alias=alias", "[[Ünï]] -> Ünï", "[[Empty#|]] -> Empty",
+    ])
+}
+
+test "malformed, escaped, and empty wikilinks are rejected" {
+    let rejected: Vec<str> = [
+        "[[]]", "[[ ]]", "[[|alias only]]", "[[#]]", "\\[[escaped]]", "[[unclosed", "[[split\nacross]]", "[[one] ]",
+        "[not](a-wikilink)",
+    ]
+    for text in rejected { assert lines(describe(text)) == lines([]) }
+    // The scan resumes inside a rejected opener, and only an odd run of backslashes escapes.
+    assert lines(describe("[[[Inner]]")) == lines(["[[Inner]] -> Inner"])
+    assert lines(describe("\\\\[[Even]]")) == lines(["[[Even]] -> Even"])
+    assert lines(describe("\\![[NotEmbed]]")) == lines(["[[NotEmbed]] -> NotEmbed"])
+}
+
+test "body wikilinks have exact spans and skip frontmatter and code" {
+    let source = "---\nup: \"[[Front]]\"\n---\nÉ [[One]] `[[Code]]`\n```\n[[Fenced]]\n```\n![[Two]]\n"
+    let code = find_in(source, "`[[Code]]`")
+    let fence = find_in(source, "```")
+    let skipped: Vec<doclint.text.Range> = [range(code, code + 10), range(fence, find_in(source, "\n![[Two]]"))]
+    let found = body_wikilinks(source, LineIndex.new(source), range(find_in(source, "É"), source.len()), skipped)
+    let seen: Vec<str> = []
+    for l in found { seen.push(placed(source, l.span)) }
+    assert lines(seen) == lines(["4:3 [[One]]", "8:1 ![[Two]]"])
+    assert found[1].embed
+}
+
+test "block ids are trailing tokens outside code" {
+    let source = "Para text ^para-1\n- item ^Item2  \r\n^alone\nmid ^not-last word\nx^glued\nbad ^under_score\ncaret ^\n`code ^in-code`\n```\nfenced ^in-fence\n```\n"
+    let inline = find_in(source, "`code")
+    let skipped: Vec<doclint.text.Range> = [range(inline, inline + 15), range(find_in(source, "```"), source.len())]
+    let seen: Vec<str> = []
+    for b in body_block_ids(source, LineIndex.new(source), range(0, source.len()), skipped) {
+        seen.push("${b.id} ${placed(source, b.span)}")
+    }
+    assert lines(seen) == lines(["para-1 1:11 ^para-1", "Item2 2:8 ^Item2", "alone 3:1 ^alone"])
+
+    let front = "---\nnote: x ^front\n---\nbody ^real\n"
+    let ids = body_block_ids(front, LineIndex.new(front), range(find_in(front, "body"), front.len()), [])
+    assert ids.len() == 1
+    assert ids[0].id == "real"
+    assert ids[0].span.line == 4
+}

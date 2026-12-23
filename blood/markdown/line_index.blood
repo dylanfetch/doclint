@@ -1,0 +1,60 @@
+/// Byte offsets to 1-based lines and columns (`src/markdown/line_index.rs`).
+namespace doclint.markdown
+
+/// Lines end at `\n`, `\r\n`, or a lone `\r`, as in CommonMark and YAML.
+pub fn LineIndex.new(source: str) -> LineIndex {
+    let b: [u8] = source
+    let starts: Vec<u64> = Vec.with_capacity(b.len() / 40 + 1)
+    starts.push(0)
+    for i in 0..b.len() {
+        if b[i] == '\n' || (b[i] == '\r' && !(i + 1 < b.len() && b[i + 1] == '\n')) { starts.push(i + 1) }
+    }
+    LineIndex { starts }
+}
+
+/// Line that holds `offset`; offsets past the end map to the last line.
+pub fn LineIndex.line(ix: LineIndex, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ix.starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ix.starts[mid] <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 1 } else { lo }
+}
+
+/// Columns count Unicode scalars that start before `offset`.
+priv fn column(source: str, line_start: u64, offset: u64) -> u64 {
+    let b: [u8] = source
+    let end = if offset < b.len() { offset } else { b.len() }
+    let n: u64 = 1
+    let i = line_start
+    while i < end {
+        if b[i] & 0xC0 != 0x80 { n += 1 }
+        i += 1
+    }
+    n
+}
+
+pub fn LineIndex.position(ix: LineIndex, source: str, offset: u64) -> doclint.Position {
+    let line = ix.line(offset)
+    .At { line, col: column(source, ix.starts[line - 1], offset) }
+}
+
+pub fn LineIndex.span(ix: LineIndex, source: str, bytes: doclint.text.Range) -> SourceSpan {
+    let line = ix.line(bytes.from)
+    let last = if bytes.to > bytes.from { bytes.to - 1 } else { bytes.from }
+    SourceSpan { bytes, line, col: column(source, ix.starts[line - 1], bytes.from), end_line: ix.line(last) }
+}
+
+/// `s[r]`, or `""` when the range does not fit `s`.
+priv fn text_at(s: str, r: doclint.text.Range) -> view str from { s } {
+    if r.from > r.to || r.to > s.len() || !s.is_char_boundary(r.from) || !s.is_char_boundary(r.to) { return s[0..0] }
+    s[r.from..r.to]
+}
+
+/// `r` without the whitespace and line breaks it ends in.
+priv fn trim_range_end(s: str, r: doclint.text.Range) -> doclint.text.Range {
+    if text_at(s, r).is_empty() { return doclint.text.range(r.from, r.from) }
+    doclint.text.range(r.from, doclint.text.rskip_space(s, r.from, r.to))
+}

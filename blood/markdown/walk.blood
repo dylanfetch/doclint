@@ -1,0 +1,259 @@
+/// Collects the facts of the body in one pass over the parser's events (`src/markdown/walk.rs`).
+namespace doclint.markdown
+
+/// The heading being read, or the last one.
+priv struct OpenHeading {
+    level: u8
+    text: str
+    /// The run of plain text events the heading ends in so far.
+    literal: Option<doclint.text.Range>
+    has_image: bool
+}
+
+/// The code block being read, or the last one.
+priv struct OpenCode {
+    /// Info string of a fenced block.
+    info: Option<str>
+    content_end: Option<u64>
+}
+
+priv struct Walk {
+    doc: ParsedDoc
+    slugger: Slugger
+    raw: RawText
+    in_heading: bool
+    heading: OpenHeading
+    in_code: bool
+    code: OpenCode
+    image_depth: u64
+    /// For each open link or image, where its text read so far ends if it is an inline one: the
+    /// `](destination)` tail can begin there.
+    open_links: Vec<Option<u64>>
+    claims: ClaimTracker
+}
+
+priv fn walk_body(source: str, move index: LineIndex, body: doclint.text.Range, options: Options) -> ParsedDoc {
+    let w = Walk {
+        doc: ParsedDoc {
+            line_index: move index, frontmatter: .Absent, body, headings: [], anchors: [], raw_html: [], tables: [],
+            links: [], link_destinations: [], wikilinks: [], block_ids: [], code_blocks: [], inline_code: [], claim_units: [],
+        },
+        slugger: Slugger { dialect: options.dialect, duplicates: options.duplicates, issued: Map.new() },
+        raw: RawText { element: "" }, image_depth: 0, open_links: [], claims: new_claims(),
+        in_heading: false, heading: OpenHeading { level: 0, text: "", literal: .None, has_image: false },
+        in_code: false, code: OpenCode { info: .None, content_end: .None },
+    }
+    let text: view str = source[body.from..]
+    let exposed = expose_body(text, options)
+    if exposed.text is .Some(rewritten) {
+        walk_events(mut w, source, rewritten, exposed)
+    } else {
+        walk_events(mut w, source, text, exposed)
+    }
+    w.doc.claim_units = finish_claims(mut w.claims, source, w.doc.line_index)
+    w.doc.link_destinations.sort_by { a, b => a.from.cmp(b.from) }
+    move w.doc
+}
+
+/// Reads the events of `input`, the exposed text of the body.
+priv fn walk_events(mut w: Walk, source: str, input: str, exposed: ExposedBody) {
+    let parsed = doclint.cmark.parse(input)
+    for e in parsed.events {
+        let r = document_range(exposed, doclint.text.range(e.from, e.to), w.doc.body.from)
+        collect_heading_text(mut w, parsed, input, e, r)
+        // Every event inside a link, a nested image included, is part of its text.
+        let closes_link = match e.kind {
+            .End(.Link(_)) => true,
+            .End(.Image(_)) => true,
+            _ => false,
+        }
+        let links = w.open_links.len()
+        if !closes_link && links > 0 {
+            if w.open_links[links - 1] is .Some(end) { if r.to > end { w.open_links[links - 1] = .Some(r.to) } }
+        }
+        match e.kind {
+            .Start(tag) => start_tag(mut w, source, parsed, tag, r),
+            .End(tag) => end_tag(mut w, source, tag, r),
+            .Text { .. } => {
+                if w.in_code { w.code.content_end = .Some(r.to) } else if !w.in_heading && w.image_depth == 0 {
+                    text_claim(mut w.claims, parsed.text(input, e))
+                }
+            },
+            .Code(_) => w.doc.inline_code.push(w.doc.line_index.span(source, r)),
+            .InlineHtml => add_raw_html(mut w, source, r, false),
+            _ => (),
+        }
+    }
+    for span in parsed.definitions {
+        let r = document_range(exposed, span, w.doc.body.from)
+        let definition: view str = text_at(source, r)
+        if doclint.text.find(definition, "]:") is .Some(close) { add_destination(mut w, definition, close + 2, r.from) }
+    }
+}
+
+priv fn start_tag(mut w: Walk, source: str, parsed: doclint.cmark.Parsed, tag: doclint.cmark.Tag, r: doclint.text.Range) {
+    match tag {
+        .Heading(level) => {
+            w.in_heading = true
+            w.heading = OpenHeading { level, text: "", literal: .None, has_image: false }
+        },
+        .Paragraph => start_paragraph_claim(mut w.claims, r),
+        .List { .. } => start_list_claim(mut w.claims, r.from),
+        .Item => start_item_claim(mut w.claims, r.from),
+        .CodeBlock { info } => {
+            let text: Option<str> = match info { .Some(s) => .Some(parsed.strings[s].clone()), .None => .None }
+            w.in_code = true
+            w.code = OpenCode { info: text, content_end: .None }
+        },
+        .HtmlBlock => add_raw_html(mut w, source, r, true),
+        .Table => w.doc.tables.push(r),
+        .Link(link) => add_link(mut w, source, parsed.links[link], .Link, r),
+        .Image(link) => {
+            w.image_depth += 1
+            add_link(mut w, source, parsed.links[link], .Image, r)
+        },
+        _ => (),
+    }
+}
+
+priv fn end_tag(mut w: Walk, source: str, tag: doclint.cmark.Tag, r: doclint.text.Range) {
+    match tag {
+        .Heading(_) => {
+            w.raw.element = ""
+            finish_heading(mut w, source, r)
+        },
+        .Paragraph => {
+            w.raw.element = ""
+            end_paragraph_claim(mut w.claims)
+        },
+        .Item => end_item_claim(mut w.claims, r.to),
+        .CodeBlock { .. } => finish_code_block(mut w, source, r),
+        .Link(_) => close_link(mut w, source, r.to),
+        .Image(_) => {
+            w.image_depth -= 1
+            close_link(mut w, source, r.to)
+        },
+        _ => (),
+    }
+}
+
+/// Adds the visible text of an inline event to the open heading. Alt text is not visible. Any
+/// event but plain text ends the literal run that a `{#id}` list must sit in.
+priv fn collect_heading_text(mut w: Walk, parsed: doclint.cmark.Parsed, input: str, e: doclint.cmark.Event, r: doclint.text.Range) {
+    if w.image_depth > 0 || !w.in_heading { return }
+    match e.kind {
+        .End(.Heading(_)) => { return },
+        .Text { .. } => {
+            w.heading.text.push(parsed.text(input, e))
+            let start = match w.heading.literal { .Some(run) => run.from, .None => r.from }
+            w.heading.literal = .Some(doclint.text.range(start, r.to))
+            return
+        },
+        .Code(_) => w.heading.text.push(parsed.text(input, e)),
+        .SoftBreak => w.heading.text.push(" "),
+        .HardBreak => w.heading.text.push(" "),
+        .Start(.Image(_)) => { w.heading.has_image = true },
+        _ => (),
+    }
+    w.heading.literal = .None
+}
+
+priv fn finish_heading(mut w: Walk, source: str, r: doclint.text.Range) {
+    w.in_heading = false
+    let literal: view str = source[0..0]
+    if w.heading.literal is .Some(run) {
+        // The event of an escaped character starts after its backslash.
+        let start = run.from
+        while start > 0 && source.byte(start - 1) == '\\' { start -= 1 }
+        literal = text_at(source, doclint.text.range(start, run.to))
+    }
+    let label = split_custom_id(w.heading.text, literal)
+    let is_ghost = !w.heading.has_image && label.text.is_empty()
+    let slug: Option<str> = .None
+    if label.id.is_none() && !is_ghost {
+        let next = next_slug(mut w.slugger, label.text)
+        if !next.is_empty() { slug = .Some(next) }
+    }
+    let span = w.doc.line_index.span(source, trim_range_end(source, r))
+    if label.id is .Some(id) {
+        w.doc.anchors.push(Anchor { id: id.clone(), kind: .CustomId, span })
+    } else if slug is .Some(id) {
+        w.doc.anchors.push(Anchor { id: id.clone(), kind: .HeadingSlug, span })
+    }
+    w.doc.headings.push(Heading { level: w.heading.level, text: label.text.clone(), slug, custom_id: label.id.clone(), is_ghost, span })
+}
+
+priv fn finish_code_block(mut w: Walk, source: str, r: doclint.text.Range) {
+    w.in_code = false
+    let kind: CodeBlockKind = .Indented
+    if w.code.info is .Some(info) {
+        let content_end: Option<u64> = match w.code.content_end {
+            .Some(end) => .Some(if end > r.from { end - r.from } else { 0 }),
+            .None => .None,
+        }
+        kind = .Fenced { info: info.clone(), closed: fence_is_closed(text_at(source, r), content_end) }
+    }
+    let span = w.doc.line_index.span(source, trim_range_end(source, r))
+    w.doc.code_blocks.push(CodeBlock { kind, span })
+}
+
+/// Records an HTML block or inline tag and the anchors it declares.
+priv fn add_raw_html(mut w: Walk, source: str, r: doclint.text.Range, is_block: bool) {
+    if is_block { w.raw.element = "" }
+    for anchor in scan_html_anchors(text_at(source, r), mut w.raw) {
+        let tag = doclint.text.range(r.from + anchor.tag.from, r.from + anchor.tag.to)
+        w.doc.anchors.push(Anchor { id: anchor.id.clone(), kind: .Html, span: w.doc.line_index.span(source, tag) })
+    }
+    if is_block { w.raw.element = "" }
+    w.doc.raw_html.push(w.doc.line_index.span(source, trim_range_end(source, r)))
+}
+
+priv fn add_link(mut w: Walk, source: str, link: doclint.cmark.Link, kind: LinkKind, r: doclint.text.Range) {
+    let syntax: LinkSyntax = match link.kind { .Autolink => .Autolink, .Email => .Email, _ => .Standard }
+    // The range of a collapsed reference stops before its `[]`.
+    let end = if link.kind is .Collapsed && std.text.matches_at(source, r.to, "[]") { r.to + 2 } else { r.to }
+    w.open_links.push(if link.kind is .Inline { .Some(r.from + (if kind is .Image { 2 } else { 1 })) } else { .None })
+    if !(syntax is .Standard) && r.len() > 2 { w.doc.link_destinations.push(doclint.text.range(r.from + 1, r.to - 1)) }
+    let span = w.doc.line_index.span(source, doclint.text.range(r.from, end))
+    w.doc.links.push(Link { destination: link.destination.clone(), kind, syntax, span })
+}
+
+/// Records the destination of the inline link that ends at `end`, after the `](` behind its text.
+priv fn close_link(mut w: Walk, source: str, end: u64) {
+    let n = w.open_links.len()
+    if n == 0 { return }
+    let text_end = w.open_links[n - 1]
+    w.open_links.truncate(n - 1)
+    if text_end is .Some(from) {
+        let tail: view str = text_at(source, doclint.text.range(from, end))
+        if doclint.text.find(tail, "](") is .Some(close) { add_destination(mut w, tail, close + 2, from) }
+    }
+}
+
+/// Records the destination written in `text` at or after `from`: `<bracketed>`, or a bare run
+/// that ends at whitespace or at the `)` that closes the link. `text` starts at `base`.
+priv fn add_destination(mut w: Walk, text: str, from: u64, base: u64) {
+    let start = doclint.text.skip_space(text, from, text.len())
+    if start >= text.len() { return }
+    if text.byte(start) == '<' {
+        let end = start + 1
+        while end < text.len() && text.byte(end) != '>' && text.byte(end) != '\n' { end += 1 }
+        if end < text.len() && text.byte(end) == '>' {
+            w.doc.link_destinations.push(doclint.text.range(base + start + 1, base + end))
+        }
+        return
+    }
+    let depth: u64 = 0
+    let escaped = false
+    let end = start
+    while end < text.len() {
+        let d = std.text.decode_char(text, end)
+        if !escaped {
+            if (d.c == ')' && depth == 0) || doclint.text.is_space(d.c) { break }
+            if d.c == '(' { depth += 1 } else if d.c == ')' { depth -= 1 }
+        }
+        escaped = d.c == '\\' && !escaped
+        end += d.len
+    }
+    if end > start { w.doc.link_destinations.push(doclint.text.range(base + start, base + end)) }
+}

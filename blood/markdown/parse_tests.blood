@@ -1,0 +1,378 @@
+/// Document-level tests of `parse`, and the helpers the other tests here share.
+namespace doclint.markdown
+
+/// Joins lines, ending each with a line feed.
+priv fn lines(rows: Vec<str>) -> str {
+    let out = ""
+    for r in rows {
+        out.push(r)
+        out.push("\n")
+    }
+    out
+}
+
+/// `start line-end line text` of a span.
+priv fn extent(source: str, s: SourceSpan) -> str { "${s.line}-${s.end_line} ${text_at(source, s.bytes)}" }
+
+/// `line:column text` of a span.
+priv fn placed(source: str, s: SourceSpan) -> str { "${s.line}:${s.col} ${text_at(source, s.bytes)}" }
+
+priv fn parsed(source: str) -> ParsedDoc { parse(source, Options {}) }
+
+priv fn heading_rows(d: ParsedDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in d.headings {
+        let slug = h.slug.clone() ?? "-"
+        let id = h.custom_id.clone() ?? "-"
+        out.push("${h.span.line} h${h.level} [${h.text}] slug=$slug id=$id${if h.is_ghost { " ghost" } else { "" }}")
+    }
+    out
+}
+
+priv fn anchor_ids(d: ParsedDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in d.anchors { out.push(a.id.clone()) }
+    out
+}
+
+priv fn span_rows(source: str, spans: Vec<SourceSpan>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in spans { out.push(extent(source, s)) }
+    out
+}
+
+priv fn link_rows(source: str, d: ParsedDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in d.links {
+        let syntax: str = match l.syntax { .Standard => "", .Autolink => " autolink", .Email => " email" }
+        out.push("${placed(source, l.span)} -> ${l.destination}${if l.kind is .Image { " image" } else { "" }}$syntax")
+    }
+    out
+}
+
+priv fn destination_rows(source: str, d: ParsedDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in d.link_destinations { out.push(text_at(source, r).to_owned()) }
+    out
+}
+
+priv fn claim_rows(source: str, d: ParsedDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in d.claim_units { out.push("${if c.kind is .ListItem { "item" } else { "para" }} ${extent(source, c.span)}") }
+    out
+}
+
+test "headings expose visible text, slugs, and custom ids" {
+    let source = lines([
+        "# Title *em* `code` [link](x.md)", "", "Setext", "heading", "---", "", "### Install {#setup}", "", "## Install", "",
+        "#### ![logo `alt`](l.png) Brand <b>bold</b>", "", "## Use `{#not-an-id}`", "", "## Escaped \\{#not-an-id}", "",
+        "## Closed *em* {#closed} ##",
+    ])
+    let d = parsed(source)
+    assert lines(heading_rows(d)) == lines([
+        "1 h1 [Title em code link] slug=title-em-code-link id=-",
+        "3 h2 [Setext heading] slug=setext-heading id=-",
+        "7 h3 [Install] slug=- id=setup",
+        "9 h2 [Install] slug=install id=-",
+        "11 h4 [Brand bold] slug=brand-bold id=-",
+        "13 h2 [Use {#not-an-id}] slug=use-not-an-id id=-",
+        "15 h2 [Escaped {#not-an-id}] slug=escaped-not-an-id id=-",
+        "17 h2 [Closed em] slug=- id=closed",
+    ])
+    assert extent(source, d.headings[1].span) == "3-5 Setext\nheading\n---"
+}
+
+test "a leading escape does not create a custom id" {
+    assert lines(heading_rows(parsed("# \\{#visible}"))) == lines(["1 h1 [{#visible}] slug=visible id=-"])
+}
+
+test "the slug dialect applies per document" {
+    let source = "## A - B\n\n## A - B\n"
+    assert lines(anchor_ids(parsed(source))) == lines(["a---b", "a---b-1"])
+    assert lines(anchor_ids(parse(source, Options { dialect: .Toc }))) == lines(["a-b", "a-b-1"])
+}
+
+test "ghost headings are flagged and declare no slug" {
+    let source = "## \n\n### <a id=\"only-anchor\"></a>\n\n## {#bare-id}\n\n## ![](img.png)\n\n## ![](second.png)\n\n## Real\n"
+    assert lines(heading_rows(parsed(source))) == lines([
+        "1 h2 [] slug=- id=- ghost",
+        "3 h3 [] slug=- id=- ghost",
+        "5 h2 [] slug=- id=bare-id ghost",
+        "7 h2 [] slug=- id=-",
+        "9 h2 [] slug=- id=-",
+        "11 h2 [Real] slug=real id=-",
+    ])
+}
+
+test "anchors collect slugs, custom ids, and HTML anchors in order" {
+    let source = lines([
+        "# Top {#start}", "", "<div>", "<a name=\"block-anchor\"></a>", "</div>", "",
+        "Text <a id=\"inline&amp;anchor\">here</a> and <span id=\"visible\">x</span>.", "",
+        "```html", "<a id=\"in-code\"></a>", "```",
+    ])
+    let seen: Vec<str> = []
+    for a in parsed(source).anchors {
+        let kind: str = match a.kind { .HeadingSlug => "slug", .CustomId => "custom", .Html => "html" }
+        seen.push("$kind ${a.id} ${extent(source, a.span)}")
+    }
+    assert lines(seen) == lines([
+        "custom start 1-1 # Top {#start}",
+        "html block-anchor 4-4 <a name=\"block-anchor\">",
+        "html inline&anchor 7-7 <a id=\"inline&amp;anchor\">",
+        "html visible 7-7 <span id=\"visible\">",
+    ])
+}
+
+test "raw HTML spans cover blocks and inline tags" {
+    let source = "<details>\n<summary>S</summary>\n</details>\n\nInline <br> and <!-- note --> text.\n\nNo `<code>` html.\n"
+    assert lines(span_rows(source, parsed(source).raw_html)) == lines([
+        "1-3 <details>\n<summary>S</summary>\n</details>", "5-5 <br>", "5-5 <!-- note -->",
+    ])
+    assert parsed("Plain *text* only.\n").raw_html.is_empty()
+}
+
+test "links and images keep destination, syntax, and span" {
+    let source = lines([
+        "[inline](docs/a%20b.md#frag \"title\") ![image](img/p.png)", "<https://example.com/x> <team@example.com>",
+        "[full][ref] [ref] [collapsed][]", "", "[ref]: ../target.md", "[collapsed]: c.md", "",
+        "[undefined] and `[code](skipped.md)`",
+    ])
+    assert lines(link_rows(source, parsed(source))) == lines([
+        "1:1 [inline](docs/a%20b.md#frag \"title\") -> docs/a%20b.md#frag",
+        "1:38 ![image](img/p.png) -> img/p.png image",
+        "2:1 <https://example.com/x> -> https://example.com/x autolink",
+        "2:25 <team@example.com> -> team@example.com email",
+        "3:1 [full][ref] -> ../target.md",
+        "3:13 [ref] -> ../target.md",
+        "3:19 [collapsed][] -> c.md",
+    ])
+}
+
+test "link destinations cover only the written destination" {
+    let source = lines([
+        "---", "title: é", "---", "Ünï [label (a)](docs/a%20(b).md#frag \"title\") ![alt](<img/my p.png>)",
+        "[![badge](b.svg)](outer.md) <https://example.com/x> <team@example.com>",
+        "[full][ref] [ref] [empty]() `[code](skipped.md)`", "", "[ref]: ../target.md 'Title'", "", "> [quoted]: <q r.md>",
+    ])
+    assert lines(destination_rows(source, parsed(source))) == lines([
+        "docs/a%20(b).md#frag", "img/my p.png", "b.svg", "outer.md", "https://example.com/x", "team@example.com",
+        "../target.md", "q r.md",
+    ])
+}
+
+test "code blocks record kind, info, and fence closure" {
+    let source = lines([
+        "```rust title=\"a.rs\"", "fn main() {}", "```", "", "> ~~~", "> quoted", "> ~~~", "", "- ```sh", "  in item", "",
+        "after list", "", "    indented block", "", "Inline `one` and `` two ` ``.",
+    ])
+    let d = parsed(source)
+    let seen: Vec<str> = []
+    for c in d.code_blocks {
+        let kind: str = match c.kind {
+            .Fenced { info, closed } => "${if closed { "closed" } else { "open" }} [$info]",
+            .Indented => "indented",
+        }
+        seen.push("$kind ${extent(source, c.span)}")
+    }
+    assert lines(seen) == lines([
+        "closed [rust title=\"a.rs\"] 1-3 ```rust title=\"a.rs\"\nfn main() {}\n```",
+        "closed [] 5-7 ~~~\n> quoted\n> ~~~",
+        "open [sh] 9-10 ```sh\n  in item",
+        "indented 14-14 indented block",
+    ])
+    assert lines(span_rows(source, d.inline_code)) == lines(["16-16 `one`", "16-16 `` two ` ``"])
+    // The fence left open in the list item stops before the indented block, not at the end.
+    assert d.unclosed_fence_at_eof(source).is_none()
+}
+
+test "a fence still open at the end of the document is reported" {
+    let open: Vec<str> = [
+        "Intro\n\n```\ncode\n", "Intro\n\n```python\ncode\n\n# swallowed heading\n", "Intro\n\n````\ncode\n```\n",
+        "Intro\n\n~~~\n", "Intro\r\n\r\n```\r\ncode\r\n",
+    ]
+    for source in open {
+        let d = parsed(source)
+        let .Some(i) = d.unclosed_fence_at_eof(source) else {
+            assert false
+            continue
+        }
+        assert d.code_blocks[i].span.line == 3
+        assert d.headings.is_empty()
+    }
+    let closed: Vec<str> = [
+        "```\ncode\n```\n", "```\ncode\n```", "```\n```\n", "~~~\ncode\n~~~~\n", "```\r\ncode\r\n```\r\n",
+        "> ```\n> quoted\n\n## After\n", "    indented only\n", "No code at all.\n",
+    ]
+    for source in closed { assert parsed(source).unclosed_fence_at_eof(source).is_none() }
+}
+
+test "wikilinks and block ids skip code and keep exact spans" {
+    let source = lines([
+        "Ünï [[Note#Section|alias]] and ![[image.png]] ^intro", "", "`[[inline code]]` then [[After]].", "",
+        "```", "[[fenced]] ^fenced-id", "```", "", "| [[Cell\\|Shown]] |", "|---|",
+    ])
+    let d = parsed(source)
+    let seen: Vec<str> = []
+    for w in d.wikilinks { seen.push("${placed(source, w.span)} -> ${w.target}${if w.embed { " embed" } else { "" }}") }
+    assert lines(seen) == lines([
+        "1:5 [[Note#Section|alias]] -> Note", "1:32 ![[image.png]] -> image.png embed",
+        "3:24 [[After]] -> After", "9:3 [[Cell\\|Shown]] -> Cell",
+    ])
+    assert d.wikilinks[0].fragment == .Some(.Heading("Section"))
+    assert d.block_ids.len() == 1
+    assert d.block_ids[0].id == "intro"
+    assert placed(source, d.block_ids[0].span) == "1:47 ^intro"
+}
+
+test "claim units split paragraphs and list items once each" {
+    let source = lines([
+        "First paragraph", "spans two lines.", "", "- tight one", "- tight two", "  - nested child", "    continues here",
+        "  - second child", "", "1. loose first", "", "   still first item", "", "2. loose second", "", "> quoted claim", "",
+        "# Heading is not a claim", "", "```", "code is not a claim", "```", "", "- ", "", "Last paragraph.", "", "1.",
+    ])
+    assert lines(claim_rows(source, parsed(source))) == lines([
+        "para 1-2 First paragraph\nspans two lines.",
+        "item 4-4 - tight one",
+        "item 5-5 - tight two",
+        "item 6-7 - nested child\n    continues here",
+        "item 8-8 - second child",
+        "item 10-12 1. loose first\n\n   still first item",
+        "item 14-14 2. loose second",
+        "para 16-16 quoted claim",
+        "para 26-26 Last paragraph.",
+    ])
+}
+
+test "images, code, and comments alone are not claims" {
+    let source = lines([
+        "![diagram alt](arch.png)", "", "`standalone_code()`", "", "<!-- standalone comment -->", "",
+        "Paragraph with `inline` prose.", "", "- ![diagram alt](arch.png)", "- `standalone_code()`", "- ```rust",
+        "  let x = 1;", "  ```", "- <!-- note only -->", "- actual claim",
+    ])
+    assert lines(claim_rows(source, parsed(source))) == lines(["para 7-7 Paragraph with `inline` prose.", "item 15-15 - actual claim"])
+}
+
+test "item text after a nested list is its own paragraph" {
+    let source = "- parent\n\n  - child\n\n  ![trailing image](x.png)\n\n  trailing parent text\n"
+    assert lines(claim_rows(source, parsed(source))) == lines([
+        "item 1-1 - parent", "item 3-3 - child", "para 7-7 trailing parent text",
+    ])
+}
+
+test "body offsets are document offsets past the frontmatter" {
+    let source = "---\r\ntitle: \"Ünïcödé ✓\"\r\nup: \"[[Parent]]\"\r\n---\r\n# Hé {#h}\r\n\r\nSee [[Body]] and [doc](a.md) `x`.\r\n"
+    let d = parsed(source)
+    assert text_at(source, d.body) == "# Hé {#h}\r\n\r\nSee [[Body]] and [doc](a.md) `x`.\r\n"
+    assert extent(source, d.headings[0].span) == "5-5 # Hé {#h}"
+    assert d.headings[0].custom_id == .Some("h")
+    assert placed(source, d.links[0].span) == "7:18 [doc](a.md)"
+    assert d.wikilinks.len() == 1
+    assert placed(source, d.wikilinks[0].span) == "7:5 [[Body]]"
+    assert text_at(source, d.inline_code[0].bytes) == "`x`"
+    assert d.claim_units[0].span.line == 7
+    let .Parsed { wikilinks, body_start, .. } = d.frontmatter else {
+        assert false
+        return
+    }
+    assert body_start == d.body.from
+    assert placed(source, wikilinks[0].link.span) == "3:6 [[Parent]]"
+}
+
+test "broken frontmatter never suppresses the body" {
+    let d = parsed("---\ntitle: [unclosed\n---\n# Heading\n\n[link](a.md) [[Wiki]]\n")
+    assert d.frontmatter is .Invalid { line: 3, .. }
+    assert d.headings[0].span.line == 4
+    assert d.links[0].span.line == 6
+    assert d.wikilinks[0].span.line == 6
+
+    let unclosed = "---\ntitle: x\n\n# Heading\n\nSee [[Wiki]].\n"
+    let u = parsed(unclosed)
+    assert u.frontmatter is .Invalid { line: 1, body_start: 4, .. }
+    assert u.body == doclint.text.Range { from: 4, to: unclosed.len() }
+    assert u.headings[0].span.line == 4
+    assert u.wikilinks[0].span.line == 6
+}
+
+test "documents without frontmatter or content parse cleanly" {
+    let empty = parsed("")
+    assert empty.frontmatter is .Absent
+    assert empty.body.is_empty()
+    assert empty.claim_units.is_empty()
+
+    let d = parsed("\u{feff}# Title\n")
+    assert d.body.from == 3
+    assert d.headings[0].text == "Title"
+    // The byte order mark takes column 1.
+    assert d.headings[0].span.col == 2
+}
+
+test "heading attributes are literal and override automatic slugs" {
+    let source = "## History {: #early .section title=\"a b\" }\n\nHistory {.section}\n-----\n\n## History\n\n## {:#2026.début}\n\n## Next { #id }\n\n## Name {#alias .class}\n"
+    let dialects: Vec<doclint.SluggerDialect> = [.Gfm, .Toc]
+    for dialect in dialects {
+        let suffixed = parse(source, Options { dialect })
+        assert lines(anchor_ids(suffixed)) == lines(["early", "history", "history-1", "2026.début", "id", "alias"])
+        assert suffixed.headings[0].text == "History"
+        assert suffixed.headings[1].text == "History"
+        assert suffixed.headings[3].is_ghost
+        let repeated = parse(source, Options { dialect, duplicates: .Error })
+        assert lines(anchor_ids(repeated)) == lines(["early", "history", "history", "2026.début", "id", "alias"])
+    }
+    // Inline code and escapes stay visible.
+    let markers: Vec<str> = ["\\{: #id }", "`{: #id }`"]
+    for marker in markers {
+        let d = parsed("## Heading $marker\n")
+        assert d.headings[0].text == "Heading {: #id }"
+        assert d.headings[0].custom_id.is_none()
+    }
+}
+
+test "HTML ids come from opening tags outside raw text" {
+    let source = lines([
+        "<div ID='root' title=\"<span id='fake'>\">",
+        "<h1 id=a><h2 id=b><h3 id=c><H4 id=d><h5 id=e><h6 id=f>",
+        "<script id='script'>const text = '<i id=\"fake\">';</script>",
+        "<style><span id=bad></style>",
+        "<span name=no id=\"x&amp;y\"></span><!-- <b id=hidden> -->",
+        "</div>", "",
+        "<iframe src=\"https://example.org\" />", "",
+        "<a id=\"after-self-closing\"></a>", "",
+        "<iframe src=\"x\">", "<span id=\"ignored\">", "",
+        "<a id=\"after-unclosed-block\"></a>", "",
+        "Inline <iframe src=\"x\"/> <textarea><a id=\"fake\"></textarea> <A NAME=legacy>.", "",
+        "Unclosed inline <textarea> in paragraph.", "",
+        "Next paragraph <a id=\"after-paragraph\"></a>.", "",
+        "## Heading with unclosed <iframe src=\"x\">", "",
+        "After heading <a id=\"after-heading\"></a>.",
+    ])
+    let d = parsed(source)
+    assert lines(anchor_ids(d)) == lines([
+        "root", "a", "b", "c", "d", "e", "f", "script", "x&y", "after-self-closing", "after-unclosed-block", "legacy",
+        "after-paragraph", "heading-with-unclosed", "after-heading",
+    ])
+    assert text_at(source, d.anchors[0].span.bytes) == "<div ID='root' title=\"<span id='fake'>\">"
+}
+
+test "container spans use original bytes across insertions and dedents" {
+    let source = "\u{feff}---\r\nk: v\r\n---\r\n!!! note\r\n\r\n    α [x](bad)\r\n<Tabs>\r\n  <TabItem label='a > b'>\r\n    β [y](bad2) `sample`\r\n    ## Title {:#here}\r\n    <div id='real'>\r\n  </TabItem>\r\n</Tabs>\r\n[z](end)\r\n"
+    let d = parse(source, Options { admonition_tabs: true, jsx_components: true })
+    assert d.links[0].span.bytes == doclint.text.Range { from: 38, to: 46 }
+    assert d.link_destinations[0] == doclint.text.Range { from: 42, to: 45 }
+    assert lines(link_rows(source, d)) == lines(["6:7 [x](bad) -> bad", "9:7 [y](bad2) -> bad2", "14:1 [z](end) -> end"])
+    assert lines(destination_rows(source, d)) == lines(["bad", "bad2", "end"])
+    assert text_at(source, d.inline_code[0].bytes) == "`sample`"
+    assert text_at(source, d.headings[0].span.bytes) == "## Title {:#here}"
+    assert text_at(source, d.anchors[1].span.bytes) == "<div id='real'>"
+    assert lines(span_rows(source, d.raw_html)) == lines(["11-11 <div id='real'>"])
+    assert text_at(source, d.claim_units[2].span.bytes) == "β [y](bad2) `sample`"
+}
+
+test "forgetting HTML drops what overlaps the removed ranges" {
+    let source = "Text <!-- [[Hidden]] --> <br> [[Kept]]\n"
+    let d = parsed(source)
+    let gone: Vec<doclint.text.Range> = [doclint.text.Range { from: 5, to: 24 }]
+    d.forget_html(gone)
+    assert lines(span_rows(source, d.raw_html)) == lines(["1-1 <br>"])
+    assert d.wikilinks.len() == 1
+    assert d.wikilinks[0].target == "Kept"
+}

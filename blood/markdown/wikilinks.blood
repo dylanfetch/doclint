@@ -1,0 +1,117 @@
+/// Obsidian wikilinks, embeds, and block IDs (`src/markdown/wikilinks.rs`). Targets stay as
+/// written.
+namespace doclint.markdown
+
+/// Wikilink whose range is relative to the scanned text, brackets and a leading `!` included.
+priv struct ScannedWikilink {
+    bytes: doclint.text.Range
+    target: str
+    fragment: Option<WikilinkFragment>
+    alias: Option<str>
+    embed: bool
+}
+
+/// Finds every `[[inner]]` in `text` whose inner text is on one line, holds no bracket, and names
+/// a target or a fragment. A backslash before the brackets escapes them.
+priv fn scan_wikilinks(text: str) -> Vec<ScannedWikilink> {
+    let b: [u8] = text
+    let found: Vec<ScannedWikilink> = []
+    let cursor: u64 = 0
+    while doclint.text.find_from(text, "[[", cursor) is .Some(open) {
+        let start = open + 2
+        let end = start
+        while end < b.len() && b[end] != '[' && b[end] != ']' && b[end] != '\n' && b[end] != '\r' { end += 1 }
+        if !std.text.matches_at(text, end, "]]") || is_escaped(b, open) {
+            cursor = open + 1
+            continue
+        }
+        let embed = open > 0 && b[open - 1] == '!' && !is_escaped(b, open - 1)
+        cursor = end + 2
+        let bytes = doclint.text.range(if embed { open - 1 } else { open }, cursor)
+        if parse_wikilink(text[start..end], bytes, embed) is .Some(link) { found.push(link) }
+    }
+    found
+}
+
+/// Splits `target#fragment|alias`.
+priv fn parse_wikilink(inner: str, bytes: doclint.text.Range, embed: bool) -> Option<ScannedWikilink> {
+    let link_end = inner.len()
+    let alias: Option<str> = .None
+    if doclint.text.find_byte(inner, '|', 0) is .Some(pipe) {
+        link_end = pipe
+        // Tables spell the pipe `\|`.
+        if pipe > 0 && inner.byte(pipe - 1) == '\\' { link_end = pipe - 1 }
+        let shown = doclint.text.trim(inner[pipe + 1..])
+        if !shown.is_empty() { alias = .Some(shown) }
+    }
+    let target_end = link_end
+    let fragment: Option<WikilinkFragment> = .None
+    if doclint.text.find_byte(inner, '#', 0) is .Some(hash) {
+        if hash < link_end {
+            target_end = hash
+            let name = doclint.text.trim(inner[hash + 1..link_end])
+            if name.starts_with("^") {
+                fragment = .Some(.Block(doclint.text.trim(name[1..])))
+            } else if !name.is_empty() {
+                fragment = .Some(.Heading(name))
+            }
+        }
+    }
+    let target = doclint.text.trim(inner[..target_end])
+    if target.is_empty() && fragment.is_none() { return .None }
+    .Some(ScannedWikilink { bytes, target, fragment, alias, embed })
+}
+
+/// Whether an odd number of backslashes precedes `at`.
+priv fn is_escaped(b: [u8], at: u64) -> bool {
+    let i = at
+    while i > 0 && b[i - 1] == '\\' { i -= 1 }
+    (at - i) % 2 == 1
+}
+
+priv fn placed_wikilink(link: ScannedWikilink, span: SourceSpan) -> Wikilink {
+    Wikilink { target: link.target.clone(), fragment: link.fragment.clone(), alias: link.alias.clone(), embed: link.embed, span }
+}
+
+/// Wikilinks of `source[body]` outside the `code` ranges, which are sorted by start.
+priv fn body_wikilinks(source: str, index: LineIndex, body: doclint.text.Range, code: Vec<doclint.text.Range>) -> Vec<Wikilink> {
+    let links: Vec<Wikilink> = []
+    let start = body.from
+    for i in 0..code.len() + 1 {
+        let gap = if i < code.len() { code[i] } else { doclint.text.range(body.to, body.to) }
+        let segment: view str = text_at(source, doclint.text.range(start, gap.from))
+        for link in scan_wikilinks(segment) {
+            let bytes = doclint.text.range(start + link.bytes.from, start + link.bytes.to)
+            links.push(placed_wikilink(link, index.span(source, bytes)))
+        }
+        if gap.to > start { start = gap.to }
+    }
+    links
+}
+
+/// Trailing `^block-id` tokens on the lines of `source[body]` outside `code`.
+priv fn body_block_ids(source: str, index: LineIndex, body: doclint.text.Range, code: Vec<doclint.text.Range>) -> Vec<BlockId> {
+    let b: [u8] = source
+    let ids: Vec<BlockId> = []
+    let line = body.from
+    while line < body.to {
+        let next = match doclint.text.find_byte(source, '\n', line) { .Some(at) => at + 1, .None => body.to }
+        let end = doclint.text.rskip_space(source, line, next)
+        let id = end
+        while id > line && (b[id - 1] == '-' || doclint.text.is_ascii_alnum(b[id - 1])) { id -= 1 }
+        if id < end && id > line && b[id - 1] == '^' {
+            let from = id - 1
+            let alone = from == line || doclint.text.is_space(std.text.scalar_at(source, std.text.char_start_before(source, from)))
+            if alone && !overlaps_any(code, doclint.text.range(from, end)) {
+                ids.push(BlockId { id: doclint.text.cut(source, id, end), span: index.span(source, doclint.text.range(from, end)) })
+            }
+        }
+        line = next
+    }
+    ids
+}
+
+priv fn overlaps_any(ranges: Vec<doclint.text.Range>, r: doclint.text.Range) -> bool {
+    for x in ranges { if x.overlaps(r) { return true } }
+    false
+}
