@@ -922,6 +922,20 @@ fn pattern_rules_search_the_frontmatter_on_request() {
         found(links, "TODO", &format!("{on}\nexclude_urls = false")),
         ["2:26", "2:33", "3:8", "3:15", "5:2", "5:8"]
     );
+    // A URL in a compact list or mapping ends before the next value.
+    for next in [
+        "[https://x.io/TODO,TODO]",
+        "['https://x.io/TODO','TODO']",
+        "{a: https://x.io/TODO,b: TODO}",
+    ] {
+        let column = 4 + next.rfind("TODO").expect("value");
+        let source = format!("---\nk: {next}\n---\n");
+        assert_eq!(
+            found(&source, "TODO", on),
+            [format!("2:{column}")],
+            "{next}"
+        );
+    }
     let url = "---\nurl: https://example.com/TODO\n---\n";
     assert_eq!(found(url, "TODO", &require), [""]);
 }

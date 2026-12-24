@@ -541,7 +541,7 @@ terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
             fields: doc_rule_fields(vec![
                 required("pattern", Type::Regex, "Regex searched in the document body, and in the frontmatter with `include_frontmatter`."),
                 optional("require", Type::Bool, "false", "`true` demands at least one match per document instead of banning matches."),
-                optional("include_frontmatter", Type::Bool, "false", "Also search the raw YAML between the `---` lines, including keys and comments. It is searched apart from the body, so no match spans both. Backticks and indentation are plain text there; `exclude_urls` skips its wikilink targets and bare URLs."),
+                optional("include_frontmatter", Type::Bool, "false", "Also search the raw YAML between the `---` lines, including keys and comments. It is searched apart from the body, so no match spans both. Backticks and indentation are plain text there. `exclude_urls` skips bare URLs, and wikilink targets in top-level strings and lists of valid YAML."),
                 optional("exclude_code_blocks", Type::Bool, "true", "Skip fenced and indented code blocks."),
                 optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans. Set `false` to catch names usually written in backticks, such as a retired flag or environment variable."),
                 optional("exclude_urls", Type::Bool, "true", "Skip link destinations, wikilink targets, and bare URLs. Link text is still searched."),
