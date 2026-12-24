@@ -23,6 +23,8 @@ use super::custom::{CustomRule, compile_rules};
 use super::custom::{RegistryIndex, RegistryRule};
 use super::kinds::Kind;
 use super::raw::RawConfig;
+#[cfg(feature = "native")]
+use super::selector::IgnoreEntry;
 use super::selector::{OffReason, RuleSelection, SelectorResolver, enablement};
 use super::settings::Settings;
 use super::{ConfigError, DocScope};
@@ -165,19 +167,80 @@ impl CompiledPolicy {
         kinds.map(move |kind| (self.activity(subject, kind), kind))
     }
 
-    /// Whether a check of the whole tree could match every baseline entry of `rule`, so
-    /// that an unmatched one is stale.
+    /// Whether a deterministic check of the whole tree finds everything `rule` could
+    /// report: a baseline entry it does not match is then stale, and an `ignore_rules`
+    /// entry that hides nothing from it is unneeded.
     ///
     /// `FRZ001` reports only under `--diff-base`, and a semantic rule runs only under
     /// `--semantic`, for some modes also only under `--diff-base`, and may stop early.
-    /// A rule that is off or no longer configured reports nothing, which settles its entries.
-    pub fn settles_baseline_entries_of(&self, rule: &RuleId) -> bool {
+    /// A rule that is off or no longer configured reports nothing, which settles it.
+    pub fn whole_tree_settles(&self, rule: &RuleId) -> bool {
         match rule {
             RuleId::Builtin(rule) => *rule != BuiltinRule::Frz001,
             RuleId::Custom(id) => !self.custom_rules.iter().any(|custom| {
                 matches!(custom, CustomRule::Semantic(_)) && custom.header().id == *id
             }),
         }
+    }
+
+    /// Every `ignore_rules` entry: of `[settings]`, then of each kind.
+    #[cfg(feature = "native")]
+    pub fn ignore_entries(&self) -> impl Iterator<Item = PlacedIgnore<'_>> {
+        let settings = iter::once((None, &self.selection));
+        let kinds = self.kinds.iter();
+        let lists = settings.chain(kinds.map(|kind| (Some(kind.name.as_str()), &kind.selection)));
+        lists.flat_map(|(kind, selection)| {
+            let entries = selection.ignore.iter().enumerate();
+            entries.map(move |(position, entry)| PlacedIgnore {
+                kind,
+                position,
+                entry,
+            })
+        })
+    }
+
+    /// This policy as if its config did not have the `ignore_rules` entries `left_out`.
+    #[cfg(feature = "native")]
+    pub fn without_ignores(&self, left_out: &[PlacedIgnore<'_>]) -> Self {
+        let mut policy = self.clone();
+        let kinds = policy.kinds.iter_mut();
+        let kinds = kinds.map(|kind| (Some(kind.name.as_str()), &mut kind.selection));
+        for (kind, selection) in iter::once((None, &mut policy.selection)).chain(kinds) {
+            let mut position = 0;
+            selection.ignore.retain(|_| {
+                let gone = left_out
+                    .iter()
+                    .any(|entry| entry.kind == kind && entry.position == position);
+                position += 1;
+                !gone
+            });
+        }
+        policy
+    }
+
+    /// The first rule `ignored` names that runs under this policy for a kind of document
+    /// the entry covers, and that [`Self::whole_tree_settles`] does not hold for.
+    #[cfg(feature = "native")]
+    pub fn unsettled_rule_of<'a>(&self, ignored: &PlacedIgnore<'a>) -> Option<&'a RuleId> {
+        let runs = |rule: &RuleId| {
+            let subject = match rule {
+                RuleId::Builtin(rule) => Some(Subject::Builtin(rule.spec())),
+                RuleId::Custom(id) => {
+                    let mut customs = self.custom_rules.iter();
+                    let custom = customs.find(|custom| custom.header().id == *id);
+                    custom.map(Subject::Custom)
+                }
+            };
+            subject.is_some_and(|subject| {
+                self.activities(subject).any(|(activity, kind)| {
+                    let covered = ignored.kind.is_none()
+                        || ignored.kind == kind.map(|kind| kind.name.as_str());
+                    covered && activity == Activity::Active
+                })
+            })
+        };
+        let mut rules = ignored.entry.rules.iter();
+        rules.find(|rule| !self.whole_tree_settles(rule) && runs(rule))
     }
 
     /// Paths of `paths` whose kind is `kind`; `None` selects the unclassified ones.
@@ -294,6 +357,18 @@ impl CompiledPolicy {
             }
         }
     }
+}
+
+/// One `ignore_rules` entry and where the config has it.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, Copy)]
+pub struct PlacedIgnore<'a> {
+    /// Name of the kind that lists the entry; `None` for `[settings]`.
+    pub kind: Option<&'a str>,
+    /// Index in its `ignore_rules` list.
+    position: usize,
+    /// The selector and the rules it names.
+    pub entry: &'a IgnoreEntry,
 }
 
 /// A rule as seen by rule selection: either a built-in spec or a compiled custom rule.

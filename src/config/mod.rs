@@ -37,7 +37,7 @@ pub use kinds::{FieldSpec, FrontmatterSchema, Kind};
 pub use matchers::DocMatcher;
 pub use matchers::GlobList;
 #[cfg(feature = "native")]
-pub use policy::{CONFIG_FILE_NAME, RuleInfo};
+pub use policy::{CONFIG_FILE_NAME, PlacedIgnore, RuleInfo};
 pub use policy::{CompiledPolicy, DocPolicy};
 #[cfg(feature = "native")]
 pub use semantic::SemanticRule;

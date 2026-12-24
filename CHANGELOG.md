@@ -25,7 +25,7 @@ A config that works on 0.2.0 stays valid. Three changes can turn a passing check
 - **`[[kinds]]`:** `exclude` leaves files out of a kind.
 - **Skipped links are counted:** the verdict ends with, for example, `84 links skipped` (`"skipped_links": 84` in JSON) when `settings.ignore_unmounted_file_urls` kept links from `LNK003`. Scripts that parse the verdict line must allow it.
 - **Stale baseline entries are counted:** the verdict shows, for example, `12 baselined, 3 stale` (`"stale": 3` in JSON) when a check of the whole tree finds baseline lines that hide nothing. The [README](README.md#doclint-check) says how to remove them. Scripts that parse the verdict line must allow it.
-- **`doclint check --unused-config`** lists config that has no effect: `files` globs that match nothing, kinds and rules that no document is left for, unneeded `extend_ignore` globs, and `prefix_roots` directories that do not exist. It exits `2` when it finds any. An ordinary check does not change. See the [README](README.md#unused-config).
+- **`doclint check --unused-config`** lists config that has no effect: `files` globs that match nothing, kinds and rules that no document is left for, unneeded `extend_ignore` globs, `prefix_roots` directories that do not exist, and `ignore_rules` entries whose rules would report nothing. It exits `2` when it finds any. An ordinary check does not change. See the [README](README.md#unused-config).
 - **`doclint schema --all`** prints every config section with its example in one call.
 
 ### Config you can simplify

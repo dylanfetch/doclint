@@ -223,8 +223,8 @@ struct InspectArgs {
     /// Describe the selected files, their kinds, and what every rule runs on.
     #[arg(long, conflicts_with_all = REPORT_FLAGS)]
     explain: bool,
-    /// List the config entries that have no effect on this tree, without linting; exits 2
-    /// when there are any.
+    /// List the config entries that have no effect on this tree instead of its findings;
+    /// exits 2 when there are any.
     #[arg(
         long,
         conflicts_with_all = REPORT_FLAGS,
