@@ -4,7 +4,7 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 
 ## 0.3.0 (unreleased)
 
-A config that works on 0.2.0 stays valid. Two changes can turn a passing check into a failing one: a check that selects no files, and paths written with a line number or an anchor.
+A config that works on 0.2.0 stays valid. Three changes can turn a passing check into a failing one: a check that selects no files, paths written with a line number or an anchor, and wikilinks to files in a nested `node_modules`.
 
 ### Changed behavior
 

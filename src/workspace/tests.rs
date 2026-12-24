@@ -331,7 +331,7 @@ fn walk_errors_propagate_unless_the_directory_is_pruned() {
     symlink("guide.md", tree.path().join("docs/alias.md")).expect("file symlink");
     symlink("absent.md", tree.path().join("docs/dangling.md")).expect("dangling symlink");
     symlink("../docs", tree.path().join("docs/loop")).expect("directory symlink");
-    // Ignored by default at any depth, so it is unread under both configs below.
+    // Ignored by default at any depth, so it may be unreadable under both configs below.
     tree.write("a/node_modules/pkg/README.md", "");
     let locked = ["locked", "a/node_modules"].map(|dir| tree.path().join(dir));
     let set_mode = |mode| {
