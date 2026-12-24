@@ -164,7 +164,7 @@ To judge `ignore_rules`, `doclint` checks the documents without the entries. Inl
 
 An entry can be there on purpose, for example in a config that several repositories share, so read the remedy before you remove one. A rule that `select` or `ignore_rules` turns off is not reported.
 
-An entry that cannot be judged is listed as not checked, and does not change the exit code. That happens to an `extend_ignore` or `prefix_roots` entry when a directory is unreadable, and to an `ignore_rules` entry when the check without it fails, or when it turns off `FRZ001` or a `[[rules.semantic]]` rule for documents that the rule would otherwise run on.
+An entry that cannot be judged is listed as not checked, and does not change the exit code. That happens to an `extend_ignore` or `prefix_roots` entry when a directory is unreadable, and to an `ignore_rules` entry when the check without it fails, or when it turns off `FRZ001` or a `[[rules.semantic]]` rule that is otherwise on for a kind of document the entry covers. The `files` of a semantic rule are not considered there, because a wrong answer could lead to paid requests.
 
 With `--format json` the output is `{"targets": 17, "unused": [...]}`. Every entry has `key`, `reason`, and `remedy`, and where they apply `name` (the kind or rule ID) and `value` (the glob, prefix, or rule selector). `unchecked` is a list of the same shape for the entries that could not be judged, and is absent when there are none.
 
