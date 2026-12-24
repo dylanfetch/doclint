@@ -537,10 +537,11 @@ terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
         Section {
             name: "rules.pattern",
             header: "[[rules.pattern]]",
-            summary: "Bans a regex in the document body, or requires it at least once per document. A match that overlaps skipped text is ignored.",
+            summary: "Bans a regex in the document body and, on request, the frontmatter, or requires it at least once per document. A match that overlaps skipped text is ignored.",
             fields: doc_rule_fields(vec![
-                required("pattern", Type::Regex, "Regex searched in the document body; frontmatter is not searched."),
+                required("pattern", Type::Regex, "Regex searched in the document body, and in the frontmatter with `include_frontmatter`."),
                 optional("require", Type::Bool, "false", "`true` demands at least one match per document instead of banning matches."),
+                optional("include_frontmatter", Type::Bool, "false", "Also search the raw YAML between the `---` lines, including keys and comments. It is searched apart from the body, so no match spans both. Backticks and indentation are plain text there. `exclude_urls` skips bare URLs and the wikilink targets the parser locates exactly; in YAML that does not parse, it skips nothing."),
                 optional("exclude_code_blocks", Type::Bool, "true", "Skip fenced and indented code blocks."),
                 optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans. Set `false` to catch names usually written in backticks, such as a retired flag or environment variable."),
                 optional("exclude_urls", Type::Bool, "true", "Skip link destinations, wikilink targets, and bare URLs. Link text is still searched."),
