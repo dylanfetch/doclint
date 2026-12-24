@@ -16,7 +16,7 @@ fn find(tree: &TempTree, config: &str) -> UnusedConfig {
     UnusedConfig::find(tree.path(), &policy, selection.expect("select")).expect("judge")
 }
 
-/// Reported entries as `key (name) value: reason`, with absent parts left out.
+/// Reported entries as `key name value` without the absent parts, each with its reason.
 fn unused(tree: &TempTree, config: &str) -> Vec<(String, Reason)> {
     let found = find(tree, config);
     assert!(found.unchecked.is_none(), "{:?}", found.unchecked);

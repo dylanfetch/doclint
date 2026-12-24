@@ -303,10 +303,10 @@ enum Subject<'a> {
     Custom(&'a CustomRule),
 }
 
-impl<'a> Subject<'a> {
+impl Subject<'_> {
     /// The one document a rule can run on, when the config names it.
     #[cfg(any(feature = "native", test))]
-    const fn only_document(&self) -> Option<&'a RepoPath> {
+    const fn only_document(&self) -> Option<&RepoPath> {
         match self {
             Self::Custom(CustomRule::Registry(RegistryRule {
                 index: RegistryIndex::One(index),
