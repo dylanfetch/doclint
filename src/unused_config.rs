@@ -83,11 +83,13 @@ impl Reason {
             }
             // An empty `files` is an error, and a rule without the key checks every document.
             Self::ListMatchesNoDocument => {
-                "correct the list, or remove the whole kind or rule; do not remove only \
-                 `files`, since a rule without it runs on every document"
+                "correct the list, or remove the whole kind or rule; a rule without `files` \
+                 runs on every document, and removing a kind turns off every rule that only \
+                 its `select` enables"
             }
             Self::ClassifiesNoDocument => {
-                "move the kind above the earlier one, correct `exclude`, or remove the kind"
+                "move the kind above the earlier one, correct `exclude`, or remove the kind, \
+                 which turns off every rule that only its `select` enables"
             }
             Self::RunsOnNoDocument => {
                 "see the kinds in `doclint check --explain --list-files`, then correct the rule \
