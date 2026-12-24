@@ -966,6 +966,7 @@ fn only_entries_a_whole_tree_check_could_match_are_stale() {
         dir.join("doclint.toml"),
         "[settings]\nignore_rules = ['STR002']\n\n\
          [[kinds]]\nname = 'legal'\nfiles = ['legal/**']\nscope = 'frozen'\n\n\
+         [[rules.pattern]]\nid = 'no-todo'\npattern = 'TODO'\n\n\
          [[rules.semantic]]\nid = 'tone'\nmode = 'doc'\nfiles = ['**']\n\
          criteria = { true = 'The tone is hostile.', false = 'The tone is neutral.' }\n",
     )
@@ -984,11 +985,12 @@ fn only_entries_a_whole_tree_check_could_match_are_stale() {
     let clean = "verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined)\n";
     assert_eq!(check(&[]), clean);
 
-    // Stale: a fixed finding, a deleted file, a rule that is off, and a removed rule.
-    let stale = "LNK001|b.md|link:fixed.md\nLNK001|deleted.md|link:gone.md\n\
+    // Stale: a fixed finding of a built-in and of a custom rule, a deleted file, a rule
+    // that is off, and a removed rule.
+    let stale = "LNK001|b.md|link:fixed.md\nno-todo|b.md|match:TODO\nLNK001|deleted.md|link:gone.md\n\
                  STR002|a.md|doc\nremoved-rule|a.md|match:TODO\n";
     fs::write(dir.join("accepted.txt"), format!("{kept}{stale}")).expect("write baseline");
-    let counted = "verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined, 4 stale)\n";
+    let counted = "verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined, 5 stale)\n";
     assert_eq!(check(&["--summary", "--deny-warnings"]), counted);
 
     // A check limited to some files does not know about the rest.

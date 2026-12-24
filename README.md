@@ -143,8 +143,8 @@ The result is the full check report even for warnings or failures. Errors have t
 - **To remove stale entries,** write a second baseline to another path and list the lines that only the current one has. Delete those lines from the current baseline, but keep the ones of `FRZ001` and of semantic rules. Do not write over the current file: that drops the lines you should keep and accepts every new finding.
 
   ```bash
-  doclint check --write-baseline /tmp/fresh.txt
-  comm -23 <(sort doclint-baseline.txt) <(sort /tmp/fresh.txt)
+  doclint check --write-baseline /tmp/fresh.txt &&
+    comm -23 <(tr -d '\r' < doclint-baseline.txt | sort) <(sort /tmp/fresh.txt)
   ```
 
 ### Inline exceptions
