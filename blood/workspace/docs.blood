@@ -1,0 +1,266 @@
+/// Stage 3: parsed documents with their resolved links (`src/workspace/docs.rs`).
+namespace doclint.workspace
+
+/// Documents a worker loads before it asks for more.
+priv const LOAD_CHUNK: u64 = 4
+
+/// Reads and parses one document and resolves its links.
+priv fn load_doc(path: doclint.RepoPath, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> LoadedDoc needs { std.sys.Fs } fails { WorkspaceError } {
+    let at = doclint.git.on_disk(ix.root, path.as_str().to_owned())
+    let source = std.sys.Fs.read_text(at) catch {
+        std.Malformed { .. } => { fail .Io { path: at, source: "stream did not contain valid UTF-8" } }
+        std.sys.IoError { kind, path: named } => { fail .Io { path: at, source: doclint.git.io_text(std.sys.io(kind, named)) } }
+    }
+    let settings = policy.settings
+    let parsed = doclint.markdown.parse(source, doclint.markdown.Options {
+        dialect: settings.slugger,
+        duplicates: settings.duplicate_heading_slugs,
+        admonition_tabs: settings.admonition_tab_files.matches(path),
+        jsx_components: settings.jsx_component_files.matches(path),
+    })
+    let exceptions = extract_exceptions(mut source, mut parsed, policy)
+    let links = resolve_links(path, parsed, ix, policy.settings)?
+    LoadedDoc { path: path.clone(), source, parsed, links, exceptions }
+}
+
+/// Loads `paths` in parallel; the first failure in path order wins.
+priv fn load_all(paths: Vec<doclint.RepoPath>, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> Vec<LoadedDoc> needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } {
+    let loaded = std.tasks.par_map_dynamic(paths, LOAD_CHUNK) { path => try load_doc(path, ix, policy) }
+    let out: Vec<LoadedDoc> = Vec.with_capacity(paths.len())
+    for one in move loaded { out.push((move one)?) }
+    out
+}
+
+/// Reads, parses, and resolves every target; parallel, errors in path order.
+pub fn LoadedDocs.load(s: Selection, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> LoadedDocs needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } {
+    let docs = load_all(s.targets, ix, policy)?
+    let is_target = [true for _d in docs]
+    LoadedDocs { docs, is_target }
+}
+
+/// Loads `paths` that are not loaded yet; they never become lint targets.
+///
+/// The links of an extra document are resolved but not followed. Any read failure is an
+/// error, so a configured index or glossary that is missing fails the run instead of silently
+/// checking nothing.
+pub fn LoadedDocs.load_extras(mut d: LoadedDocs, paths: Vec<doclint.RepoPath>, ix: PathIndex, policy: doclint.config.CompiledPolicy) needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } {
+    let extras = load_all(missing_docs(d, sort_unique(paths.clone())), ix, policy)?
+    if extras.is_empty() { return }
+    // Both lists are sorted; popping from their ends merges them without copying a document.
+    let docs: Vec<LoadedDoc> = Vec.with_capacity(d.docs.len() + extras.len())
+    let flags: Vec<bool> = Vec.with_capacity(d.docs.len() + extras.len())
+    while !d.docs.is_empty() || !extras.is_empty() {
+        let is_extra = d.docs.is_empty()
+            || (!extras.is_empty() && extras[extras.len() - 1].path > d.docs[d.docs.len() - 1].path)
+        let next = if is_extra { (try extras.pop()).ok() } else { (try d.docs.pop()).ok() }
+        flags.push(!is_extra && d.is_target[d.docs.len()])
+        match move next { .Some(doc) => docs.push(doc), .None => {} }
+    }
+    docs.reverse()
+    flags.reverse()
+    d.docs = move docs
+    d.is_target = move flags
+}
+
+/// Those of `paths` that are not loaded.
+priv fn missing_docs(d: LoadedDocs, paths: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> {
+    let out: Vec<doclint.RepoPath> = []
+    for path in paths { if d.find(path).is_none() { out.push(path.clone()) } }
+    out
+}
+
+/// Position of `path` in `docs`, by binary search.
+pub fn LoadedDocs.find(d: LoadedDocs, path: doclint.RepoPath) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = d.docs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.text.cmp(d.docs[mid].path.as_str(), path.as_str()) {
+            .Equal => { return .Some(mid) }
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+/// Documents that the built-in rules read: for `LNK002` and `LNK004`, those that links
+/// carrying a fragment lead to.
+priv fn add_builtin_extras(d: LoadedDocs, policy: doclint.config.CompiledPolicy, mut out: Vec<doclint.RepoPath>) {
+    for i in 0..d.docs.len() {
+        if !d.is_target[i] { continue }
+        let kind = policy.for_doc(d.docs[i].path)
+        let anchors = kind.builtin_applies(policy, .Lnk002)
+        let wiki_anchors = kind.builtin_applies(policy, .Lnk004)
+        for link in d.docs[i].links {
+            let wanted = if link.outcome is .Wiki { .. } { wiki_anchors } else { anchors }
+            if !wanted || !link.outcome.has_fragment() { continue }
+            if link.outcome.target_file() is .Some(target) {
+                if is_document(policy.settings, target) || target.extension() == .Some("mdx") { out.push(target.to_owned()) }
+            }
+        }
+    }
+}
+
+/// Documents not loaded yet that the Tier 1 and Tier 2 rules of `check` read, sorted.
+///
+/// - Built-in rules: see `add_builtin_extras`.
+/// - Registry rules: the indexes `s.registries` selects, so the rule can run on one that did
+///   not change itself. A literal `index` is read even when it is not selected, so a missing
+///   one fails the load, unless it is an unresolved link.
+/// - Vocabulary rules with a glossary: the glossary.
+/// - Facts rules, per check: every linked document for `forbid_target_frontmatter`, the linked
+///   documents matching its `targets` for `date_within_linked`, and the indexed documents
+///   matching its sources for `require_inbound_from`.
+pub fn LoadedDocs.check_extras(d: LoadedDocs, s: Selection, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> Vec<doclint.RepoPath> {
+    let out: Vec<doclint.RepoPath> = []
+    add_builtin_extras(d, policy, mut out)
+    for r in 0..policy.custom_rules.len() {
+        match policy.custom_rules[r] {
+            .Registry(rule) => {
+                if s.registries.get_view(rule.header.id) is .Some(indexes) {
+                    for path in indexes.view_of() { out.push(path.clone()) }
+                }
+                if rule.index is .One(path) {
+                    if policy.for_doc(path).custom_applies(policy, r, path) && !ix.is_unresolved(path) { out.push(path.clone()) }
+                }
+            }
+            .Vocabulary(rule) => if rule.source is .Glossary(glossary) {
+                if !targets_of(d, policy, r).is_empty() { out.push(glossary.clone()) }
+            }
+            .Facts(rule) => {
+                let targets = targets_of(d, policy, r)
+                if !targets.is_empty() { for check in rule.checks { add_fact_extras(check, d, targets, ix, policy, mut out) } }
+            }
+            _ => {}
+        }
+    }
+    missing_docs(d, sort_unique(move out))
+}
+
+/// Positions of the lint targets custom rule number `rule` applies to.
+priv fn targets_of(d: LoadedDocs, policy: doclint.config.CompiledPolicy, rule: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.docs.len() {
+        if d.is_target[i] && policy.for_doc(d.docs[i].path).custom_applies(policy, rule, d.docs[i].path) { out.push(i) }
+    }
+    out
+}
+
+/// Documents one fact check reads beyond the `targets` it runs on. The checks left out read
+/// stored links and the target's own frontmatter only.
+priv fn add_fact_extras(check: doclint.config.FactCheck, d: LoadedDocs, targets: Vec<u64>, ix: PathIndex, policy: doclint.config.CompiledPolicy, mut out: Vec<doclint.RepoPath>) {
+    match check {
+        .ForbidTargetFrontmatter { .. } => for i in targets { add_linked_documents(d.docs[i], policy, .None, mut out) }
+        .DateWithinLinked { targets: globs, .. } => for i in targets { add_linked_documents(d.docs[i], policy, .Some(globs.clone()), mut out) }
+        .RequireInboundFrom { sources } => for path in ix.known() {
+            if sources.matches(path) && is_document(policy.settings, path) { out.push(path.clone()) }
+        }
+        _ => {}
+    }
+}
+
+/// Existing documents that the links of `doc` lead to.
+priv fn add_linked_documents(doc: LoadedDoc, policy: doclint.config.CompiledPolicy, globs: Option<doclint.config.GlobList>, mut out: Vec<doclint.RepoPath>) {
+    for link in doc.links {
+        if link.outcome.target_file() is .Some(target) {
+            let wanted = match globs { .Some(g) => g.matches(target), .None => true }
+            if wanted && is_document(policy.settings, target) { out.push(target.to_owned()) }
+        }
+    }
+}
+
+/// Extras the semantic rules numbered `rules` in `policy.custom_rules` read.
+///
+/// `linked_pair` and `claim_citation` rules read the peers `semantic_peers` names, and a
+/// `shared_entity_pair` rule that applies to some target reads every document `entity_members`
+/// names. `doc` and `diff` rules read nothing else.
+pub fn LoadedDocs.rubric_extras(d: LoadedDocs, ix: PathIndex, policy: doclint.config.CompiledPolicy, rules: Vec<u64>) -> Vec<doclint.RepoPath> {
+    let out: Vec<doclint.RepoPath> = []
+    for r in rules {
+        if policy.custom_rules[r] is .Semantic(rule) {
+            let targets = targets_of(d, policy, r)
+            for i in targets {
+                for peer in semantic_peers(ix, policy, d.docs[i], rule.context) {
+                    if d.docs[i].links[peer.link].outcome.target_file() is .Some(path) { out.push(path.to_owned()) }
+                }
+            }
+            if !targets.is_empty() && rule.context is .SharedEntityPair { .. } {
+                for path in entity_members(ix, policy, r) { out.push(path.clone()) }
+            }
+        }
+    }
+    missing_docs(d, sort_unique(move out))
+}
+
+/// Indexes into `doc.links` of the links that lead to another existing file.
+pub fn links_elsewhere(doc: LoadedDoc) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..doc.links.len() {
+        if doc.links[i].outcome.target_file() is .Some(target) { if target != doc.path { out.push(i) } }
+    }
+    out
+}
+
+/// One document a link-following semantic rule pairs with the document that links to it.
+///
+/// `link` indexes `doc.links`: the first link to the peer, in the document or in the citing
+/// claim unit. `unit` indexes `doc.parsed.claim_units`; `None` for `linked_pair`.
+@derive(Copy, Eq)
+pub struct SemanticPeer { pub link: u64, pub unit: Option<u64> }
+
+/// Peers a `linked_pair` or `claim_citation` `context` pairs with `doc`, in source order;
+/// empty for every other mode.
+///
+/// This is the one eligibility gate of the extras loader and the context builders, so a
+/// document is opened exactly when it is sent. A peer is another indexed document that matches
+/// the rule's `targets`. `linked_pair` keeps one peer per document. `claim_citation` keeps one
+/// per claim unit, and only for a body link written entirely inside that unit.
+pub fn semantic_peers(ix: PathIndex, policy: doclint.config.CompiledPolicy, doc: LoadedDoc, context: doclint.config.SemanticContext) -> Vec<SemanticPeer> {
+    let out: Vec<SemanticPeer> = []
+    let cited = context is .ClaimCitation { .. }
+    let targets: Option<doclint.config.GlobList> = match context {
+        .LinkedPair { targets } => targets.clone(),
+        .ClaimCitation { targets } => targets.clone(),
+        _ => { return out }
+    }
+    let seen: Set<(u64, str)> = Set.new()
+    for i in links_elsewhere(doc) {
+        let .Some(peer) = doc.links[i].outcome.target_file() else { continue }
+        let wanted = match targets { .Some(globs) => globs.matches(peer), .None => true }
+        if !wanted || !ix.contains(peer) || !is_document(policy.settings, peer) { continue }
+        let unit: Option<u64> = .None
+        if cited {
+            if doc.links[i].origin is .FrontmatterWikilink { .. } { continue }
+            unit = holding_unit(doc, doc.links[i].span.bytes)
+            if unit is .None { continue }
+        }
+        if seen.insert((unit ?? 0, peer.as_str().to_owned())) { out.push(SemanticPeer { link: i, unit }) }
+    }
+    out
+}
+
+/// First claim unit that holds all of `bytes`.
+priv fn holding_unit(doc: LoadedDoc, bytes: doclint.text.Range) -> Option<u64> {
+    for i in 0..doc.parsed.claim_units.len() {
+        let inside = doc.parsed.claim_units[i].span.bytes
+        if inside.from <= bytes.from && bytes.to <= inside.to { return .Some(i) }
+    }
+    .None
+}
+
+/// Indexed documents custom rule number `rule` applies to: the candidates a
+/// `shared_entity_pair` rule pairs, unresolved links included.
+pub fn entity_members(ix: PathIndex, policy: doclint.config.CompiledPolicy, rule: u64) -> Vec<doclint.RepoPath> {
+    let out: Vec<doclint.RepoPath> = []
+    for path in ix.known() {
+        if is_document(policy.settings, path) && policy.for_doc(path).custom_applies(policy, rule, path) { out.push(path.clone()) }
+    }
+    out
+}
+
+/// `true` for a file that can be parsed as a document: Markdown by name, or matched by
+/// `settings.include`. Images, PDFs, and other assets are never loaded as documents.
+pub fn is_document(settings: doclint.config.Settings, path: doclint.RepoPath) -> bool {
+    is_markdown(path) || settings.include_set.matches(path)
+}

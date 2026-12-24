@@ -1,0 +1,111 @@
+/// `doclint lint-rubric` (`src/semantic/rubric.rs`): validates labeled cases before anything is
+/// sent and compares what a rule decides with what each case was labeled. Labels never leave the
+/// machine.
+namespace doclint.semantic
+
+/// Why `lint-rubric` cannot calibrate the requested rule on the given cases.
+@derive(Eq)
+pub enum RubricError {
+    UnknownRule(str)
+    NotSemantic(str)
+    MissingLabel
+    InvalidCase { input: str, source: doclint.RepoPathError }
+    DuplicateCase(doclint.RepoPath)
+    NeedsDiffBase
+    UnexpectedDiffBase(doclint.SemanticMode)
+    NotATarget(doclint.RepoPath)
+    Inapplicable(doclint.RepoPath)
+    NoItems { path: doclint.RepoPath, mode: doclint.SemanticMode }
+    /// The documents could not be selected or loaded.
+    Workspace(doclint.workspace.WorkspaceError)
+}
+
+pub fn RubricError.message(e: RubricError) -> str {
+    match e {
+        .UnknownRule(id) => "no rule has the ID `$id`; `doclint rules` lists every rule",
+        .NotSemantic(id) => "`$id` is not a `[[rules.semantic]]` rule; only semantic rules have criteria to calibrate",
+        .MissingLabel => "give at least one `--pass PATH` and one `--fail PATH` case",
+        .InvalidCase { input, source } => "invalid case `$input`: ${source.message()}",
+        .DuplicateCase(path) => "case `${path.as_str()}` is given more than once; label each file once",
+        .NeedsDiffBase => "a `diff` rule judges changed hunks; add `--diff-base REV` to calibrate it",
+        .UnexpectedDiffBase(mode) => "`--diff-base` only applies to a `diff` rule, and this rule has mode `${mode.name()}`; remove it",
+        .NotATarget(path) => "case `${path.as_str()}` is not a lint target: it does not exist, is ignored, is outside `settings.include`, or is unchanged since `--diff-base`",
+        .Inapplicable(path) => "the rule does not apply to case `${path.as_str()}`; check its `files`, `exclude`, and the kind and scope of the document",
+        .NoItems { path, mode } => "case `${path.as_str()}` gives a `${mode.name()}` rule nothing to judge; pick a document the mode assembles an input from",
+        .Workspace(source) => source.message(),
+    }
+}
+
+/// Number of the semantic rule `id` in `rules`.
+pub fn find_rule(rules: Vec<doclint.config.CustomRule>, id: str) -> u64 fails { RubricError } {
+    for i in 0..rules.len() {
+        if rules[i] is .Semantic(rule) {
+            if rule.header.id == id { return i }
+        } else if rules[i].header().id == id {
+            fail .NotSemantic(id.clone())
+        }
+    }
+    if doclint.BuiltinRule.from_code(id).is_some() { fail .NotSemantic(id.clone()) }
+    fail .UnknownRule(id.clone())
+}
+
+/// Labeled cases keyed by normalized path, so each file carries exactly one label. One label of
+/// each kind is required and no file may repeat.
+pub fn labels(pass: Vec<str>, fail_docs: Vec<str>) -> std.BTreeMap<doclint.RepoPath, RubricVerdict> fails { RubricError } {
+    if pass.is_empty() || fail_docs.is_empty() { fail .MissingLabel }
+    let cases: std.BTreeMap<doclint.RepoPath, RubricVerdict> = std.BTreeMap.new()
+    for i in 0..pass.len() + fail_docs.len() {
+        let passes = i < pass.len()
+        let input = if passes { pass[i].clone() } else { fail_docs[i - pass.len()].clone() }
+        let path = doclint.RepoPath.parse(input) catch { source => { fail .InvalidCase { input, source } } }
+        if cases.contains(path) { fail .DuplicateCase(path) }
+        cases.insert(path, if passes { .Pass } else { .Fail })
+    }
+    cases
+}
+
+/// A `diff` rule needs a diff base, and no other mode accepts one: forwarding it would drop
+/// unchanged cases or fail outside a Git work tree for no reason.
+pub fn check_diff_base(mode: doclint.SemanticMode, diff_base: Option<str>) fails { RubricError } {
+    if mode == .Diff && diff_base.is_none() { fail .NeedsDiffBase }
+    if mode != .Diff && diff_base.is_some() { fail .UnexpectedDiffBase(mode) }
+}
+
+/// Compares each label with what the finished items decided, in path order. `scores` is a prefix
+/// of the decisions of `items`. A defect settles a case as `fail` even in a stopped run; `pass`
+/// needs every item of the case finished.
+pub fn compare(cases: std.BTreeMap<doclint.RepoPath, RubricVerdict>, docs: Vec<doclint.workspace.LoadedDoc>, items: Vec<Item>, scores: Vec<Score>) -> Vec<RubricCase> {
+    let out: Vec<RubricCase> = []
+    for entry in cases.entries_cloned() {
+        let path = entry.0.clone()
+        let total: u64 = 0
+        let defects: u64 = 0
+        let finished: Vec<Score> = []
+        for i in 0..items.len() {
+            if !counts_for(items[i], docs, path) { continue }
+            total += 1
+            if i < scores.len() {
+                if scores[i].is_defect() { defects += 1 }
+                finished.push(scores[i])
+            }
+        }
+        let observed: RubricVerdict = if defects > 0 { .Fail } else if finished.len() == total { .Pass } else { .Unfinished }
+        out.push(RubricCase { path, expected: entry.1, observed, items: total, defects, scores: finished })
+    }
+    out
+}
+
+/// Whether `item` counts for the case at `path`.
+priv fn counts_for(item: Item, docs: Vec<doclint.workspace.LoadedDoc>, path: doclint.RepoPath) -> bool {
+    if docs[item.file].path == path { return true }
+    match item.also { .Some(other) => docs[other].path == path, .None => false }
+}
+
+/// Every case must give the rule at least one item, or its label could never be observed.
+pub fn check_items(cases: std.BTreeMap<doclint.RepoPath, RubricVerdict>, mode: doclint.SemanticMode, docs: Vec<doclint.workspace.LoadedDoc>, items: Vec<Item>) fails { RubricError } {
+    for path in cases.keys_cloned() {
+        let some = false
+        for item in items { if counts_for(item, docs, path) { some = true } }
+        if !some { fail .NoItems { path: path.clone(), mode } }
+    }
+}

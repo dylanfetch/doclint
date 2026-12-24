@@ -1,0 +1,159 @@
+/// Decision-model wire client: the public catalog read, one-shot inference, and failures that
+/// are safe to print (`src/semantic/client.rs`).
+///
+/// Errors carry fixed text and a status code at most: never a URL, header, body, state,
+/// credential, or an underlying transport or parser message.
+namespace doclint.semantic
+
+pub const API_KEY_ENV: str = "OPENROUTER_API_KEY"
+pub const DECISIONS_ROUTE: str = "/api/v1/decisions"
+priv const CATALOG_ROUTE: str = "/api/v1/models?output_modalities=decisions"
+priv const MAX_DECISION_BYTES: u64 = 1048576
+priv const MAX_CATALOG_BYTES: u64 = 16777216
+
+/// How far a request got when it failed, which decides whether it may have been billed.
+@derive(Copy, Eq)
+pub enum Stage { Preflight, Catalog, Inference }
+
+@derive(Copy, Eq)
+pub struct ClientError { pub stage: Stage, pub failure: Failure }
+
+/// Typed cause for an incomplete semantic run.
+pub fn ClientError.reason(e: ClientError) -> IncompleteReason {
+    match e.failure {
+        .MissingApiKey | .Credential(_) | .NoCurl => .PreconditionFailed,
+        .Timeout | .Transport => .TransportError,
+        .Status(_) | .ResponseTooLarge | .MalformedResponse => .UpstreamError,
+    }
+}
+
+/// `true` once an inference request was dispatched: the provider may have billed it.
+pub fn ClientError.billing_uncertain(e: ClientError) -> bool { e.stage == .Inference && e.failure != .NoCurl }
+
+pub fn ClientError.stop(e: ClientError) -> Stop {
+    Stop { reason: e.reason(), detail: e.message(), billing_uncertain: e.billing_uncertain(), failed_item: .None, remaining_items: .None }
+}
+
+/// Said when the system `curl` cannot be started.
+pub const NO_CURL: str = "HTTPS needs `sh`, `dd`, and `curl` on `PATH`, and a readable `/dev/fd`; add what is missing"
+
+pub fn ClientError.message(e: ClientError) -> str {
+    let out = match e.stage {
+        .Preflight => "decision request not sent: ",
+        .Catalog => "cannot read the model catalog: ",
+        .Inference => if e.failure == .NoCurl { "decision request not sent: " } else { "decision request failed after dispatch: " },
+    }
+    out.push(match e.failure {
+        .MissingApiKey => "OpenRouter inference needs an API key; run `doclint auth login` or set `$API_KEY_ENV`",
+        .Credential(problem) => problem.message(),
+        .Timeout => "no complete response within $TIMEOUT_SECS seconds; check the endpoint and try again",
+        .Transport => "the connection failed; check the network, proxy settings, and the endpoint",
+        .Status(status) => status_message(e.stage, status),
+        .ResponseTooLarge => "the response is larger than doclint accepts; check the endpoint",
+        .MalformedResponse => "the response is not a valid payload; check that the endpoint serves this API",
+        .NoCurl => NO_CURL,
+    })
+    if e.billing_uncertain() { out.push(" (it was not retried and may have been billed)") }
+    out
+}
+
+/// Guidance for a status outside `2xx`, by stage and status class.
+priv fn status_message(stage: Stage, status: u64) -> str {
+    let catalog = stage == .Catalog
+    let client = status >= 400 && status <= 499
+    let server = status >= 500 && status <= 599
+    let advice = if status >= 300 && status <= 399 { "redirects are not followed; check the endpoint" }
+        else if catalog && (status == 401 || status == 403) { "the public catalog endpoint rejected the unauthenticated request; check the endpoint" }
+        else if status == 401 || status == 403 { "authentication or authorization failed; check your credentials (`doclint auth status` or `$API_KEY_ENV`) and account access" }
+        else if status == 408 { "the server timed out waiting for the request; try again later" }
+        else if status == 429 { "rate limited by the server; wait and try again later" }
+        else if catalog && client { "the catalog request was rejected; check the endpoint" }
+        else if status == 402 { "insufficient credits or payment required; check your provider balance" }
+        else if status == 400 || status == 404 || status == 422 { "the request was rejected; check the endpoint, model ID (`doclint models`), and request" }
+        else if client { "the request was rejected; check the endpoint and model" }
+        else if catalog && server { "upstream server error; try again later" }
+        else if server { "upstream provider or server error; try again later or pick another model from `doclint models`" }
+        else { "unexpected HTTP status; check the endpoint" }
+    "the server answered HTTP $status; $advice"
+}
+
+/// Token usage of a fresh decision. `cost` is `None` when none was reported, which is not zero.
+@derive(Copy, Eq)
+pub struct Usage { pub input_tokens: u64, pub output_tokens: u64, pub cost: Option<Picodollars> }
+
+/// Validated answer to one decision request.
+@derive(Copy, Eq)
+pub struct Decision { pub score: Score, pub usage: Usage }
+
+/// Accepts only a `noul` answer with a score in `[0, 1]` and whole, non-negative token counts.
+pub fn Decision.decode(body: [u8]) -> Option<Decision> {
+    let .Some(root) = parse_json(body) else { return .None }
+    let .Some(answers) = sole_member(root, "answers") else { return .None }
+    let .Some(answer) = sole_member(answers, QUESTION_KEY) else { return .None }
+    let .Some(kind) = sole_member(answer, "type") else { return .None }
+    if text_of(kind) != .Some(QUESTION_TYPE) { return .None }
+    let .Some(noul) = sole_member(answer, "noul") else { return .None }
+    let .Some(value) = f64_of(noul) else { return .None }
+    let .Some(score) = Score.new(value) else { return .None }
+    let .Some(usage) = sole_member(root, "usage") else { return .None }
+    let .Some(input) = sole_member(usage, "input_tokens") else { return .None }
+    let .Some(input_tokens) = u64_of(input) else { return .None }
+    let .Some(output) = sole_member(usage, "output_tokens") else { return .None }
+    let .Some(output_tokens) = u64_of(output) else { return .None }
+    let cost: Option<Picodollars> = .None
+    if member(usage, "cost").is_some() {
+        let .Some(one) = sole_member(usage, "cost") else { return .None }
+        if !(one is .Null) {
+            cost = Picodollars.from_json(one)
+            if cost.is_none() { return .None }
+        }
+    }
+    .Some(Decision { score, usage: Usage { input_tokens, output_tokens, cost } })
+}
+
+/// Sends decision requests; the OpenRouter credential state is its only state.
+pub struct DecisionClient { pub credential: Credential }
+
+/// Resolves OpenRouter credentials only for OpenRouter; other origins never read ambient
+/// credentials or stored auth files.
+pub fn DecisionClient.for_endpoint(e: Endpoint) -> DecisionClient needs { std.sys.Env, std.sys.Fs } {
+    DecisionClient { credential: if e.kind() == .OpenRouter { resolve_credential() } else { .Missing } }
+}
+
+/// Reads the public catalog of decision models. The request carries no credentials.
+pub fn read_catalog(e: Endpoint) -> Catalog needs { Transport } fails { ClientError } {
+    let out = Outbound { url: e.url(CATALOG_ROUTE), bearer: .None, body: .None, loopback: e.kind() == .Loopback }
+    let body = Transport.send(out, MAX_CATALOG_BYTES) catch { failure => { fail ClientError { stage: .Catalog, failure } } }
+    let .Some(catalog) = Catalog.decode(body) else { fail ClientError { stage: .Catalog, failure: .MalformedResponse } }
+    catalog
+}
+
+/// Credential of an inference request: the key for OpenRouter itself, nothing elsewhere.
+priv fn bearer(c: DecisionClient, e: Endpoint) -> Option<ApiKey> fails { ClientError } {
+    if e.kind() != .OpenRouter { return .None }
+    match c.credential {
+        .Key(key) => .Some(key.clone()),
+        .Missing => { fail ClientError { stage: .Preflight, failure: .MissingApiKey } },
+        .Problem(p) => { fail ClientError { stage: .Preflight, failure: .Credential(p) } },
+    }
+}
+
+/// Proves, without sending anything, that inference at `e` has the credential it needs.
+pub fn DecisionClient.preflight(c: DecisionClient, e: Endpoint) fails { ClientError } { let _ = bearer(c, e)? }
+
+/// Builds the inference exchange with the credential its endpoint is entitled to.
+pub fn DecisionClient.inference(c: DecisionClient, r: DecisionRequest) -> Outbound fails { ClientError } {
+    Outbound {
+        url: r.endpoint.url(DECISIONS_ROUTE), bearer: bearer(c, r.endpoint)?, body: .Some(r.body()),
+        loopback: r.endpoint.kind() == .Loopback,
+    }
+}
+
+/// Sends `r` exactly once and validates the answer. The caller replays the cache and proves its
+/// budget first.
+pub fn DecisionClient.decide(c: DecisionClient, r: DecisionRequest) -> Decision needs { Transport } fails { ClientError } {
+    let out = c.inference(r)?
+    let body = Transport.send(out, MAX_DECISION_BYTES) catch { failure => { fail ClientError { stage: .Inference, failure } } }
+    let .Some(decision) = Decision.decode(body) else { fail ClientError { stage: .Inference, failure: .MalformedResponse } }
+    decision
+}

@@ -1,0 +1,343 @@
+/// Which rules run where (`src/config/policy.rs`, `selector.rs`). The per-document query and
+/// the rule summaries both go through `activity`.
+namespace doclint.config
+
+/// Rule number in `custom_rules`, or a built-in rule.
+@derive(Copy)
+priv enum Subject { Builtin(doclint.BuiltinRule), Custom(u64) }
+
+@derive(Copy, Eq)
+priv enum Activity { Active, OutOfScope, Unconfigured, Off(OffReason) }
+
+pub fn OffReason.message(r: OffReason) -> str {
+    match r {
+        .IgnoredBySettings => "listed in settings.ignore_rules",
+        .IgnoredByKind => "listed in the kind's ignore_rules",
+        .NotInSettingsSelect => "not in settings.select",
+        .NotInKindSelect => "not in the kind's select",
+        .OptIn => "opt-in; add it to select",
+    }
+}
+
+pub fn DocMatcher.matches(m: DocMatcher, path: doclint.RepoPath) -> bool {
+    if m.files is .Some(files) { if !files.matches(path) { return false } }
+    !m.exclude.matches(path)
+}
+
+priv fn DocMatcher.restriction(m: DocMatcher) -> Option<str> {
+    let parts: Vec<str> = []
+    if m.files is .Some(files) { parts.push("files: ${std.text.join(files.patterns, ", ")}") }
+    if !m.exclude.is_empty() { parts.push("exclude: ${std.text.join(m.exclude.patterns, ", ")}") }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "; ")) }
+}
+
+pub fn CompiledPolicy.for_doc(p: CompiledPolicy, path: doclint.RepoPath) -> DocPolicy {
+    for i in 0..p.kinds.len() { if p.kinds[i].docs.matches(path) { return DocPolicy { kind: .Some(i) } } }
+    DocPolicy { kind: .None }
+}
+
+pub fn DocPolicy.scope(d: DocPolicy, p: CompiledPolicy) -> doclint.DocScope {
+    match d.kind { .Some(i) => p.kinds[i].scope, .None => .Live }
+}
+
+pub fn DocPolicy.builtin_applies(d: DocPolicy, p: CompiledPolicy, rule: doclint.BuiltinRule) -> bool {
+    activity(p, .Builtin(rule), d.kind) is .Active
+}
+
+pub fn DocPolicy.custom_applies(d: DocPolicy, p: CompiledPolicy, rule: u64, path: doclint.RepoPath) -> bool {
+    applies_to(p.custom_rules[rule], path) && activity(p, .Custom(rule), d.kind) is .Active
+}
+
+pub fn CompiledPolicy.custom_can_run(p: CompiledPolicy, rule: u64) -> bool {
+    if activity(p, .Custom(rule), .None) is .Active { return true }
+    for i in 0..p.kinds.len() { if activity(p, .Custom(rule), .Some(i)) is .Active { return true } }
+    false
+}
+
+priv fn applies_to(r: CustomRule, path: doclint.RepoPath) -> bool {
+    match r {
+        .Registry(x) => x.is_index(path),
+        .Pattern(x) => x.docs.matches(path), .Vocabulary(x) => x.docs.matches(path),
+        .PathRefs(x) => x.docs.matches(path), .Generated(x) => x.docs.matches(path),
+        .Facts(x) => x.docs.matches(path), .Semantic(x) => x.docs.matches(path),
+    }
+}
+
+priv fn subject_code(p: CompiledPolicy, s: Subject) -> str {
+    match s { .Builtin(r) => r.code(), .Custom(i) => p.custom_rules[i].header().id.clone() }
+}
+
+priv fn required_scope(s: Subject) -> doclint.DocScope { match s { .Builtin(r) => r.spec().required_scope, .Custom(_) => .Live } }
+
+/// Kind-level configuration a built-in rule needs before it can find anything.
+priv fn configured_for(p: CompiledPolicy, s: Subject, kind: Option<u64>) -> bool {
+    let .Builtin(rule) = s else { return true }
+    let need = rule.spec().kind_requirement
+    if need == .None { return true }
+    let .Some(i) = kind else { return false }
+    if need == .RequiredHeadings { return !p.kinds[i].required_headings.is_empty() }
+    if need == .RequiredPhrases { return !p.kinds[i].required_phrases.is_empty() }
+    let .Some(f) = p.kinds[i].frontmatter else { return false }
+    match need {
+        .FrontmatterConstraints => {
+            let any = !f.conditionals.is_empty()
+            f.fields.for_each { _, x => if x.required || x.value_type.is_some() || x.allowed.is_some() || x.csv || x.pattern.is_some() { any = true } }
+            any
+        }
+        .ClosedFrontmatter => !f.allow_unknown,
+        .RenamedFrontmatterKeys => {
+            let any = !f.aliases.is_empty()
+            f.fields.for_each { _, x => if x.deprecated { any = true } }
+            any
+        }
+        _ => f.filename_pattern.is_some() || f.dir_date_matches.is_some() || f.filename_date_matches.is_some(),
+    }
+}
+
+priv fn activity(p: CompiledPolicy, s: Subject, kind: Option<u64>) -> Activity {
+    let scope: doclint.DocScope = match kind { .Some(i) => p.kinds[i].scope, .None => .Live }
+    if required_scope(s) != scope { return .OutOfScope }
+    if !configured_for(p, s, kind) { return .Unconfigured }
+    let code = subject_code(p, s)
+    if p.selection.ignore.contains(code) { return .Off(.IgnoredBySettings) }
+    if kind is .Some(i) {
+        if p.kinds[i].selection.ignore.contains(code) { return .Off(.IgnoredByKind) }
+        if p.kinds[i].selection.select is .Some(set) {
+            return if set.contains(code) { .Active } else { .Off(.NotInKindSelect) }
+        }
+    }
+    if p.selection.select is .Some(set) {
+        return if set.contains(code) { .Active } else { .Off(.NotInSettingsSelect) }
+    }
+    let on = match s { .Builtin(r) => r.spec().default_enabled, .Custom(_) => true }
+    if on { .Active } else { .Off(.OptIn) }
+}
+
+pub fn FrontmatterSchema.canonical_key(s: FrontmatterSchema, key: str) -> Option<str> {
+    if s.fields.contains(key) { return .Some(key.clone()) }
+    s.aliases.get_cloned(key)
+}
+
+pub fn SemanticContext.mode(c: SemanticContext) -> doclint.SemanticMode {
+    match c {
+        .Doc => .Doc, .Diff => .Diff, .LinkedPair { .. } => .LinkedPair,
+        .SharedEntityPair { .. } => .SharedEntityPair, .ClaimCitation { .. } => .ClaimCitation,
+    }
+}
+
+// Registry anchoring.
+
+pub fn RegistryRule.is_index(r: RegistryRule, path: doclint.RepoPath) -> bool {
+    match r.index { .One(index) => index == path, .Each(globs) => globs.matches(path) }
+}
+
+/// Where the part of `path` that the source globs match starts: past the directory of `index` for
+/// an `index_glob` rule. `None` outside that directory.
+priv fn anchor_end(r: RegistryRule, index: doclint.RepoPath, path: doclint.RepoPath) -> Option<u64> {
+    if !(r.index is .Each(_)) { return .Some(0) }
+    let whole: view str = index.as_str()
+    let len = whole.len()
+    while len > 0 && whole.byte(len - 1) != '/' { len -= 1 }
+    if path.as_str().starts_with(whole[..len]) { .Some(len) } else { .None }
+}
+
+pub fn RegistryRule.matches_source(r: RegistryRule, index: doclint.RepoPath, path: doclint.RepoPath) -> bool {
+    let .Some(from) = anchor_end(r, index, path) else { return false }
+    let whole: view str = path.as_str()
+    r.sources.matches_str(whole[from..])
+}
+
+/// `true` when `index` must list `path`: matched, not excluded, and neither the index itself
+/// nor a directory that contains it.
+pub fn RegistryRule.is_source(r: RegistryRule, index: doclint.RepoPath, path: doclint.RepoPath) -> bool {
+    let inner: view str = index.as_str()
+    let outer: view str = path.as_str()
+    if inner.starts_with(outer) && (inner.len() == outer.len() || inner.byte(outer.len()) == '/') { return false }
+    r.matches_source(index, path) && !r.exclude.matches(path)
+}
+
+/// `false` when the source glob of `index` can match nothing below `dir`. A segment with any
+/// glob syntax is taken to match.
+pub fn RegistryRule.may_match_below(r: RegistryRule, index: doclint.RepoPath, dir: doclint.RepoPath) -> bool {
+    let .Some(from) = anchor_end(r, index, dir) else { return false }
+    let below = doclint.text.tail(dir.as_str(), from)
+    for glob in r.sources.patterns { if reaches(glob.split("/"), below.split("/")) { return true } }
+    false
+}
+
+priv fn reaches(segments: Vec<str>, names: Vec<str>) -> bool {
+    for i in 0..names.len() {
+        if i >= segments.len() { return false }
+        let s = segments[i].clone()
+        if s == "**" || s.contains("{") { return true }
+        let open = s.contains("*") || s.contains("?") || s.contains("[") || s.contains("\\")
+        if !open && s != names[i] { return false }
+    }
+    segments.len() > names.len()
+}
+
+/// Source globs of `index` as messages show them: relative to the lint root.
+pub fn RegistryRule.sources_from_root(r: RegistryRule, index: doclint.RepoPath) -> str {
+    let globs = std.text.join(r.sources.patterns, ", ")
+    if r.index is .Each(_) { if index.parent_str() is .Some(section) { return "$section/$globs" } }
+    globs
+}
+
+// Summaries for `doclint rules` and `--explain`.
+
+@derive(Eq)
+pub enum RuleState { On, Conditional { detail: str }, Off { reason: str } }
+
+pub fn RuleState.message(s: RuleState) -> str {
+    match s { .On => "on", .Conditional { detail } => "conditional ($detail)", .Off { reason } => "off ($reason)" }
+}
+
+/// One row of `doclint rules`. `custom` is the position in `custom_rules`.
+pub struct RuleInfo {
+    pub id: str
+    pub builtin: Option<doclint.BuiltinRule>
+    pub custom: Option<u64>
+    pub tier: doclint.RuleTier
+    pub severity: doclint.Severity
+    pub summary: str
+    pub state: RuleState
+}
+
+pub fn CompiledPolicy.rule_summaries(p: CompiledPolicy) -> Vec<RuleInfo> {
+    let out: Vec<RuleInfo> = []
+    for r in doclint.BuiltinRule.all() {
+        let spec = r.spec()
+        out.push(RuleInfo {
+            id: spec.code.clone(), builtin: .Some(r), custom: .None, tier: spec.tier,
+            severity: spec.default_severity, summary: spec.summary.clone(), state: summarize(p, .Builtin(r), []),
+        })
+    }
+    for i in 0..p.custom_rules.len() {
+        let header = p.custom_rules[i].header()
+        out.push(RuleInfo {
+            id: header.id.clone(), builtin: .None, custom: .Some(i), tier: tier_of(p.custom_rules[i]),
+            severity: header.severity, summary: custom_summary(p.custom_rules[i]),
+            state: summarize(p, .Custom(i), conditions_of(p.custom_rules[i])),
+        })
+    }
+    out
+}
+
+priv fn tier_of(r: CustomRule) -> doclint.RuleTier {
+    match r { .Pattern(_) | .Vocabulary(_) => .Tier1, .Semantic(_) => .Tier3, _ => .Tier2 }
+}
+
+/// `` `a`, `b` ``, as `rules::code_list` prints names.
+pub fn code_list(names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for n in names { out.push("`$n`") }
+    std.text.join(out, ", ")
+}
+
+priv fn custom_summary(r: CustomRule) -> str {
+    let header = r.header()
+    if header.description is .Some(d) { return d.clone() }
+    if header.message is .Some(m) { return m.clone() }
+    match r {
+        .Pattern(x) => if x.require { "Required pattern `${x.source}`" } else { "Forbidden pattern `${x.source}`" },
+        .Vocabulary(_) => "Controlled vocabulary",
+        .PathRefs(_) => "Backticked repository paths must exist",
+        .Registry(x) => registry_summary(x),
+        .Generated(_) => "Generated section is present, non-empty, and complete",
+        .Facts(x) => {
+            let parts: Vec<str> = []
+            for c in x.checks { parts.push(fact_summary(c)) }
+            std.text.join(parts, " · ")
+        }
+        .Semantic(x) => "Semantic `${x.context.mode().name()}` check",
+    }
+}
+
+priv fn registry_summary(r: RegistryRule) -> str {
+    let globs = std.text.join(r.sources.patterns, ", ")
+    let sources = if r.source is .Directory { "directories `$globs`" } else { "`$globs`" }
+    match r.index {
+        .One(index) => "Registry parity between `${index.as_str()}` and $sources",
+        .Each(each) => "Registry parity between each `${std.text.join(each.patterns, ", ")}` and $sources below its directory",
+    }
+}
+
+priv fn fact_summary(c: FactCheck) -> str {
+    match c {
+        .ForeignKey { field, targets } => "Field `$field` references ${code_list(targets.patterns)}",
+        .RequireLinks { targets } => "Require links to ${code_list(targets.patterns)}",
+        .ForbidTargetFrontmatter { fields, .. } => "Forbid links to targets with forbidden ${code_list(fields.keys_cloned())}",
+        .ForbidLinksTo { targets } => "Forbid links to ${code_list(targets.patterns)}",
+        .AllowLinksTo { targets } => "Allow links only to ${code_list(targets.patterns)}",
+        .RequireInboundFrom { sources } => "Require inbound links from ${code_list(sources.patterns)}",
+        .DateOrder { fields } => {
+            let spans: Vec<str> = []
+            for f in fields { spans.push("`$f`") }
+            "Order dates ${std.text.join(spans, " ≤ ")}"
+        }
+        .DateWithinLinked { field, targets, start, end } => "Keep date `$field` within `$start`..`$end` of linked ${code_list(targets.patterns)}",
+    }
+}
+
+/// Conditions beyond rule selection under which the rule runs.
+priv fn conditions_of(r: CustomRule) -> Vec<str> {
+    let out: Vec<str> = []
+    let docs: Option<str> = match r {
+        .Pattern(x) => x.docs.restriction(), .Vocabulary(x) => x.docs.restriction(),
+        .PathRefs(x) => x.docs.restriction(), .Generated(x) => x.docs.restriction(),
+        .Facts(x) => x.docs.restriction(), .Semantic(x) => x.docs.restriction(), .Registry(_) => .None,
+    }
+    if r is .Semantic(x) { out.push(if x.context.mode() == .Diff { "requires --semantic and --diff-base" } else { "requires --semantic" }) }
+    if r is .Registry(x) {
+        out.push(match x.index { .One(i) => "index: ${i.as_str()}", .Each(g) => "index_glob: ${std.text.join(g.patterns, ", ")}" })
+        if !x.exclude.is_empty() { out.push("exclude: ${std.text.join(x.exclude.patterns, ", ")}") }
+    }
+    if docs is .Some(d) { out.push(d.clone()) }
+    out
+}
+
+priv fn single_index(p: CompiledPolicy, s: Subject) -> Option<doclint.RepoPath> {
+    let .Custom(i) = s else { return .None }
+    let .Registry(r) = p.custom_rules[i] else { return .None }
+    match r.index { .One(index) => .Some(index.clone()), .Each(_) => .None }
+}
+
+priv fn summarize(p: CompiledPolicy, s: Subject, move conditions: Vec<str>) -> RuleState {
+    // A registry with one index only runs there. Other kinds cannot enable it.
+    if single_index(p, s) is .Some(index) {
+        let doc = p.for_doc(index)
+        return match activity(p, s, doc.kind) {
+            .OutOfScope | .Unconfigured => .Off { reason: "registry index has scope `${doc.scope(p).name()}`" },
+            .Off(reason) => .Off { reason: reason.message() },
+            .Active => .Conditional { detail: std.text.join(conditions, "; ") },
+        }
+    }
+    let unclassified = false
+    let active: Vec<str> = []
+    let off: Vec<str> = []
+    let first: Option<OffReason> = .None
+    let other_scope = false
+    for k in 0..p.kinds.len() + 1 {
+        let kind: Option<u64> = if k == 0 { .None } else { .Some(k - 1) }
+        match activity(p, s, kind) {
+            .Active => if k == 0 { unclassified = true } else { active.push(p.kinds[k - 1].name.clone()) },
+            .Off(reason) => {
+                if first.is_none() { first = .Some(reason) }
+                if k > 0 { off.push(p.kinds[k - 1].name.clone()) }
+            }
+            .OutOfScope => if configured_for(p, s, kind) { other_scope = true },
+            .Unconfigured => {}
+        }
+    }
+    let scope = required_scope(s).name()
+    if !unclassified && active.is_empty() {
+        if first is .Some(reason) { return .Off { reason: reason.message() } }
+        let unconfigured: Option<str> = match s { .Builtin(r) => r.spec().kind_requirement.off_reason(other_scope), .Custom(_) => .None }
+        return .Off { reason: unconfigured ?? "no kind has scope `$scope`" }
+    }
+    let all: Vec<str> = []
+    if !unclassified { all.push("kinds: ${std.text.join(active, ", ")}") }
+    else if !off.is_empty() { all.push("$scope docs except kinds: ${std.text.join(off, ", ")}") }
+    all.append_move(move conditions)
+    if all.is_empty() { .On } else { .Conditional { detail: std.text.join(all, "; ") } }
+}

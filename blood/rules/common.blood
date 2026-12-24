@@ -1,0 +1,125 @@
+/// What every checker shares: rule applicability, finding construction, and views of link
+/// outcomes (`DocContext` in `src/rules/mod.rs`, `Report` in `src/rules/custom/mod.rs`).
+namespace doclint.rules
+
+/// Built-in rules that run on one document, and the index of its kind.
+priv struct Gate { rules: Vec<doclint.BuiltinRule>, kind: Option<u64> }
+
+priv fn gate_of(policy: doclint.config.CompiledPolicy, path: doclint.RepoPath) -> Gate {
+    let place = policy.for_doc(path)
+    let rules: Vec<doclint.BuiltinRule> = []
+    for r in doclint.BuiltinRule.all() { if place.builtin_applies(policy, r) { rules.push(r) } }
+    Gate { rules, kind: place.kind }
+}
+
+/// The single applicability gate of every built-in checker.
+priv fn runs(g: Gate, rule: doclint.BuiltinRule) -> bool { g.rules.contains(rule) }
+
+/// A finding of a built-in rule with its registry severity.
+priv fn builtin(
+    rule: doclint.BuiltinRule, file: doclint.RepoPath, position: doclint.Position,
+    move identity: doclint.FindingIdentity, move message: str, move remedy: str,
+) -> doclint.Finding {
+    doclint.Finding { code: .Builtin(rule), severity: rule.spec().default_severity, file: file.clone(), position, message, remedy, identity }
+}
+
+/// What a custom rule family reports about one defect, in its own default wording.
+priv struct Report { position: doclint.Position, identity: doclint.FindingIdentity, message: str, remedy: str }
+
+/// A finding of the custom rule `header`, whose `message` and `remedy` each replace the
+/// family's wording when set.
+priv fn custom(header: doclint.config.RuleHeader, file: doclint.RepoPath, move r: Report) -> doclint.Finding {
+    let message = match header.message { .Some(own) => own.clone(), .None => r.message.clone() }
+    let remedy = match header.remedy { .Some(own) => own.clone(), .None => r.remedy.clone() }
+    doclint.Finding {
+        code: .Custom(header.id.clone()), severity: header.severity, file: file.clone(),
+        position: r.position, message, remedy, identity: r.identity.clone(),
+    }
+}
+
+/// Repository target of an ordinary link or an in-repo `file:` mount.
+priv fn repo_target(o: doclint.workspace.LinkOutcome) -> Option<view doclint.workspace.RepoTarget> {
+    match o {
+        .Repo { target, .. } => .Some(target),
+        .FileUrl { url, .. } => match url.location { .Repo { target, .. } => .Some(target), _ => .None },
+        _ => .None,
+    }
+}
+
+/// Whether the path of a link with a `repo_target` ended in a separator.
+priv fn trailing_slash(o: doclint.workspace.LinkOutcome) -> bool {
+    match o {
+        .Repo { trailing_slash, .. } => trailing_slash,
+        .FileUrl { url, .. } => url.trailing_slash,
+        _ => false,
+    }
+}
+
+/// Position of a frontmatter line; YAML entries carry a line but no column.
+priv fn at_line(line: u64) -> doclint.Position { doclint.Position.at(line, 1) }
+
+/// First line of `s` as Rust's `str::lines` cuts it.
+priv fn first_line(s: str) -> str {
+    let .Some(end) = doclint.text.find_byte(s, '\n', 0) else { return s.clone() }
+    let stop = if end > 0 && s.byte(end - 1) == '\r' { end - 1 } else { end }
+    doclint.text.cut(s, 0, stop)
+}
+
+/// First line of `s`, shortened to fit a one-line message.
+priv fn excerpt(s: str) -> str {
+    let shown = ""
+    let count: u64 = 0
+    for c in first_line(s).chars() {
+        if count == 60 { break }
+        shown.push_scalar(c)
+        count += 1
+    }
+    if shown.len() < s.len() { shown.push("…") }
+    shown
+}
+
+priv fn trimmed(s: str) -> str { doclint.text.trim(s) }
+
+/// Body lines of `doc` outside code blocks, line break included.
+priv fn prose_lines(doc: doclint.workspace.LoadedDoc) -> Vec<doclint.text.Range> {
+    let out: Vec<doclint.text.Range> = []
+    let body = doc.parsed.body
+    let from = body.from
+    while from < body.to {
+        let to = match doclint.text.find_byte(doc.source, '\n', from) {
+            .Some(at) if at < body.to => at + 1,
+            _ => body.to,
+        }
+        let line = doclint.text.range(from, to)
+        let in_code = false
+        for block in doc.parsed.code_blocks { if block.span.bytes.overlaps(line) { in_code = true } }
+        if !in_code { out.push(line) }
+        from = to
+    }
+    out
+}
+
+/// Owned text of a path.
+priv fn path_text(p: doclint.RepoPath) -> str { p.as_str().to_owned() }
+
+/// Relative link from the directory of `from` to the file or directory `to`.
+priv fn relative_link(from: doclint.RepoPath, to: doclint.RepoPath) -> str {
+    let dirs: Vec<str> = match from.parent_str() { .Some(dir) => dir.split("/"), .None => [] }
+    let target = path_text(to).split("/")
+    let shared: u64 = 0
+    // The last segment of `to` is never a shared directory.
+    while shared < dirs.len() && shared + 1 < target.len() && dirs[shared] == target[shared] { shared += 1 }
+    let parts: Vec<str> = []
+    for _ in shared..dirs.len() { parts.push("..") }
+    for i in shared..target.len() { parts.push(target[i].clone()) }
+    std.text.join(parts, "/")
+}
+
+/// `source: ...` text of a failed host call as Rust prints an `io::Error`.
+priv fn io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied => "${kind.message()} (os error 13)",
+        .Other { code } => "${kind.message()} (os error $code)",
+        _ => kind.message(),
+    }
+}

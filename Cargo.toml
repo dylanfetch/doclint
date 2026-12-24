@@ -13,6 +13,7 @@ exclude = [
     ".github/",
     ".doclint/",
     "AGENTS.md",
+    "blood/",
     "clippy.toml",
     "doclint.toml",
     "docs/",

@@ -1,0 +1,240 @@
+/// The node tree both passes edit (`tree.rs`). Nodes sit in one list in preorder; index 0 is a
+/// dummy, so 0 stands for "no node".
+namespace doclint.cmark
+
+@derive(Copy, Eq)
+priv enum Body {
+    Root
+
+    // Candidate inline markup, resolved by `resolve_inlines`.
+    MaybeEmphasis { count: u64, can_open: bool, can_close: bool }
+    MaybeCode { count: u64, escaped: bool }
+    MaybeHtml
+    MaybeLinkOpen
+    /// Whether the brackets that end here may still name a definition.
+    MaybeLinkClose(bool)
+    MaybeImage
+
+    // Resolved inline items. Integers index `Parser.strings` or `Parser.links`.
+    Emphasis
+    Strong
+    Strikethrough
+    Code(u64)
+    Link(u64)
+    Image(u64)
+    FootnoteReference(u64)
+    TaskListMarker(bool)
+    InlineHtml
+    SynthesizedText(u64)
+    SynthesizedByte(u8)
+    Html
+    /// Whether a backslash escaped the first character.
+    Text(bool)
+    SoftBreak
+    /// Whether a backslash made the break.
+    HardBreak(bool)
+
+    // Blocks.
+    Paragraph
+    TightParagraph
+    Rule
+    Heading(u8)
+    Fenced(u64)
+    Indented
+    HtmlBlock
+    BlockQuote
+    List { tight: bool, last_line_empty: bool, ch: u8, index: u64 }
+    /// Columns its content is indented by.
+    ListItem(u64)
+    FootnoteDefinition(u64)
+    /// Number of columns.
+    Table(u64)
+    TableHead
+    TableRow
+    TableCell
+}
+
+@derive(Copy)
+priv struct Node {
+    child: u64 = 0
+    next: u64 = 0
+    start: u64
+    end: u64
+    body: Body
+}
+
+priv struct Tree {
+    nodes: Vec<Node>
+    /// Nodes on the path to the current one.
+    spine: Vec<u64>
+    /// Node in focus: the last child added, or the node the walk is at.
+    cur: u64
+}
+
+priv fn new_tree(capacity: u64) -> Tree {
+    let nodes: Vec<Node> = Vec.with_capacity(capacity)
+    nodes.push(Node { start: 0, end: 0, body: .Root })
+    Tree { nodes, spine: [], cur: 0 }
+}
+
+priv fn node(start: u64, end: u64, body: Body) -> Node { Node { start, end, body } }
+
+priv fn tree_create(mut t: Tree, n: Node) -> u64 {
+    t.nodes.push(n)
+    t.nodes.len() - 1
+}
+
+/// Adds `n` after the current node, or as the first child of its parent.
+priv fn tree_append(mut t: Tree, n: Node) -> u64 {
+    let ix = tree_create(mut t, n)
+    if t.cur != 0 {
+        t.nodes[t.cur].next = ix
+    } else if !t.spine.is_empty() {
+        t.nodes[tree_up(t)].child = ix
+    }
+    t.cur = ix
+    ix
+}
+
+/// Adds text, extending the previous text node when they touch.
+priv fn tree_append_text(mut t: Tree, start: u64, end: u64, escaped: bool) {
+    if end <= start { return }
+    if t.cur != 0 {
+        let last = t.nodes[t.cur]
+        if last.end == start && last.body is .Text(_) {
+            t.nodes[t.cur].end = end
+            return
+        }
+    }
+    let _ = tree_append(mut t, node(start, end, .Text(escaped)))
+}
+
+/// Descends into the current node.
+priv fn tree_push(mut t: Tree) {
+    let ix = t.cur
+    t.spine.push(ix)
+    t.cur = t.nodes[ix].child
+}
+
+/// Returns to the parent of the current node. The spine must not be empty.
+priv fn tree_pop(mut t: Tree) -> u64 {
+    let ix = tree_up(t)
+    t.spine.truncate(t.spine.len() - 1)
+    t.cur = ix
+    ix
+}
+
+/// Innermost open node, 0 at the top level.
+priv fn tree_up(t: Tree) -> u64 {
+    let n = t.spine.len()
+    if n == 0 { 0 } else { t.spine[n - 1] }
+}
+
+/// Whether the current position is inside a table row.
+priv fn in_table(t: Tree) -> bool {
+    let i = t.spine.len()
+    while i > 0 {
+        i -= 1
+        let body = t.nodes[t.spine[i]].body
+        if body is .Table(_) { return true }
+        if !(is_inline(body) || body is .TableHead | .TableRow | .TableCell) { return false }
+    }
+    false
+}
+
+priv fn is_candidate(body: Body) -> bool {
+    match body {
+        .MaybeEmphasis { .. } => true,
+        .MaybeCode { .. } => true,
+        .MaybeHtml => true,
+        .MaybeLinkOpen => true,
+        .MaybeLinkClose(_) => true,
+        .MaybeImage => true,
+        _ => false,
+    }
+}
+
+priv fn is_inline(body: Body) -> bool {
+    if is_candidate(body) { return true }
+    match body {
+        .Emphasis => true,
+        .Strong => true,
+        .Strikethrough => true,
+        .Code(_) => true,
+        .Link(_) => true,
+        .Image(_) => true,
+        .FootnoteReference(_) => true,
+        .TaskListMarker(_) => true,
+        .InlineHtml => true,
+        .SynthesizedText(_) => true,
+        .SynthesizedByte(_) => true,
+        .Html => true,
+        .Text(_) => true,
+        .SoftBreak => true,
+        .HardBreak(_) => true,
+        _ => false,
+    }
+}
+
+/// First sibling from `ix` on that ends after `at`.
+priv fn node_after(t: Tree, ix: u64, at: u64) -> u64 {
+    let n = ix
+    while n != 0 && t.nodes[n].end <= at { n = t.nodes[n].next }
+    n
+}
+
+/// Consumes the prefixes of the open containers at the start of a line and returns how many of
+/// them the line continues. `update` tracks blank lines, which keeps deep lists linear.
+priv fn scan_containers(mut t: Tree, mut line: LineStart, b: [u8], update: bool) -> u64 {
+    let n = t.spine.len()
+    let i: u64 = 0
+    while i < n {
+        let ix = t.spine[i]
+        let save = line
+        match t.nodes[ix].body {
+            .List { tight, last_line_empty, ch, index } if update => {
+                if at_eol(line, b) {
+                    if last_line_empty && line.spaces == 0 { return n }
+                    if !last_line_empty { t.nodes[ix].body = .List { tight, last_line_empty: true, ch, index } }
+                } else if last_line_empty {
+                    t.nodes[ix].body = .List { tight, last_line_empty: false, ch, index }
+                }
+            },
+            .BlockQuote => {
+                let _ = scan_space(mut line, b, 3)
+                if !scan_quote_marker(mut line, b) {
+                    line = save
+                    break
+                }
+            },
+            .ListItem(indent) => {
+                if !scan_space(mut line, b, indent) && !at_eol(line, b) {
+                    line = save
+                    break
+                }
+            },
+            .FootnoteDefinition(_) => {
+                if !scan_space(mut line, b, 4) && !at_eol(line, b) {
+                    line = save
+                    break
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    for j in i + 1..n {
+        let ix = t.spine[j]
+        if t.nodes[ix].body is .List { tight, last_line_empty: true, ch, index } {
+            t.nodes[ix].body = .List { tight, last_line_empty: false, ch, index }
+        }
+    }
+    i
+}
+
+/// Offset after the container prefixes at `at`.
+priv fn skip_containers(mut t: Tree, b: [u8], at: u64) -> u64 {
+    let line = line_start(at)
+    let _ = scan_containers(mut t, mut line, b, false)
+    line.ix
+}

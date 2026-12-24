@@ -1,0 +1,365 @@
+/// Stage 1: which files exist, which are lint targets, and what changed
+/// (`src/workspace/selection.rs`).
+namespace doclint.workspace
+
+/// Position of `path` in the sorted `paths`.
+priv fn find_path(paths: [doclint.RepoPath], path: doclint.RepoPath) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = paths.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.text.cmp(paths[mid].as_str(), path.as_str()) {
+            .Equal => { return .Some(mid) }
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+priv fn has_path(paths: [doclint.RepoPath], path: doclint.RepoPath) -> bool { find_path(paths, path).is_some() }
+
+/// Sorted union of two sorted lists.
+priv fn merge_paths(a: Vec<doclint.RepoPath>, b: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> {
+    if b.is_empty() { return a.clone() }
+    let out: Vec<doclint.RepoPath> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let o: Ordering = if i == a.len() { .Greater } else if j == b.len() { .Less } else { a[i].cmp(b[j]) }
+        if o != .Greater { out.push(a[i].clone()); i += 1 } else { out.push(b[j].clone()) }
+        if o != .Less { j += 1 }
+    }
+    out
+}
+
+priv fn sort_unique(move paths: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> {
+    let all = move paths
+    all.sort()
+    let out: Vec<doclint.RepoPath> = Vec.with_capacity(all.len())
+    for p in all {
+        if out.is_empty() || out[out.len() - 1] != p { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Every directory below the lint root that holds one of `files` at any depth.
+priv fn directories_of(files: [doclint.RepoPath]) -> std.BTreeSet<doclint.RepoPath> {
+    let dirs: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
+    for file in files {
+        let next = file.parent()
+        while next is .Some(dir) {
+            if !dirs.insert(dir.clone()) { break }
+            next = dir.parent()
+        }
+    }
+    dirs
+}
+
+priv fn walk_failure(message: str) -> WorkspaceError { .Walk { message: message.clone() } }
+
+/// Walks `root`, scoped by `files` (`--file` values) and by what changed since `diff_base`.
+///
+/// Hidden files are kept, `.ignore` files are not read, and links to directories are not
+/// followed. Git ignore rules apply when `settings.respect_gitignore` is set inside a
+/// repository.
+pub fn Selection.select(root: str, policy: doclint.config.CompiledPolicy, files: Vec<str>, diff_base: Option<str>) -> Selection needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WorkspaceError } {
+    let diff: DiffScope = match diff_base {
+        .None => .NotRequested,
+        .Some(base) => {
+            let git = doclint.git.GitContext.require(root) catch { e => { fail .Git(e) } }
+            .Changed(git.changed_files_since(base) catch { e => { fail .Git(e) } })
+        }
+    }
+    Selection.with_diff(root, policy, files, move diff)?
+}
+
+/// Walks `root` and scopes it by `files` and already gathered change evidence.
+pub fn Selection.with_diff(root: str, policy: doclint.config.CompiledPolicy, files: Vec<str>, move diff: DiffScope) -> Selection needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
+    let w = Walker.new(root, policy.settings)?
+    if !w.git { reject_linked_root(root)? }
+    w.visit("", policy.settings)?
+    let gitignored: Vec<doclint.RepoPath> = []
+    let changed: Option<Vec<doclint.RepoPath>> = .None
+    if diff is .Changed(c) {
+        changed = .Some(c.paths.clone())
+        if w.git { gitignored = gitignored_changed(root, policy.settings, c.paths)? }
+    }
+    let scope = explicit_files(root, files, changed)?
+    let Walker { inventory, unresolved, .. } = move w
+    Selection.from_inventory(policy, sort_unique(move inventory), sort_unique(move unresolved), scope, move diff, gitignored)
+}
+
+priv fn is_included(s: doclint.config.Settings, path: doclint.RepoPath) -> bool {
+    s.include_set.matches(path) && !s.ignore_set.matches(path)
+}
+
+priv fn in_scope(s: doclint.config.Settings, files: Option<Vec<doclint.RepoPath>>, path: doclint.RepoPath) -> bool {
+    let named = match files { .Some(list) => has_path(list, path), .None => true }
+    named && is_included(s, path)
+}
+
+/// Selection from gathered evidence; every list is sorted.
+priv fn Selection.from_inventory(policy: doclint.config.CompiledPolicy, move inventory: Vec<doclint.RepoPath>, move unresolved: Vec<doclint.RepoPath>, files: Option<Vec<doclint.RepoPath>>, move diff: DiffScope, gitignored: Vec<doclint.RepoPath>) -> Selection {
+    let s = Selection { inventory, unresolved, targets: [], diff, frozen_changed: [], registries: std.BTreeMap.new() }
+    // Links nobody could examine are rare, so the merged list is only built for them.
+    if s.unresolved.is_empty() {
+        s.targets = lint_targets(policy, s.inventory, files, s.diff)
+        s.registries = select_registries(policy, s.inventory, s.inventory, files, s.diff, gitignored)
+    } else {
+        let all = merge_paths(s.inventory, s.unresolved)
+        s.targets = lint_targets(policy, all, files, s.diff)
+        s.registries = select_registries(policy, all, s.inventory, files, s.diff, gitignored)
+    }
+    // Not intersected with the inventory, so deleted frozen files stay reportable.
+    if s.diff is .Changed(c) {
+        for path in c.paths {
+            if in_scope(policy.settings, files, path) && !has_path(gitignored, path)
+                && policy.for_doc(path).scope(policy) == .Frozen { s.frozen_changed.push(path.clone()) }
+        }
+    }
+    s
+}
+
+priv fn lint_targets(policy: doclint.config.CompiledPolicy, all: Vec<doclint.RepoPath>, files: Option<Vec<doclint.RepoPath>>, diff: DiffScope) -> Vec<doclint.RepoPath> {
+    let out: Vec<doclint.RepoPath> = []
+    for path in all {
+        let hit = match diff { .Changed(c) => has_path(c.paths, path), .NotRequested => true }
+        if hit && in_scope(policy.settings, files, path) { out.push(path.clone()) }
+    }
+    out
+}
+
+/// Indexes each registry rule is evaluated on, in path order. Without a diff base that is
+/// every index in scope. Under one, an index that did not change is also selected when a
+/// path it must list did: added, edited, deleted, or renamed, and whether or not it is a
+/// document. A directory it must list counts as changed when a path below it changed and no
+/// unchanged indexed file is left there, or when it is, or may be inside, a submodule that
+/// was added or removed.
+priv fn select_registries(policy: doclint.config.CompiledPolicy, all: Vec<doclint.RepoPath>, inventory: Vec<doclint.RepoPath>, files: Option<Vec<doclint.RepoPath>>, diff: DiffScope, gitignored: Vec<doclint.RepoPath>) -> std.BTreeMap<str, Vec<doclint.RepoPath>> {
+    let out: std.BTreeMap<str, Vec<doclint.RepoPath>> = std.BTreeMap.new()
+    let evidence: Vec<doclint.RepoPath> = []
+    let submodules: Vec<doclint.RepoPath> = []
+    if diff is .Changed(c) {
+        for path in c.paths {
+            if !policy.settings.ignore_set.matches(path) && !has_path(gitignored, path) { evidence.push(path.clone()) }
+        }
+        for path in c.submodules { if has_path(evidence, path) { submodules.push(path.clone()) } }
+    }
+    // Only a rule that lists directories pays for walking the inventory.
+    let touched: Option<Vec<doclint.RepoPath>> = .None
+    for i in 0..policy.custom_rules.len() {
+        let indexes: Vec<doclint.RepoPath> = []
+        if policy.custom_rules[i] is .Registry(rule) {
+            if rule.source is .Directory && touched is .None { touched = .Some(touched_dirs(evidence, inventory, diff)) }
+            for path in all {
+                if !rule.is_index(path) || !in_scope(policy.settings, files, path) { continue }
+                if !policy.for_doc(path).custom_applies(policy, i, path) { continue }
+                if is_triggered(rule, path, diff, evidence, touched ?? [], submodules) { indexes.push(path.clone()) }
+            }
+            if !indexes.is_empty() { out.insert(rule.header.id.clone(), move indexes) }
+        }
+    }
+    out
+}
+
+priv fn is_triggered(rule: doclint.config.RegistryRule, index: doclint.RepoPath, diff: DiffScope, evidence: Vec<doclint.RepoPath>, touched: Vec<doclint.RepoPath>, submodules: Vec<doclint.RepoPath>) -> bool {
+    match diff {
+        .NotRequested => { return true }
+        .Changed(c) => if has_path(c.paths, index) { return true }
+    }
+    if rule.source is .File { .. } {
+        for path in evidence { if rule.is_source(index, path) { return true } }
+        return false
+    }
+    for dir in touched { if rule.is_source(index, dir) { return true } }
+    for dir in submodules {
+        if rule.is_source(index, dir) || rule.may_match_below(index, dir) { return true }
+    }
+    false
+}
+
+/// Directories with a path of `evidence` below them and no unchanged indexed file: all that
+/// were added or removed, and those whose every file changed. Git names an added or removed
+/// submodule by its directory alone, so those are judged apart.
+priv fn touched_dirs(evidence: Vec<doclint.RepoPath>, inventory: Vec<doclint.RepoPath>, diff: DiffScope) -> Vec<doclint.RepoPath> {
+    let out: Vec<doclint.RepoPath> = []
+    if evidence.is_empty() { return out }
+    let .Changed(c) = diff else { return out }
+    let kept: Vec<doclint.RepoPath> = []
+    for file in inventory { if !has_path(c.paths, file) { kept.push(file.clone()) } }
+    let settled = directories_of(kept)
+    for dir in directories_of(evidence).to_vec_cloned() { if !settled.contains(dir) { out.push(dir.clone()) } }
+    out
+}
+
+/// Fails when no document was selected: for a run nothing narrowed, where a mistyped
+/// `settings.include` would otherwise pass without checking anything.
+pub fn Selection.require_targets(s: Selection, policy: doclint.config.CompiledPolicy) fails { WorkspaceError } {
+    if s.targets.is_empty() { fail .NoTargets { include: policy.settings.include_set.patterns.clone() } }
+}
+
+/// Normalizes and deduplicates `--file` values; `None` when no value was given.
+///
+/// Each value must name a file on disk. A missing file is accepted only when it changed since
+/// the diff base, which is how a deleted document is named.
+priv fn explicit_files(root: str, inputs: Vec<str>, changed: Option<Vec<doclint.RepoPath>>) -> Option<Vec<doclint.RepoPath>> needs { std.sys.Fs } fails { WorkspaceError } {
+    if inputs.is_empty() { return .None }
+    let out: Vec<doclint.RepoPath> = []
+    for input in inputs {
+        let path = doclint.RepoPath.parse(input) catch { e => { fail .InvalidFile { input: input.clone(), source: e } } }
+        let at = doclint.git.on_disk(root, path.as_str().to_owned())
+        let is_file = try { doclint.git.follow_kind(at)? is .File } catch { e => {
+            if !doclint.git.is_absent(e) { fail .Io { path: at, source: doclint.git.io_text(e) } }
+            false
+        } }
+        let was_changed = match changed { .Some(list) => has_path(list, path), .None => false }
+        if !is_file && !was_changed { fail .MissingFile { path } }
+        out.push(path)
+    }
+    .Some(sort_unique(move out))
+}
+
+/// Traversal of the lint root. When Git rules apply, `root` is canonical and `below` is its path
+/// inside the repository.
+priv struct Walker {
+    root: str
+    below: str
+    git: bool
+    rules: GitRules
+    inventory: Vec<doclint.RepoPath>
+    unresolved: Vec<doclint.RepoPath>
+}
+
+/// Canonical lint root and the nearest directory above it, or itself, that holds `.git`.
+priv fn git_roots(root: str) -> Option<(str, str)> needs { std.sys.Fs } fails { WorkspaceError } {
+    let canonical = std.sys.Fs.resolve(root) catch { e => {
+        fail .Root { root: root.clone(), source: doclint.git.io_text(e) }
+    } }
+    let end = canonical.len()
+    loop {
+        let dir = if end == 0 { "/" } else { doclint.text.cut(canonical, 0, end) }
+        let dot_git = doclint.git.on_disk(dir, ".git")
+        let found = try { let _ = std.sys.Fs.lstat(dot_git)?; true } catch { e => {
+            if !doclint.git.is_absent(e) { fail .Io { path: dot_git, source: doclint.git.io_text(e) } }
+            false
+        } }
+        if found { return .Some((canonical, dir)) }
+        if dir == "/" { return .None }
+        end = doclint.text.rfind(dir, "/") ?? 0
+    }
+}
+
+priv fn Walker.new(root: str, settings: doclint.config.Settings) -> Walker needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
+    let kind = doclint.git.follow_kind(root) catch { e => {
+        fail .Root { root: root.clone(), source: doclint.git.io_text(e) }
+    } }
+    // Rust names this error itself, so it carries no OS code.
+    if !(kind is .Dir) { fail .Root { root: root.clone(), source: "not a directory" } }
+    let w = Walker { root: root.clone(), below: "", git: false, rules: GitRules.none(), inventory: [], unresolved: [] }
+    if !settings.respect_gitignore { return w }
+    if git_roots(root)? is .Some(roots) {
+        w.root = roots.0.clone()
+        let rules = GitRules.new(roots.1)
+        // The rules above the lint root, from the top of its repository down.
+        if roots.0 != roots.1 {
+            w.below = doclint.text.tail(roots.0, if roots.1 == "/" { 1 } else { roots.1.len() + 1 })
+            let _ = rules.enter("")
+            for i in 0..w.below.len() { if w.below.byte(i) == '/' { let _ = rules.enter(doclint.text.cut(w.below, 0, i)) } }
+        }
+        w.git = true
+        w.rules = rules
+    }
+    w
+}
+
+/// `rel`, a path below the lint root, as the Git rules name it.
+priv fn Walker.in_repo(w: Walker, rel: str) -> str {
+    if w.below.is_empty() || rel.is_empty() { "${w.below}$rel" } else { "${w.below}/$rel" }
+}
+
+/// Adds the Git rules that the directory `rel` holds, if Git rules apply.
+priv fn Walker.enter(mut w: Walker, rel: str) -> Option<Entered> needs { std.sys.Fs } {
+    if !w.git { return .None }
+    let at = w.in_repo(rel)
+    .Some(w.rules.enter(at))
+}
+
+priv fn Walker.leave(mut w: Walker, before: Option<Entered>) {
+    if before is .Some(b) { w.rules.leave(b) }
+}
+
+priv fn Walker.ignores(w: Walker, rel: [u8], is_dir: bool) -> bool { w.git && w.rules.ignores(rel, is_dir) }
+
+/// The Rust walk reports a lint root that is itself a symbolic link as an entry without a name,
+/// unless Git rules made it canonical. A trailing `/` names the directory and passes.
+priv fn reject_linked_root(root: str) needs { std.sys.Fs } fails { WorkspaceError } {
+    let linked = try { std.sys.Fs.lstat(root)?.kind is .Symlink } catch { _ => false }
+    if linked { fail .UnsupportedPath { path: root.clone(), source: .Empty } }
+}
+
+priv fn list_failure(dir: str, e: std.sys.IoError) -> WorkspaceError {
+    walk_failure("$dir: IO error for operation on $dir: ${doclint.git.io_text(e)}")
+}
+
+/// Lists every file below `rel` that the settings and the Git rules do not exclude, beside the
+/// symbolic links whose target cannot be examined.
+priv fn Walker.visit(mut w: Walker, rel: str, settings: doclint.config.Settings) needs { std.sys.Fs } fails { WorkspaceError } {
+    let dir = if rel.is_empty() { w.root.clone() } else { doclint.git.on_disk(w.root, rel) }
+    let listing = std.sys.Fs.list_lossless(dir) catch { e => { fail list_failure(dir, e) } }
+    let before = w.enter(rel)
+    for name in listing.invalid {
+        let raw = std.path.OsPath.from_str(w.in_repo(rel)).join(name.view_of())
+        if !w.ignores(raw.view_of(), false) {
+            fail .UnsupportedPath { path: doclint.git.on_disk(dir, std.text.from_utf8_lossy(name)), source: .InvalidUtf8 }
+        }
+    }
+    for entry in listing.entries {
+        let below = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        let at = doclint.git.on_disk(dir, entry.name)
+        let is_dir = entry.kind is .Dir
+        if w.ignores(w.in_repo(below), is_dir) { continue }
+        let parsed = try doclint.RepoPath.parse(below)
+        if is_dir {
+            // A name that is no repository path is kept, so a file below it reports it.
+            let pruned = match parsed { .Ok(path) => settings.dir_prune_set.matches(path), .Err(_) => false }
+            if !pruned { w.visit(below, settings)? }
+            continue
+        }
+        let path = match parsed {
+            .Ok(p) => p.clone(),
+            .Err(e) => { fail .UnsupportedPath { path: at, source: e.clone() } }
+        }
+        if settings.ignore_set.matches(path) { continue }
+        if entry.kind is .File { w.inventory.push(path); continue }
+        // A symbolic link counts when it leads to a file; a dangling one names nothing.
+        let kind = doclint.git.follow_kind(at) catch { e => {
+            if !doclint.git.is_absent(e) { w.unresolved.push(path) }
+            continue
+        } }
+        if kind is .File { w.inventory.push(path) }
+    }
+    w.leave(before)
+}
+
+/// Paths of `changed` that Git rules exclude. One that `settings.ignore` already excludes is
+/// skipped, so a pruned directory is never inspected.
+priv fn gitignored_changed(root: str, settings: doclint.config.Settings, changed: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
+    let w = Walker.new(root, settings)?
+    let out: Vec<doclint.RepoPath> = []
+    for path in changed {
+        if settings.ignore_set.matches(path) { continue }
+        let raw = path.as_str().to_owned()
+        let start = w.enter("")
+        let ignored = false
+        for i in 0..raw.len() {
+            if ignored || raw.byte(i) != '/' { continue }
+            let dir = doclint.text.cut(raw, 0, i)
+            ignored = w.ignores(w.in_repo(dir), true)
+            if !ignored { let _ = w.enter(dir) }
+        }
+        if ignored || w.ignores(w.in_repo(raw), false) { out.push(path.clone()) }
+        w.leave(start)
+    }
+    out
+}

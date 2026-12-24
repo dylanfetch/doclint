@@ -1,0 +1,280 @@
+/// `[[rules.pattern]]`: regex bans and requirements over the document body, plus the
+/// searchable-text model shared with the vocabulary rule (`src/rules/custom/pattern.rs`).
+namespace doclint.rules
+
+/// How much address-like text a rule leaves unsearched.
+@derive(Copy, Eq)
+priv enum UrlSkip {
+    None
+    /// Link destinations, wikilink targets, and bare `scheme://` URLs.
+    Urls
+    /// Those, plus references written without a scheme, such as `example.com/org/repo`.
+    UrlsAndDomainPaths
+}
+
+/// Parts of a document body a text rule does not search.
+@derive(Copy)
+priv struct Skip { code_blocks: bool, inline_code: bool, urls: UrlSkip }
+
+/// The body of one document without its valid inline exceptions, so that adding one never changes
+/// what a regex matches on its line, and the ranges a text rule skips.
+///
+/// The regex always runs over the whole body, so a skipped span never invents a line start, a line
+/// end, or a word boundary next to it.
+priv struct SearchText {
+    body: str
+    /// Offset of the written body in the document.
+    start: u64
+    /// What was taken out, relative to the written body: each exception with the blanks before
+    /// it, in order.
+    gaps: Vec<doclint.text.Range>
+    /// Skipped byte ranges of `body`: sorted, merged, and non-empty.
+    skipped: Vec<doclint.text.Range>
+}
+
+/// `SearchText` that skips nothing yet.
+priv fn body_text(doc: doclint.workspace.LoadedDoc) -> SearchText {
+    let start = doc.parsed.body.from
+    let written = doclint.text.cut(doc.source, start, doc.parsed.body.to)
+    let gaps: Vec<doclint.text.Range> = []
+    for e in doc.exceptions {
+        if !(e.excuse is .Valid { .. }) { continue }
+        let from = e.bytes.from - start
+        while from > 0 && (written.byte(from - 1) == ' ' || written.byte(from - 1) == '\t') { from -= 1 }
+        gaps.push(doclint.text.range(from, e.bytes.to - start))
+    }
+    if gaps.is_empty() { return SearchText { body: written, start, gaps, skipped: [] } }
+    let body = ""
+    let at: u64 = 0
+    for gap in gaps {
+        body.push(doclint.text.cut(written, at, gap.from))
+        at = gap.to
+    }
+    body.push(doclint.text.tail(written, at))
+    SearchText { body, start, gaps, skipped: [] }
+}
+
+/// Offset in `t.body` of byte `written` of the written body.
+priv fn searched_offset(t: SearchText, written: u64) -> u64 {
+    let gone: u64 = 0
+    for gap in t.gaps {
+        if gap.from >= written { break }
+        gone += (if gap.to < written { gap.to } else { written }) - gap.from
+    }
+    written - gone
+}
+
+/// Offset in the written body of byte `offset` of `t.body`.
+priv fn written_offset(t: SearchText, offset: u64) -> u64 {
+    let at = offset
+    for gap in t.gaps { if gap.from <= at { at += gap.len() } }
+    at
+}
+
+/// Where something was first taken out from inside `r` of `t.body`.
+priv fn gap_in(t: SearchText, r: doclint.text.Range) -> Option<u64> {
+    for gap in t.gaps {
+        let at = searched_offset(t, gap.from)
+        if r.from < at && at < r.to { return .Some(at) }
+    }
+    .None
+}
+
+/// Marks what `skip` leaves unsearched.
+priv fn skip_parts(mut t: SearchText, doc: doclint.workspace.LoadedDoc, skip: Skip) {
+    let ranges: Vec<doclint.text.Range> = []
+    if skip.code_blocks { for block in doc.parsed.code_blocks { ranges.push(block.span.bytes) } }
+    if skip.inline_code { for span in doc.parsed.inline_code { ranges.push(span.bytes) } }
+    if skip.urls != .None {
+        for r in doc.parsed.link_destinations { ranges.push(r) }
+        for link in doc.parsed.wikilinks {
+            let written = doclint.text.cut(doc.source, link.span.bytes.from, link.span.bytes.to)
+            let .Some(open) = doclint.text.find(written, "[[") else { continue }
+            let bar = doclint.text.find(written, "|")
+            let .Some(close) = (if bar.is_some() { bar } else { doclint.text.rfind(written, "]]") }) else { continue }
+            ranges.push(doclint.text.range(link.span.bytes.from + open + 2, link.span.bytes.from + close))
+        }
+        let body = doclint.text.cut(doc.source, t.start, doc.parsed.body.to)
+        for r in bare_urls(body) { ranges.push(doclint.text.range(t.start + r.from, t.start + r.to)) }
+        if skip.urls == .UrlsAndDomainPaths {
+            for r in domain_paths(body) { ranges.push(doclint.text.range(t.start + r.from, t.start + r.to)) }
+        }
+    }
+    ranges.sort_by { a, b => a.from.cmp(b.from) }
+    let merged: Vec<doclint.text.Range> = []
+    for r in ranges {
+        let from = searched_offset(t, if r.from > t.start { r.from - t.start } else { 0 })
+        let to = searched_offset(t, if r.to > t.start { r.to - t.start } else { 0 })
+        if !merged.is_empty() {
+            let last = merged.len() - 1
+            if from <= merged[last].to {
+                if to > merged[last].to { merged[last].to = to }
+                continue
+            }
+        }
+        if from < to { merged.push(doclint.text.range(from, to)) }
+    }
+    t.skipped = merged
+}
+
+/// First match at or after `from` by Rust's rule: leftmost, then the first alternative that
+/// succeeds. `Matcher.find` would prefer the longest one.
+priv fn find_first(m: regex.Matcher, s: str, from: u64) -> Option<doclint.text.Range> {
+    let .Some(c) = m.captures_at(s, from) else { return .None }
+    let .Some(span) = c.get(0) else { return .None }
+    .Some(doclint.text.range(span.lo, span.hi))
+}
+
+/// Matches of `m` that do not overlap any skipped range, in body order; at most `limit`.
+///
+/// A match that starts inside or crosses into a skipped range is dropped and the search resumes
+/// where that range ends, so excluded code or URLs cannot trigger a ban or satisfy a requirement.
+/// Whitespace on both sides of an inline exception is not adjacent in the document, so each side
+/// is matched on its own.
+priv fn search(t: SearchText, m: regex.Matcher, limit: u64) -> Vec<doclint.text.Range> {
+    let out: Vec<doclint.text.Range> = []
+    let at: u64 = 0
+    let next: u64 = 0
+    while at <= t.body.len() && out.len() < limit {
+        let .Some(found) = find_first(m, t.body, at) else { return out }
+        while next < t.skipped.len() && t.skipped[next].to <= found.from { next += 1 }
+        if next < t.skipped.len() {
+            let r = t.skipped[next]
+            if (if found.is_empty() { r.from <= found.from } else { r.from < found.to }) {
+                at = r.to
+                continue
+            }
+        }
+        // An empty match must still advance, by one whole character.
+        at = found.to
+        if found.is_empty() { at += if at < t.body.len() { std.text.decode_char(t.body, at).len } else { 1 } }
+        if !t.gaps.is_empty() && doclint.text.skip_space(t.body, found.from, found.to) == found.to {
+            if gap_in(t, found) is .Some(gap) {
+                at = gap
+                if find_first(m, doclint.text.cut(t.body, 0, gap), found.from) is .Some(before) {
+                    if !before.is_empty() {
+                        at = before.to
+                        out.push(before)
+                    }
+                }
+                continue
+            }
+        }
+        out.push(found)
+    }
+    out
+}
+
+/// Diagnostic position of byte `offset` of the searched body.
+priv fn search_position(t: SearchText, doc: doclint.workspace.LoadedDoc, offset: u64) -> doclint.Position {
+    doc.parsed.line_index.position(doc.source, t.start + written_offset(t, offset))
+}
+
+/// Byte ranges of the bare URLs (`scheme://…`) in `s`, without trailing punctuation.
+priv fn bare_urls(s: str) -> Vec<doclint.text.Range> {
+    let out: Vec<doclint.text.Range> = []
+    let at: u64 = 0
+    while doclint.text.find_from(s, "://", at) is .Some(colon) {
+        at = colon + 3
+        let from = colon
+        while from > 0 && is_scheme_byte(s.byte(from - 1)) { from -= 1 }
+        // A scheme starts with a letter.
+        while from < colon && !std.text.is_ascii_alpha(s.byte(from)) { from += 1 }
+        if from < colon { out.push(doclint.text.range(from, address_end(s, colon, false))) }
+    }
+    out
+}
+
+priv fn is_scheme_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-' }
+
+/// End of the address that starts at `from`: everything up to whitespace, a character that cannot
+/// be written in a bare address, or with `cell` a `|` or `]`, without trailing punctuation.
+priv fn address_end(s: str, from: u64, cell: bool) -> u64 {
+    let to = from
+    while to < s.len() {
+        let d = std.text.decode_char(s, to)
+        if doclint.text.is_space(d.c) || d.c == '<' || d.c == '>' || d.c == '"' || d.c == '`' { break }
+        if cell && (d.c == '|' || d.c == ']') { break }
+        to += d.len
+    }
+    while to > from && is_address_tail(s.byte(to - 1)) { to -= 1 }
+    to
+}
+
+priv fn is_address_tail(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']' || b == '}'
+        || b == '\'' || b == '*' || b == '_'
+}
+
+/// Byte ranges of the references in `s` that are written without a scheme, such as
+/// `example.com/org/repo`: a host name, a `/`, and a path, without trailing punctuation.
+///
+/// `v1.2/term` and `e.g./term` stay searchable, and so does a name that is itself a path segment
+/// (`docs/guide.md/x`). A path ends where a bare URL does, and also at `|` and `]`, so the next
+/// table cell and a wikilink alias are not swallowed.
+priv fn domain_paths(s: str) -> Vec<doclint.text.Range> {
+    let out: Vec<doclint.text.Range> = []
+    let at: u64 = 0
+    while doclint.text.find_byte(s, '/', at) is .Some(slash) {
+        at = slash + 1
+        let from = slash
+        while from > 0 && is_host_byte(s.byte(from - 1)) { from -= 1 }
+        if from == slash || (from > 0 && s.byte(from - 1) == '/') { continue }
+        while from < slash && !std.text.is_ascii_alnum(s.byte(from)) { from += 1 }
+        if !is_host_name(doclint.text.cut(s, from, slash)) { continue }
+        let to = address_end(s, slash + 1, true)
+        if to == slash + 1 { continue }
+        at = to
+        out.push(doclint.text.range(from, to))
+    }
+    out
+}
+
+priv fn is_host_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '-' }
+
+/// `true` for two or more dot-separated labels with inner hyphens only, the last at least two
+/// letters: `example.com` and `docs.example.co`, but not `v1.2`, `e.g.`, or `localhost`.
+priv fn is_host_name(host: str) -> bool {
+    let labels = host.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels { if label.is_empty() || label.starts_with("-") || label.ends_with("-") { return false } }
+    let top: view str = labels[labels.len() - 1]
+    if top.len() < 2 { return false }
+    for i in 0..top.len() { if !std.text.is_ascii_alpha(top.byte(i)) { return false } }
+    true
+}
+
+/// Reports every match of a banned pattern, or one finding for a required pattern that matches
+/// nowhere in the searched body.
+priv fn check_pattern(rule: doclint.config.PatternRule, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) {
+    let t = body_text(doc)
+    let hits: Vec<doclint.text.Range> = []
+    if regex.is_match(rule.regex, t.body) {
+        skip_parts(mut t, doc, Skip {
+            code_blocks: rule.exclude_code_blocks, inline_code: rule.exclude_inline_code,
+            urls: if rule.exclude_urls { .Urls } else { .None },
+        })
+        hits = search(t, rule.regex, if rule.require { 1 } else { std.u64.MAX })
+    }
+    let pattern: view str = rule.source
+    if rule.require {
+        if !hits.is_empty() { return }
+        out.push(custom(rule.header, doc.path, Report {
+            position: .Document, identity: .TextMatch(pattern.to_owned()),
+            message: "nothing in the document matches the required pattern `$pattern`",
+            remedy: "add text that matches `$pattern`",
+        }))
+        return
+    }
+    for found in hits {
+        // An empty match names no text to remove.
+        if found.is_empty() { continue }
+        let matched = doclint.text.cut(t.body, found.from, found.to)
+        let shown = excerpt(matched)
+        out.push(custom(rule.header, doc.path, Report {
+            position: search_position(t, doc, found.from), identity: .TextMatch(matched),
+            message: "`$shown` matches the forbidden pattern `$pattern`",
+            remedy: "remove or rewrite `$shown`",
+        }))
+    }
+}

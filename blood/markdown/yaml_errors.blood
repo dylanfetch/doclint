@@ -1,0 +1,166 @@
+/// YAML errors in the words of `saphyr`, the parser of the Rust build. Both parsers find nearly
+/// the same faults, but word them, and sometimes place them, differently.
+namespace doclint.markdown
+
+priv const NO_KEY: str = "while parsing a block mapping, did not find expected key"
+priv const NO_NODE: str = "while parsing a node, did not find expected node content"
+priv const NO_VALUE: str = "mapping values are not allowed in this context"
+priv const BAD_ANCHOR: str = "while scanning an anchor or alias, did not find expected alphabetic or numeric character"
+priv const BAD_BLOCK_HEADER: str = "while scanning a block scalar, did not find expected comment or line break"
+priv const BAD_TAG_END: str = "while scanning a tag, did not find expected whitespace or line break"
+priv const BAD_TAG_ESCAPE: str = "while parsing a tag, found an invalid escape sequence"
+priv const NO_DOCUMENT: str = "did not find expected <document start>"
+priv const OPEN_QUOTE: str = "while scanning a quoted scalar, found unexpected end of stream"
+priv const AFTER_QUOTE: str = "invalid trailing content after double-quoted scalar"
+
+/// Messages of the `yaml` package, each followed by the one `saphyr` has for that fault.
+priv const YAML_WORDING: [str; 54] = [
+    "duplicate mapping key", "duplicated key in mapping",
+    "undefined alias", "while parsing node, found unknown anchor",
+    "unexpected indentation", NO_KEY,
+    "unknown escape sequence in double-quoted scalar", "while parsing a quoted scalar, found unknown escape character",
+    "invalid hexadecimal digit in escape", "while parsing a quoted scalar, did not find expected hexadecimal number",
+    "quoted scalar continuation not indented enough", "invalid indentation in quoted scalar",
+    "document marker inside quoted scalar", "while scanning a quoted scalar, found unexpected document indicator",
+    "unterminated quoted scalar", OPEN_QUOTE,
+    "unterminated double-quoted scalar", OPEN_QUOTE,
+    "unterminated single-quoted scalar", OPEN_QUOTE,
+    "unexpected indicator in flow collection", NO_NODE,
+    "unexpected content in block scalar header", BAD_BLOCK_HEADER,
+    "block scalar indentation indicator must be 1..9", "while scanning a block scalar, found an indentation indicator equal to 0",
+    "expected whitespace after ':' in block mapping", NO_DOCUMENT,
+    "expected end of document or '---'/'...'", NO_DOCUMENT,
+    "expected '---' after directives", NO_DOCUMENT,
+    "directive must follow '...' document end marker", "missing explicit document end marker before directive",
+    "invalid character in tag", BAD_TAG_END,
+    "empty tag suffix", BAD_TAG_END,
+    "truncated URI escape in tag", BAD_TAG_ESCAPE,
+    "undefined tag handle", "the handle wasn't declared",
+    "empty anchor name", BAD_ANCHOR,
+    "empty alias name", BAD_ANCHOR,
+    "block sequence entries are not allowed on this line", "block sequence entries are not allowed in this context",
+    "block mapping keys are not allowed on this line", "mapping keys are not allowed in this context",
+    "tab character cannot be used for indentation", "tabs disallowed within this context (block indentation)",
+    "expected ':', ',', or '}' in flow mapping", "while parsing a flow mapping, did not find expected ',' or '}'",
+]
+
+/// The defect for error `e` in the YAML `text`, which starts at `base` in the document.
+priv fn yaml_defect(e: yaml.Error, text: str, base: u64) -> Defect {
+    let message = e.msg.clone()
+    for i in 0..YAML_WORDING.len / 2 { if YAML_WORDING[i * 2] == e.msg { message = YAML_WORDING[i * 2 + 1].clone() } }
+    let offset = e.offset
+    let c: u8 = if offset < text.len() { text.byte(offset) } else { '\n' }
+    if e.msg == "unexpected trailing content after document" || e.msg == "unexpected trailing content on line" {
+        let before = last_visible(text, offset)
+        message = if c != ':' && follows_quote(text, offset) { AFTER_QUOTE }
+            else if c == '[' || c == ']' || c == '{' || c == '}' { "misplaced bracket" }
+            else if c != ':' && (before == ']' || before == '}') { NO_KEY }
+            else { NO_VALUE }
+    } else if e.msg == "expected ':' after mapping key" {
+        if c != ':' && !is_break(c) && follows_quote(text, offset) {
+            message = AFTER_QUOTE
+        } else {
+            // `saphyr` misses the `:` once it reads on, past the line.
+            message = "simple key expect ':'"
+            offset = after_long_key(text, offset)
+        }
+    } else if e.msg == "unexpected indicator character" || e.msg == "unexpected token in block mapping key" || e.msg == "unexpected indicator in flow collection" {
+        if c == '%' || c == '@' || c == '`' {
+            message = "unexpected character: `"
+            message.push_byte(c)
+            message.push("'")
+        } else if message != NO_NODE {
+            message = if c == '[' || c == ']' || c == '{' || c == '}' { "misplaced bracket" }
+                else if c == '|' || c == '>' { BAD_BLOCK_HEADER }
+                else if e.msg == "unexpected indicator character" { NO_NODE }
+                else { NO_KEY }
+        }
+    } else if e.msg == "unterminated flow collection" || e.msg == "expected ',' or closing bracket in flow collection" {
+        let before = last_visible(text, offset)
+        message = if offset >= text.len() && (before == '[' || before == '{' || before == ',' || before == ':') { NO_NODE }
+            else if in_braces(text, offset) { "while parsing a flow mapping, did not find expected ',' or '}'" } else { "while parsing a flow sequence, expected ',' or ']'" }
+    } else if e.msg == "flow continuation line not indented enough" {
+        let before = last_visible(text, offset)
+        if before == '[' || before == '{' {
+            message = "invalid indentation"
+        } else if before == ',' {
+            message = "invalid indentation in flow construct"
+        } else if in_braces(text, offset) {
+            message = "while parsing a flow mapping, did not find expected ',' or '}'"
+        } else if doclint.text.cut(text, offset, doclint.text.find_from(text, "\n", offset) ?? text.len()).contains(":") {
+            message = "illegal placement of ':' indicator"
+        }
+    } else if message == OPEN_QUOTE || e.msg == "quoted scalar continuation not indented enough" || e.msg == "document marker inside quoted scalar" {
+        // `saphyr` points at the opening quote.
+        if e.msg != "unterminated double-quoted scalar" && e.msg != "unterminated single-quoted scalar" { offset = opening_quote(text, offset) }
+    }
+    Defect { message: "invalid YAML: $message", offset: base + offset }
+}
+
+/// Offset at which `saphyr` gives up on the key at `from`: a `:` on a deeper line that continues
+/// it, or else the next line that does not.
+priv fn after_long_key(text: str, from: u64) -> u64 {
+    let line = from - yaml_column(text, from)
+    let indent = skip_yaml_space(text, line) - line
+    let i = from
+    loop {
+        while i < text.len() && !is_break(text.byte(i)) {
+            if text.byte(i) == ':' && is_yaml_space(text, i + 1) { return i }
+            i += 1
+        }
+        i = skip_yaml_space(text, i)
+        if i == text.len() || yaml_column(text, i) <= indent { return i }
+    }
+}
+
+/// The last character before `at` that is neither space nor in a comment, or a space.
+priv fn last_visible(text: str, at: u64) -> u8 {
+    let last: u8 = ' '
+    let i: u64 = 0
+    while i < at && i < text.len() {
+        let c = text.byte(i)
+        if c == '#' && (i == 0 || text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t' || is_break(text.byte(i - 1))) {
+            i = doclint.text.find_from(text, "\n", i) ?? return last
+            continue
+        }
+        if c != ' ' && c != '\t' && !is_break(c) { last = c }
+        i += 1
+    }
+    last
+}
+
+/// Whether the last visible character before `at` on its line is a quote.
+priv fn follows_quote(text: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && (text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t') { i -= 1 }
+    i > 0 && (text.byte(i - 1) == '"' || text.byte(i - 1) == '\'')
+}
+
+/// Offset of the quote that opened the scalar still open at `at`: the last one before it that
+/// stands where a value can start.
+priv fn opening_quote(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 {
+        i -= 1
+        let c = text.byte(i)
+        if c != '"' && c != '\'' { continue }
+        let before: u8 = if i == 0 { ' ' } else { text.byte(i - 1) }
+        if before == ' ' || before == '\t' || is_break(before) || before == '[' || before == '{' || before == ',' { return i }
+    }
+    at
+}
+
+/// Whether the innermost flow collection open at `at` is a mapping.
+priv fn in_braces(text: str, at: u64) -> bool {
+    let closed: u64 = 0
+    let i = at
+    while i > 0 {
+        i -= 1
+        let c = text.byte(i)
+        if c == ']' || c == '}' { closed += 1 }
+        if c != '[' && c != '{' { continue }
+        if closed == 0 { return c == '{' }
+        closed -= 1
+    }
+    false
+}

@@ -1,0 +1,238 @@
+/// `[[rules.facts]]`: typed checks over stored links and YAML frontmatter
+/// (`src/rules/custom/facts.rs`).
+///
+/// A document's links to itself relate it to no other document, so no cross-document check counts
+/// them. Dates are compared only where both sides hold a real calendar date; required fields and
+/// types belong to the frontmatter schema rules.
+namespace doclint.rules
+
+/// A link of the document that leads to another existing file.
+priv struct Edge { link: u64, target: doclint.RepoPath }
+
+priv fn edges_of(doc: doclint.workspace.LoadedDoc) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    for i in doclint.workspace.links_elsewhere(doc) {
+        if doc.links[i].outcome.target_file() is .Some(target) { out.push(Edge { link: i, target: target.to_owned() }) }
+    }
+    out
+}
+
+/// Indexes of the loaded documents that link to each document.
+priv fn inbound_links(settings: doclint.config.Settings, docs: doclint.workspace.LoadedDocs) -> Map<doclint.RepoPath, Vec<u64>> {
+    let linkers: Map<doclint.RepoPath, Vec<u64>> = Map.new()
+    for at in 0..docs.docs.len() {
+        if !doclint.workspace.is_document(settings, docs.docs[at].path) { continue }
+        for e in edges_of(docs.docs[at]) { linkers.push_entry(e.target.clone(), at) }
+    }
+    linkers
+}
+
+/// Runs the checks of `rule` on the document in schema order.
+priv fn check_facts(rule: doclint.config.FactsRule, settings: doclint.config.Settings, docs: doclint.workspace.LoadedDocs, doc: doclint.workspace.LoadedDoc, inbound: Map<doclint.RepoPath, Vec<u64>>, mut out: Vec<doclint.Finding>) {
+    let linked = edges_of(doc)
+    let reports: Vec<Report> = []
+    for c in rule.checks {
+        match c {
+            .ForeignKey { field, targets } => foreign_key(doc, field, targets, mut reports),
+            .RequireLinks { targets } => require_links(linked, targets, mut reports),
+            .ForbidTargetFrontmatter { fields, replacement_field } => {
+                forbid_target_frontmatter(settings, docs, doc, linked, fields, replacement_field, mut reports)
+            }
+            .ForbidLinksTo { targets } => forbid_links_to(doc, linked, targets, mut reports),
+            .AllowLinksTo { targets } => allow_links_to(doc, linked, targets, mut reports),
+            .RequireInboundFrom { sources } => {
+                let found = false
+                if inbound.get_view(doc.path) is .Some(linkers) {
+                    for k in 0..linkers.len() { if sources.matches(docs.docs[linkers[k]].path) { found = true } }
+                }
+                if !found { reports.push(missing_inbound(doc.path, sources)) }
+            }
+            .DateOrder { fields } => date_order(doc.parsed.frontmatter, fields, mut reports),
+            .DateWithinLinked { field, targets, start, end } => {
+                date_within_linked(settings, docs, doc, linked, field, targets, start, end, mut reports)
+            }
+        }
+    }
+    for r in move reports { out.push(custom(rule.header, doc.path, move r)) }
+}
+
+/// Identity of a fact finding: the check, with the field it reads where it has one, and the
+/// document, link, or fields it implicates.
+priv fn fact_edge(relation: str, target: str) -> doclint.FindingIdentity {
+    .FactEdge { relation: relation.clone(), target: target.clone() }
+}
+
+priv struct Dated { date: str, line: u64 }
+
+/// Real calendar date held by frontmatter `field`, with the line of its key.
+priv fn date_of(f: doclint.markdown.FrontmatterState, field: str) -> Option<Dated> {
+    let .Some(at) = f.find(field) else { return .None }
+    let .Parsed { entries, .. } = f else { return .None }
+    if entries[at].value is .String(s) {
+        if doclint.markdown.is_calendar_date(s) { return .Some(Dated { date: s.clone(), line: entries[at].line }) }
+    }
+    .None
+}
+
+/// Text of the scalar frontmatter `field` holds.
+priv fn scalar_of(f: doclint.markdown.FrontmatterState, field: str) -> Option<str> {
+    let .Some(at) = f.find(field) else { return .None }
+    let .Parsed { entries, .. } = f else { return .None }
+    scalar_text(entries[at].value)
+}
+
+/// First value of a field — its scalar, or an item of its list — that `forbidden` lists.
+priv fn forbidden_value(v: doclint.markdown.FrontmatterValue, forbidden: Vec<str>) -> Option<str> {
+    if v is .List(items) {
+        for item in items { if scalar_text(item.value) is .Some(shown) { if forbidden.contains(shown) { return .Some(shown.clone()) } } }
+        return .None
+    }
+    let .Some(shown) = scalar_text(v) else { return .None }
+    if forbidden.contains(shown) { .Some(shown) } else { .None }
+}
+
+/// Every wikilink in frontmatter `field` must resolve to a document matching `targets`.
+priv fn foreign_key(doc: doclint.workspace.LoadedDoc, field: str, targets: doclint.config.GlobList, mut out: Vec<Report>) {
+    let globs = code_list(targets.patterns)
+    for link in doc.links {
+        let .FrontmatterWikilink { key, .. } = link.origin else { continue }
+        if key != field { continue }
+        let entry = written(link)
+        let message = "frontmatter `$field` link `[[$entry]]` names no other document"
+        if link.outcome.target_file() is .Some(target) {
+            // A link to this document (`[[#Heading]]` or a named self-link) never counts.
+            if target != doc.path {
+                if targets.matches(target) { continue }
+                message = "frontmatter `$field` links to `${target.as_str()}`, which does not match $globs"
+            }
+        }
+        out.push(Report {
+            position: link.span.position(), identity: fact_edge("foreign_key.$field", entry), message,
+            remedy: "set `$field` to a `[[link]]` to a document matching $globs",
+        })
+    }
+}
+
+/// The document must link to at least one other document matching `targets`.
+priv fn require_links(linked: Vec<Edge>, targets: doclint.config.GlobList, mut out: Vec<Report>) {
+    for e in linked { if targets.matches(e.target) { return } }
+    let globs = code_list(targets.patterns)
+    out.push(Report {
+        position: .Document, identity: fact_edge("require_links_to", std.text.join(targets.patterns, ", ")),
+        message: "links to no document matching $globs", remedy: "add a link to a document matching $globs",
+    })
+}
+
+/// No link may lead to a document whose frontmatter holds a forbidden value.
+priv fn forbid_target_frontmatter(settings: doclint.config.Settings, docs: doclint.workspace.LoadedDocs, doc: doclint.workspace.LoadedDoc, linked: Vec<Edge>, fields: std.BTreeMap<str, Vec<str>>, replacement: Option<str>, mut out: Vec<Report>) {
+    for e in linked {
+        if !doclint.workspace.is_document(settings, e.target) { continue }
+        let .Some(at) = docs.find(e.target) else { continue }
+        let front: view doclint.markdown.FrontmatterState = docs.docs[at].parsed.frontmatter
+        let target = path_text(e.target)
+        for field in fields.keys_cloned() {
+            let .Some(value) = forbidden_field(front, field, fields.get_cloned(field) ?? []) else { continue }
+            let remedy = "link to a document whose `$field` is not `$value`, or remove the link"
+            if replacement is .Some(name) {
+                if scalar_of(front, name) is .Some(better) {
+                    remedy = "link to `$better` instead, which `$name` of `$target` names as its replacement"
+                }
+            }
+            out.push(Report {
+                position: doc.links[e.link].span.position(),
+                identity: fact_edge("forbid_target_frontmatter.$field", target),
+                message: "links to `$target`, whose `$field` is `$value`", remedy,
+            })
+        }
+    }
+}
+
+priv fn forbidden_field(f: doclint.markdown.FrontmatterState, field: str, forbidden: Vec<str>) -> Option<str> {
+    let .Some(at) = f.find(field) else { return .None }
+    let .Parsed { entries, .. } = f else { return .None }
+    forbidden_value(entries[at].value, forbidden)
+}
+
+/// No link may lead to a document matching `targets`.
+priv fn forbid_links_to(doc: doclint.workspace.LoadedDoc, linked: Vec<Edge>, targets: doclint.config.GlobList, mut out: Vec<Report>) {
+    let globs = code_list(targets.patterns)
+    for e in linked {
+        if !targets.matches(e.target) { continue }
+        out.push(Report {
+            position: doc.links[e.link].span.position(), identity: fact_edge("forbid_links_to", path_text(e.target)),
+            message: "links to `${e.target.as_str()}`, which matches the forbidden $globs",
+            remedy: "remove the link, or link to a document outside $globs",
+        })
+    }
+}
+
+/// Every link to another existing file must lead to one matching `targets`.
+///
+/// Each offending occurrence is reported where it is written. The check demands no link at all,
+/// and a link that resolves to no other file is not its concern.
+priv fn allow_links_to(doc: doclint.workspace.LoadedDoc, linked: Vec<Edge>, targets: doclint.config.GlobList, mut out: Vec<Report>) {
+    let globs = code_list(targets.patterns)
+    for e in linked {
+        if targets.matches(e.target) { continue }
+        out.push(Report {
+            position: doc.links[e.link].span.position(), identity: fact_edge("allow_links_to", path_text(e.target)),
+            message: "links to `${e.target.as_str()}`, which is outside the allowed $globs",
+            remedy: "remove the link, or link to a file matching $globs",
+        })
+    }
+}
+
+/// At least one other loaded document matching `sources` must link to the document.
+priv fn missing_inbound(path: doclint.RepoPath, sources: doclint.config.GlobList) -> Report {
+    let globs = code_list(sources.patterns)
+    Report {
+        position: .Document, identity: fact_edge("require_inbound_from", std.text.join(sources.patterns, ", ")),
+        message: "no document matching $globs links here",
+        remedy: "link to `${path.as_str()}` from a document matching $globs",
+    }
+}
+
+/// The dates that are present must not decrease in the order of `fields`.
+priv fn date_order(f: doclint.markdown.FrontmatterState, fields: Vec<str>, mut out: Vec<Report>) {
+    let last = Dated { date: "", line: 0 }
+    let earlier = ""
+    for later in fields {
+        let .Some(next) = date_of(f, later) else { continue }
+        if std.text.cmp(next.date, last.date) is .Less {
+            out.push(Report {
+                position: at_line(next.line), identity: fact_edge("date_order", "$earlier,$later"),
+                message: "`$later` (${next.date}) is earlier than `$earlier` (${last.date})",
+                remedy: "set `$later` to ${last.date} or later, or correct `$earlier`",
+            })
+        }
+        last = next
+        earlier = later.clone()
+    }
+}
+
+/// The date in `field` must lie within the inclusive `start`..`end` dates of every linked document
+/// matching `targets`; a missing bound leaves that side open.
+priv fn date_within_linked(settings: doclint.config.Settings, docs: doclint.workspace.LoadedDocs, doc: doclint.workspace.LoadedDoc, linked: Vec<Edge>, field: str, targets: doclint.config.GlobList, start: str, end: str, mut out: Vec<Report>) {
+    let .Some(own) = date_of(doc.parsed.frontmatter, field) else { return }
+    let seen: Set<doclint.RepoPath> = Set.new()
+    for e in linked {
+        if !targets.matches(e.target) || !doclint.workspace.is_document(settings, e.target) || !seen.insert(e.target.clone()) { continue }
+        let .Some(at) = docs.find(e.target) else { continue }
+        let from = bound_of(docs.docs[at].parsed.frontmatter, start)
+        let until = bound_of(docs.docs[at].parsed.frontmatter, end)
+        let early = !from.is_empty() && std.text.cmp(own.date, from) is .Less
+        let late = !until.is_empty() && std.text.cmp(own.date, until) is .Greater
+        if !early && !late { continue }
+        let target = path_text(e.target)
+        out.push(Report {
+            position: at_line(own.line), identity: fact_edge("date_within_linked.$field", target),
+            message: "`$field` (${own.date}) is outside the `$start`..`$end` range $from..$until of `$target`",
+            remedy: "set `$field` to a date within $from..$until, or link a document whose range contains it",
+        })
+    }
+}
+
+/// The date `field` holds, `""` without one.
+priv fn bound_of(f: doclint.markdown.FrontmatterState, field: str) -> str {
+    match date_of(f, field) { .Some(d) => d.date.clone(), .None => "" }
+}

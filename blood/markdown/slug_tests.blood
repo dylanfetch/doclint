@@ -1,0 +1,60 @@
+namespace doclint.markdown
+
+priv fn slugs(dialect: doclint.SluggerDialect, headings: Vec<str>) -> Vec<str> {
+    let s = Slugger { dialect, duplicates: .Suffix, issued: Map.new() }
+    let out: Vec<str> = []
+    for h in headings { out.push(next_slug(mut s, h)) }
+    out
+}
+
+test "GFM keeps every separator and TOC collapses them" {
+    let cases: Vec<(str, str, str)> = [
+        ("Hello, World!", "hello-world", "hello-world"),
+        ("a - b", "a---b", "a-b"),
+        ("  Padded  title ", "--padded--title-", "padded-title"),
+        ("snake_case & kebab-case", "snake_case--kebab-case", "snake_case-kebab-case"),
+        ("Version 2.0 (beta)", "version-20-beta", "version-20-beta"),
+        ("Tab\tseparated", "tabseparated", "tab-separated"),
+        ("🚀 Launch", "-launch", "launch"),
+        ("!!!", "", ""),
+    ]
+    for (heading, gfm, toc) in cases {
+        assert slugify(heading, .Gfm) == gfm
+        assert slugify(heading, .Toc) == toc
+    }
+}
+
+test "slugs are NFC and keep Unicode letters" {
+    let dialects: Vec<doclint.SluggerDialect> = [.Gfm, .Toc]
+    for dialect in dialects {
+        assert slugify("Caf\u{e9} Stra\u{df}e", dialect) == "caf\u{e9}-stra\u{df}e"
+        assert slugify("Cafe\u{301} Stra\u{df}e", dialect) == "caf\u{e9}-stra\u{df}e"
+        // A capital sigma at the end of a word lowers to its final form.
+        assert slugify("ΌΔΟΣ", dialect) == "όδος"
+    }
+    assert slugify("日本語 見出し", .Gfm) == "日本語-見出し"
+    // Combining marks without a precomposed form survive.
+    assert slugify("हिन्दी", .Gfm) == "हिन्दी"
+}
+
+test "every ASCII byte is kept, separated, or dropped" {
+    for n in 0..128 {
+        let b = n.to_u8()
+        let sample = "a"
+        sample.push_byte(b)
+        sample.push("b")
+        let gfm: str = if std.text.is_ascii_alnum(b) || b == '_' || b == '-' {
+            doclint.text.ascii_lower(sample)
+        } else if b == ' ' { "a-b" } else { "ab" }
+        let toc: str = if b == '-' || b == ' ' || (b >= 9 && b <= 13) { "a-b" } else { gfm.clone() }
+        assert slugify(sample, .Gfm) == gfm
+        assert slugify(sample, .Toc) == toc
+    }
+}
+
+test "duplicates gain numeric suffixes that never collide" {
+    assert lines(slugs(.Gfm, ["Setup", "Setup", "Usage", "Setup"])) == lines(["setup", "setup-1", "usage", "setup-2"])
+    assert lines(slugs(.Toc, ["Set up", "Set - up"])) == lines(["set-up", "set-up-1"])
+    assert lines(slugs(.Gfm, ["Foo", "Foo 1", "Foo", "Foo"])) == lines(["foo", "foo-1", "foo-2", "foo-3"])
+    assert lines(slugs(.Gfm, ["Foo", "Foo", "Foo 1"])) == lines(["foo", "foo-1", "foo-1-1"])
+}

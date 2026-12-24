@@ -1,0 +1,98 @@
+/// Tier 3 semantic layer (`src/semantic/` and the parts of `src/native.rs` behind it): what
+/// `check --semantic`, `lint-rubric`, `models`, and `auth` run.
+///
+/// The functions here provide the live transport. Everything below them names the `Transport`
+/// service, so a test can script the server.
+namespace doclint.semantic
+
+pub struct Run { pub findings: Vec<doclint.Finding>, pub report: Report }
+pub struct Output { pub stdout: str, pub exit: u8 }
+pub struct RubricOptions {
+    pub root: str, pub rule: str, pub pass: Vec<str>, pub fail_docs: Vec<str>
+    pub model: str, pub max_cost: Option<str>, pub endpoint: Option<str>, pub diff_base: Option<str>, pub json: bool
+}
+
+/// Runs the semantic rules numbered `rules` in `policy.custom_rules`.
+pub fn check(root: str, policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, mut docs: doclint.workspace.LoadedDocs, rules: Vec<u64>, setup: Setup, diff_base: Option<str>) -> Run needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } {
+    let items = assemble(root, policy, ix, mut docs, rules, diff_base) catch { e => { fail SemanticError { message: e.message() } } }
+    let client = DecisionClient.for_endpoint(setup.endpoint)
+    let decided = provide { Transport.Curl } { execute(root, setup, client, policy.custom_rules, docs.docs, items) }
+    let findings: Vec<doclint.Finding> = []
+    for i in 0..decided.scores.len() {
+        if !decided.scores[i].is_defect() { continue }
+        let .Semantic(rule) = policy.custom_rules[items[i].rule] else { continue }
+        findings.push(items[i].finding(rule, docs.docs))
+    }
+    Run { findings, report: decided.report }
+}
+
+/// Calibrates one semantic rule on labeled documents. The rule, every case, and the flags are
+/// validated before the cache is opened or anything is sent. `policy` is already loaded; the
+/// root is known to be a directory.
+pub fn run_rubric(options: RubricOptions, policy: doclint.config.CompiledPolicy, setup: Setup) -> Output needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } {
+    calibrate(options, policy, setup) catch { e => { fail SemanticError { message: e.message() } } }
+}
+
+priv fn calibrate(options: RubricOptions, policy: doclint.config.CompiledPolicy, setup: Setup) -> Output needs { std.sys.Host, std.tasks.Tasks } fails { RubricError } {
+    let root = options.root.clone()
+    let at = find_rule(policy.custom_rules, options.rule)?
+    let .Semantic(rule) = policy.custom_rules[at] else { fail .NotSemantic(options.rule.clone()) }
+    let mode = rule.context.mode()
+    let cases = labels(options.pass, options.fail_docs)?
+    check_diff_base(mode, options.diff_base)?
+    let files: Vec<str> = []
+    for path in cases.keys_cloned() { files.push(path.as_str().to_owned()) }
+    let selection = doclint.workspace.Selection.select(root, policy, files, options.diff_base) catch {
+        // `Selection` owns file scoping; only its `--file` wording is replaced here.
+        doclint.workspace.WorkspaceError.MissingFile { path } => { fail .NotATarget(path) },
+        e => { fail .Workspace(e) },
+    }
+    for path in cases.keys_cloned() {
+        if !selection.targets.contains(path) { fail .NotATarget(path.clone()) }
+        if !policy.for_doc(path).custom_applies(policy, at, path) { fail .Inapplicable(path.clone()) }
+    }
+    let ix = doclint.workspace.PathIndex.new(root, std.mem.replace(mut selection.inventory, []), std.mem.replace(mut selection.unresolved, []))
+    let docs = doclint.workspace.LoadedDocs.load(selection, ix, policy) catch { e => { fail .Workspace(e) } }
+    let items = assemble(root, policy, ix, mut docs, [at], options.diff_base) catch { e => { fail .Workspace(e) } }
+    check_items(cases, mode, docs.docs, items)?
+    let client = DecisionClient.for_endpoint(setup.endpoint)
+    let decided = provide { Transport.Curl } { execute(root, setup, client, policy.custom_rules, docs.docs, items) }
+    let report = RubricReport {
+        rule: options.rule.clone(), cases: compare(cases, docs.docs, items, decided.scores), semantic: decided.report,
+    }
+    let stdout = report.to_text()
+    if options.json {
+        stdout = report.to_json()
+        stdout.push("\n")
+    }
+    Output { stdout, exit: report.exit_code() }
+}
+
+/// `doclint models` after the config was validated; `origin` is `DOCLINT_MODELS_ORIGIN`. The one
+/// request is a public `GET` without credentials.
+pub fn run_models(origin: Option<str>, json: bool) -> str needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } {
+    provide { Transport.Curl } { list_models(origin, json)? }
+}
+
+pub fn list_models(origin: Option<str>, json: bool) -> str needs { Transport } fails { SemanticError } {
+    let target = Endpoint.openrouter()
+    if origin is .Some(raw) {
+        target = Endpoint.parse_loopback(raw) catch { e => { fail SemanticError { message: "invalid `DOCLINT_MODELS_ORIGIN`: ${e.message()}" } } }
+    }
+    let catalog = read_catalog(target) catch { e => { fail SemanticError { message: e.message() } } }
+    if json { catalog.to_json() } else { catalog.to_text() }
+}
+
+pub fn auth_login(no_browser: bool) needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } {
+    provide { Transport.Curl, Browser.System } {
+        login(Endpoint.openrouter(), no_browser, LOGIN_TIMEOUT_NS) catch { e => { fail SemanticError { message: e.message() } } }
+    }
+}
+
+pub fn auth_status(json: bool) -> str needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } {
+    status(json) catch { e => { fail SemanticError { message: e.message() } } }
+}
+
+pub fn auth_logout() -> str needs { std.sys.Host, std.tasks.Tasks } fails { SemanticError } {
+    logout() catch { e => { fail SemanticError { message: e.message() } } }
+}

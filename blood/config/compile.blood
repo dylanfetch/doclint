@@ -1,0 +1,379 @@
+/// Compiles a validated config tree into a `CompiledPolicy` (`src/config/`). Checks run in the
+/// order of the Rust build, so a config with several defects reports the same one.
+namespace doclint.config
+
+/// Parses and compiles `doclint.toml` text; relative `file:` mounts resolve against `lint_root`.
+pub fn compile(source: str, lint_root: str) -> CompiledPolicy fails { ConfigError } {
+    let empty = Node { span: doclint.text.range(0, 0), val: .Table([]) }
+    let root = parse_config(source)?
+    let settings = root.get("settings") ?? empty
+    let custom_rules = compile_rules(root.get("rules") ?? empty)?
+    let universe: Vec<str> = []
+    for r in doclint.BuiltinRule.all() { universe.push(r.code()) }
+    for r in custom_rules { universe.push(r.header().id.clone()) }
+    let kinds: Vec<Kind> = []
+    let raw_kinds = root.tables("kinds")
+    for i in 0..raw_kinds.len() {
+        let kind = compile_kind(raw_kinds[i], i, universe)?
+        for earlier in kinds {
+            if earlier.name == kind.name {
+                fail invalid("kinds[$i] (`${kind.name}`)", "duplicate kind name; every kind needs a unique `name`")
+            }
+        }
+        kinds.push(move kind)
+    }
+    let compiled = compile_settings(settings, lint_root)?
+    CompiledPolicy {
+        settings: move compiled,
+        selection: compile_selection(settings, universe, "settings")?,
+        kinds,
+        custom_rules,
+    }
+}
+
+pub fn require_non_blank(value: str, context: str) fails { ConfigError } {
+    if doclint.text.is_blank(value) { fail invalid(context, "must not be empty") }
+}
+
+priv fn require_all_non_blank(values: Vec<str>, context: str) fails { ConfigError } {
+    for v in values { require_non_blank(v, context)? }
+}
+
+priv fn repo_path(raw: str, context: str) -> doclint.RepoPath fails { ConfigError } {
+    doclint.RepoPath.parse(raw) catch { e => { fail invalid(context, e.message()) } }
+}
+
+priv fn set_of(values: Vec<str>) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for v in values { let _ = out.insert(v.clone()) }
+    out
+}
+
+/// Resolves selectors as `ALL`, then an exact rule ID, then an ID prefix.
+priv fn resolve_selectors(selectors: Vec<str>, universe: Vec<str>, context: str) -> std.BTreeSet<str> fails { ConfigError } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for sel in selectors {
+        if sel.is_empty() { fail invalid(context, "selector must not be empty") }
+        let exact = false
+        for id in universe { if id == sel { exact = true } }
+        let matched = false
+        for id in universe {
+            let hit = sel == doclint.RESERVED_ALL_SELECTOR || (if exact { id == sel } else { id.starts_with(sel) })
+            if hit { let _ = out.insert(id.clone()); matched = true }
+        }
+        if !matched {
+            fail invalid(context, "selector `$sel` matches no built-in or custom rule; use `ALL`, a rule ID, or an ID prefix (see `doclint rules`)")
+        }
+    }
+    out
+}
+
+priv fn compile_selection(raw: Node, universe: Vec<str>, context: str) -> RuleSelection fails { ConfigError } {
+    let select: Option<std.BTreeSet<str>> = .None
+    if raw.texts("select") is .Some(list) { select = .Some(resolve_selectors(list, universe, "$context.select")?) }
+    RuleSelection { select, ignore: resolve_selectors(raw.list("ignore_rules"), universe, "$context.ignore_rules")? }
+}
+
+priv fn compile_docs(raw: Node, context: str) -> DocMatcher fails { ConfigError } {
+    let files: Option<GlobList> = .None
+    if raw.texts("files") is .Some(globs) { files = .Some(GlobList.compile_non_empty(globs, "$context.files")?) }
+    DocMatcher { files, exclude: GlobList.compile(raw.list("exclude"), "$context.exclude")? }
+}
+
+priv fn compile_kind(raw: Node, index: u64, universe: Vec<str>) -> Kind fails { ConfigError } {
+    let name = raw.text("name") ?? ""
+    require_non_blank(name, "kinds[$index].name")?
+    let context = "kinds[$index] (`$name`)"
+    require_all_non_blank(raw.list("required_headings"), "$context.required_headings")?
+    require_all_non_blank(raw.list("required_phrases"), "$context.required_phrases")?
+    let docs = compile_docs(raw, context)?
+    let selection = compile_selection(raw, universe, context)?
+    let frontmatter: Option<FrontmatterSchema> = .None
+    if raw.get("frontmatter") is .Some(f) { frontmatter = .Some(compile_frontmatter(f, "$context.frontmatter")?) }
+    Kind {
+        name, docs, selection, frontmatter,
+        scope: doclint.DocScope.parse_name(raw.text("scope") ?? "live") ?? .Live,
+        required_headings: raw.list("required_headings"),
+        required_phrases: raw.list("required_phrases"),
+    }
+}
+
+priv fn compile_frontmatter(raw: Node, context: str) -> FrontmatterSchema fails { ConfigError } {
+    let fields: std.BTreeMap<str, FieldSpec> = std.BTreeMap.new()
+    let names: Vec<str> = []
+    if raw.get("fields") is .Some(table) {
+        for m in table.members() {
+            let at = "$context.fields.${m.key}"
+            require_non_blank(m.key, at)?
+            fields.insert(m.key.clone(), compile_field(m.node, at)?)
+            names.push(m.key.clone())
+        }
+    }
+    for key in ["dir_date_matches", "filename_date_matches"] {
+        if raw.text(key) is .Some(field) { require_non_blank(field, "$context.$key")? }
+    }
+    let filename_pattern: Option<FullMatchRegex> = .None
+    if raw.text("filename_pattern") is .Some(p) { filename_pattern = .Some(full_match(p, "$context.filename_pattern")?) }
+    let conditionals: Vec<Conditional> = []
+    let raws = raw.tables("conditionals")
+    for i in 0..raws.len() {
+        let at = "$context.conditionals[$i]"
+        let c = Conditional { field: raws[i].text("field") ?? "", equals: raws[i].list("equals"), require: raws[i].list("require") }
+        require_non_blank(c.field, "$at.field")?
+        if c.equals.is_empty() || c.require.is_empty() {
+            fail invalid(at, "`equals` and `require` must each list at least one entry")
+        }
+        require_all_non_blank(c.require, "$at.require")?
+        conditionals.push(move c)
+    }
+    let aliases: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for name in names {
+        let at = "$context.fields.$name.aliases"
+        let .Some(spec) = fields.get_cloned(name) else { continue }
+        for alias in spec.aliases {
+            require_non_blank(alias, at)?
+            if fields.contains(alias) { fail invalid(at, "alias `$alias` collides with the declared field `$alias`") }
+            if aliases.get_cloned(alias) is .Some(owner) { fail invalid(at, "alias `$alias` is already an alias of field `$owner`") }
+            aliases.insert(alias.clone(), name.clone())
+        }
+    }
+    FrontmatterSchema {
+        required_block: raw.flag("required_block", false),
+        allow_unknown: raw.flag("allow_unknown", true),
+        filename_pattern, conditionals, fields, aliases,
+        dir_date_matches: raw.text("dir_date_matches"),
+        filename_date_matches: raw.text("filename_date_matches"),
+    }
+}
+
+priv fn compile_field(raw: Node, context: str) -> FieldSpec fails { ConfigError } {
+    let required = raw.flag("required", false)
+    let deprecated = raw.flag("deprecated", false)
+    let csv = raw.flag("csv", false)
+    let value_type = doclint.FrontmatterType.parse_name(raw.text("type") ?? "")
+    if deprecated && required { fail invalid(context, "`deprecated` and `required` contradict each other; drop one") }
+    if value_type is .Some(t) {
+        if csv && t != .String { fail invalid(context, "`csv` needs a string value but `type` is `${t.name()}`") }
+    }
+    let allowed = raw.texts("enum")
+    if allowed is .Some(list) { if list.is_empty() { fail invalid(context, "`enum` must list at least one allowed value") } }
+    let pattern: Option<FullMatchRegex> = .None
+    if raw.text("pattern") is .Some(p) { pattern = .Some(full_match(p, "$context.pattern")?) }
+    FieldSpec { required, value_type, allowed, aliases: raw.list("aliases"), csv, pattern, deprecated, severity: doclint.Severity.parse_name(raw.text("severity") ?? "") }
+}
+
+// Settings.
+
+priv fn prunable_dir(pattern: str) -> Option<str> {
+    let .Some(dir) = doclint.text.strip_suffix(pattern, "/**") else { return .None }
+    if dir.is_empty() || dir == "**" { .None } else { .Some(dir) }
+}
+
+priv fn compile_settings(raw: Node, lint_root: str) -> Settings fails { ConfigError } {
+    let ignore = raw.texts("ignore") ?? default_ignore()
+    ignore.append_move(raw.list("extend_ignore"))
+    let ignore_set = GlobList.compile(ignore, "settings.ignore")?
+    let prunable: Vec<str> = []
+    for p in ignore_set.patterns { if prunable_dir(p) is .Some(dir) { prunable.push(dir) } }
+    let mounts = compile_mounts(raw, lint_root)?
+    let include_set = GlobList.compile(raw.texts("include") ?? default_include(), "settings.include")?
+    let dir_prune_set = GlobList.compile(prunable, "settings.ignore")?
+    let admonition_tab_files = GlobList.compile(raw.list("admonition_tab_files"), "settings.admonition_tab_files")?
+    let jsx_component_files = GlobList.compile(raw.list("jsx_component_files"), "settings.jsx_component_files")?
+    let external_schemes = compile_schemes(raw)?
+    let reserved = raw.list("reserved_heading_ids")
+    require_all_non_blank(reserved, "settings.reserved_heading_ids")?
+    let root_link_base = compile_root_link_base(raw)?
+    let generated_targets = GlobList.compile(raw.list("generated_targets"), "settings.generated_targets")?
+    let link_fallbacks = compile_fallbacks(raw)?
+    let exemptions = compile_exemptions(raw, mounts)?
+    let baseline: Option<doclint.RepoPath> = .None
+    if raw.text("baseline") is .Some(b) {
+        require_non_blank(b, "settings.baseline")?
+        baseline = .Some(repo_path(b, "settings.baseline")?)
+    }
+    Settings {
+        include_set, ignore_set, dir_prune_set, admonition_tab_files, jsx_component_files, external_schemes,
+        root_link_base, generated_targets, link_fallbacks, baseline,
+        respect_gitignore: raw.flag("respect_gitignore", false),
+        slugger: doclint.SluggerDialect.parse_name(raw.text("slugger") ?? "") ?? .Gfm,
+        duplicate_heading_slugs: doclint.DuplicateHeadingSlugs.parse_name(raw.text("duplicate_heading_slugs") ?? "") ?? .Suffix,
+        reserved_heading_ids: set_of(reserved),
+        file_url_roots: mounts,
+        ignore_unmounted_file_urls: exemptions,
+    }
+}
+
+priv fn compile_schemes(raw: Node) -> std.BTreeSet<str> fails { ConfigError } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    match raw.texts("external_schemes") {
+        .Some(explicit) => for s in explicit { let _ = out.insert(normalize_scheme(s, "settings.external_schemes")?) },
+        .None => for s in default_schemes() { let _ = out.insert(s.clone()) },
+    }
+    for s in raw.list("extend_external_schemes") {
+        let _ = out.insert(normalize_scheme(s, "settings.extend_external_schemes")?)
+    }
+    out
+}
+
+priv fn normalize_scheme(raw: str, setting: str) -> str fails { ConfigError } {
+    let lower = doclint.text.ascii_lower(doclint.text.trim(raw))
+    let s = doclint.text.trim_end_matches(doclint.text.trim_end_matches(lower, "//"), ":")
+    let ok = !s.is_empty() && std.text.is_ascii_alpha(s.byte(0))
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-') { ok = false }
+    }
+    if !ok { fail invalid(setting, "`$raw` is not a URL scheme such as `https`") }
+    s
+}
+
+priv fn compile_root_link_base(raw: Node) -> Option<doclint.RepoPath> fails { ConfigError } {
+    let .Some(base) = raw.text("root_link_base") else { return .None }
+    require_non_blank(base, "settings.root_link_base")?
+    let parsed = try doclint.RepoPath.parse(base)
+    match parsed {
+        .Ok(p) => .Some(p.clone()),
+        .Err(e) => {
+            if e is .Empty { return .None }
+            fail invalid("settings.root_link_base", e.message())
+        }
+    }
+}
+
+priv fn check_extension(value: str, key: str) fails { ConfigError } {
+    let ok = value.len() > 1 && value.starts_with(".")
+    for c in value.chars() { if c != '.' && !std.text.is_alphanumeric(c) { ok = false } }
+    if ok && std.text.count(value, ".") != 1 { ok = false }
+    if !ok { fail invalid(key, "expected a dotted alphanumeric extension such as `.md`, got `$value`") }
+}
+
+priv fn check_index_name(name: str, key: str) fails { ConfigError } {
+    let ok = doclint.RepoPath.is_normalized(name) && !doclint.text.is_blank(name)
+    for c in name.chars() {
+        if doclint.is_control(c) || c == '/' || c == ':' || c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' { ok = false }
+    }
+    if !ok { fail invalid(key, "expected a single literal index filename, got `$name`") }
+}
+
+priv fn check_unique(value: str, earlier: Vec<str>, at: u64, key: str) fails { ConfigError } {
+    for i in 0..at { if earlier[i] == value { fail invalid(key, "duplicate alternative `$value`") } }
+}
+
+priv fn compile_fallbacks(raw: Node) -> LinkFallbacks fails { ConfigError } {
+    let extensions = raw.list("link_fallback_extensions")
+    for i in 0..extensions.len() {
+        check_extension(extensions[i], "settings.link_fallback_extensions")?
+        check_unique(extensions[i], extensions, i, "settings.link_fallback_extensions")?
+    }
+    let index_files = raw.list("link_index_files")
+    for i in 0..index_files.len() {
+        check_index_name(index_files[i], "settings.link_index_files")?
+        check_unique(index_files[i], index_files, i, "settings.link_index_files")?
+    }
+    let aliases: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    if raw.get("link_extension_aliases") is .Some(table) {
+        let key = "settings.link_extension_aliases"
+        for m in table.members() {
+            check_extension(m.key, key)?
+            let sources = m.node.as_texts()
+            if sources.is_empty() || sources.contains(m.key) {
+                fail invalid(key, "`${m.key}` must list source extensions other than itself")
+            }
+            for i in 0..sources.len() {
+                check_extension(sources[i], key)?
+                check_unique(sources[i], sources, i, key)?
+            }
+            aliases.insert(m.key.clone(), sources)
+        }
+    }
+    LinkFallbacks { extensions, index_files, aliases }
+}
+
+priv fn file_prefix(raw: str, context: str) -> doclint.FileAddress fails { ConfigError } {
+    doclint.FileAddress.from_config(raw) catch { e => { fail invalid(context, "`$raw` ${e.message()}") } }
+}
+
+priv fn longest_first(a: str, b: str) -> Ordering {
+    let o = b.len().cmp(a.len())
+    if o != .Equal { return o }
+    std.text.cmp(a, b)
+}
+
+priv fn compile_mounts(raw: Node, lint_root: str) -> Vec<FileUrlMount> fails { ConfigError } {
+    let mounts: Vec<FileUrlMount> = []
+    let .Some(table) = raw.get("file_url_roots") else { return mounts }
+    for m in table.members() {
+        let context = "settings.file_url_roots.\"${m.key}\""
+        let address = file_prefix(m.key, context)?
+        if address.is_root() {
+            let example = match address.authority { .Local => "`/home/me/vault`", .Host(host) => "`file://$host/share`" }
+            fail invalid(context, "mount prefix must name a directory below the root, such as $example")
+        }
+        let prefix = address.key()
+        for other in mounts {
+            if other.prefix == prefix { fail invalid(context, "duplicates the mount prefix `$prefix` after normalization") }
+        }
+        let target = m.node.as_text()
+        require_non_blank(target, context)?
+        mounts.push(FileUrlMount { prefix, target: mount_target(target, lint_root, context)? })
+    }
+    mounts.sort_by { a, b => longest_first(a.prefix, b.prefix) }
+    mounts
+}
+
+priv fn mount_target(raw: str, lint_root: str, context: str) -> MountTarget fails { ConfigError } {
+    let parsed = try doclint.RepoPath.parse(raw)
+    match parsed {
+        .Ok(dir) => .Repo(dir.clone()),
+        .Err(e) => match e {
+            .Empty => .LintRoot,
+            .Absolute(_) => .External(raw.clone()),
+            .EscapesRoot(_) => .External(lexical_join(lint_root, raw)),
+            _ => { fail invalid(context, e.message()) },
+        },
+    }
+}
+
+/// Joins `relative` onto `base`, resolving `.` and `..` without touching the filesystem.
+pub fn lexical_join(base: str, relative: str) -> str {
+    let rooted = base.starts_with("/")
+    let parts: Vec<str> = []
+    for p in base.split("/") { if !p.is_empty() && p != "." { parts.push(p.clone()) } }
+    for seg in relative.replace("\\", "/").split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg != ".." { parts.push(seg.clone()); continue }
+        if parts.is_empty() {
+            if !rooted { parts.push("..") }
+        } else if parts[parts.len() - 1] == ".." {
+            parts.push("..")
+        } else {
+            parts.truncate(parts.len() - 1)
+        }
+    }
+    let joined = std.text.join(parts, "/")
+    if rooted { "/$joined" } else { joined }
+}
+
+priv fn compile_exemptions(raw: Node, mounts: Vec<FileUrlMount>) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let entries = raw.list("ignore_unmounted_file_urls")
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let context = "settings.ignore_unmounted_file_urls[$i]"
+        let address = file_prefix(entry, context)?
+        if address.is_root() && address.authority is .Local {
+            fail invalid(context, "`$entry` must name a directory below the root, or another host such as `file://host`")
+        }
+        let prefix = address.key()
+        if out.contains(prefix) { fail invalid(context, "`$entry` duplicates the prefix `$prefix` after normalization") }
+        for m in mounts {
+            if doclint.below(prefix, m.prefix).is_none() { continue }
+            let reason = if m.prefix == prefix { "is also a `settings.file_url_roots` mount" } else { "is unreachable below the `${m.prefix}` mount in `settings.file_url_roots`" }
+            fail invalid(context, "`$entry` $reason; a mapped URL is always checked, so this entry could never apply")
+        }
+        out.push(prefix)
+    }
+    out.sort_by { a, b => longest_first(a, b) }
+    out
+}

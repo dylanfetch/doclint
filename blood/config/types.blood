@@ -1,0 +1,224 @@
+/// Compiled `doclint.toml` (`src/config/`). Everything a rule reads; nothing here is raw TOML.
+/// Maps that Rust keeps in a `BTreeMap` are `std.BTreeMap`, sets are `std.BTreeSet`.
+namespace doclint.config
+
+/// Failure to read, parse, or compile a config.
+@derive(Eq)
+pub enum ConfigError {
+    Read { path: str, source: str }
+    Parse { message: str }
+    Invalid { context: str, message: str }
+}
+
+pub fn ConfigError.message(e: ConfigError) -> str {
+    match e {
+        .Read { path, source } => "cannot read config `$path`: $source",
+        .Parse { message } => "invalid config: ${std.text.trim_end(message)}",
+        .Invalid { context, message } => "invalid config at $context: $message",
+    }
+}
+
+pub fn invalid(context: str, message: str) -> ConfigError {
+    .Invalid { context: context.clone(), message: message.clone() }
+}
+
+/// Where a `file:` URL mount points, resolved without touching the filesystem.
+@derive(Eq)
+pub enum MountTarget { LintRoot, Repo(doclint.RepoPath), External(str) }
+
+@derive(Eq)
+pub struct FileUrlMount { pub prefix: str, pub target: MountTarget }
+
+/// Ordered, case-sensitive alternatives for ordinary Markdown links.
+pub struct LinkFallbacks {
+    pub extensions: Vec<str>
+    pub index_files: Vec<str>
+    pub aliases: std.BTreeMap<str, Vec<str>>
+}
+
+pub struct Settings {
+    pub include_set: GlobList
+    pub ignore_set: GlobList
+    pub dir_prune_set: GlobList
+    pub respect_gitignore: bool
+    pub slugger: doclint.SluggerDialect
+    pub duplicate_heading_slugs: doclint.DuplicateHeadingSlugs
+    pub admonition_tab_files: GlobList
+    pub jsx_component_files: GlobList
+    pub external_schemes: std.BTreeSet<str>
+    pub reserved_heading_ids: std.BTreeSet<str>
+    pub root_link_base: Option<doclint.RepoPath>
+    pub generated_targets: GlobList
+    pub link_fallbacks: LinkFallbacks
+    /// Longest prefix first.
+    pub file_url_roots: Vec<FileUrlMount>
+    /// Longest prefix first.
+    pub ignore_unmounted_file_urls: Vec<str>
+    pub baseline: Option<doclint.RepoPath>
+}
+
+/// Optional `files` allow-list minus `exclude`.
+pub struct DocMatcher { pub files: Option<GlobList>, pub exclude: GlobList }
+
+/// Regex that must match a whole string.
+pub struct FullMatchRegex { pub source: str, pub regex: regex.Matcher }
+
+/// Rule codes a selector list resolved to.
+pub struct RuleSelection { pub select: Option<std.BTreeSet<str>>, pub ignore: std.BTreeSet<str> }
+
+@derive(Copy, Eq)
+pub enum OffReason { IgnoredBySettings, IgnoredByKind, NotInSettingsSelect, NotInKindSelect, OptIn }
+
+pub struct FieldSpec {
+    pub required: bool
+    pub value_type: Option<doclint.FrontmatterType>
+    pub allowed: Option<Vec<str>>
+    pub aliases: Vec<str>
+    pub csv: bool
+    pub pattern: Option<FullMatchRegex>
+    pub deprecated: bool
+    pub severity: Option<doclint.Severity>
+}
+
+@derive(Eq)
+pub struct Conditional { pub field: str, pub equals: Vec<str>, pub require: Vec<str> }
+
+pub struct FrontmatterSchema {
+    pub required_block: bool
+    pub allow_unknown: bool
+    pub filename_pattern: Option<FullMatchRegex>
+    pub dir_date_matches: Option<str>
+    pub filename_date_matches: Option<str>
+    pub conditionals: Vec<Conditional>
+    pub fields: std.BTreeMap<str, FieldSpec>
+    pub aliases: std.BTreeMap<str, str>
+}
+
+pub struct Kind {
+    pub name: str
+    pub docs: DocMatcher
+    pub scope: doclint.DocScope
+    pub required_headings: Vec<str>
+    pub required_phrases: Vec<str>
+    pub selection: RuleSelection
+    pub frontmatter: Option<FrontmatterSchema>
+}
+
+pub struct RuleHeader {
+    pub id: str
+    pub severity: doclint.Severity
+    pub description: Option<str>
+    pub message: Option<str>
+    pub remedy: Option<str>
+}
+
+pub struct PatternRule {
+    pub header: RuleHeader
+    pub docs: DocMatcher
+    pub source: str
+    pub regex: regex.Matcher
+    /// `true` demands a match per document; `false` bans every match.
+    pub require: bool
+    pub exclude_code_blocks: bool
+    pub exclude_inline_code: bool
+    pub exclude_urls: bool
+}
+
+pub struct VocabEntry { pub prefer: str, pub avoid: Vec<str>, pub matcher: regex.Matcher }
+
+pub enum VocabularySource { Inline(Vec<VocabEntry>), Glossary(doclint.RepoPath) }
+
+pub struct VocabularyRule {
+    pub header: RuleHeader
+    pub docs: DocMatcher
+    pub source: VocabularySource
+    /// Lowercase terms that are not enforced.
+    pub skip: std.BTreeSet<str>
+    pub exclude_code_blocks: bool
+    pub exclude_inline_code: bool
+}
+
+pub struct PrefixRoot { pub prefix: str, pub root: doclint.RepoPath }
+
+pub struct PathRefsRule {
+    pub header: RuleHeader
+    pub docs: DocMatcher
+    /// Longest prefix first.
+    pub prefix_roots: Vec<PrefixRoot>
+    pub check_dirs: bool
+    pub doc_relative: bool
+    pub ignore_paths: GlobList
+    pub fenced_flags: std.BTreeSet<str>
+}
+
+pub enum RegistryIndex { One(doclint.RepoPath), Each(GlobList) }
+
+@derive(Copy, Eq)
+pub enum RegistrySource { File { match_by_stem: bool }, Directory }
+
+pub struct RegistryRule {
+    pub header: RuleHeader
+    pub index: RegistryIndex
+    pub source: RegistrySource
+    pub sources: GlobList
+    pub exclude: GlobList
+}
+
+pub struct GeneratedRule {
+    pub header: RuleHeader
+    pub docs: DocMatcher
+    pub start_marker: str
+    pub end_marker: str
+    pub sources: Option<GlobList>
+}
+
+pub enum FactCheck {
+    ForeignKey { field: str, targets: GlobList }
+    RequireLinks { targets: GlobList }
+    ForbidTargetFrontmatter { fields: std.BTreeMap<str, Vec<str>>, replacement_field: Option<str> }
+    ForbidLinksTo { targets: GlobList }
+    AllowLinksTo { targets: GlobList }
+    RequireInboundFrom { sources: GlobList }
+    DateOrder { fields: Vec<str> }
+    DateWithinLinked { field: str, targets: GlobList, start: str, end: str }
+}
+
+pub struct FactsRule { pub header: RuleHeader, pub docs: DocMatcher, pub checks: Vec<FactCheck> }
+
+pub enum SemanticContext {
+    Doc
+    Diff
+    LinkedPair { targets: Option<GlobList> }
+    SharedEntityPair { entity_field: str }
+    ClaimCitation { targets: Option<GlobList> }
+}
+
+pub struct SemanticRule {
+    pub header: RuleHeader
+    pub docs: DocMatcher
+    pub when_true: str
+    pub when_false: str
+    pub context: SemanticContext
+}
+
+pub enum CustomRule {
+    Pattern(PatternRule)
+    Vocabulary(VocabularyRule)
+    PathRefs(PathRefsRule)
+    Registry(RegistryRule)
+    Generated(GeneratedRule)
+    Facts(FactsRule)
+    Semantic(SemanticRule)
+}
+
+/// Fully validated policy.
+pub struct CompiledPolicy {
+    pub settings: Settings
+    pub selection: RuleSelection
+    pub kinds: Vec<Kind>
+    pub custom_rules: Vec<CustomRule>
+}
+
+/// A document's place in the policy: the index of its kind, `None` when unclassified.
+@derive(Copy, Eq)
+pub struct DocPolicy { pub kind: Option<u64> }

@@ -1,0 +1,184 @@
+/// One HTTP exchange behind one service, run by the system `curl`.
+///
+/// Blood's own TLS is unaudited, and the OpenRouter path carries an API key, so TLS is left to
+/// `curl`. `curl` gets the URL, headers, and body on stdin, never in its arguments, where any
+/// local user could read them.
+namespace doclint.semantic
+
+/// What went wrong, as fixed vocabulary that is always safe to print.
+@derive(Copy, Eq)
+pub enum Failure {
+    MissingApiKey
+    Credential(CredentialProblem)
+    Timeout
+    Transport
+    Status(u64)
+    ResponseTooLarge
+    MalformedResponse
+    /// The system `curl` cannot be started, so nothing was sent. Only this build has it.
+    NoCurl
+}
+
+/// OpenRouter API key. It has no `Show`, so it cannot be printed by mistake.
+@derive(Eq)
+pub struct ApiKey { priv value: str }
+
+/// Accepts a key made of printable ASCII, trimmed; anything else is no key.
+pub fn ApiKey.new(raw: str) -> Option<ApiKey> {
+    let value = doclint.text.trim(raw)
+    if is_graphic(value) { .Some(ApiKey { value }) } else { .None }
+}
+pub fn ApiKey.reveal(k: ApiKey) -> view str { k.value }
+
+/// One exchange, fully decided before anything is sent. A `body` makes it a JSON `POST`.
+pub struct Outbound {
+    pub url: str
+    /// Present only for OpenRouter inference.
+    pub bearer: Option<ApiKey>
+    pub body: Option<str>
+    /// The origin is a loopback name: no proxy may see the exchange.
+    pub loopback: bool
+}
+
+/// End-to-end budget of one exchange, in seconds.
+pub const TIMEOUT_SECS: u64 = 120
+priv const NS: u64 = 1000000000
+priv const USER_AGENT: str = "doclint/0.3.0"
+
+/// Sends once and returns the body of a `2xx` answer of at most `limit` bytes. Redirects are
+/// never followed and nothing is retried.
+pub service Transport {
+    fn send(out: Outbound, limit: u64) -> Vec<u8> fails { Failure };
+}
+
+/// Runs `curl` for each exchange, in plain text only to a loopback server.
+pub layer Transport.Curl: Transport needs { std.sys.Process } {
+    fn send(out: Outbound, limit: u64) -> Vec<u8> fails { Failure } {
+        send_curl(out, limit, if out.loopback { "=http" } else { "=https" })?
+    }
+}
+
+/// Waits until `fd` can be read (or written). `false` once `deadline` has passed.
+pub fn wait_ready(fd: std.os.Fd, write: bool, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return false }
+    let poller = std.sys.Poll.open()?
+    let interest = std.sys.Interest.of(if write { .Writable } else { .Readable })
+    let events: Vec<std.sys.PollEvent> = []
+    let waited = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    if waited is .Err(e) { fail e }
+    std.sys.Clock.now() < deadline
+}
+
+/// Sends all of `bytes` on a non-blocking socket. `false` once `deadline` has passed.
+pub fn send_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let step = try { std.sys.Net.send_from(fd, bytes, sent)? } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => 0,
+            _ => ?,
+        }
+        sent += step
+        if step == 0 && !wait_ready(fd, true, deadline)? { return false }
+    }
+    true
+}
+
+/// Reads what is there onto `into`. `None` once `deadline` has passed, `Some(0)` at the end.
+pub fn recv_some(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut into, 65536)?) } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => .None,
+            _ => ?,
+        }
+        if got.is_some() { return got }
+        if !wait_ready(fd, false, deadline)? { return .None }
+    }
+}
+
+/// `s` as a quoted value of a `curl` config file.
+priv fn config_quote(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+/// The request as a `curl` config, which keeps the key out of the process list. `curl` reads a
+/// body from descriptor 3, since its own line limits differ by version.
+pub fn curl_config(out: Outbound, proto: str) -> str {
+    let c = ""
+    c.push("url = ${config_quote(out.url)}\nproto = \"$proto\"\nmax-redirs = 0\nmax-time = $TIMEOUT_SECS\n")
+    c.push("silent\nhttp1.1\nfail\nuser-agent = \"$USER_AGENT\"\nwrite-out = \"\\n%{http_code}\"\n")
+    if out.loopback { c.push("noproxy = \"*\"\n") }
+    c.push("header = \"Accept: application/json\"\n")
+    if out.bearer is .Some(key) { c.push("header = ${config_quote("Authorization: Bearer ${key.reveal()}")}\n") }
+    if out.body.is_some() {
+        c.push("header = \"Content-Type: application/json\"\nheader = \"Expect:\"\n")
+        c.push("data-binary = \"@/dev/fd/3\"\n")
+    }
+    c
+}
+
+/// Splits standard input into the first `$1` bytes, the `curl` config, and the rest, the body.
+/// `dd` reads one byte at a time so that it takes none of the body. `--disable` comes first: no
+/// `~/.curlrc` may add a redirect, a proxy, or a trace file. Status 127 before anything is sent
+/// means a tool is missing or descriptor 3 cannot be opened by name.
+priv const CURL_SCRIPT: str = "command -v dd >/dev/null && command -v curl >/dev/null || exit 127; exec 3<&0; (: </dev/fd/3) 2>/dev/null || exit 127; dd bs=1 count=\"$$1\" 2>/dev/null <&3 | curl --disable --config -"
+
+/// Runs `curl` once. `proto` is the only scheme it may use.
+pub fn send_curl(out: Outbound, limit: u64, proto: str) -> Vec<u8> needs { std.sys.Process } fails { Failure } {
+    let config = curl_config(out, proto)
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", CURL_SCRIPT, "sh", "${config.len()}"]
+    // `curl` enforces its own deadline; this one only catches a `curl` that hangs.
+    cmd.timeout_ns = (TIMEOUT_SECS + 5) * NS
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) catch { _ => { fail .NoCurl } }
+    let answer = std.bytes.Bytes.new()
+    // The body, then a line end and three status digits.
+    let most = limit + 4
+    let failed: Option<Failure> = try {
+        // A `curl` that stops reading says why in its exit status.
+        let sent = try child.write_all("$config${out.body ?? ""}")
+        if sent is .Err(e) { if !(e.kind is .BrokenPipe) { fail e } }
+        child.close_stdin()
+        while answer.len() <= most && child.read_stdout_some(mut answer)? > 0 {}
+        if answer.len() > most { .Some(.ResponseTooLarge) } else { .None }
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(if kind is .TimedOut { .Timeout } else { .Transport }),
+    }
+    if failed is .Some(f) {
+        child.abort()
+        fail f
+    }
+    let exit = std.sys.IoChild.close_exit(move child) catch { _ => { fail .Transport } }
+    curl_result(exit, answer, limit)?
+}
+
+/// Reads the exit status of `curl` and its output, which ends in a line with the HTTP status.
+pub fn curl_result(exit: std.sys.Exit, answer: std.bytes.Bytes, limit: u64) -> Vec<u8> fails { Failure } {
+    let .Code { code } = exit else { fail .Transport }
+    let status: u64 = 0
+    let bytes = answer.view_of()
+    let body_len: u64 = 0
+    if bytes.len() >= 4 {
+        body_len = bytes.len() - 4
+        for i in body_len + 1..bytes.len() {
+            if !std.text.is_ascii_digit(bytes[i]) { fail .Transport }
+            status = status * 10 + (bytes[i] - '0').to_u64()
+        }
+    }
+    // The status decides before the body does, as in the Rust client.
+    if status >= 300 { fail .Status(status) }
+    // `CURL_SCRIPT` sent nothing.
+    if code == 127 { fail .NoCurl }
+    if code == 28 { fail .Timeout }
+    if code != 0 || status < 200 { fail .Transport }
+    if body_len > limit { fail .ResponseTooLarge }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(bytes[0..body_len])
+    std.bytes.Bytes.into_vec(move body)
+}

@@ -1,0 +1,333 @@
+/// Rewrites admonitions, content tabs, and JSX components as block quotes, so that the parser
+/// sees the Markdown inside them (`src/markdown/blocks.rs`). Probes only classify the lines that
+/// look like delimiters; the final parse still owns every fact.
+namespace doclint.markdown
+
+/// Text to parse in place of the body, and how to map its offsets back.
+priv struct ExposedBody {
+    /// `None` when the body needs no change.
+    text: Option<str>
+    shifts: Vec<Shift>
+}
+
+/// From offset `parser` of the exposed text on, copying resumed at `source`. Bytes inserted
+/// right before it map to the same place.
+@derive(Copy)
+priv struct Shift { parser: u64, source: u64 }
+
+/// Name of a component, as a range of the body.
+@derive(Copy)
+priv enum Marker {
+    None
+    Admonition
+    Open(doclint.text.Range)
+    Close(doclint.text.Range)
+}
+
+@derive(Copy)
+priv struct BodyLine {
+    from: u64
+    /// Start of the text left after dedenting.
+    rest: u64
+    to: u64
+    marker: Marker
+    depth: u64
+    /// Whether the line is blanked out.
+    mask: bool
+}
+
+priv fn expose_body(body: str, options: Options) -> ExposedBody {
+    let candidate = (options.jsx_components && body.contains("</"))
+        || (options.admonition_tabs && (body.contains("!!!") || body.contains("???") || body.contains("===")))
+    if !candidate { return ExposedBody { text: .None, shifts: [] } }
+    let lines = body_lines(body, options)
+    if !has_opener(lines, 0, lines.len()) { return ExposedBody { text: .None, shifts: [] } }
+    expose_lines(body, mut lines)
+
+    let text = std.text.with_capacity(body.len() + body.len() / 4)
+    let shifts: Vec<Shift> = []
+    let depth: u64 = 0
+    for line in lines {
+        if depth > line.depth {
+            // A line with fewer quotes ends a paragraph that would go on lazily.
+            for _ in 0..line.depth { text.push("  > ") }
+            text.push("\n")
+            shifts.push(Shift { parser: text.len(), source: line.from })
+        }
+        depth = line.depth
+        for _ in 0..depth { text.push("  > ") }
+        if depth * 4 != line.rest - line.from { shifts.push(Shift { parser: text.len(), source: line.rest }) }
+        if line.mask {
+            let end = line.to
+            while end > line.rest && (body.byte(end - 1) == '\n' || body.byte(end - 1) == '\r') { end -= 1 }
+            text.push(std.text.repeat(" ", end - line.rest))
+            text.push(body[end..line.to])
+        } else {
+            text.push(body[line.rest..line.to])
+        }
+    }
+    ExposedBody { text: .Some(text), shifts }
+}
+
+/// Body offset of an offset of the exposed text. Where text was removed, an event that ends here
+/// stops before it, and one that starts here points after it.
+priv fn body_offset(e: ExposedBody, at: u64, is_end: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = e.shifts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let shift = e.shifts[mid]
+        if shift.parser < at || (!is_end && shift.parser == at) { lo = mid + 1 } else { hi = mid }
+    }
+    let offset = if lo == 0 { at } else { e.shifts[lo - 1].source + (at - e.shifts[lo - 1].parser) }
+    // Inserted text covers no bytes of the body.
+    if lo < e.shifts.len() && e.shifts[lo].source < offset { e.shifts[lo].source } else { offset }
+}
+
+/// Document range of a parser range, for a body that starts at `start`.
+priv fn document_range(e: ExposedBody, r: doclint.text.Range, start: u64) -> doclint.text.Range {
+    if e.shifts.is_empty() { return doclint.text.range(start + r.from, start + r.to) }
+    doclint.text.range(start + body_offset(e, r.from, false), start + body_offset(e, r.to, !r.is_empty()))
+}
+
+priv fn body_lines(body: str, options: Options) -> Vec<BodyLine> {
+    let lines: Vec<BodyLine> = []
+    let from: u64 = 0
+    while from < body.len() {
+        let to = match doclint.text.find_byte(body, '\n', from) { .Some(at) => at + 1, .None => body.len() }
+        let start = doclint.text.skip_space(body, from, to)
+        let end = doclint.text.rskip_space(body, start, to)
+        let marker: Marker = if options.admonition_tabs && is_admonition(body[start..end]) { .Admonition }
+            else if options.jsx_components { component_marker(body, start, end) }
+            else { .None }
+        lines.push(BodyLine { from, rest: from, to, marker, depth: 0, mask: false })
+        from = to
+    }
+    lines
+}
+
+/// Whether a trimmed line opens an admonition (`!!! note`) or a content tab (`=== "Tab"`).
+priv fn is_admonition(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
+    if i == line.len() { return false }
+    let prefix: view str = line[..i]
+    let start = doclint.text.skip_space(line, i + 1, line.len())
+    if start >= line.len() { return false }
+    if prefix == "===" {
+        let quote = line.byte(start)
+        if quote != '"' && quote != '\'' { return false }
+        return line.len() - start > 2 && doclint.text.find_byte(line, quote, start + 1) == .Some(line.len() - 1)
+    }
+    if prefix != "!!!" && prefix != "???" && prefix != "???+" { return false }
+    let end = next_space(line, start, line.len())
+    if !std.text.is_ascii_alpha(line.byte(start)) { return false }
+    for i in start..end {
+        let c = line.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// Reads the trimmed line `body[start..end]` as the opening or closing tag of a component.
+priv fn component_marker(body: str, start: u64, end: u64) -> Marker {
+    if start >= end || body.byte(start) != '<' { return .None }
+    let line: view str = body[..end]
+    let closing = start + 1 < end && body.byte(start + 1) == '/'
+    let name = doclint.text.range(start, start)
+    if closing {
+        if body.byte(end - 1) != '>' || end < start + 3 { return .None }
+        name = doclint.text.range(start + 2, doclint.text.rskip_space(body, start + 2, end - 1))
+    } else {
+        let .Some(tag) = opening_tag(line, start + 1) else { return .None }
+        if tag.end != end || tag.self_closing { return .None }
+        name = tag.name
+    }
+    if name.is_empty() || body.byte(name.from) < 'A' || body.byte(name.from) > 'Z' { return .None }
+    for i in name.from..name.to {
+        if !(body.byte(i) == '-' || std.text.is_ascii_alnum(body.byte(i))) { return .None }
+    }
+    if is_native_html(body[name.from..name.to]) { return .None }
+    if closing { .Close(name) } else { .Open(name) }
+}
+
+priv const NATIVE_ELEMENTS: str = " A ABBR ADDRESS AREA ARTICLE ASIDE AUDIO B BASE BDI BDO BLOCKQUOTE BODY BR BUTTON CANVAS CAPTION CITE CODE COL COLGROUP DATA DATALIST DD DEL DETAILS DFN DIALOG DIV DL DT EM EMBED FIELDSET FIGCAPTION FIGURE FOOTER FORM H1 H2 H3 H4 H5 H6 HEAD HEADER HGROUP HR HTML I IFRAME IMG INPUT INS KBD LABEL LEGEND LI LINK MAIN MAP MARK MATH MENU META METER NAV NOSCRIPT OBJECT OL OPTGROUP OPTION OUTPUT P PICTURE PRE PROGRESS Q RP RT RUBY S SAMP SCRIPT SEARCH SECTION SELECT SLOT SMALL SOURCE SPAN STRONG STYLE SUB SUMMARY SUP SVG TABLE TBODY TD TEMPLATE TEXTAREA TFOOT TH THEAD TIME TITLE TR TRACK U UL VAR VIDEO WBR "
+
+/// Whether an all-uppercase name is an HTML element. `Details` and `Table` are components.
+priv fn is_native_html(name: str) -> bool { NATIVE_ELEMENTS.contains(" $name ") }
+
+priv fn has_opener(lines: Vec<BodyLine>, from: u64, to: u64) -> bool {
+    for i in from..to {
+        match lines[i].marker {
+            .Admonition => { return true },
+            .Open(_) => { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn line_indent(body: str, line: BodyLine) -> u64 {
+    let i = line.rest
+    while i < line.to && body.byte(i) == ' ' { i += 1 }
+    i - line.rest
+}
+
+priv fn is_blank_line(body: str, line: BodyLine) -> bool { doclint.text.skip_space(body, line.rest, line.to) == line.to }
+
+/// Exposes outer containers first. Each child scope is probed again, so that its own indentation,
+/// fences, comments, and HTML decide what the lines in it mean.
+priv fn expose_lines(body: str, mut lines: Vec<BodyLine>) {
+    let pending: Vec<doclint.text.Range> = [doclint.text.range(0, lines.len())]
+    while !pending.is_empty() {
+        let scope = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        if !has_opener(lines, scope.from, scope.to) { continue }
+        let hidden = hidden_lines(body, lines, scope, 0)
+        let i = scope.from
+        while i < scope.to {
+            let line = lines[i]
+            let indent = line_indent(body, line)
+            if hidden[i - scope.from] || indent >= 4 {
+                i += 1
+                continue
+            }
+            if line.marker is .Admonition {
+                let end = i + 1
+                let j = i + 1
+                while j < scope.to {
+                    let blank = is_blank_line(body, lines[j])
+                    if !blank && line_indent(body, lines[j]) < indent + 4 { break }
+                    j += 1
+                    if !blank { end = j }
+                }
+                for k in i + 1..end {
+                    let own = line_indent(body, lines[k])
+                    lines[k].rest += if own < 4 { own } else { 4 }
+                    lines[k].depth += 1
+                }
+                if end > i + 1 { pending.push(doclint.text.range(i + 1, end)) }
+                i = end
+            } else if line.marker is .Open(name) {
+                if component_body(body, lines, i, scope, hidden, name) is .Some((close, dedent)) {
+                    lines[i].mask = true
+                    lines[close].mask = true
+                    for k in i + 1..close { if !is_blank_line(body, lines[k]) { lines[k].rest += dedent } }
+                    pending.push(doclint.text.range(i + 1, close))
+                    i = close + 1
+                } else {
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+
+/// Line that closes the component opened at line `open`, and the indentation its body shares.
+/// Candidates are tried in order, because one inside code or a comment closes nothing.
+priv fn component_body(
+    body: str, lines: Vec<BodyLine>, open: u64, scope: doclint.text.Range, hidden: Vec<bool>, name: doclint.text.Range,
+) -> Option<(u64, u64)> {
+    let base = line_indent(body, lines[open])
+    let shared: Option<u64> = .None
+    for end in open + 1..scope.to {
+        if lines[end].marker is .Close(closed) {
+            if same_name(body, closed, name) {
+                let indent = shared ?? 0
+                if indent <= base {
+                    // Nothing to dedent, so the scope's own probe already classified the lines.
+                    return match balanced_close(body, lines, doclint.text.range(open + 1, scope.to), hidden, scope.from, name) {
+                        .Some(close) => .Some((close, 0)),
+                        .None => .None,
+                    }
+                }
+                let inner = doclint.text.range(open + 1, end + 1)
+                let inside = hidden_lines(body, lines, inner, indent - base)
+                if balanced_close(body, lines, inner, inside, inner.from, name) == .Some(end) { return .Some((end, indent - base)) }
+            }
+        }
+        if !is_blank_line(body, lines[end]) {
+            let indent = line_indent(body, lines[end])
+            if indent < (shared ?? indent + 1) { shared = .Some(indent) }
+        }
+    }
+    .None
+}
+
+priv fn same_name(body: str, a: doclint.text.Range, b: doclint.text.Range) -> bool {
+    a.len() == b.len() && std.text.matches_at(body, a.from, body[b.from..b.to])
+}
+
+/// Line of `scope` that closes `name`, if the components before it balance. `hidden` starts at
+/// line `hidden_from`.
+priv fn balanced_close(
+    body: str, lines: Vec<BodyLine>, scope: doclint.text.Range, hidden: Vec<bool>, hidden_from: u64, name: doclint.text.Range,
+) -> Option<u64> {
+    let open: Vec<doclint.text.Range> = [name]
+    for i in scope.from..scope.to {
+        if hidden[i - hidden_from] { continue }
+        match lines[i].marker {
+            .Open(inner) => open.push(inner),
+            .Close(inner) => {
+                if !same_name(body, open[open.len() - 1], inner) { return .None }
+                open.truncate(open.len() - 1)
+                if open.is_empty() { return .Some(i) }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ProbeMarker { offset: u64, line: u64 }
+
+/// Which lines of `scope`, dedented by `dedent`, lie in code, a comment, or an HTML block. A
+/// component tag on its own line would start an HTML block that runs on past its closing tag, so
+/// the probe has a neutral block there, at the same indentation.
+priv fn hidden_lines(body: str, lines: Vec<BodyLine>, scope: doclint.text.Range, dedent: u64) -> Vec<bool> {
+    let probe = ""
+    let markers: Vec<ProbeMarker> = []
+    let hidden: Vec<bool> = []
+    for i in scope.from..scope.to {
+        hidden.push(false)
+        let line = lines[i]
+        let own = line_indent(body, line)
+        let indent = if own > dedent { own - dedent } else { 0 }
+        let opens = line.marker is .Open(_)
+        if opens || line.marker is .Close(_) {
+            markers.push(ProbeMarker { offset: probe.len() + indent, line: i - scope.from })
+            probe.push(std.text.repeat(" ", indent))
+            // A bare line also ends an HTML block, as the blanked tag will. An indented one needs
+            // a visible character to count as code.
+            if indent >= 4 || opens { probe.push("#") }
+            probe.push("\n")
+        } else {
+            if line.marker is .Admonition { markers.push(ProbeMarker { offset: probe.len() + indent, line: i - scope.from }) }
+            probe.push(body[line.rest + own - indent..line.to])
+        }
+    }
+    let parsed = doclint.cmark.parse(probe)
+    for e in parsed.events {
+        let hides = match e.kind {
+            .Start(tag) => tag is .CodeBlock { .. } || tag is .HtmlBlock,
+            .Code(_) => true,
+            .InlineHtml => true,
+            _ => false,
+        }
+        if !hides { continue }
+        let lo: u64 = 0
+        let hi = markers.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if markers[mid].offset < e.from { lo = mid + 1 } else { hi = mid }
+        }
+        while lo < markers.len() && markers[lo].offset < e.to {
+            hidden[markers[lo].line] = true
+            lo += 1
+        }
+    }
+    hidden
+}

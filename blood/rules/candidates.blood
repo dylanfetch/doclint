@@ -1,0 +1,143 @@
+/// Where a missing file may have gone: the one candidate pool of `LNK001`, `LNK004`, and
+/// `path_refs` remedies (second half of `src/rules/links.rs`). Candidates are indexes into
+/// `PathIndex.files`.
+namespace doclint.rules
+
+/// How a missing target's extension constrains fuzzy stem candidates.
+priv enum CandidateKind {
+    /// Only files with the target's extension (ASCII case ignored), or extensionless files when
+    /// the target has none.
+    ExactType
+    /// Also `.md` files for an extensionless target, and the listed source suffixes.
+    MarkdownFriendly(Vec<str>)
+}
+
+/// Whether a file with extension `actual` may be suggested for a target with extension `wanted`;
+/// `""` is none.
+priv fn allows(kind: CandidateKind, wanted: str, actual: str) -> bool {
+    if kind is .MarkdownFriendly(sources) {
+        if !actual.is_empty() && sources.contains(actual) { return true }
+        if wanted.is_empty() && std.text.eq_ignore_ascii_case(actual, ".md") { return true }
+    }
+    std.text.eq_ignore_ascii_case(wanted, actual)
+}
+
+/// Candidates for one missing path. Neither list is cut to `MAX_SUGGESTIONS`, so a caller that
+/// drops candidates still fills its remedy from the ones that remain.
+priv struct Moved {
+    /// Files with the name of the missing one, best first.
+    same_name: Vec<u64>
+    /// Files of compatible extension with a similar stem, closest first; `None` until needed.
+    similar_stem: Option<Vec<u64>>
+}
+
+/// How many trailing `/` components `a` and `b` share; `parents` leaves the file names out.
+priv fn shared_tail(a: doclint.RepoPath, b: doclint.RepoPath, parents: bool) -> u64 {
+    let x = path_text(a).split("/")
+    let y = path_text(b).split("/")
+    let skip: u64 = if parents { 1 } else { 0 }
+    let n: u64 = 0
+    while n + skip < x.len() && n + skip < y.len() && x[x.len() - 1 - skip - n] == y[y.len() - 1 - skip - n] { n += 1 }
+    n
+}
+
+/// Stable: equally deep matches keep their order.
+priv fn sort_by_tail(files: Vec<doclint.RepoPath>, mut found: Vec<u64>, missing: doclint.RepoPath, parents: bool) {
+    if found.len() < 2 { return }
+    found.sort_by { a, b => shared_tail(files[b], missing, parents).cmp(shared_tail(files[a], missing, parents)) }
+}
+
+priv fn same_name(ix: doclint.workspace.PathIndex, missing: doclint.RepoPath) -> Vec<u64> {
+    let found = ix.remedy_files_named(missing.file_name())
+    sort_by_tail(ix.files, mut found, missing, false)
+    found
+}
+
+/// Files of `pool` whose extension fits `kind` and whose stem is close to the one of `missing`,
+/// closest first. Files with the very same stem are ranked by their directory.
+priv fn similar_stems(files: Vec<doclint.RepoPath>, pool: Vec<u64>, missing: doclint.RepoPath, kind: CandidateKind) -> Vec<u64> {
+    let (stem, ext) = doclint.split_name(missing.file_name())
+    let at: Vec<u64> = []
+    let stems: Vec<str> = []
+    for i in pool {
+        let (other, suffix) = doclint.split_name(files[i].file_name())
+        if allows(kind, ext, suffix) { at.push(i); stems.push(other) }
+    }
+    let exact: Vec<u64> = []
+    let rest: Vec<u64> = []
+    let wanted = lowercase(stem)
+    for k in similar(stem, stems) {
+        if rest.is_empty() && lowercase(stems[k]) == wanted { exact.push(at[k]) } else { rest.push(at[k]) }
+    }
+    let home = missing.parent_str()
+    exact.sort_by { a, b =>
+        let near_a = files[a].parent_str() == home
+        let near_b = files[b].parent_str() == home
+        if near_a != near_b {
+            if near_a { .Less } else { .Greater }
+        } else {
+            shared_tail(files[b], missing, true).cmp(shared_tail(files[a], missing, true))
+        }
+    }
+    exact.append_move(rest)
+    exact
+}
+
+/// Files named like `missing` plus a configured fallback extension.
+priv fn same_name_with_fallbacks(ix: doclint.workspace.PathIndex, missing: doclint.RepoPath, fallbacks: Vec<str>) -> Vec<u64> {
+    let name = missing.file_name()
+    let found: Vec<u64> = []
+    for ext in fallbacks { found.append_move(ix.remedy_files_named("$name$ext")) }
+    sort_by_tail(ix.files, mut found, missing, true)
+    found
+}
+
+/// Files of `pool` with a fallback extension whose dotted stem (`0.4.0` in `0.4.0.md`) is close
+/// to the full file name of `missing`.
+priv fn similar_dotted(files: Vec<doclint.RepoPath>, pool: Vec<u64>, missing: doclint.RepoPath, fallbacks: Vec<str>) -> Vec<u64> {
+    let at: Vec<u64> = []
+    let stems: Vec<str> = []
+    for i in pool {
+        let (stem, ext) = doclint.split_name(files[i].file_name())
+        if !ext.is_empty() && fallbacks.contains(ext) && stem.contains(".") { at.push(i); stems.push(stem) }
+    }
+    let out: Vec<u64> = []
+    for k in similar(missing.file_name(), stems) { out.push(at[k]) }
+    out
+}
+
+/// Candidates for callers without an eligibility filter: skips the full stem scan whenever an
+/// exact file name already matches. `appended` holds the extensions a clean URL may leave out.
+priv fn all_candidates(ix: doclint.workspace.PathIndex, missing: doclint.RepoPath, kind: CandidateKind, appended: Vec<str>) -> Moved {
+    let named = same_name(ix, missing)
+    if named.is_empty() && !appended.is_empty() { named = same_name_with_fallbacks(ix, missing, appended) }
+    if !named.is_empty() { return Moved { same_name: named, similar_stem: .None } }
+    let pool = ix.remedy_files()
+    let close = similar_stems(ix.files, pool, missing, kind)
+    if close.is_empty() && !appended.is_empty() { close = similar_dotted(ix.files, pool, missing, appended) }
+    Moved { same_name: [], similar_stem: .Some(close) }
+}
+
+/// Code list of the first `MAX_SUGGESTIONS` candidates `eligible` accepts, `""` without one.
+priv fn listed(files: Vec<doclint.RepoPath>, found: Vec<u64>, eligible: doclint.RepoPath -> bool) -> str {
+    let names: Vec<str> = []
+    for i in found {
+        if names.len() == MAX_SUGGESTIONS { break }
+        if eligible(files[i]) { names.push(path_text(files[i])) }
+    }
+    code_list(names)
+}
+
+/// Suggestion naming files of the same name, else files with the most similar stems, else `None`.
+/// Only a caller that names its `reference` gets an imperative same-name remedy.
+priv fn suggestion(files: Vec<doclint.RepoPath>, m: Moved, missing: doclint.RepoPath, reference: str, eligible: doclint.RepoPath -> bool) -> Option<str> {
+    let close = listed(files, m.same_name, eligible)
+    if !close.is_empty() && !reference.is_empty() {
+        return .Some("`${missing.file_name()}` exists at $close; update the $reference to point there")
+    }
+    if close.is_empty() {
+        if m.similar_stem is .Some(stems) { close = listed(files, stems, eligible) }
+    }
+    if close.is_empty() { return .None }
+    .Some("did you mean $close?")
+}

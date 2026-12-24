@@ -1,0 +1,219 @@
+/// Unified diff hunks for `diff` mode (`src/git/diff.rs`).
+namespace doclint.git
+
+/// Longest pathspec list, in bytes, passed to one `git diff` call.
+priv const PATHSPEC_BUDGET: u64 = 16384
+
+/// Textual hunks of `paths` between the merge base of `base` and the work tree.
+///
+/// Each path maps to its hunks in comparison order, three context lines each. A path with no
+/// entry has no textual change: it is unchanged, binary, or changed only in mode. User diff
+/// configuration does not alter the output.
+pub fn GitContext.diff_hunks(g: GitContext, base: str, paths: Vec<doclint.RepoPath>) -> std.BTreeMap<doclint.RepoPath, Vec<Hunk>> needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    let range = range_since(g.root, base)?
+    let options: Vec<str> = [
+        "-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--relative", "--no-ext-diff",
+        "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+        "--unified=3", "--inter-hunk-context=0",
+    ]
+    let wanted: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
+    for p in paths { wanted.insert(p.clone()) }
+    let sorted = wanted.to_vec_cloned()
+    let out: std.BTreeMap<doclint.RepoPath, Vec<Hunk>> = std.BTreeMap.new()
+    let pending: Vec<str> = []
+    let bytes: u64 = 0
+    for i in 0..sorted.len() {
+        bytes += sorted[i].as_str().len() + 1
+        pending.push(sorted[i].as_str().to_owned())
+        if bytes < PATHSPEC_BUDGET && i + 1 < sorted.len() { continue }
+        for c in TRACKED_COMPARISONS {
+            let args = comparison_args(c, range, options, pending)
+            let stdout = run(g.root, args, .None, [0])?
+            parse_patch(std.text.from_utf8_lossy(stdout), c, mut out) catch { e => { fail malformed(args, e.detail) } }
+        }
+        pending = []
+        bytes = 0
+    }
+    let others = untracked(g.root)?
+    for i in 0..others.len() {
+        let path = others[i].clone()
+        if !wanted.contains(path) { continue }
+        let at = on_disk(g.root, path.as_str().to_owned())
+        let raw = std.sys.Fs.read(at) catch { e => {
+            fail GitError { message: "cannot read untracked `$at`: ${io_text(e)}" }
+        } }
+        let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => { continue } }
+        if added(text) is .Some(hunk) { push_hunk(mut out, path, hunk.clone()) }
+    }
+    out
+}
+
+priv fn push_hunk(mut out: std.BTreeMap<doclint.RepoPath, Vec<Hunk>>, path: doclint.RepoPath, move hunk: Hunk) {
+    let hunks = out.remove(path) ?? []
+    hunks.push(move hunk)
+    out.insert(path.clone(), move hunks)
+}
+
+/// End of the line that starts at `from`, past its `\n`.
+priv fn line_end(s: str, from: u64) -> u64 {
+    match doclint.text.find_byte(s, '\n', from) { .Some(at) => at + 1, .None => s.len() }
+}
+
+/// Whole-file addition hunk for untracked `text`; `None` for empty or binary content.
+priv fn added(text: str) -> Option<Hunk> {
+    if text.is_empty() || text.contains("\0") { return .None }
+    let count: u64 = 0
+    let body = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at)
+        body.push("+")
+        body.push(text[at..end])
+        count += 1
+        at = end
+    }
+    if !text.ends_with("\n") { body.push("\n\\ No newline at end of file\n") }
+    .Some(Hunk {
+        comparison: .Untracked,
+        old: LineRange { start: 0, count: 0 },
+        new: LineRange { start: 1, count },
+        patch: "@@ -0,0 +1,$count @@\n$body",
+    })
+}
+
+priv struct BadPatch { detail: str }
+
+/// Hunk being read, with the body lines its header still promises; `active` once a header
+/// was seen.
+priv struct OpenHunk { active: bool, hunk: Hunk, old_left: u64, new_left: u64 }
+
+priv fn no_hunk(comparison: Comparison) -> OpenHunk {
+    let none = LineRange { start: 0, count: 0 }
+    OpenHunk { active: false, hunk: Hunk { comparison, old: none, new: none, patch: "" }, old_left: 0, new_left: 0 }
+}
+
+priv fn close_hunk(file: Option<doclint.RepoPath>, o: OpenHunk, mut out: std.BTreeMap<doclint.RepoPath, Vec<Hunk>>) fails { BadPatch } {
+    if !o.active { return }
+    let .Some(path) = file else { fail BadPatch { detail: "a hunk precedes the first file header" } }
+    if o.old_left > 0 || o.new_left > 0 {
+        fail BadPatch { detail: "a hunk of `${path.as_str()}` is shorter than its header" }
+    }
+    push_hunk(mut out, path, o.hunk.clone())
+}
+
+/// Splits `git diff` output into per-file hunks, appending them to `out`.
+///
+/// Hunk body lines start with a space, `+`, `-`, or `\`, so a line starting with
+/// `diff --git ` or `@@ ` always opens a new file or hunk.
+priv fn parse_patch(patch: str, comparison: Comparison, mut out: std.BTreeMap<doclint.RepoPath, Vec<Hunk>>) fails { BadPatch } {
+    let file: Option<doclint.RepoPath> = .None
+    let open = no_hunk(comparison)
+    let at: u64 = 0
+    while at < patch.len() {
+        let end = line_end(patch, at)
+        let line = doclint.text.cut(patch, at, end)
+        at = end
+        let text = trim_line_end(line)
+        if doclint.text.strip_prefix(text, "diff --git ") is .Some(header) {
+            close_hunk(file, open, mut out)?
+            open = no_hunk(comparison)
+            let .Some(named) = header_path(header) else {
+                fail BadPatch { detail: "cannot read the path of header `$text`" }
+            }
+            file = .Some(doclint.RepoPath.parse(named) catch { e => { fail BadPatch { detail: e.message() } } })
+        } else if text.starts_with("diff --cc ") || text.starts_with("diff --combined ") {
+            fail BadPatch { detail: "`$text` is an unmerged path; resolve the merge before diffing" }
+        } else if text.starts_with("@@ ") {
+            close_hunk(file, open, mut out)?
+            let .Some(ranges) = hunk_ranges(text) else {
+                fail BadPatch { detail: "cannot read hunk header `$text`" }
+            }
+            open = OpenHunk {
+                active: true, old_left: ranges.0.count, new_left: ranges.1.count,
+                hunk: Hunk { comparison, old: ranges.0, new: ranges.1, patch: line },
+            }
+        } else if open.active {
+            // `diff.suppressBlankEmpty` writes an empty context line with no leading space.
+            let first = line.byte(0)
+            if first != '+' && first != '\\' && open.old_left > 0 { open.old_left -= 1 }
+            if first != '-' && first != '\\' && open.new_left > 0 { open.new_left -= 1 }
+            open.hunk.patch.push(line)
+        }
+    }
+    close_hunk(file, open, mut out)?
+}
+
+/// Path named by a `diff --git a/<path> b/<path>` header.
+///
+/// With rename detection off both sides name the same path, which makes the split
+/// unambiguous even when the path contains spaces.
+priv fn header_path(header: str) -> Option<str> {
+    if header.starts_with("\"") {
+        let .Some(old) = unquote(header) else { return .None }
+        let .Some(second) = doclint.text.strip_prefix(old.1, " ") else { return .None }
+        let .Some(new) = unquote(second) else { return .None }
+        let .Some(path) = doclint.text.strip_prefix(old.0, "a/") else { return .None }
+        if !new.1.is_empty() || new.0 != "b/$path" { return .None }
+        return .Some(path.clone())
+    }
+    let .Some(sides) = doclint.text.strip_prefix(header, "a/") else { return .None }
+    if sides.len() < 3 { return .None }
+    let len = (sides.len() - 3) / 2
+    if !sides.is_char_boundary(len) { return .None }
+    let path = doclint.text.cut(sides, 0, len)
+    if doclint.text.tail(sides, len) != " b/$path" { return .None }
+    .Some(path)
+}
+
+/// Decodes one leading C-quoted string, returning it with the text after its closing quote.
+priv fn unquote(quoted: str) -> Option<(str, str)> {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < quoted.len() {
+        let b = quoted.byte(i)
+        if b == '"' {
+            let text = bytes.to_str() catch { std.Malformed { .. } => { return .None } }
+            return .Some((text, doclint.text.tail(quoted, i + 1)))
+        }
+        if b != '\\' {
+            bytes.push_byte(b)
+            i += 1
+            continue
+        }
+        if i + 1 >= quoted.len() { return .None }
+        let e = quoted.byte(i + 1)
+        i += 2
+        if e >= '0' && e <= '3' {
+            if i + 1 >= quoted.len() { return .None }
+            let (hi, lo) = (quoted.byte(i), quoted.byte(i + 1))
+            if hi < '0' || hi > '7' || lo < '0' || lo > '7' { return .None }
+            bytes.push_byte((e - '0') * 64 + (hi - '0') * 8 + (lo - '0'))
+            i += 2
+            continue
+        }
+        let plain: u8 = match e {
+            'a' => 7, 'b' => 8, 't' => 9, 'n' => 10, 'v' => 11, 'f' => 12, 'r' => 13,
+            '"' => 34, '\\' => 92, _ => 0,
+        }
+        if plain == 0 { return .None }
+        bytes.push_byte(plain)
+    }
+    .None
+}
+
+/// Old and new extents of an `@@ -l,c +l,c @@` header; an omitted count is `1`.
+priv fn hunk_ranges(header: str) -> Option<(LineRange, LineRange)> {
+    let .Some(body) = doclint.text.strip_prefix(header, "@@ -") else { return .None }
+    let .Some(sides) = doclint.text.split_once(body, " +") else { return .None }
+    let .Some(new) = doclint.text.split_once(sides.1, " @@") else { return .None }
+    let .Some(a) = line_range(sides.0) else { return .None }
+    let .Some(b) = line_range(new.0) else { return .None }
+    .Some((a, b))
+}
+
+priv fn line_range(text: str) -> Option<LineRange> {
+    let (first, second) = doclint.text.split_once(text, ",") ?? (text.clone(), "1")
+    let start = std.num.parse_u64(first) catch { _ => { return .None } }
+    let count = std.num.parse_u64(second) catch { _ => { return .None } }
+    .Some(LineRange { start, count })
+}

@@ -1,0 +1,239 @@
+/// One interpretation of `file:` URLs, shared by config and link resolution
+/// (`src/link_url.rs`).
+namespace doclint
+
+/// Why a destination cannot name a file at all.
+@derive(Copy, Eq)
+pub enum InvalidTarget { NullByte, InvalidUtf8 }
+
+/// Lowercase scheme and the text after its `:`. One letter is a Windows drive, not a scheme.
+pub fn scheme_of(destination: str) -> Option<(str, str)> {
+    let .Some(at) = text.find(destination, ":") else { return .None }
+    if at < 2 || !std.text.is_ascii_alpha(destination.byte(0)) { return .None }
+    for i in 1..at {
+        let b = destination.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-') { return .None }
+    }
+    .Some((text.ascii_lower(destination[..at]), text.tail(destination, at + 1)))
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn escape_at(raw: str, at: u64) -> Option<u8> {
+    if at + 2 >= raw.len() { return .None }
+    let .Some(hi) = hex_digit(raw.byte(at + 1)) else { return .None }
+    let .Some(lo) = hex_digit(raw.byte(at + 2)) else { return .None }
+    .Some(hi * 16 + lo)
+}
+
+/// Percent-decodes `raw` once; a `%` that starts no escape stays as written.
+pub fn percent_decode(raw: str) -> str fails { InvalidTarget } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' {
+            if escape_at(raw, i) is .Some(v) {
+                out.push_byte(v)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let decoded = out.to_str() catch { std.Malformed { .. } => { fail .InvalidUtf8 } }
+    if decoded.contains("\0") { fail .NullByte }
+    decoded
+}
+
+/// Machine a `file:` URL names. `Host` is ASCII-lowercase.
+@derive(Eq)
+pub enum Authority { Local, Host(str) }
+
+/// A `file:` URL without query or fragment. `path` is decoded and absolute, with no empty,
+/// `.` or `..` segment and no trailing `/`; a local drive letter is uppercase.
+@derive(Eq)
+pub struct FileAddress {
+    pub authority: Authority
+    pub path: str
+}
+
+/// Why a config entry is not a `file:` prefix. Each message completes "`<entry>` …".
+@derive(Eq)
+pub enum PrefixError {
+    Blank
+    Control
+    ForeignScheme(str)
+    Relative
+    AmbiguousUnc
+    QueryOrFragment
+    Authority(str)
+    Escape
+    Undecodable(InvalidTarget)
+    DotSegment
+}
+
+pub fn PrefixError.message(e: PrefixError) -> str {
+    match e {
+        .Blank => "must not be empty",
+        .Control => "must not contain control characters",
+        .ForeignScheme(scheme) => "uses the `$scheme:` scheme; write an absolute path such as `/home/me/vault` or a `file:` URL such as `file://host/share`",
+        .Relative => "is relative; write an absolute path such as `/home/me/vault` or `C:/vault`, or a `file:` URL such as `file://host/share`",
+        .AmbiguousUnc => "starts with two path separators, which is ambiguous; write `file://host/share` for a share on another host, or a path with one leading `/` for a local directory",
+        .QueryOrFragment => "must not carry a `?query` or `#fragment`",
+        .Authority(host) => "names the host `$host`, which is not a plain host name; leave out user info, ports, and spaces, as in `file://host/share`",
+        .Escape => "has a `%` that starts no two-digit escape; write a literal `%` as `%25`",
+        .Undecodable(why) => match why {
+            .NullByte => "has percent-escapes that decode to a NUL byte",
+            .InvalidUtf8 => "has percent-escapes that decode to bytes that are not UTF-8",
+        },
+        .DotSegment => "must not contain `.` or `..` segments; write the resolved path",
+    }
+}
+
+priv fn split_authority(rest: str) -> (str, str) {
+    if !rest.starts_with("//") { return ("", rest.clone()) }
+    let at = text.find_from(rest, "/", 2) ?? rest.len()
+    (text.cut(rest, 2, at), text.tail(rest, at))
+}
+
+priv fn is_local(authority: str) -> bool {
+    authority.is_empty() || text.ascii_lower(authority) == "localhost"
+}
+
+priv fn is_drive(seg: str) -> bool {
+    seg.len() == 2 && std.text.is_ascii_alpha(seg.byte(0)) && seg.byte(1) == ':'
+}
+
+priv fn is_host_name(authority: str) -> bool {
+    let first = true
+    for c in authority.chars() {
+        let ok = std.text.is_alphanumeric(c) || (!first && (c == '-' || c == '.' || c == '_' || c == '$'))
+        if !ok { return false }
+        first = false
+    }
+    !first
+}
+
+priv fn is_sep(b: u8) -> bool { b == '/' || b == '\\' }
+
+priv fn two_separators(s: str) -> bool { s.len() >= 2 && is_sep(s.byte(0)) && is_sep(s.byte(1)) }
+
+pub fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+priv fn reject_controls(s: str) fails { PrefixError } {
+    for c in s.chars() { if is_control(c) { fail .Control } }
+}
+
+priv fn literal_segments(path: str) -> Vec<str> fails { PrefixError } {
+    let out: Vec<str> = []
+    for seg in path.replace("\\", "/").split("/") {
+        if seg.is_empty() { continue }
+        if seg == "." || seg == ".." { fail .DotSegment }
+        out.push(seg.clone())
+    }
+    out
+}
+
+priv fn assemble(authority: str, segments: Vec<str>) -> FileAddress {
+    let local = is_local(authority) || is_drive(authority)
+    let all: Vec<str> = []
+    if is_drive(authority) { all.push(authority.clone()) }
+    for s in segments { all.push(s.clone()) }
+    let path = ""
+    for i in 0..all.len() {
+        path.push("/")
+        if local && i == 0 && is_drive(all[i]) {
+            let b = all[i].byte(0)
+            path.push_byte(if b >= 'a' { b - 32 } else { b })
+            path.push(":")
+        } else {
+            path.push(all[i])
+        }
+    }
+    if path.is_empty() { path.push("/") }
+    let who: Authority = if local { .Local } else { .Host(text.ascii_lower(authority)) }
+    FileAddress { authority: move who, path }
+}
+
+/// Reads a `file:` link after its scheme, and whether its path ended in a separator. The
+/// authority is split off before decoding, so an encoded `/` cannot move the boundary.
+pub fn FileAddress.from_link(location: str) -> (FileAddress, bool) fails { InvalidTarget } {
+    let (authority, path) = split_authority(location)
+    let decoded = percent_decode(path)?
+    let segs: Vec<str> = []
+    for seg in decoded.replace("\\", "/").split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !segs.is_empty() { segs.truncate(segs.len() - 1) }
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    (assemble(authority, segs), decoded.ends_with("/") || decoded.ends_with("\\"))
+}
+
+/// Reads one `file_url_roots` key or `ignore_unmounted_file_urls` entry.
+pub fn FileAddress.from_config(raw: str) -> FileAddress fails { PrefixError } {
+    let key = text.trim(raw)
+    if key.is_empty() { fail .Blank }
+    reject_controls(key)?
+    if scheme_of(key) is .Some(pair) {
+        if pair.0 != "file" { fail .ForeignScheme(pair.0.clone()) }
+        return from_config_url(pair.1)?
+    }
+    if two_separators(key) { fail .AmbiguousUnc }
+    let drive = key.len() >= 3 && std.text.is_ascii_alpha(key.byte(0)) && key.byte(1) == ':' && is_sep(key.byte(2))
+    if !drive && !is_sep(key.byte(0)) { fail .Relative }
+    assemble("", literal_segments(key)?)
+}
+
+priv fn from_config_url(rest: str) -> FileAddress fails { PrefixError } {
+    if rest.contains("?") || rest.contains("#") { fail .QueryOrFragment }
+    if !rest.starts_with("/") { fail .Relative }
+    let (authority, path) = split_authority(rest)
+    if !is_local(authority) && !is_drive(authority) && !is_host_name(authority) { fail .Authority(authority) }
+    if is_local(authority) && two_separators(path) { fail .AmbiguousUnc }
+    for i in 0..path.len() {
+        if path.byte(i) == '%' && escape_at(path, i).is_none() { fail .Escape }
+    }
+    let decoded = percent_decode(path) catch { e => { fail .Undecodable(e) } }
+    reject_controls(decoded)?
+    assemble(authority, literal_segments(decoded)?)
+}
+
+pub fn FileAddress.is_root(a: FileAddress) -> bool { a.path == "/" }
+
+/// Canonical spelling compared by `below`: `/path` here, `file://host/path` elsewhere.
+pub fn FileAddress.key(a: FileAddress) -> str {
+    match a.authority {
+        .Local => a.path.clone(),
+        .Host(host) => if a.is_root() { "file://$host" } else { "file://$host${a.path}" },
+    }
+}
+
+/// The rest of `key` below `prefix`, when `key` is `prefix` or a `/`-delimited descendant.
+pub fn below(key: str, prefix: str) -> Option<str> {
+    let .Some(rest) = text.strip_prefix(key, prefix) else { return .None }
+    if rest.is_empty() { return .Some(rest) }
+    text.strip_prefix(rest, "/")
+}
+
+test "links and config prefixes share one key" {
+    assert FileAddress.from_link("///home/me/../x%20y/")? == (FileAddress { authority: .Local, path: "/home/x y" }, true)
+    assert FileAddress.from_link("//C:/notes")?.0.key() == "/C:/notes"
+    assert FileAddress.from_link("//Host/Share")?.0.key() == "file://host/Share"
+    assert FileAddress.from_config("file://wsl$/x")?.key() == "file://wsl$$/x"
+    assert FileAddress.from_config("c:\\vault")?.key() == "/C:/vault"
+    assert (try FileAddress.from_config("//a/b")).err() == .Some(.AmbiguousUnc)
+    assert (try FileAddress.from_config("file:///a%2")).err() == .Some(.Escape)
+    assert (try FileAddress.from_config("/a/../b")).err() == .Some(.DotSegment)
+    assert below("/a/b", "/a") == .Some("b") && below("/ab", "/a") == .None
+    assert scheme_of("HTTPS://x") == .Some(("https", "//x")) && scheme_of("C:\\x") == .None
+}

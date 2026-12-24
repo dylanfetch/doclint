@@ -1,0 +1,280 @@
+/// Guarded model IDs, validated endpoints, scores, and the request with its replay key
+/// (`src/semantic/mod.rs`).
+namespace doclint.semantic
+
+/// Redacted failure; `message` is exactly what the Rust build prints after `doclint: error: `.
+@derive(Eq)
+pub struct SemanticError { pub message: str }
+
+/// Provider namespaces that bill a subscription seat or exist only inside an agent product, so
+/// no catalog price can bound their cost.
+priv fn blocked_namespaces() -> Vec<str> {
+    ["chatgpt", "claude-code", "claude-max", "codex-cli", "copilot", "cursor", "gemini-cli", "github-copilot", "openai-codex"]
+}
+
+/// Markers of subscription or agent-only models. A marker only matches whole tokens, so
+/// `subscriptions` or a `-max` family never match.
+priv fn blocked_markers() -> Vec<str> { ["agent-only", "claude-code", "codex-cli", "gemini-cli", "subscription"] }
+
+/// Why a model ID is not accepted for catalog rows, lookups, or inference.
+@derive(Eq)
+pub enum ModelRejection { Blank, Malformed, Blocked(str) }
+
+pub fn ModelRejection.message(r: ModelRejection) -> str {
+    let why = match r {
+        .Blank => "the model ID is blank",
+        .Malformed => "the model ID must be printable ASCII without spaces",
+        .Blocked(marker) => "the model ID matches the subscription or agent-only marker `$marker`",
+    }
+    "$why; pick a pay-as-you-go decision model listed by `doclint models`"
+}
+
+/// Model ID that passed the guard; `ModelId.parse` is its only constructor.
+@derive(Eq, Ord)
+pub struct ModelId { priv raw: str }
+
+/// Printable ASCII without spaces, at least one byte.
+pub fn is_graphic(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b >= 127 { return false }
+    }
+    !s.is_empty()
+}
+
+pub fn ModelId.parse(id: str) -> ModelId fails { ModelRejection } {
+    if doclint.text.is_blank(id) { fail .Blank }
+    if !is_graphic(id) { fail .Malformed }
+    let lowered = doclint.text.ascii_lower(id)
+    // `~provider/model` is an alias of a provider's model, not another namespace.
+    let lower = doclint.text.strip_prefix(lowered, "~") ?? lowered.clone()
+    if doclint.text.split_once(lower, "/") is .Some(parts) {
+        for n in blocked_namespaces() { if parts.0 == n { fail .Blocked(n.clone()) } }
+    }
+    // One delimiter between tokens, so a marker matches a run of whole tokens.
+    let tokens = "-"
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        tokens.push_byte(if b == '/' || b == ':' || b == '_' || b == '.' { '-' } else { b })
+    }
+    tokens.push("-")
+    for m in blocked_markers() { if tokens.contains("-$m-") { fail .Blocked(m.clone()) } }
+    ModelId { raw: id.clone() }
+}
+
+pub fn ModelId.as_str(m: ModelId) -> view str { m.raw }
+
+/// Why an origin is not accepted. No variant carries the rejected text, which may hold
+/// credentials.
+@derive(Copy, Eq)
+pub enum EndpointError { Malformed, UnsupportedScheme, Credentials, NotBareOrigin, InvalidPort, InsecureRemote, NotLoopback }
+
+pub fn EndpointError.message(e: EndpointError) -> str {
+    match e {
+        .Malformed => "the origin is not a URL; write it as `https://host[:port]`",
+        .UnsupportedScheme => "the origin must start with `https://` or `http://`",
+        .Credentials => "the origin must not embed a user name or password",
+        .NotBareOrigin => "the origin must be `scheme://host[:port]` without a path, query, or fragment",
+        .InvalidPort => "the origin's port must be a number from 1 to 65535",
+        .InsecureRemote => "plain `http://` is only allowed for `127.0.0.1`, `localhost`, and `[::1]`; use `https://`",
+        .NotLoopback => "only `127.0.0.1`, `localhost`, and `[::1]` origins are allowed here",
+    }
+}
+
+/// Trust class, which decides credentials, privacy fields, and proxies: `OpenRouter` is exactly
+/// `https://openrouter.ai` on port 443 and the only origin that receives the API key.
+@derive(Copy, Eq)
+pub enum EndpointKind { OpenRouter, Remote, Loopback }
+
+/// Validated base origin of a decision server; every route is built from it.
+@derive(Eq)
+pub struct Endpoint { priv origin: str, priv kind: EndpointKind }
+
+pub fn Endpoint.openrouter() -> Endpoint { Endpoint { origin: "https://openrouter.ai", kind: .OpenRouter } }
+pub fn Endpoint.origin(e: Endpoint) -> view str { e.origin }
+pub fn Endpoint.kind(e: Endpoint) -> EndpointKind { e.kind }
+/// Absolute URL of a fixed route that starts with `/`.
+pub fn Endpoint.url(e: Endpoint, route: str) -> str { "${e.origin}$route" }
+
+/// End of the authority at the start of `s`, by the rules of the `http` crate; `None` when it
+/// is invalid.
+priv fn authority_end(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let end = s.len()
+    let colons: u64 = 0
+    let percent = false
+    let opened = false
+    let closed = false
+    let at_sign: Option<u64> = .None
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+        if b == '%' {
+            percent = true
+        } else if b == ':' {
+            if colons >= 8 { return .None }
+            colons += 1
+        } else if b == '[' {
+            if percent || opened { return .None }
+            opened = true
+        } else if b == ']' {
+            if !opened || closed { return .None }
+            closed = true
+            colons = 0
+            percent = false
+        } else if b == '@' {
+            at_sign = .Some(i)
+            colons = 0
+            percent = false
+        } else if b <= 32 || b >= 127 || b == '"' || b == '<' || b == '>' || b == '\\' || b == '^' || b == '`'
+            || b == '{' || b == '|' || b == '}' {
+            return .None
+        }
+    }
+    if opened != closed || colons > 1 || percent { return .None }
+    if at_sign is .Some(at) && at + 1 == end { return .None }
+    .Some(end)
+}
+
+/// Whether `s` starts with a scheme and `://`.
+priv fn has_scheme(s: str) -> bool {
+    let .Some(at) = doclint.text.find(s, "://") else { return false }
+    for i in 0..at {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return false }
+    }
+    true
+}
+
+/// Rust's `str::parse::<u16>`, where a leading `+` is allowed.
+priv fn parse_port(raw: str) -> Option<u64> {
+    let digits = doclint.text.strip_prefix(raw, "+") ?? raw.clone()
+    if digits.is_empty() { return .None }
+    let port: u64 = 0
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
+        port = port * 10 + (digits.byte(i) - '0').to_u64()
+        if port > 65535 { return .None }
+    }
+    .Some(port)
+}
+
+/// Parses `scheme://host[:port]`, requiring HTTPS for every host but the loopback names.
+pub fn Endpoint.parse(origin: str) -> Endpoint fails { EndpointError } {
+    if origin.contains("#") { fail .NotBareOrigin }
+    let lower = doclint.text.ascii_lower(origin)
+    let https = lower.starts_with("https://")
+    if !https && !lower.starts_with("http://") {
+        // A path or an authority alone is a valid URI without a scheme.
+        let bare = origin.starts_with("/") || has_scheme(origin) || authority_end(origin) == .Some(origin.len())
+        if bare { fail .UnsupportedScheme }
+        fail .Malformed
+    }
+    let rest = doclint.text.tail(origin, if https { 8 } else { 7 })
+    let .Some(end) = authority_end(rest) else { fail .Malformed }
+    if end == 0 { fail .Malformed }
+    for i in end..rest.len() {
+        let b = rest.byte(i)
+        if b <= 32 || b == 127 { fail .Malformed }
+    }
+    let authority = doclint.text.cut(rest, 0, end)
+    if authority.contains("@") { fail .Credentials }
+    if end < rest.len() && doclint.text.tail(rest, end) != "/" { fail .NotBareOrigin }
+    let host_len = if authority.starts_with("[") { (doclint.text.find(authority, "]") ?? 0) + 1 }
+        else { doclint.text.find(authority, ":") ?? authority.len() }
+    let host = doclint.text.ascii_lower(authority[..host_len])
+    let port: Option<u64> = .None
+    if host_len < authority.len() {
+        let .Some(text) = doclint.text.strip_prefix(doclint.text.tail(authority, host_len), ":") else { fail .InvalidPort }
+        port = parse_port(text)
+        if port is .None | .Some(0) { fail .InvalidPort }
+    }
+    let default_port: u64 = if https { 443 } else { 80 }
+    let kind: EndpointKind = if host == "127.0.0.1" || host == "localhost" || host == "[::1]" { .Loopback }
+        else if !https { fail .InsecureRemote }
+        else if host == "openrouter.ai" && (port ?? 443) == 443 { .OpenRouter }
+        else { .Remote }
+    let out = if https { "https://$host" } else { "http://$host" }
+    if port is .Some(p) && p != default_port { out.push(":$p") }
+    Endpoint { origin: out, kind }
+}
+
+/// Parses an origin that must be one of the loopback names.
+pub fn Endpoint.parse_loopback(origin: str) -> Endpoint fails { EndpointError } {
+    let e = Endpoint.parse(origin)?
+    if e.kind != .Loopback { fail .NotLoopback }
+    e
+}
+
+/// Calibrated probability in `[0, 1]` that the defect is present; `-0.0` is folded to `0.0`.
+@derive(Copy, Eq, Ord)
+pub struct Score { priv value: f64 }
+
+pub fn Score.new(value: f64) -> Option<Score> {
+    if value >= 0.0 && value <= 1.0 { .Some(Score { value: value + 0.0 }) } else { .None }
+}
+pub fn Score.get(s: Score) -> f64 { s.value }
+/// Decision boundary shared by `check --semantic` and `lint-rubric`: one half is the defect.
+pub fn Score.is_defect(s: Score) -> bool { s.value >= 0.5 }
+pub fn Score.text(s: Score) -> str { plain_f64(s.value) }
+
+/// Version tag hashed into every key; change it whenever the hashed fields or the wire payload
+/// change meaning.
+priv const INFERENCE_KEY_VERSION: str = "doclint-inference-v1"
+pub const QUESTION_KEY: str = "defect"
+pub const QUESTION_TYPE: str = "noul"
+
+/// Lowercase hexadecimal SHA-256 of `fields`, each prefixed with its length so that adjacent
+/// fields never share a boundary.
+pub fn digest(fields: Vec<str>) -> str {
+    let framed = std.bytes.Bytes.new()
+    for f in fields {
+        framed.push_u64_le(f.len())
+        framed.push_str(f)
+    }
+    std.enc.hex_str(std.crypto.sha256(framed))
+}
+
+/// Whether `s` is a digest as `digest` prints it.
+pub fn is_digest(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// One binary defect question about one assembled state, ready to replay or dispatch.
+pub struct DecisionRequest {
+    pub endpoint: Endpoint
+    pub model: ModelId
+    pub instructions: str
+    pub when_true: str
+    pub when_false: str
+    pub state: str
+}
+
+/// `provider.data_collection`; every endpoint but loopback must deny retention.
+priv fn data_collection(r: DecisionRequest) -> str { if r.endpoint.kind == .Loopback { "" } else { "deny" } }
+
+/// Replay key (`inference_sha256`); equal keys are the same inference. Rule identity, severity,
+/// messages, budgets, prices, and credentials are not inputs.
+pub fn DecisionRequest.inference_key(r: DecisionRequest) -> str {
+    digest([
+        INFERENCE_KEY_VERSION, r.endpoint.origin.clone(), r.model.raw.clone(), QUESTION_KEY, QUESTION_TYPE,
+        r.instructions.clone(), r.when_true.clone(), r.when_false.clone(), r.state.clone(), data_collection(r),
+    ])
+}
+
+/// JSON body of `POST /api/v1/decisions`, with keys in the sorted order `serde_json` gives them.
+pub fn DecisionRequest.body(r: DecisionRequest) -> str {
+    let policy = data_collection(r)
+    let provider = if policy.is_empty() { "" } else { "\"provider\":{\"data_collection\":${doclint.json.quote(policy)}}," }
+    let criteria = "{\"false\":${doclint.json.quote(r.when_false)},\"true\":${doclint.json.quote(r.when_true)}}"
+    let question = "{\"criteria\":$criteria,\"instructions\":${doclint.json.quote(r.instructions)},\"type\":${doclint.json.quote(QUESTION_TYPE)}}"
+    "{\"model\":${doclint.json.quote(r.model.raw)},$provider\"questions\":{${doclint.json.quote(QUESTION_KEY)}:$question},\"state\":${doclint.json.quote(r.state)}}"
+}

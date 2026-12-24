@@ -1,0 +1,327 @@
+/// YAML 1.2 frontmatter (`src/markdown/frontmatter.rs`). Finding the delimiters decides where the
+/// body starts, whether or not the YAML between them is valid. Offsets and lines are those of the
+/// whole document.
+namespace doclint.markdown
+
+/// Index into the entries of a parsed block; `None` when absent, invalid, or undeclared.
+pub fn FrontmatterState.find(f: FrontmatterState, key: str) -> Option<u64> {
+    if f is .Parsed { entries, .. } {
+        for i in 0..entries.len() { if entries[i].key == key { return .Some(i) } }
+    }
+    .None
+}
+
+/// `Number` accepts integers and floats, and `Date` a string that holds a real calendar date.
+/// `Null` satisfies no type.
+pub fn FrontmatterValue.matches_type(v: FrontmatterValue, expected: doclint.FrontmatterType) -> bool {
+    match expected {
+        .String => v is .String(_),
+        .Int => v is .Int(_),
+        .Float => v is .Float(_),
+        .Number => v is .Int(_) || v is .Float(_),
+        .Bool => v is .Bool(_),
+        .List => v is .List(_),
+        .Map => v is .Map(_),
+        .Date => match v { .String(s) => is_calendar_date(s), _ => false },
+    }
+}
+
+/// Whether `s` is a `YYYY-MM-DD` date of the proleptic Gregorian calendar.
+pub fn is_calendar_date(s: str) -> bool {
+    if s.len() != 10 { return false }
+    for i in 0..10 {
+        let ok = if i == 4 || i == 7 { s.byte(i) == '-' } else { std.text.is_ascii_digit(s.byte(i)) }
+        if !ok { return false }
+    }
+    let year = std.num.parse_u64(s[0..4]) ?? 0
+    let month = std.num.parse_u64(s[5..7]) ?? 0
+    let day = std.num.parse_u64(s[8..10]) ?? 0
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days: u64 = if month == 0 || month > 12 { 0 }
+        else if month == 2 { if leap { 29 } else { 28 } }
+        else if month == 4 || month == 6 || month == 9 || month == 11 { 30 }
+        else { 31 }
+    day >= 1 && day <= days
+}
+
+/// Length of a leading byte-order mark, which precedes the opening delimiter.
+priv fn bom_length(source: str) -> u64 { if source.starts_with("\u{feff}") { 3 } else { 0 } }
+
+/// Block found by its delimiters.
+@derive(Copy, Eq)
+priv struct Block {
+    /// Text between the delimiter lines.
+    yaml: doclint.text.Range
+    /// Offset after the closing line, or after the opening one when nothing closes the block.
+    body_start: u64
+    closed: bool
+}
+
+/// Finds the block that a `---` line at the very start of `source` opens.
+priv fn locate_block(source: str) -> Option<Block> {
+    let start = bom_length(source)
+    let (opener_end, yaml_start) = line_at(source, start)
+    if !is_delimiter(source, start, opener_end) || yaml_start == opener_end { return .None }
+    let cursor = yaml_start
+    while cursor < source.len() {
+        let (end, next) = line_at(source, cursor)
+        if is_delimiter(source, cursor, end) {
+            return .Some(Block { yaml: doclint.text.range(yaml_start, cursor), body_start: next, closed: true })
+        }
+        cursor = next
+    }
+    .Some(Block { yaml: doclint.text.range(yaml_start, yaml_start), body_start: yaml_start, closed: false })
+}
+
+/// End of the line at `from` without its terminator, and the start of the next line.
+priv fn line_at(source: str, from: u64) -> (u64, u64) {
+    let b: [u8] = source
+    let i = from
+    while i < b.len() && b[i] != '\n' && b[i] != '\r' { i += 1 }
+    if i == b.len() { return (i, i) }
+    (i, if b[i] == '\r' && i + 1 < b.len() && b[i + 1] == '\n' { i + 2 } else { i + 1 })
+}
+
+priv fn is_delimiter(source: str, from: u64, to: u64) -> bool {
+    let end = to
+    while end > from && (source.byte(end - 1) == ' ' || source.byte(end - 1) == '\t') { end -= 1 }
+    source[from..end] == "---"
+}
+
+/// What makes a block invalid, and where.
+@derive(Eq)
+priv struct Defect { message: str, offset: u64 }
+
+priv fn parse_frontmatter(source: str, index: LineIndex) -> FrontmatterState {
+    let .Some(block) = locate_block(source) else { return .Absent }
+    let body_start = block.body_start
+    try {
+        if !block.closed {
+            fail Defect { message: "frontmatter opened by `---` is never closed by a `---` line", offset: bom_length(source) }
+        }
+        let links: Vec<FrontmatterWikilink> = []
+        let entries = read_yaml(source, index, block.yaml, mut links)?
+        .Parsed { entries, wikilinks: links, body_start }
+    } catch {
+        Defect { message, offset } => .Invalid { message, line: index.line(offset), body_start },
+    }
+}
+
+/// State of the conversion from the YAML tree to frontmatter values.
+priv struct Mapper {
+    doc: yaml.Doc
+    /// Range of every node in the document, by tape index.
+    places: Vec<doclint.text.Range>
+    /// Nodes that aliases may still copy.
+    alias_budget: u64
+    links: Vec<FrontmatterWikilink>
+}
+
+priv fn read_yaml(source: str, index: LineIndex, at: doclint.text.Range, mut links: Vec<FrontmatterWikilink>) -> Vec<FrontmatterEntry> fails { Defect } {
+    let text: view str = source[at.from..at.to]
+    let doc = yaml.parse_all_with(text, yaml_options(true)) catch { e => { fail yaml_defect(e, text, at.from) } }
+    if doc.doc_count() == 0 { return [] }
+    // Every syntax error outranks a duplicate key, so keys are checked in a second parse.
+    let _ = yaml.parse_all_with(text, yaml_options(false)) catch { e => { fail yaml_defect(e, text, at.from) } }
+    let (places, second) = locate_nodes(doc, text, at.from)
+    if doc.doc_count() > 1 { fail Defect { message: "frontmatter must hold a single YAML document", offset: second } }
+    let .Some(root) = doc.doc_root(0) else { return [] }
+    let m = Mapper { doc: move doc, places: move places, alias_budget: 100_000, links: [] }
+    if !(m.doc.kind(root) is .Map) {
+        fail Defect { message: "frontmatter must be a YAML mapping of keys to values", offset: m.places[root.idx.to_u64()].from }
+    }
+    let entries = map_entries(mut m, source, index, root, .None, .None)?
+    links = std.mem.take(mut m.links)
+    entries
+}
+
+priv fn yaml_options(allow_duplicate_keys: bool) -> yaml.Options {
+    yaml.Options { allow_duplicate_keys, validate_aliases: true, max_depth: 1000, ..yaml.Options.default() }
+}
+
+/// Entries of the mapping `id`. `key` is the top-level key above it and `alias` the alias it was
+/// reached through; neither is set for the root.
+priv fn map_entries(
+    mut m: Mapper, source: str, index: LineIndex, id: yaml.NodeId, key: Option<str>, alias: Option<doclint.text.Range>,
+) -> Vec<FrontmatterEntry> fails { Defect } {
+    let entries: Vec<FrontmatterEntry> = []
+    let next = m.doc.first_child(id)
+    while next is .Some(key_node) {
+        let start = m.places[key_node.idx.to_u64()].from
+        let .Some(name) = key_text(m, key_node) else { fail Defect { message: "frontmatter keys must be strings", offset: start } }
+        let .Some(value_node) = m.doc.next_child(id, key_node) else { break }
+        let value = node_value(mut m, source, index, value_node, if key.is_none() { .Some(name.clone()) } else { .None }, alias)?
+        entries.push(FrontmatterEntry { key: name, value, line: index.line(start) })
+        next = m.doc.next_child(id, value_node)
+    }
+    entries
+}
+
+priv fn key_text(m: Mapper, id: yaml.NodeId) -> Option<str> {
+    let .Some(target) = m.doc.resolve(id) else { return .None }
+    if !(m.doc.kind(target) is .Scalar) { return .None }
+    match scalar_value(m.doc, target) { .Some(.String(s)) => .Some(s.clone()), _ => .None }
+}
+
+/// Value of the node `id`. Wikilinks in strings are collected for the top-level key `scan`; an
+/// alias passes its own range on, because the nodes it copies keep the place of the original.
+priv fn node_value(
+    mut m: Mapper, source: str, index: LineIndex, id: yaml.NodeId, scan: Option<str>, alias: Option<doclint.text.Range>,
+) -> FrontmatterValue fails { Defect } {
+    let place = m.places[id.idx.to_u64()]
+    let target = id
+    let from_alias = alias
+    if m.doc.kind(id) is .Alias {
+        if from_alias.is_none() { from_alias = .Some(place) }
+        let .Some(found) = m.doc.resolve(id) else { fail unresolved(place.from) }
+        // An alias inside its own anchor names a node that is not complete.
+        if found.idx < id.idx && id.idx < m.doc.subtree_end(found) { fail unresolved(place.from) }
+        target = found
+    }
+    if from_alias is .Some(origin) {
+        if m.alias_budget == 0 {
+            fail Defect {
+                message: "invalid YAML: alias expansion exceeded the maximum node budget (possible billion-laughs attack)",
+                offset: origin.from,
+            }
+        }
+        m.alias_budget -= 1
+    }
+    match m.doc.kind(target) {
+        .Map => .Map(map_entries(mut m, source, index, target, .Some(""), from_alias)?),
+        .Seq => {
+            let items: Vec<FrontmatterItem> = []
+            let next = m.doc.first_child(target)
+            while next is .Some(item) {
+                let value = node_value(mut m, source, index, item, scan, from_alias)?
+                items.push(FrontmatterItem { value, line: index.line(m.places[item.idx.to_u64()].from) })
+                next = m.doc.next_child(target, item)
+            }
+            .List(items)
+        },
+        _ => {
+            let .Some(value) = scalar_value(m.doc, target) else { fail unresolved(place.from) }
+            if value is .String(s) {
+                if scan is .Some(key) { collect_links(mut m.links, source, index, s, place, key, from_alias) }
+            }
+            value
+        },
+    }
+}
+
+priv fn unresolved(offset: u64) -> Defect { Defect { message: "frontmatter holds a YAML value that cannot be resolved", offset } }
+
+/// Core-schema value of a scalar; `None` when its content does not fit its `!!type` tag.
+priv fn scalar_value(doc: yaml.Doc, id: yaml.NodeId) -> Option<FrontmatterValue> {
+    let text = doc.as_str(id) ?? ""
+    if !(doc.scalar_style(id) is .Plain) { return .Some(.String(text)) }
+    let tag = match doc.tag(id) { .Some(bytes) => std.text.from_utf8_lossy(bytes), .None => "" }
+    if text.is_empty() && !tag.starts_with("tag:yaml.org,2002:") { return .Some(.Null) }
+    if tag == "tag:yaml.org,2002:str" { return .Some(.String(text)) }
+    if tag == "tag:yaml.org,2002:null" { return if text == "~" || text == "null" { .Some(.Null) } else { .None } }
+    if tag == "tag:yaml.org,2002:bool" {
+        return if text == "true" { .Some(.Bool(true)) } else if text == "false" { .Some(.Bool(false)) } else { .None }
+    }
+    if tag == "tag:yaml.org,2002:int" { return match decimal(text) { .Some(n) => .Some(.Int(n)), .None => .None } }
+    if tag == "tag:yaml.org,2002:float" { return match float(text) { .Some(x) => .Some(.Float(x)), .None => .None } }
+    if tag.starts_with("tag:yaml.org,2002:") { return .None }
+    .Some(plain_value(text))
+}
+
+/// Types an untagged plain scalar as `saphyr` does, which also takes a sign-free `0x` or `0o`
+/// integer and any float that Rust parses.
+priv fn plain_value(text: str) -> FrontmatterValue {
+    if text == "~" || text == "null" || text == "Null" || text == "NULL" { return .Null }
+    if text == "true" || text == "True" || text == "TRUE" { return .Bool(true) }
+    if text == "false" || text == "False" || text == "FALSE" { return .Bool(false) }
+    if (text.starts_with("0x") || text.starts_with("0o")) && text.len() > 2 {
+        let digits: view str = text[2..]
+        if std.text.is_ascii_alnum(digits.byte(0)) {
+            let radix: u8 = if text.byte(1) == 'x' { 16 } else { 8 }
+            if (try std.num.parse_i64_radix(digits, radix)).ok() is .Some(n) { return .Int(n) }
+        }
+    }
+    if decimal(text) is .Some(n) { return .Int(n) }
+    if float(text) is .Some(x) { return .Float(x) }
+    .String(text.clone())
+}
+
+/// An optional sign and digits, within 64 bits.
+priv fn decimal(text: str) -> Option<i64> {
+    let start: u64 = if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }
+    if start == text.len() || digits_end(text, start) != text.len() { return .None }
+    (try std.num.parse_i64(if text.starts_with("+") { text[1..] } else { text[0..] })).ok()
+}
+
+priv fn digits_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn float(text: str) -> Option<f64> {
+    let negative = text.starts_with("-")
+    let start: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let rest: view str = text[start..]
+    if rest == ".inf" || rest == ".Inf" || rest == ".INF" {
+        return .Some(if negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+    }
+    if text == ".nan" || text == ".NaN" || text == ".NAN" { return .Some(std.f64.NAN) }
+    let i = digits_end(text, start)
+    let digits = i - start
+    if i < text.len() && text.byte(i) == '.' {
+        let end = digits_end(text, i + 1)
+        digits += end - i - 1
+        i = end
+    }
+    if digits == 0 { return .None }
+    if i < text.len() && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        i += 1
+        if i < text.len() && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+        let end = digits_end(text, i)
+        if end == i { return .None }
+        i = end
+    }
+    if i != text.len() { return .None }
+    (try std.num.parse_f64(text)).ok()
+}
+
+/// Records the wikilinks of the decoded string `text`, written at `place`.
+///
+/// The brackets of both spellings are paired in order. When decoding adds brackets or changes the
+/// text of a link, its place is the whole value, or the alias that copied it.
+priv fn collect_links(
+    mut links: Vec<FrontmatterWikilink>, source: str, index: LineIndex, text: str, place: doclint.text.Range, key: str,
+    alias: Option<doclint.text.Range>,
+) {
+    let found = scan_wikilinks(text)
+    if found.is_empty() { return }
+    let raw: view str = text_at(source, place)
+    let decoded_brackets = brackets(text)
+    let raw_brackets = brackets(raw)
+    let aligned = alias.is_none() && decoded_brackets.len() == raw_brackets.len()
+    let i: u64 = 0
+    for link in found {
+        let spelling: view str = text[link.bytes.from..link.bytes.to]
+        let prefix: u64 = if link.embed { 1 } else { 0 }
+        let bytes = alias ?? place
+        let provenance: SpanProvenance = .EnclosingValue
+        if aligned {
+            while decoded_brackets[i] != link.bytes.from + prefix { i += 1 }
+            let at = raw_brackets[i]
+            i += 1
+            if at >= prefix && std.text.matches_at(raw, at - prefix, spelling) {
+                let start = place.from + at - prefix
+                bytes = doclint.text.range(start, start + spelling.len())
+                provenance = .Exact
+            }
+        }
+        links.push(FrontmatterWikilink { key: key.clone(), link: placed_wikilink(link, index.span(source, bytes)), provenance })
+    }
+}
+
+priv fn brackets(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.len() { if s.byte(i) == '[' { out.push(i) } }
+    out
+}

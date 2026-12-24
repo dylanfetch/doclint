@@ -1,0 +1,55 @@
+/// HTML character references, decoded as the `html-escape` 0.3 crate does.
+namespace doclint.workspace
+
+/// Text of the digits after `&#`: a Unicode scalar value that is no C0 control, except ASCII
+/// whitespace.
+priv fn numeric_entity(body: str) -> Option<str> {
+    let hex = body.starts_with("x") || body.starts_with("X")
+    let base: u64 = if hex { 16 } else { 10 }
+    let i: u64 = if hex { 1 } else { 0 }
+    if i == body.len() { return .None }
+    let value: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        let digit: u8 = if std.text.is_ascii_digit(b) { b - '0' }
+            else if hex && b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if hex && b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        value = value * base + digit.to_u64()
+        if value > 0x10FFFF { return .None }
+        i += 1
+    }
+    if value >= 0xD800 && value <= 0xDFFF { return .None }
+    if value < 32 && value != 9 && value != 10 && value != 12 && value != 13 { return .None }
+    .Some(std.text.from_scalar(value.to_u32()))
+}
+
+/// Decodes every exact `&name;`, `&#10;`, and `&#x0A;` reference once; anything else stays.
+pub fn decode_html_entities(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    let copied: u64 = 0
+    let next = doclint.text.find_byte(raw, '&', 0)
+    while next is .Some(start) {
+        let end = start + 1
+        while end < raw.len() && raw.byte(end) != ';' && raw.byte(end) != '&' { end += 1 }
+        if end == raw.len() { break }
+        if raw.byte(end) == ';' {
+            let body = doclint.text.cut(raw, start + 1, end)
+            let value = if body.starts_with("#") { numeric_entity(doclint.text.tail(body, 1)) } else { doclint.cmark.named_entity(body) }
+            if value is .Some(text) {
+                out.push(raw[copied..start])
+                out.push(text)
+                copied = end + 1
+            }
+        }
+        next = doclint.text.find_byte(raw, '&', end)
+    }
+    out.push(raw[copied..])
+    out
+}
+
+test "references decode once, and loose spellings stay" {
+    assert decode_html_entities("a &amp; b &lt;x&gt; caf&eacute; &#233;&#xE9;") == "a & b <x> caf\u{e9} \u{e9}\u{e9}"
+    assert decode_html_entities("&amp;lt; &amp &nope; &; &#; &#x; &#0; &#xD800; &#+9;") == "&lt; &amp &nope; &; &#; &#x; &#0; &#xD800; &#+9;"
+    assert decode_html_entities("&&amp;&#9;&#99999999999;&NotSubset;") == "&&\t&#99999999999;\u{2282}\u{20d2}"
+}

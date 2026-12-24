@@ -1,0 +1,255 @@
+/// Characters, entities, escapes, and link labels (`entities.rs`, `puncttable.rs`,
+/// `linklabel.rs`).
+namespace doclint.cmark
+
+/// Index of the inclusive range that holds `c` in a list of first and last scalars.
+priv fn in_ranges(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len() / 2
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c < table[mid * 2] { hi = mid } else if c > table[mid * 2 + 1] { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+/// CommonMark punctuation: Unicode categories `P` and `S`.
+priv fn is_punctuation(c: u32) -> bool { if c < 128 { is_punct(c.to_u8()) } else { in_ranges(PUNCTUATION, c) } }
+
+/// Form two labels share when they match: full Unicode case folding.
+priv fn fold_label(label: str) -> str {
+    let out = std.text.with_capacity(label.len())
+    for c in label.chars() {
+        if c < 128 {
+            out.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+            continue
+        }
+        let lo: u64 = 0
+        let hi: u64 = FOLD_FROM.len
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if FOLD_FROM[mid] < c { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < FOLD_FROM.len && FOLD_FROM[lo] == c {
+            for i in lo * 3..lo * 3 + 3 { if FOLD_TO[i] != 0 { out.push_scalar(FOLD_TO[i]) } }
+        } else {
+            out.push_scalar(std.text.fold_char(std.text.Char(c)))
+        }
+    }
+    out
+}
+
+/// A character reference: the offset after its `;` and one or two scalars.
+@derive(Copy, Eq)
+priv struct Entity {
+    end: u64
+    first: u32
+    second: u32 = 0
+}
+
+priv fn push_entity(mut out: str, e: Entity) {
+    out.push_scalar(e.first)
+    if e.second != 0 { out.push_scalar(e.second) }
+}
+
+/// Reads the character reference whose `&` is at `from`.
+priv fn scan_entity(b: [u8], from: u64) -> Option<Entity> {
+    let i = from + 1
+    if at(b, i) == '#' {
+        i += 1
+        let hex = at(b, i) == 'x' || at(b, i) == 'X'
+        if hex { i += 1 }
+        let digits = i
+        let limit: u64 = if hex { 6 } else { 7 }
+        let value: u32 = 0
+        while i < b.len() && i - digits < limit {
+            let c = b[i]
+            if std.text.is_ascii_digit(c) {
+                value = value * (if hex { 16 } else { 10 }) + (c - '0').to_u32()
+            } else if hex && std.text.is_ascii_alpha(c) && (c | 32) <= 'f' {
+                value = value * 16 + ((c | 32) - 'a').to_u32() + 10
+            } else {
+                break
+            }
+            i += 1
+        }
+        if i == digits || at(b, i) != ';' { return .None }
+        let valid = value != 0 && value <= 0x10FFFF && !(value >= 0xD800 && value <= 0xDFFF)
+        return .Some(Entity { end: i + 1, first: if valid { value } else { 0xFFFD } })
+    }
+    while i < b.len() && std.text.is_ascii_alnum(b[i]) { i += 1 }
+    if at(b, i) != ';' { return .None }
+    match find_entity(b[from + 1..i]) {
+        .Some(n) => .Some(Entity { end: i + 1, first: ENTITY_VALUES[n * 2], second: ENTITY_VALUES[n * 2 + 1] }),
+        .None => .None,
+    }
+}
+
+priv fn find_entity(name: [u8]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = ENTITY_NAMES.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        // Compares byte by byte, in place.
+        let n = ENTITY_NAMES[mid].len()
+        let i: u64 = 0
+        while i < n && i < name.len() && ENTITY_NAMES[mid].byte(i) == name[i] { i += 1 }
+        if i == n && i == name.len() { return .Some(mid) }
+        if i == name.len() || (i < n && ENTITY_NAMES[mid].byte(i) > name[i]) { hi = mid } else { lo = mid + 1 }
+    }
+    .None
+}
+
+/// Decodes the named character reference `name` (without `&` and `;`), case-sensitively.
+pub fn named_entity(name: str) -> Option<str> {
+    let .Some(n) = find_entity(name) else { return .None }
+    let out = ""
+    push_entity(mut out, Entity { end: 0, first: ENTITY_VALUES[n * 2], second: ENTITY_VALUES[n * 2 + 1] })
+    .Some(out)
+}
+
+/// `s[r]` without its backslash escapes, character references, and carriage returns. In a
+/// table, `\\|` is an escaped pipe.
+priv fn unescape(s: str, r: doclint.text.Range, table: bool) -> str {
+    let whole: [u8] = s
+    let b = whole[..r.to]
+    let out = std.text.with_capacity(r.len())
+    let mark = r.from
+    let i = r.from
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && table && at(b, i + 1) == '\\' && at(b, i + 2) == '|' {
+            out.push(s[mark..i])
+            mark = i + 2
+            i += 3
+        } else if c == '\\' && is_punct(at(b, i + 1)) {
+            out.push(s[mark..i])
+            mark = i + 1
+            i += 2
+        } else if c == '&' {
+            if scan_entity(b, i) is .Some(e) {
+                out.push(s[mark..i])
+                push_entity(mut out, e)
+                i = e.end
+                mark = i
+            } else {
+                i += 1
+            }
+        } else if c == '\r' {
+            out.push(s[mark..i])
+            i += 1
+            mark = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[mark..r.to])
+    out
+}
+
+/// What a link label does at a line break.
+@derive(Copy, Eq)
+priv enum LineBreaks {
+    /// The label ends without a match.
+    Refuse
+    /// It continues after the container prefixes of the next line.
+    Continue
+    /// Like `Continue`, unless the next line starts another block.
+    ContinueParagraph
+}
+
+@derive(Eq)
+priv struct Label {
+    /// Offset after the closing bracket.
+    end: u64
+    text: str
+}
+
+/// Reads a link label whose `[` ends at `from`, with its whitespace collapsed.
+priv fn scan_label(mut t: Tree, s: str, from: u64, breaks: LineBreaks) -> Option<Label> {
+    let b: [u8] = s
+    let table = in_table(t)
+    let ix = from
+    let mark = from
+    let blank = true
+    let characters: u64 = 0
+    let text = ""
+    loop {
+        if characters >= 1000 || ix >= b.len() { return .None }
+        let c = b[ix]
+        if c == '[' { return .None }
+        if c == ']' { break }
+        if c == '|' && table && ix != from && b[ix - 1] == '\\' {
+            text.push(s[mark..ix - 1])
+            text.push("|")
+            ix += 1
+            mark = ix
+            blank = false
+        } else if c == '\\' && table && at(b, ix + 1) == '|' {
+            text.push(s[mark..ix])
+            text.push("|")
+            ix += 2
+            characters += 1
+            mark = ix
+            blank = false
+        } else if c == '\\' && ix + 1 >= b.len() {
+            return .None
+        } else if c == '\\' && is_punct(b[ix + 1]) {
+            ix += 2
+            characters += 2
+            blank = false
+        } else if is_ws(c) {
+            let start = ix
+            let plain = true
+            let line_breaks: u64 = 0
+            while ix < b.len() && is_ws(b[ix]) {
+                if after_eol(b, ix) is .Some(next) {
+                    line_breaks += 1
+                    if line_breaks > 1 { return .None }
+                    let .Some(after) = continue_label(mut t, s, next, breaks) else { return .None }
+                    ix = after
+                    plain = false
+                } else {
+                    if b[ix] != ' ' { plain = false }
+                    ix += 1
+                }
+            }
+            if plain && ix == start + 1 {
+                characters += 1
+            } else {
+                text.push(s[mark..start])
+                text.push(" ")
+                mark = ix
+                characters += ix - start
+            }
+        } else {
+            blank = false
+            ix += 1
+            if c >= 128 { characters += 1 }
+        }
+    }
+    if blank { return .None }
+    text.push(s[mark..ix])
+    let first: u64 = 0
+    let last = text.len()
+    while first < last && is_label_edge(text.byte(first)) { first += 1 }
+    while last > first && is_label_edge(text.byte(last - 1)) { last -= 1 }
+    .Some(Label { end: ix + 1, text: doclint.text.cut(text, first, last) })
+}
+
+priv fn is_label_edge(c: u8) -> bool { c == ' ' || c == '\r' || c == '\n' || c == '\t' }
+
+priv fn continue_label(mut t: Tree, s: str, from: u64, breaks: LineBreaks) -> Option<u64> {
+    match breaks {
+        .Refuse => .None,
+        .Continue => .Some(skip_containers(mut t, s, from)),
+        .ContinueParagraph => {
+            let b: [u8] = s
+            let line = line_start(from)
+            let same = scan_containers(mut t, mut line, b, false) == t.spine.len()
+            if scan_space(mut line, b, 4) { return .Some(line.ix) }
+            if interrupts_paragraph(mut t, s, line.ix, same) || (same && scan_setext(b, line.ix).is_some()) { return .None }
+            .Some(line.ix)
+        },
+    }
+}

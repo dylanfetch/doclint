@@ -1,0 +1,50 @@
+/// The expected values here were printed by the Rust build.
+namespace doclint.semantic
+
+test "floats print as Rust's Display and as serde_json" {
+    let rows: Vec<(f64, str, str)> = [
+        (0.0, "0", "0.0"), (1.0, "1", "1.0"), (0.5, "0.5", "0.5"), (0.00001, "0.00001", "0.00001"),
+        (0.0001, "0.0001", "0.0001"), (0.000015, "0.000015", "0.000015"), (0.000001, "0.000001", "1e-6"),
+        (0.0000001, "0.0000001", "1e-7"), (0.00000015, "0.00000015", "1.5e-7"),
+        (0.1 + 0.2, "0.30000000000000004", "0.30000000000000004"), (0.000123456, "0.000123456", "0.000123456"),
+    ]
+    for r in rows { assert (plain_f64(r.0), json_f64(r.0)) == (r.1.clone(), r.2.clone()) }
+    assert json_f64(1e16) == "1e+16" && json_f64(1e15) == "1000000000000000.0" && json_f64(100.0) == "100.0"
+    assert json_f64(1.8446744073709552e19) == "1.8446744073709552e+19" && plain_f64(1234.5) == "1234.5"
+}
+
+priv fn bits_of(token: str) -> u64 {
+    match read_number(token) { .Some(.Float(f)) => f.to_bits(), _ => 0 }
+}
+
+test "number tokens read to the same bits as serde_json" {
+    assert bits_of("0.30000000000000004") == 0x3fd3333333333334
+    assert bits_of("0.12345678901234567890123") == 0x3fbf9add3746f65f
+    // serde_json rounds this one up to 1, unlike a correctly rounded parser.
+    assert bits_of("0.9999999999999999") == 0x3ff0000000000000
+    assert bits_of("1.2345678901234567e-10") == 0x3de0f7bfe5e2538b
+    assert bits_of("0.7310585786300049") == 0x3fe764d4f5d5a2bd
+    assert bits_of("0.000012345678901234567") == 0x3ee9e409302678ba
+    assert bits_of("-0") == (- 0.0f64).to_bits() && bits_of("1E2") == (100.0f64).to_bits()
+    assert bits_of("18446744073709551616") == (18446744073709551616.0f64).to_bits()
+    assert read_number("18446744073709551615") is .Some(.Unsigned(n)) && n == std.u64.MAX
+    assert read_number("-9223372036854775808") is .Some(.Negative(n)) && n == std.i64.MIN
+    assert read_number("1e999").is_none() && bits_of("0e999") == 0 && bits_of("1e-999") == 0
+}
+
+test "strings escape like serde_json" {
+    assert doclint.json.quote("a\"b\\c\n\t\r\u{8}\u{c}\u{1}\u{1f}\u{7f}é") == "\"a\\\"b\\\\c\\n\\t\\r\\b\\f\\u0001\\u001f\u{7f}é\""
+}
+
+test "objects give the last duplicate, or none to a strict reader" {
+    let .Some(v) = parse_json("{\"a\":1,\"b\":2,\"a\":3}") else { assert false; return }
+    assert member(v, "a") is .Some(last) && u64_of(last) == .Some(3)
+    assert sole_member(v, "a").is_none() && sole_member(v, "b").is_some() && member(v, "c").is_none()
+    assert parse_json("{} x").is_none() && parse_json("").is_none()
+}
+
+test "I/O failures read like Rust's" {
+    assert doclint.git.io_text(std.sys.io(.NotFound, "")) == "No such file or directory (os error 2)"
+    assert doclint.git.io_text(std.sys.io(.NotDir, "")) == "Not a directory (os error 20)"
+    assert doclint.git.on_disk("/a", "b") == "/a/b" && doclint.git.on_disk("/a/", "b") == "/a/b" && doclint.git.on_disk("", "b") == "b"
+}

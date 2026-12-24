@@ -1,0 +1,126 @@
+/// Normalized repository-relative paths (`src/diagnostic.rs`, `RepoPath`).
+namespace doclint
+
+/// Validation failure when normalizing a `RepoPath`.
+@derive(Eq)
+pub enum RepoPathError {
+    Empty
+    NullByte
+    Absolute(str)
+    EscapesRoot(str)
+    InvalidUtf8
+}
+
+pub fn RepoPathError.message(e: RepoPathError) -> str {
+    match e {
+        .Empty => "repository path must not be empty or root-only",
+        .NullByte => "repository path must not contain NUL bytes",
+        .Absolute(raw) => "repository path `$raw` must be relative, not absolute",
+        .EscapesRoot(raw) => "repository path `$raw` escapes the repository root",
+        .InvalidUtf8 => "repository path is not valid UTF-8",
+    }
+}
+
+/// Forward-slash, non-empty, relative path without `.` or `..` segments. Ordered bytewise.
+@derive(Eq, Ord, Hash)
+pub struct RepoPath { priv raw: str }
+
+priv fn has_drive(p: str) -> bool {
+    p.len() >= 2 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':'
+}
+
+pub fn RepoPath.is_normalized(raw: str) -> bool {
+    if raw.is_empty() || raw.starts_with("/") || raw.ends_with("/") || raw.contains("\0")
+        || raw.contains("\\") || has_drive(raw) { return false }
+    for seg in raw.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+pub fn RepoPath.parse(raw: str) -> RepoPath fails { RepoPathError } {
+    if RepoPath.is_normalized(raw) { return RepoPath { raw: raw.clone() } }
+    normalize_segments([], raw)?
+}
+
+pub fn RepoPath.as_str(p: RepoPath) -> view str { p.raw }
+
+pub fn RepoPath.file_name(p: RepoPath) -> str {
+    match text.rfind(p.raw, "/") { .Some(at) => text.tail(p.raw, at + 1), .None => p.raw.clone() }
+}
+
+/// Offset of the dot before the extension in `name`, by Rust's `Path::extension` rules.
+priv fn ext_dot(name: str) -> Option<u64> {
+    match text.rfind(name, ".") { .Some(at) if at > 0 => .Some(at), _ => .None }
+}
+
+pub fn RepoPath.file_stem(p: RepoPath) -> str {
+    let name = p.file_name()
+    match ext_dot(name) { .Some(at) => text.cut(name, 0, at), .None => name.clone() }
+}
+
+pub fn RepoPath.extension(p: RepoPath) -> Option<str> {
+    let name = p.file_name()
+    match ext_dot(name) { .Some(at) => .Some(text.tail(name, at + 1)), .None => .None }
+}
+
+pub fn RepoPath.parent_str(p: RepoPath) -> Option<str> {
+    match text.rfind(p.raw, "/") { .Some(at) => .Some(text.cut(p.raw, 0, at)), .None => .None }
+}
+
+pub fn RepoPath.parent(p: RepoPath) -> Option<RepoPath> {
+    match p.parent_str() { .Some(dir) => .Some(RepoPath { raw: dir.clone() }), .None => .None }
+}
+
+/// Resolves `relative` against the directory that holds this file.
+pub fn RepoPath.resolve_relative(p: RepoPath, relative: str) -> RepoPath fails { RepoPathError } {
+    let base: Vec<str> = match p.parent_str() { .Some(dir) => dir.split("/"), .None => [] }
+    normalize_segments(move base, relative)?
+}
+
+/// Resolves `relative` treating this path as a directory.
+pub fn RepoPath.join(p: RepoPath, relative: str) -> RepoPath fails { RepoPathError } {
+    normalize_segments(p.raw.split("/"), relative)?
+}
+
+priv fn normalize_segments(move base: Vec<str>, raw: str) -> RepoPath fails { RepoPathError } {
+    if raw.contains("\0") { fail .NullByte }
+    let unified = raw.replace("\\", "/")
+    if unified.starts_with("/") || has_drive(unified) { fail .Absolute(raw.clone()) }
+    let segs = move base
+    for seg in unified.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if segs.is_empty() { fail .EscapesRoot(raw.clone()) }
+            segs.truncate(segs.len() - 1)
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    if segs.is_empty() { fail .Empty }
+    if has_drive(segs[0]) { fail .Absolute(raw.clone()) }
+    RepoPath { raw: std.text.join(segs, "/") }
+}
+
+/// Splits a leaf into its stem and dotted alphanumeric suffix, `""` when it has none.
+pub fn split_name(name: str) -> (str, str) {
+    let .Some(at) = text.rfind(name, ".") else { return (name.clone(), "") }
+    if at == 0 || at + 1 == name.len() { return (name.clone(), "") }
+    let ext: view str = name[at + 1..]
+    for c in ext.chars() {
+        if !std.text.is_alphanumeric(c) { return (name.clone(), "") }
+    }
+    (text.cut(name, 0, at), text.tail(name, at))
+}
+
+test "paths normalize or say why not" {
+    assert RepoPath.parse("./docs//a/../b.md")?.as_str() == "docs/b.md"
+    assert (try RepoPath.parse("../x")) == .Err(.EscapesRoot("../x"))
+    assert (try RepoPath.parse("C:\\x")) == .Err(.Absolute("C:\\x"))
+    assert (try RepoPath.parse(".")) == .Err(.Empty)
+    let p = RepoPath.parse("docs/guide.md")?
+    assert p.file_stem() == "guide" && p.extension() == .Some("md")
+    assert p.resolve_relative("../x.md")?.as_str() == "x.md"
+    assert split_name("v1.2 notes") == ("v1.2 notes", "")
+    assert split_name(".env") == (".env", "")
+}

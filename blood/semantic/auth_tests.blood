@@ -1,0 +1,306 @@
+/// Ports of `src/semantic/auth_tests.rs`. Every key, code, and directory here is made up; the
+/// environment is a fixed map, so no real credential is read.
+namespace doclint.semantic
+
+priv const CODE: str = "or-code-CODESENTINEL"
+priv const ENV_SECRET: str = "sk-or-test-ENVSENTINEL"
+priv const FILE_SECRET: str = "sk-or-test-FILESENTINEL"
+
+priv fn env_of(pairs: [(str, str)]) -> std.sys.EnvMap { std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty() }
+
+/// Notes where the login would send the browser and says that one opened.
+pub layer Browser.Recorded(move seen: Shared<Mutex<str>>): Browser {
+    fn open(url: str) -> bool {
+        seen.with_mutex { mut s => s = url.clone() }
+        true
+    }
+}
+
+pub layer Browser.Missing: Browser { fn open(_url: str) -> bool { false } }
+
+/// One raw request to `port`, and everything the listener answered.
+priv fn visit(port: u16, request: str) -> str needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => { return "" } }
+    let _ = try std.sys.Net.send(fd, request)
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(got)
+}
+
+test "PKCE follows the RFC 7636 vector" {
+    let entropy: Vec<u8> = [
+        116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212, 37, 77, 105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121,
+    ]
+    let pkce = PkcePair.from_entropy(entropy)
+    assert pkce.code_verifier == "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert pkce.code_challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert base64url("") == "" && base64url("f") == "Zg" && base64url("fo") == "Zm8" && base64url("foo") == "Zm9v"
+    let url = authorization_url(Endpoint.openrouter(), "http://127.0.0.1:54321/callback", pkce, "STATE")
+    assert url == "https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=STATE&key_label=doclint"
+}
+
+test "a callback query yields its code or one fixed reason" {
+    assert validate_callback_query("code=$CODE&state=S1&extra=1", "S1")? == CODE
+    let rows: Vec<(str, CallbackError)> = [
+        // OpenRouter omits `state` when the user denies access.
+        ("error=ERRSENTINEL", .Denied), ("error=ERRSENTINEL&state=wrong", .Denied), ("", .StateMismatch),
+        ("code=$CODE", .StateMismatch), ("code=$CODE&state=wrong", .StateMismatch), ("state=S1", .Invalid), ("code=&state=S1", .Invalid),
+        ("code=bad%20code&state=S1", .Invalid), ("code=a&code=b&state=S1", .Invalid), ("code=a&state=S1&state=S1", .Invalid),
+        ("code=%ZZ&state=S1", .Invalid), ("code=%f&state=S1", .Invalid),
+    ]
+    for r in rows {
+        assert (try validate_callback_query(r.0, "S1")) == .Err(r.1)
+        for secret in ["SENTINEL", "S1"] { assert !AuthError.Callback(r.1).message().contains(secret) }
+    }
+}
+
+test "the listener answers browser noise and accepts the callback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = bind_callback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let browser = fork { browse(port) }
+            let code = match move (try accept_callback(listener, 5000000000, "S1")) {
+                .Ok(pending) => {
+                    let code = pending.code.clone()
+                    PendingCallback.respond(move pending, true)
+                    code
+                },
+                .Err(_) => "",
+            }
+            let seen = std.tasks.Task.join_ok(move browser)
+            assert code == CODE && seen.len() == 5
+            assert seen[0].is_empty() && seen[1].starts_with("HTTP/1.1 404 Not Found\r\n") && seen[2].starts_with("HTTP/1.1 400 Bad Request\r\n")
+            assert seen[3].starts_with("HTTP/1.1 405 Method Not Allowed\r\nallow: GET\r\n") && seen[4].starts_with("HTTP/1.1 200 OK\r\n")
+            assert seen[4].contains("\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\n") && seen[4].contains("Authenticated with OpenRouter")
+            assert !seen[4].contains(CODE)
+        }
+    }
+}
+
+priv fn browse(port: u16) -> Vec<str> needs { std.sys.Net } {
+    // A speculative preconnect sends nothing at all.
+    let idle = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => { return [] } }
+    std.sys.Net.close_quiet(move idle)
+    let seen: Vec<str> = [""]
+    for line in ["GET /favicon.ico HTTP/1.1", "nonsense", "POST /callback?code=$CODE&state=S1 HTTP/1.1", "GET /callback?code=$CODE&state=S1 HTTP/1.1"] {
+        seen.push(visit(port, "$line\r\nHost: 127.0.0.1\r\n\r\n"))
+    }
+    seen
+}
+
+test "waiting for a callback ends at the deadline" {
+    provide { std.sys.Host } {
+        let listener = bind_callback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let first = try accept_callback(listener, 40000000, "S1")
+        assert timed_out(move first)
+        // An idle connection that never sends must not hang past the deadline.
+        let idle = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        let second = try accept_callback(listener, 80000000, "S1")
+        std.sys.Net.close_quiet(move idle)
+        assert timed_out(move second)
+    }
+}
+
+priv fn timed_out(move r: Result<PendingCallback, CallbackError>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move r {
+        .Ok(pending) => {
+            PendingCallback.respond(move pending, false)
+            false
+        },
+        .Err(e) => e == .Timeout,
+    }
+}
+
+test "the exchange validates the answer and redacts failures" {
+    let pkce = PkcePair { code_verifier: "VERIFIERSENTINEL", code_challenge: "C" }
+    let local = endpoint_of("http://127.0.0.1:9")
+    provide { Transport.Scripted } {
+        ScriptControl.reply(.Ok("{\"key\":\"$FILE_SECRET\",\"user_id\":\"user_123\"}"))
+        assert exchange_code(local, CODE, pkce)?.reveal() == FILE_SECRET
+        let sent = ScriptControl.sent()
+        assert sent[0].url == "http://127.0.0.1:9/api/v1/auth/keys" && sent[0].bearer.is_empty()
+        assert sent[0].body == "{\"code\":\"$CODE\",\"code_challenge_method\":\"S256\",\"code_verifier\":\"VERIFIERSENTINEL\"}"
+    }
+    let rows: Vec<(Result<str, Failure>, str)> = [
+        (.Err(.Status(400)), "answered HTTP 400"), (.Err(.Transport), "the connection failed"), (.Err(.ResponseTooLarge), "larger than"),
+        (.Ok("not json BODYSENTINEL"), "valid API key"), (.Ok("{\"user_id\":\"only\"}"), "valid API key"),
+        (.Ok("{\"key\":\"   \"}"), "valid API key"), (.Ok("{\"key\":\"sk-or-test\\ninjected\"}"), "valid API key"),
+    ]
+    for r in rows {
+        provide { Transport.Scripted } {
+            ScriptControl.reply(r.0)
+            let failed = try exchange_code(local, CODE, pkce)
+            let .Err(e) = failed else { assert false; return }
+            assert e.message().contains(r.1) && !e.message().contains("SENTINEL") && !e.message().contains("127.0.0.1")
+        }
+    }
+}
+
+/// Waits for the login to name its URL, then calls back as the browser would.
+priv fn call_back(url: Shared<Mutex<str>>) -> str needs { std.sys.Net, std.sys.Clock } {
+    let shown = ""
+    while shown.is_empty() {
+        shown = url.with_mutex { mut s => s.clone() }
+        if shown.is_empty() { std.sys.Clock.sleep(std.time.Duration { ns: 2000000 }) }
+    }
+    let query = decode_query(shown) ?? ""
+    let after_port = doclint.text.split_once(query, "callback_url=http://127.0.0.1:") ?? ("", "")
+    let port = std.num.parse_u64(after_port.1.split("/")[0]) ?? 0
+    let after_state = doclint.text.split_once(query, "&state=") ?? ("", "")
+    visit(port.to_u16(), "GET /callback?code=$CODE&state=${after_state.1.split("&")[0]} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+}
+
+/// Runs a whole login against a scripted exchange. Returns what was printed, how it failed, and
+/// what the browser saw.
+priv fn try_login(config: str, answer: Result<str, Failure>) -> (str, str, str) needs { std.sys.Host, std.tasks.Tasks } {
+    let url: Shared<Mutex<str>> = Shared.new_mutex<str>("")
+    let map = env_of([("XDG_CONFIG_HOME", config.clone()), (API_KEY_ENV, ENV_SECRET)])
+    let done = scope {
+        let browser = fork { call_back(url) }
+        let (printed, failed) = provide { Transport.Scripted, std.sys.Env.Fixed(move map), std.sys.Stdio.Capture, Browser.Recorded(url.share()) } {
+            ScriptControl.reply(answer)
+            let why = try { login(endpoint_of("http://127.0.0.1:9"), false, 5000000000)?; "" } catch { e => e.message() }
+            (std.sys.Stdio.Capture.stdout_text() ?? "", why)
+        }
+        (printed, failed, std.tasks.Task.join_ok(move browser))
+    }
+    Shared.release_mutex(move url)
+    done
+}
+
+test "login stores a 0600 file in a 0700 directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("auth-login")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = "${dir.path()}/xdg"
+        let (printed, failed, page) = try_login(home, .Ok("{\"key\":\"$FILE_SECRET\"}"))
+        assert failed == "" && page.starts_with("HTTP/1.1 200 OK\r\n")
+        assert printed.starts_with("Open this URL in your browser to authenticate with OpenRouter:\n  http://127.0.0.1:9/auth?callback_url=")
+        assert printed.ends_with("Waiting for authorization callback...\nAuthenticated with OpenRouter. Credentials saved to $home/doclint/auth.json.\nNote: `OPENROUTER_API_KEY` is set in your environment and takes precedence over stored credentials.\n")
+        assert !printed.contains("SENTINEL")
+        // The file format of the Rust build, and no temporary file left beside it.
+        assert std.sys.Fs.read_text("$home/doclint/auth.json")? == "{\n  \"version\": 1,\n  \"openrouter_api_key\": \"$FILE_SECRET\"\n}\n"
+        assert std.sys.Fs.list("$home/doclint")?.len() == 1
+        assert mode_of("$home/doclint")? == 448 && mode_of("$home/doclint/auth.json")? == 384
+
+        // Writing again tightens a loose directory.
+        let fd = std.sys.Fs.open("$home/doclint", .Read)?
+        let loosened = try std.sys.set_file_mode(fd, 493)
+        std.sys.close_quiet(move fd)
+        loosened?
+        write_stored_key("$home/doclint/auth.json", key_of(ENV_SECRET))?
+        assert mode_of("$home/doclint")? == 448 && mode_of("$home/doclint/auth.json")? == 384
+    }
+}
+
+/// Permission bits of `path`.
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 511 }
+
+test "a failed exchange tells the browser and writes no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("auth-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (_, failed, page) = try_login("${dir.path()}/xdg", .Err(.Status(403)))
+        assert failed == "cannot exchange OpenRouter authorization code: the server answered HTTP 403; the authorization code may have expired or been rejected — retry `doclint auth login`"
+        assert page.starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+        assert !std.sys.Fs.exists("${dir.path()}/xdg")?
+    }
+}
+
+test "login says when no browser opens" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, Transport.Scripted, Browser.Missing, std.sys.Env.Fixed(env_of([("HOME", "/nonexistent")])) } {
+            let failed = try login(endpoint_of("http://127.0.0.1:9"), false, 20000000)
+            let .Err(e) = failed else { assert false; return }
+            assert e.message().starts_with("timed out waiting for the OpenRouter authorization callback")
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Could not open a browser automatically; open the URL above manually.\n")
+        }
+    }
+}
+
+priv fn path_in(pairs: [(str, str)]) -> Option<str> { provide { std.sys.Env.Fixed(env_of(pairs)) } { auth_file_path() } }
+
+test "the credentials file follows the environment" {
+    assert path_in([("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/h")]) == .Some("/xdg/doclint/auth.json")
+    for bad in ["", "relative/config"] { assert path_in([("XDG_CONFIG_HOME", bad.clone()), ("HOME", "/h")]) == .Some("/h/.config/doclint/auth.json") }
+    assert path_in([]) == .None
+}
+
+/// Credential, text status, and JSON status under one environment; failures give their message.
+priv fn look(pairs: [(str, str)]) -> (Credential, str, str) needs { std.sys.Fs } {
+    provide { std.sys.Env.Fixed(env_of(pairs)) } {
+        (resolve_credential(), try { status(false)? } catch { e => e.message() }, try { status(true)? } catch { e => e.message() })
+    }
+}
+
+test "the environment wins over the stored file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("auth-precedence")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let xdg = dir.path()
+        let file = "$xdg/doclint/auth.json"
+        let base: (str, str) = ("XDG_CONFIG_HOME", xdg.clone())
+        let (key, text, json) = look([base.clone()])
+        assert key == .Missing
+        assert text == "authenticated: no\nsource: none\nstored file: $file (not present)\nremedy: run `doclint auth login` or set `OPENROUTER_API_KEY`\n"
+        assert json == "{\n  \"authenticated\": false,\n  \"source\": \"none\",\n  \"stored_file\": {\n    \"state\": \"absent\",\n    \"path\": \"$file\"\n  }\n}\n"
+
+        write_stored_key(file, key_of(FILE_SECRET))?
+        let (key, text, json) = look([base.clone()])
+        assert key == .Key(key_of(FILE_SECRET)) && text == "authenticated: yes\nsource: stored file ($file)\n"
+        assert json.contains("\"source\": \"stored_file\"") && !json.contains("SENTINEL")
+        // Blank falls through to the file.
+        assert look([base.clone(), (API_KEY_ENV, "   ")]).0 == .Key(key_of(FILE_SECRET))
+
+        let (key, text, _) = look([base.clone(), (API_KEY_ENV, ENV_SECRET)])
+        assert key == .Key(key_of(ENV_SECRET))
+        assert text == "authenticated: yes\nsource: OPENROUTER_API_KEY (environment variable)\nstored file: $file (present; overridden by OPENROUTER_API_KEY)\n"
+
+        // An invalid variable blocks OpenRouter without falling back, and no other origin.
+        let (key, text, _) = look([base.clone(), (API_KEY_ENV, "sk-or-test\nnewline")])
+        assert key == .Problem(.InvalidEnvKey) && text.starts_with("`OPENROUTER_API_KEY` is set to an invalid value")
+        let client = DecisionClient { credential: key }
+        assert (try client.preflight(Endpoint.openrouter())).err() == .Some(ClientError { stage: .Preflight, failure: .Credential(.InvalidEnvKey) })
+        assert (try client.preflight(endpoint_of("http://127.0.0.1:8080"))).is_ok()
+    }
+    // Without a config directory.
+    provide { std.sys.Host } {
+        let (key, _, json) = look([])
+        assert key == .Missing && json.contains("\"state\": \"path_unavailable\"\n")
+    }
+}
+
+test "broken stores fail closed and logout is idempotent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("auth-closed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let xdg = dir.path()
+        let file = "$xdg/doclint/auth.json"
+        let base: (str, str) = ("XDG_CONFIG_HOME", xdg.clone())
+        write_stored_key(file, key_of(FILE_SECRET))?
+        for bad in [
+            "{not json", "{\"version\":2,\"openrouter_api_key\":\"sk-or-test-x\"}",
+            "{\"version\":1,\"openrouter_api_key\":\"sk-or-test-x\",\"extra\":1}", "{\"version\":1,\"openrouter_api_key\":\"   \"}",
+        ] {
+            std.sys.write_text(file, bad)?
+            let (key, text, _) = look([base.clone()])
+            assert key == .Problem(.CorruptStore)
+            assert text == "stored credentials `$file` are invalid; run `doclint auth login` or remove them with `doclint auth logout`"
+            let (key, _, json) = look([base.clone(), (API_KEY_ENV, ENV_SECRET)])
+            assert key == .Key(key_of(ENV_SECRET)) && json.contains("\"state\": \"corrupt\"")
+        }
+        provide { std.sys.Env.Fixed(env_of([base.clone(), (API_KEY_ENV, ENV_SECRET)])) } {
+            assert logout()? == "Removed stored OpenRouter credentials ($file).\nNote: `OPENROUTER_API_KEY` is still set in your environment and will continue to be used until unset.\n"
+        }
+        provide { std.sys.Env.Fixed(env_of([base.clone()])) } {
+            assert logout()? == "Not logged in (no stored credentials at $file).\n"
+            // A directory where the file belongs is unreadable, not absent.
+            std.sys.Fs.make_dir_all(file)?
+            assert resolve_credential() == .Problem(.UnreadableStore) && (try logout()).is_err()
+        }
+    }
+}

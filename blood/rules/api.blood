@@ -1,0 +1,51 @@
+/// Deterministic rules: the built-in checkers, the custom rule families, and inline exceptions
+/// (`src/rules/`, and `deterministic` in `src/lib.rs` after loading).
+namespace doclint.rules
+
+/// A run cannot evaluate a rule: a workspace failure or a config (glossary) failure.
+pub enum RulesError { Workspace(doclint.workspace.WorkspaceError), Config(doclint.config.ConfigError) }
+
+pub struct Checked { pub findings: Vec<doclint.Finding>, pub excused: u64 }
+
+/// Every built-in and deterministic custom rule, then inline exceptions. Unsorted.
+pub fn check(policy: doclint.config.CompiledPolicy, s: doclint.workspace.Selection, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs) -> Checked needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RulesError } {
+    let findings = check_builtins(policy, s, ix, docs) catch { e => { fail .Workspace(e) } }
+    findings.append_move(check_custom(policy, s, ix, docs)?)
+    apply_exceptions(policy, docs, move findings)
+}
+
+/// Documents one worker takes at a time.
+priv const DOC_BATCH: u64 = 4
+
+/// Indexes of the lint targets, in path order.
+priv fn target_indexes(docs: doclint.workspace.LoadedDocs) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for at in 0..docs.docs.len() { if docs.is_target[at] { out.push(at) } }
+    out
+}
+
+/// Runs every applicable built-in rule over the loaded targets and the frozen change evidence.
+///
+/// Broken frontmatter never suppresses body checks: every checker runs on every target. The only
+/// failure is a mapped external `file:` target whose existence cannot be determined; the first
+/// one in path order is raised.
+priv fn check_builtins(policy: doclint.config.CompiledPolicy, s: doclint.workspace.Selection, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs) -> Vec<doclint.Finding> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
+    let targets = target_indexes(docs)
+    let ignored = gather_ignored(policy, ix, docs, targets)
+    let per_doc = std.tasks.par_map_dynamic(targets.view_of(), DOC_BATCH) { at =>
+        try check_builtin_doc(policy, ix, docs, at, ignored)
+    }
+    let out = frozen_changes(policy, s.frozen_changed)
+    for found in move per_doc { out.append_move(found?) }
+    out
+}
+
+priv fn check_builtin_doc(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, at: u64, ignored: IgnoreFlags) -> Vec<doclint.Finding> needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
+    let doc: view doclint.workspace.LoadedDoc = docs.docs[at]
+    let g = gate_of(policy, doc.path)
+    let out: Vec<doclint.Finding> = []
+    check_structure(policy.settings, doc, g, mut out)
+    check_frontmatter(policy, doc, g, mut out)
+    check_links(policy.settings, ix, docs, doc, g, ignored, mut out)?
+    out
+}

@@ -1,0 +1,40 @@
+/// A Git work tree and the evidence doclint asks it for (`src/git/`).
+///
+/// Every query runs `git` in the lint root with root-relative, NUL-delimited paths, so a
+/// lint root nested inside a work tree needs no prefix arithmetic here. A query either
+/// returns what Git reported or a `GitError`; a failed query never reads as "nothing
+/// changed" or "nothing ignored".
+namespace doclint.git
+
+/// Git failed or answered something doclint cannot read; `message` is the whole diagnostic.
+@derive(Eq)
+pub struct GitError { pub message: str }
+
+/// A Git work tree seen from the lint root.
+@derive(Eq)
+pub struct GitContext { pub root: str }
+
+/// Sorted paths that differ from the diff base, and those among them where a submodule was
+/// added or removed.
+@derive(Eq, Default)
+pub struct ChangedPaths { pub paths: Vec<doclint.RepoPath>, pub submodules: Vec<doclint.RepoPath> }
+
+/// Which two states a hunk compares.
+@derive(Copy, Eq)
+pub enum Comparison { Committed, Staged, Unstaged, Untracked }
+
+pub fn Comparison.name(c: Comparison) -> str {
+    match c { .Committed => "committed", .Staged => "staged", .Unstaged => "unstaged", .Untracked => "untracked" }
+}
+
+/// Line extent of one side of a hunk: 1-based first line, `0` for an empty side.
+@derive(Copy, Eq)
+pub struct LineRange { pub start: u64, pub count: u64 }
+
+/// One unified diff hunk. `patch` runs from its `@@` header through its last line.
+@derive(Eq)
+pub struct Hunk { pub comparison: Comparison, pub old: LineRange, pub new: LineRange, pub patch: str }
+
+/// One path for `git check-ignore`; `as_dir` asks with a trailing slash.
+@derive(Eq, Ord, Hash)
+pub struct IgnoreQuery { pub path: doclint.RepoPath, pub as_dir: bool }

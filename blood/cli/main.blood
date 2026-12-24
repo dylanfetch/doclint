@@ -1,0 +1,19 @@
+/// Entry point: commands of `src/main.rs` and `src/native.rs`.
+namespace doclint
+
+pub const VERSION: str = "0.3.0"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let words = std.os.args_bytes()
+    let command = doclint.cli.parse_words(words) catch { usage => {
+        if usage.code == 0 && !words.is_empty() { return doclint.cli.write_output(usage.message, 0) }
+        doclint.cli.write_error(usage.message)
+        // Exit status 2 means "warnings only", so a usage error exits 1.
+        return 1
+    } }
+    let done = try { provide { std.tasks.PoolTasks } { doclint.cli.run(command)? } } catch { e => {
+        doclint.cli.write_error("doclint: error: ${e.message}\n")
+        return 1
+    } }
+    doclint.cli.write_output(done.stdout, done.exit)
+}

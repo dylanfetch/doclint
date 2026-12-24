@@ -1,0 +1,431 @@
+/// Frontmatter rules `FMT001`–`FMT005`, kind rules `KND001`–`KND002`, and `FRZ001`
+/// (`src/rules/frontmatter.rs`).
+namespace doclint.rules
+
+priv fn check_frontmatter(policy: doclint.config.CompiledPolicy, doc: doclint.workspace.LoadedDoc, g: Gate, mut out: Vec<doclint.Finding>) {
+    if runs(g, .Fmt001) { frontmatter_block(policy, doc, g, mut out) }
+    let .Some(at) = g.kind else { return }
+    let kind: view doclint.config.Kind = policy.kinds[at]
+    if kind.frontmatter is .Some(schema) {
+        let none: Vec<doclint.markdown.FrontmatterEntry> = []
+        match doc.parsed.frontmatter {
+            .Parsed { entries, .. } => check_fields(schema, entries, doc, g, runs(g, .Fmt002), mut out),
+            .Absent => check_fields(schema, none, doc, g, runs(g, .Fmt002), mut out),
+            // Invalid YAML is `FMT001` alone: with no entries to read, every required field would
+            // be reported as a second, misleading defect.
+            .Invalid { .. } => check_fields(schema, none, doc, g, false, mut out),
+        }
+    }
+    if runs(g, .Knd001) { required_headings(kind, doc, mut out) }
+    if runs(g, .Knd002) { required_phrases(kind, doc, mut out) }
+}
+
+priv fn check_fields(
+    schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>,
+    doc: doclint.workspace.LoadedDoc, g: Gate, values: bool, mut out: Vec<doclint.Finding>,
+) {
+    if values {
+        required_fields(schema, entries, doc.path, mut out)
+        for e in entries {
+            let .Some(name) = schema.canonical_key(e.key) else { continue }
+            if schema.fields.get_view(name) is .Some(spec) { check_entry(e, name, spec, doc.path, mut out) }
+        }
+    }
+    if runs(g, .Fmt003) { unknown_keys(schema, entries, doc.path, mut out) }
+    if runs(g, .Fmt004) { renamed_keys(schema, entries, doc.path, mut out) }
+    if runs(g, .Fmt005) { naming(schema, entries, doc.path, mut out) }
+}
+
+/// `FRZ001`: one finding per changed path of frozen scope, including deleted paths that have no
+/// document. The change evidence lists names only, so no change type is claimed.
+priv fn frozen_changes(policy: doclint.config.CompiledPolicy, changed: Vec<doclint.RepoPath>) -> Vec<doclint.Finding> {
+    let out: Vec<doclint.Finding> = []
+    for path in changed {
+        if !policy.for_doc(path).builtin_applies(policy, .Frz001) { continue }
+        out.push(builtin(
+            .Frz001, path, .Document, .Document,
+            "frozen document differs from the diff base",
+            "restore it to its state at the diff base, and put new content in a live document",
+        ))
+    }
+    out
+}
+
+/// `FMT001`: invalid YAML in any document, or a block the kind requires but is absent.
+priv fn frontmatter_block(policy: doclint.config.CompiledPolicy, doc: doclint.workspace.LoadedDoc, g: Gate, mut out: Vec<doclint.Finding>) {
+    if doc.parsed.frontmatter is .Invalid { message, line, .. } {
+        out.push(builtin(
+            .Fmt001, doc.path, at_line(line), .Document, message.clone(),
+            "make the block one YAML mapping of `key: value` lines closed by `---`",
+        ))
+    }
+    if !(doc.parsed.frontmatter is .Absent) { return }
+    let .Some(at) = g.kind else { return }
+    let kind: view doclint.config.Kind = policy.kinds[at]
+    if kind.frontmatter is .Some(schema) {
+        if !schema.required_block { return }
+        let required: Vec<str> = []
+        for name in schema.fields.keys_cloned() {
+            if schema.fields.get_view(name) is .Some(spec) { if spec.required { required.push(name.clone()) } }
+        }
+        let remedy = if required.is_empty() {
+            "start the file with a `---` line, the fields, and a closing `---` line"
+        } else {
+            "start the file with a `---` block that sets ${code_list(required)}"
+        }
+        out.push(builtin(
+            .Fmt001, doc.path, .Document, .Document,
+            "missing the frontmatter block kind `${kind.name}` requires", remedy,
+        ))
+    }
+}
+
+/// Canonical name of `name`, which may be an alias or a key the schema does not declare.
+priv fn canonical(schema: doclint.config.FrontmatterSchema, name: str) -> str {
+    schema.canonical_key(name) ?? name.clone()
+}
+
+/// Index of the first entry written under `name` or any alias of it; with `valued`, of the first
+/// one that holds a value, since a bare `key:` counts as unset.
+priv fn field_entry(schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>, name: str, valued: bool) -> Option<u64> {
+    let wanted = canonical(schema, name)
+    for i in 0..entries.len() {
+        if valued && entries[i].value is .Null { continue }
+        if canonical(schema, entries[i].key) == wanted { return .Some(i) }
+    }
+    .None
+}
+
+/// Text of a scalar value as schema constraints compare it; `None` for lists, maps, and null.
+priv fn scalar_text(v: doclint.markdown.FrontmatterValue) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone()),
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .Int(n) => .Some("$n"),
+        .Float(x) => .Some(plain_float(x)),
+        _ => .None,
+    }
+}
+
+/// Rust's `f64::to_string`: the shortest digits that read back, never in scientific notation.
+priv fn plain_float(x: f64) -> str {
+    let shown = ""
+    shown.push_f64_shortest(x)
+    let (mantissa, exponent) = doclint.text.split_once(shown, "e") ?? (shown.clone(), "0")
+    let (sign, digits) = if mantissa.starts_with("-") { ("-", doclint.text.tail(mantissa, 1)) } else { ("", mantissa.clone()) }
+    if digits == "NaN" { return "NaN" }
+    if digits == "inf" { return "${sign}inf" }
+    let (whole, part) = doclint.text.split_once(digits, ".") ?? (digits.clone(), "")
+    let frac = if part == "0" { "" } else { part }
+    let shift = std.num.parse_i64(exponent) ?? 0
+    let run = "$whole$frac"
+    let point = whole.len().to_i64() + shift
+    let size = run.len().to_i64()
+    if point <= 0 {
+        let zeros = std.text.repeat("0", (0 - point).to_u64())
+        return "${sign}0.$zeros$run"
+    }
+    if point >= size { return "$sign$run${std.text.repeat("0", (point - size).to_u64())}" }
+    "$sign${doclint.text.cut(run, 0, point.to_u64())}.${doclint.text.tail(run, point.to_u64())}"
+}
+
+/// A finding about one frontmatter field: the rule's registry severity, unless the spec of the
+/// field declares its own.
+priv fn field_finding(
+    rule: doclint.BuiltinRule, own: Option<doclint.Severity>, file: doclint.RepoPath, position: doclint.Position,
+    move identity: doclint.FindingIdentity, move message: str, move remedy: str,
+) -> doclint.Finding {
+    let found = builtin(rule, file, position, move identity, move message, move remedy)
+    if own is .Some(severity) { found.severity = severity }
+    found
+}
+
+priv fn own_severity(schema: doclint.config.FrontmatterSchema, name: str) -> Option<doclint.Severity> {
+    match schema.fields.get_view(name) { .Some(spec) => spec.severity, .None => .None }
+}
+
+/// Placeholder for an acceptable value of `spec`, used in `key: <…>` remedies.
+priv fn placeholder(spec: doclint.config.FieldSpec) -> str {
+    if spec.allowed is .Some(allowed) { return "<${std.text.join(allowed, " | ")}>" }
+    match spec.value_type {
+        .Some(.Date) => "<YYYY-MM-DD>",
+        .Some(kind) => "<${kind.name()}>",
+        .None => match spec.pattern { .Some(p) => "<value matching ${p.source}>", .None => "<value>" },
+    }
+}
+
+/// `FMT002`: required fields and conditional requirements, with an absent block counting as no
+/// fields.
+priv fn required_fields(schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>, file: doclint.RepoPath, mut out: Vec<doclint.Finding>) {
+    for name in schema.fields.keys_cloned() {
+        let required = match schema.fields.get_view(name) { .Some(spec) => spec.required, .None => false }
+        if required && field_entry(schema, entries, name, true).is_none() {
+            out.push(missing_field(schema, entries, file, name, .Document, "its kind requires it"))
+        }
+    }
+    for c in schema.conditionals {
+        let .Some(at) = field_entry(schema, entries, c.field, true) else { continue }
+        let .Some(shown) = scalar_text(entries[at].value) else { continue }
+        if !c.equals.contains(shown) { continue }
+        for wanted in c.require {
+            let name = canonical(schema, wanted)
+            // An unconditionally required field is already reported above.
+            let always = match schema.fields.get_view(name) { .Some(spec) => spec.required, .None => false }
+            if !always && field_entry(schema, entries, name, true).is_none() {
+                let why = "it is required when `${entries[at].key}` is `$shown`"
+                out.push(missing_field(schema, entries, file, name, at_line(entries[at].line), why))
+            }
+        }
+    }
+}
+
+/// A bare `key:` is reported where it is written; a missing key has no line of its own.
+priv fn missing_field(schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>, file: doclint.RepoPath, name: str, fallback: doclint.Position, why: str) -> doclint.Finding {
+    let example = match schema.fields.get_view(name) { .Some(spec) => placeholder(spec), .None => "<value>" }
+    let (position, message) = match field_entry(schema, entries, name, false) {
+        .Some(at) => (at_line(entries[at].line), "frontmatter field `${entries[at].key}` is empty; $why"),
+        .None => (fallback, "missing frontmatter field `$name`; $why"),
+    }
+    field_finding(
+        .Fmt002, own_severity(schema, name), file, position, .FrontmatterField(name.clone()),
+        message, "set `$name: $example`",
+    )
+}
+
+/// `FMT002` checks of one entry against its field spec: type first; a value of the wrong type is
+/// not also checked against `enum` or `pattern`. `name` is the canonical field name.
+priv fn check_entry(e: doclint.markdown.FrontmatterEntry, name: str, spec: doclint.config.FieldSpec, file: doclint.RepoPath, mut out: Vec<doclint.Finding>) {
+    // A bare `key:` is an unset field, which only `required` rejects.
+    if e.value is .Null { return }
+    let key: view str = e.key
+    let constrained = spec.allowed.is_some() || spec.pattern.is_some()
+    let example = placeholder(spec)
+    if spec.value_type is .Some(expected) {
+        if !e.value.matches_type(expected) {
+            let problem = if expected == .Date { "must be a real calendar date" } else { "must be of type `${expected.name()}`" }
+            out.push(entry_finding(e, name, spec, file, e.line, problem, "set `$key: $example`"))
+            return
+        }
+    }
+    if spec.csv {
+        let .String(list) = e.value else {
+            out.push(entry_finding(e, name, spec, file, e.line, "must be a comma-separated string", "set `$key` to one string such as `a, b`"))
+            return
+        }
+        for raw in list.split(",") {
+            let item = trimmed(raw)
+            if item.is_empty() {
+                out.push(entry_finding(e, name, spec, file, e.line, "has an empty comma-separated item", "remove the stray comma, or fill in the item"))
+            } else {
+                check_scalar(e, name, spec, file, item, e.line, mut out)
+            }
+        }
+        return
+    }
+    if spec.value_type == .Some(.List) {
+        if e.value is .List(items) {
+            for item in items {
+                if scalar_text(item.value) is .Some(shown) {
+                    check_scalar(e, name, spec, file, shown, item.line, mut out)
+                } else if constrained {
+                    out.push(entry_finding(e, name, spec, file, item.line, "has an item that is not a single value", "make every item of `$key` $example"))
+                }
+            }
+            return
+        }
+    }
+    if scalar_text(e.value) is .Some(shown) {
+        check_scalar(e, name, spec, file, shown, e.line, mut out)
+    } else if constrained {
+        out.push(entry_finding(e, name, spec, file, e.line, "must be a single value", "set `$key: $example`"))
+    }
+}
+
+priv fn entry_finding(e: doclint.markdown.FrontmatterEntry, name: str, spec: doclint.config.FieldSpec, file: doclint.RepoPath, line: u64, problem: str, move remedy: str) -> doclint.Finding {
+    field_finding(
+        .Fmt002, spec.severity, file, at_line(line), .FrontmatterField(name.clone()),
+        "frontmatter field `${e.key}` $problem", move remedy,
+    )
+}
+
+/// Checks one scalar — a whole value, a list item, or a CSV item — against `enum` and `pattern`.
+priv fn check_scalar(e: doclint.markdown.FrontmatterEntry, name: str, spec: doclint.config.FieldSpec, file: doclint.RepoPath, shown: str, line: u64, mut out: Vec<doclint.Finding>) {
+    if spec.allowed is .Some(allowed) {
+        if !allowed.contains(shown) {
+            let close = nearest(shown, allowed)
+            let remedy = if close.is_empty() {
+                "use one of ${code_list(allowed)}"
+            } else {
+                "did you mean `${close[0]}`? allowed: ${code_list(allowed)}"
+            }
+            out.push(entry_finding(e, name, spec, file, line, "has the value `$shown`, which its `enum` excludes", remedy))
+        }
+    }
+    if spec.pattern is .Some(p) {
+        if !p.matches(shown) {
+            out.push(entry_finding(
+                e, name, spec, file, line, "has the value `$shown`, which does not match `${p.source}`",
+                "change the value to match `${p.source}`",
+            ))
+        }
+    }
+}
+
+/// `FMT003`: keys without a field spec under a closed schema.
+priv fn unknown_keys(schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>, file: doclint.RepoPath, mut out: Vec<doclint.Finding>) {
+    for e in entries {
+        if schema.canonical_key(e.key).is_some() { continue }
+        // A deprecated field is never worth renaming a key to.
+        let current: Vec<str> = []
+        for name in schema.fields.keys_cloned() {
+            if schema.fields.get_view(name) is .Some(spec) { if !spec.deprecated { current.push(name.clone()) } }
+        }
+        let close = nearest(e.key, current)
+        let remedy = if close.is_empty() {
+            "remove it, or declare it under `[kinds.frontmatter.fields.${e.key}]`"
+        } else {
+            "rename it to `${close[0]}`, or remove it"
+        }
+        out.push(builtin(
+            .Fmt003, file, at_line(e.line), .FrontmatterField(e.key.clone()),
+            "unknown frontmatter key `${e.key}`", remedy,
+        ))
+    }
+}
+
+/// `FMT004`: keys written as an alias, and deprecated fields under any spelling. The identity is
+/// the key as written; the severity is the canonical field's.
+priv fn renamed_keys(schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>, file: doclint.RepoPath, mut out: Vec<doclint.Finding>) {
+    for e in entries {
+        let key = e.key.clone()
+        let .Some(name) = schema.canonical_key(key) else { continue }
+        let deprecated = match schema.fields.get_view(name) { .Some(spec) => spec.deprecated, .None => false }
+        if !deprecated && !schema.aliases.contains(key) { continue }
+        let (message, remedy) = if deprecated {
+            ("frontmatter field `$key` is deprecated", "remove `$key`")
+        } else {
+            ("frontmatter key `$key` is an alias of `$name`", "rename `$key` to `$name`")
+        }
+        out.push(field_finding(
+            .Fmt004, own_severity(schema, name), file, at_line(e.line), .FrontmatterField(e.key.clone()), message, remedy,
+        ))
+    }
+}
+
+/// `FMT005`: the whole file name against `filename_pattern`, the `dir_date_matches` field against
+/// the date the parent directory name starts with, and the `filename_date_matches` field against
+/// the date the file name starts with. The three checks are independent.
+priv fn naming(schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>, file: doclint.RepoPath, mut out: Vec<doclint.Finding>) {
+    let file_name = file.file_name()
+    if schema.filename_pattern is .Some(p) {
+        if !p.matches(file_name) {
+            out.push(builtin(
+                .Fmt005, file, .Document, .Document,
+                "file name `$file_name` does not match `${p.source}`", "rename the file to match `${p.source}`",
+            ))
+        }
+    }
+    if schema.dir_date_matches is .Some(field) {
+        let directory = match file.parent() { .Some(dir) => dir.file_name(), .None => "" }
+        date_prefix(schema, entries, file, field, directory, true, mut out)
+    }
+    if schema.filename_date_matches is .Some(field) {
+        date_prefix(schema, entries, file, field, file_name, false, mut out)
+    }
+}
+
+/// The first ten bytes of `name`, unless that would cut a character.
+priv fn date_part(name: str) -> Option<str> {
+    if name.len() < 10 || !name.is_char_boundary(10) { return .None }
+    .Some(doclint.text.cut(name, 0, 10))
+}
+
+/// `true` for ten bytes spelled `NNNN-NN-NN`, whether or not they name a real date.
+priv fn is_date_shaped(s: str) -> bool {
+    if s.len() != 10 { return false }
+    for i in 0..10 {
+        let ok = if i == 4 || i == 7 { s.byte(i) == '-' } else { std.text.is_ascii_digit(s.byte(i)) }
+        if !ok { return false }
+    }
+    true
+}
+
+/// How to give a name the date prefix `example`: the date to use, or a placeholder.
+priv fn rename_remedy(name: str, is_dir: bool, key: str, example: str) -> str {
+    if is_dir { return "move the file into a directory named after its `$key` date, such as `$example-topic`" }
+    // A prefix that looks like a date but is none is replaced, not kept.
+    let replaced = match date_part(name) { .Some(prefix) => is_date_shaped(prefix), .None => false }
+    let renamed = if replaced { "$example${doclint.text.tail(name, 10)}" } else { "$example-$name" }
+    "rename the file to start with its `$key` date, such as `$renamed`"
+}
+
+/// `FMT005`: the calendar date `name` starts with must equal frontmatter `field`.
+///
+/// A document without the field has no date to compare; `required` owns that defect. A name that
+/// starts with no date is reported with how to rename it, and a different date with the value the
+/// field must hold, both at the line of the field.
+priv fn date_prefix(
+    schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>, file: doclint.RepoPath,
+    field: str, name: str, is_dir: bool, mut out: Vec<doclint.Finding>,
+) {
+    let .Some(at) = field_entry(schema, entries, field, true) else { return }
+    let key: view str = entries[at].key
+    let value = scalar_text(entries[at].value) ?? ""
+    let label = if is_dir { "directory `$name`" } else { "file name `$name`" }
+    let dated = match date_part(name) {
+        .Some(prefix) => if doclint.markdown.is_calendar_date(prefix) { prefix.clone() } else { "" },
+        .None => "",
+    }
+    if !dated.is_empty() && dated == value { return }
+    let (message, remedy) = if dated.is_empty() {
+        let example = if doclint.markdown.is_calendar_date(value) { value.clone() } else { "YYYY-MM-DD" }
+        (
+            "$label does not start with the date frontmatter `$key` must match",
+            rename_remedy(name, is_dir, key, example),
+        )
+    } else {
+        ("frontmatter `$key` does not match the date `$dated` of $label", "set `$key: $dated`")
+    }
+    let owner = canonical(schema, field)
+    let identity: doclint.FindingIdentity = if is_dir { .FrontmatterField(owner.clone()) } else { .FilenameDate(owner.clone()) }
+    out.push(field_finding(
+        .Fmt005, own_severity(schema, owner), file, at_line(entries[at].line), move identity, message, remedy,
+    ))
+}
+
+/// `KND001`: every required heading text must be the text of some heading.
+priv fn required_headings(kind: doclint.config.Kind, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) {
+    for required in kind.required_headings {
+        let wanted = trimmed(required)
+        let found = false
+        let visible: Vec<str> = []
+        for h in doc.parsed.headings {
+            if h.text == wanted { found = true }
+            if !h.is_ghost { visible.push(h.text.clone()) }
+        }
+        if found { continue }
+        let close = nearest(wanted, visible)
+        let remedy = if close.is_empty() {
+            "add a `## $wanted` section"
+        } else {
+            "rename the `${close[0]}` heading to `$wanted`, or add a `## $wanted` section"
+        }
+        out.push(builtin(
+            .Knd001, doc.path, .Document, .Heading(wanted.clone()),
+            "missing the `$wanted` heading that kind `${kind.name}` requires", remedy,
+        ))
+    }
+}
+
+/// `KND002`: the document body must contain every required phrase.
+priv fn required_phrases(kind: doclint.config.Kind, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) {
+    if kind.required_phrases.is_empty() { return }
+    let body = doclint.text.cut(doc.source, doc.parsed.body.from, doc.parsed.body.to)
+    for phrase in kind.required_phrases {
+        if body.contains(phrase) { continue }
+        out.push(builtin(
+            .Knd002, doc.path, .Document, .TextMatch(phrase.clone()),
+            "missing the phrase `$phrase` that kind `${kind.name}` requires", "add `$phrase` to the document body",
+        ))
+    }
+}

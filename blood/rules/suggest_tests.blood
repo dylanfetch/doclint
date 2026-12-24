@@ -1,0 +1,56 @@
+/// Case folding, `strsim` parity, and shared text helpers.
+namespace doclint.rules
+
+test "lowercase follows Rust, final sigma included" {
+    for pair in [
+        ("ΌΔΟΣ", "όδος"), ("ΟΔΟΣ ΣΑΣ", "οδος σας"), ("ΑΣ.Β", "ασ.β"), ("ΑΣ. Β", "ας. β"), ("Σ", "σ"),
+        ("İX", "i\u{307}x"), ("ÀÉ", "àé"), ("ΑΣ\u{301}", "ας\u{301}"), ("ʰΣ", "ʰσ"), ("Guide", "guide"),
+    ] { assert lowercase(pair.0) == pair.1 }
+}
+
+test "jaro_winkler equals strsim 0.11" {
+    let known: Vec<(str, str, f64)> = [
+        ("guide", "guidelines", 0.9), ("installation", "instalation", 0.9833333333333333),
+        ("release-notes", "notes-release", 0.5970695970695971), ("0.4.0", "v1.2", 0.48333333333333334),
+        ("index", "index-of", 0.925), ("overview", "overveiw", 0.975), ("über", "uber", 0.8333333333333334),
+        ("straße", "strasse", 0.9095238095238095), ("", "", 1.0), ("", "a", 0.0),
+    ]
+    for k in known { assert jaro_winkler(scalars(k.0), scalars(k.1)) == k.2 }
+}
+
+test "candidates rank by score and ties keep their order" {
+    assert similar("Guide", ["guides", "x", "GUIDE", "guide"]) == [2, 3, 0]
+    assert nearest("setup", ["setups", "setup1", "setup2", "setup3"]) == ["setups", "setup1", "setup2"]
+    assert nearest("setup", ["zebra"]).is_empty()
+    assert code_list(["a", "b"]) == "`a`, `b`" && code_list([]) == ""
+}
+
+test "excerpts stay on one short line" {
+    assert excerpt("TODO") == "TODO"
+    assert excerpt("first\nsecond") == "first…"
+    assert excerpt(std.text.repeat("é", 80)) == "${std.text.repeat("é", 60)}…"
+    assert first_line("a\r\nb") == "a" && first_line("a\r") == "a\r" && first_line("") == ""
+}
+
+test "relative links climb to the shared directory" {
+    for c in [
+        ("AGENTS.md", "docs/a.md", "docs/a.md"), ("docs/index.md", "docs/a.md", "a.md"),
+        ("docs/adr/README.md", "docs/guide/a.md", "../guide/a.md"), ("a/b/c.md", "top.md", "../../top.md"),
+        // A directory named like the target file is not shared with it.
+        ("docs/a/index.md", "docs/a", "../a"),
+    ] { assert relative_link(at_path(c.0), at_path(c.1)) == c.2 }
+}
+
+test "prose lines leave out code blocks" {
+    let doc = plain_doc("a.md", "one\n```\ntwo\n```\nthree")
+    doc.parsed.code_blocks.push(doclint.markdown.CodeBlock { kind: .Fenced { info: "", closed: true }, span: span_at(2, 1, 4, 15) })
+    assert cuts(doc.source, prose_lines(doc)) == ["one\n", "three"]
+}
+
+test "custom headers replace the family's wording" {
+    let header = rule_header("own")
+    header.remedy = .Some("ask")
+    header.severity = .Warning
+    let f = custom(header, at_path("a.md"), Report { position: .Document, identity: .PathRef("x"), message: "m", remedy: "r" })
+    assert f.message == "m" && f.remedy == "ask" && f.severity == .Warning && f.code.code() == "own"
+}

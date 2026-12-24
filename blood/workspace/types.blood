@@ -1,0 +1,148 @@
+/// Selected files, parsed documents, and resolved links (`src/workspace/`).
+namespace doclint.workspace
+
+/// Failure to select, index, or load the workspace.
+@derive(Eq)
+pub enum WorkspaceError {
+    NoTargets { include: Vec<str> }
+    Root { root: str, source: str }
+    Walk { message: str }
+    UnsupportedPath { path: str, source: doclint.RepoPathError }
+    InvalidFile { input: str, source: doclint.RepoPathError }
+    MissingFile { path: doclint.RepoPath }
+    Io { path: str, source: str }
+    Git(doclint.git.GitError)
+}
+
+pub fn WorkspaceError.message(e: WorkspaceError) -> str {
+    match e {
+        .NoTargets { include } => if include.is_empty() {
+            "nothing to lint: `settings.include` lists no glob; add one, such as `**/*.md`"
+        } else {
+            "nothing to lint: no file that is not ignored matches `settings.include` (`${std.text.join(include, "`, `")}`); correct the globs, or see whether `settings.ignore`, `settings.extend_ignore`, or `settings.respect_gitignore` leaves the files out"
+        },
+        .Root { root, source } => "cannot lint `$root`: $source",
+        .Walk { message } => "cannot walk the lint root: $message",
+        .UnsupportedPath { path, source } => "unsupported file name `$path`: ${source.message()}",
+        .InvalidFile { input, source } => "invalid `--file $input`: ${source.message()}",
+        .MissingFile { path } => "`--file ${path.as_str()}` does not name a file",
+        .Io { path, source } => "cannot read `$path`: $source",
+        .Git(source) => source.message.clone(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PathKind { File, Directory, Missing }
+
+@derive(Eq)
+pub enum LinkOrigin {
+    BodyLink
+    BodyWikilink
+    FrontmatterWikilink { key: str, provenance: doclint.markdown.SpanProvenance }
+}
+
+@derive(Copy, Eq)
+pub enum OccurrenceKind { Link, Image, Wikilink, Embed }
+
+/// Place inside the lint root that a link names.
+@derive(Eq)
+pub enum RepoTarget {
+    Root
+    File(doclint.RepoPath)
+    Directory(doclint.RepoPath)
+    Generated(doclint.RepoPath)
+    Missing(doclint.RepoPath)
+}
+
+@derive(Eq)
+pub enum FileLocation {
+    Repo { mount: str, target: RepoTarget }
+    External { mount: str, path: str }
+    Unmounted
+    RemoteHost(str)
+    Ignored { prefix: str }
+}
+
+@derive(Eq)
+pub struct FileUrl {
+    pub path: str
+    pub literal_space: bool
+    pub trailing_slash: bool
+    pub location: FileLocation
+}
+
+@derive(Eq)
+pub enum LinkOutcome {
+    Repo { target: RepoTarget, trailing_slash: bool, fragment: Option<str> }
+    Wiki { candidates: Vec<doclint.RepoPath>, fragment: Option<doclint.markdown.WikilinkFragment> }
+    WikiUnresolved { target: Option<doclint.RepoPath>, fragment: Option<doclint.markdown.WikilinkFragment> }
+    EscapesRoot { decoded: str }
+    AbsoluteLocal { decoded: str }
+    MalformedUrl
+    Invalid(doclint.InvalidTarget)
+    FileUrl { url: FileUrl, fragment: Option<str> }
+    External { scheme: str }
+    UnknownScheme { scheme: str }
+}
+
+@derive(Eq)
+pub struct LinkOccurrence {
+    pub origin: LinkOrigin
+    pub kind: OccurrenceKind
+    /// Destination as written, before decoding.
+    pub raw: str
+    pub span: doclint.markdown.SourceSpan
+    pub outcome: LinkOutcome
+}
+
+@derive(Eq)
+pub enum ExceptionDefect {
+    UnknownDirective(str)
+    MissingRule
+    MissingReason
+    UnknownRule(str)
+    SemanticRule(str)
+    OwnRule
+    SeveralLines
+    Unclosed
+    TrailingText
+    AfterTableRow
+    InsideHtml
+}
+
+/// What a `doclint-disable` comment excuses, or why it excuses nothing.
+@derive(Eq)
+pub enum Excuse { Valid { rule: doclint.RuleId, line: Option<u64> }, Defect(ExceptionDefect) }
+
+@derive(Eq)
+pub struct InlineException {
+    pub text: str
+    pub position: doclint.Position
+    pub excuse: Excuse
+    pub bytes: doclint.text.Range
+}
+
+/// One document parsed once, links resolved once. Valid exceptions are spaces in `source`.
+pub struct LoadedDoc {
+    pub path: doclint.RepoPath
+    pub source: str
+    pub parsed: doclint.markdown.ParsedDoc
+    pub links: Vec<LinkOccurrence>
+    pub exceptions: Vec<InlineException>
+}
+
+/// Targets and extras in path order. `is_target[i]` belongs to `docs[i]`.
+pub struct LoadedDocs { pub docs: Vec<LoadedDoc>, pub is_target: Vec<bool> }
+
+pub enum DiffScope { NotRequested, Changed(doclint.git.ChangedPaths) }
+
+/// Outcome of the walk and of `--file` / `--diff-base` scoping. Path lists are sorted.
+pub struct Selection {
+    pub inventory: Vec<doclint.RepoPath>
+    pub unresolved: Vec<doclint.RepoPath>
+    pub targets: Vec<doclint.RepoPath>
+    pub diff: DiffScope
+    pub frozen_changed: Vec<doclint.RepoPath>
+    /// Registry rule ID to its selected indexes.
+    pub registries: std.BTreeMap<str, Vec<doclint.RepoPath>>
+}

@@ -1,0 +1,380 @@
+/// Repository globs with `globset` semantics under `literal_separator`: `*` and `?` stay in one
+/// segment, `**` spans directories, `{a,b}` alternates, `[...]` never matches `/`. As in `globset`
+/// and Git, `?` and `[...]` match one byte, so neither matches a whole non-ASCII character.
+namespace doclint.config
+
+priv enum GlobTok {
+    Lit(u8)
+    Any
+    Star
+    /// `**/` at the start: any number of leading directories.
+    PrefixDirs
+    /// `/**` at the end: everything below.
+    SuffixDirs
+    /// `/**/`: one separator, or a separator, directories, and a separator.
+    MidDirs
+    Class { negated: bool, ranges: Vec<(u8, u8)> }
+    Alternates(Vec<Vec<GlobTok>>)
+}
+
+/// One step of a compiled glob. Each reads a byte and goes on to the next step, except `Split`
+/// and `Jump`, which only name the steps to go on with.
+priv enum GlobStep {
+    Byte(u8)
+    NotSlash
+    AnyByte
+    OneOf { negated: bool, ranges: Vec<(u8, u8)> }
+    Split(u64, u64)
+    Jump(u64)
+}
+
+/// A compiled pattern. Every match ends with the literal bytes `tail`, which rules out most paths
+/// before the steps run.
+priv struct GlobProgram { steps: Vec<GlobStep>, tail: Vec<u8> }
+
+/// Patterns compiled once, one program each.
+pub struct GlobList {
+    pub patterns: Vec<str>
+    priv programs: Vec<GlobProgram>
+}
+
+pub fn GlobList.empty() -> GlobList { GlobList { patterns: [], programs: [] } }
+pub fn GlobList.is_empty(g: GlobList) -> bool { g.patterns.is_empty() }
+
+/// Compiles `patterns`, rejecting empty, absolute, and malformed globs.
+pub fn GlobList.compile(patterns: Vec<str>, context: str) -> GlobList fails { ConfigError } {
+    let out = GlobList.empty()
+    for raw in patterns {
+        let pattern = doclint.text.trim_start_matches(raw, "./")
+        if pattern.is_empty() || pattern.starts_with("/") {
+            fail invalid(context, "glob `$raw` must be a non-empty path relative to the lint root")
+        }
+        let parsed = parse_glob(pattern, 0, 0) catch { why => {
+            fail invalid(context, "invalid glob: error parsing glob '$pattern': ${why.why}")
+        } }
+        let program: Vec<GlobStep> = []
+        // `**` alone matches everything.
+        if parsed.toks.len() == 1 && parsed.toks[0] is .PrefixDirs { push_any_bytes(mut program) } else { push_steps(mut program, parsed.toks) }
+        out.programs.push(GlobProgram { steps: program, tail: literal_tail(parsed.toks) })
+        out.patterns.push(pattern)
+    }
+    out
+}
+
+pub fn GlobList.compile_non_empty(patterns: Vec<str>, context: str) -> GlobList fails { ConfigError } {
+    if patterns.is_empty() { fail invalid(context, "must list at least one glob") }
+    GlobList.compile(patterns, context)?
+}
+
+pub fn GlobList.matches(g: GlobList, path: doclint.RepoPath) -> bool { g.matches_str(path.as_str()) }
+
+pub fn GlobList.matches_str(g: GlobList, path: str) -> bool {
+    for program in g.programs { if ends_in(path, program.tail) && runs_through(program.steps, path) { return true } }
+    false
+}
+
+priv struct GlobBad { why: str }
+
+/// Character ranges as a byte-wise regex class reads them: each end is spelled in UTF-8, and only
+/// the bytes beside the `-` form a range.
+priv fn byte_ranges(ranges: Vec<(u32, u32)>) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = []
+    for r in ranges {
+        let lo = std.text.from_scalar(r.0)
+        let hi = std.text.from_scalar(r.1)
+        for i in 0..lo.len() - 1 { out.push((lo.byte(i), lo.byte(i))) }
+        for i in 1..hi.len() { out.push((hi.byte(i), hi.byte(i))) }
+        let last = lo.byte(lo.len() - 1)
+        out.push((last, if r.0 == r.1 { last } else { hi.byte(0) }))
+    }
+    out
+}
+
+/// End of the class that opens at `at`, or `None` when nothing closes it. A class with another
+/// defect ends right away, for `compile` to report.
+pub fn glob_class_end(pattern: str, at: u64) -> Option<u64> {
+    let class = try class_at(pattern, at)
+    match class {
+        .Ok(c) => .Some(c.end),
+        .Err(e) => if e.why == UNCLOSED { .None } else { .Some(at + 1) },
+    }
+}
+
+priv const UNCLOSED: str = "unclosed character class; missing ']'"
+
+priv struct ClassAt { tok: GlobTok, end: u64 }
+
+/// The class that opens at `at`, and the offset past its `]`.
+priv fn class_at(p: str, at: u64) -> ClassAt fails { GlobBad } {
+    let i = at + 1
+    let negated = i < p.len() && (p.byte(i) == '!' || p.byte(i) == '^')
+    if negated { i += 1 }
+    let ranges: Vec<(u32, u32)> = []
+    let first = true
+    let in_range = false
+    while i < p.len() {
+        let d = std.text.decode_char(p, i)
+        let c: u32 = d.c
+        i += d.len
+        if c == ']' && !first {
+            if in_range { ranges.push(('-', '-')) }
+            return ClassAt { tok: .Class { negated, ranges: byte_ranges(ranges) }, end: i }
+        }
+        if c == '-' && !first && !in_range { in_range = true; continue }
+        if in_range {
+            let lo = ranges[ranges.len() - 1].0
+            if c < lo {
+                fail GlobBad { why: "invalid range; '${std.text.from_scalar(lo)}' > '${std.text.from_scalar(c)}'" }
+            }
+            ranges[ranges.len() - 1] = (lo, c)
+        } else if posix_at(p, i - d.len) is .Some(found) {
+            for r in found.0 { ranges.push(r) }
+            i = found.1
+        } else {
+            ranges.push((c, c))
+        }
+        in_range = false
+        first = false
+    }
+    fail GlobBad { why: UNCLOSED }
+}
+
+/// Ranges and end of a `[:name:]` at `at`.
+priv fn posix_at(p: str, at: u64) -> Option<(Vec<(u32, u32)>, u64)> {
+    if at + 1 >= p.len() || p.byte(at) != '[' || p.byte(at + 1) != ':' { return .None }
+    let end = doclint.text.find_from(p, ":]", at + 2) ?? return .None
+    let name = doclint.text.cut(p, at + 2, end)
+    let ranges: Vec<(u32, u32)> = match name {
+        "alnum" => [('0', '9'), ('A', 'Z'), ('a', 'z')],
+        "alpha" => [('A', 'Z'), ('a', 'z')],
+        "blank" => [(9, 9), (32, 32)],
+        "cntrl" => [(0, 31), (127, 127)],
+        "digit" => [('0', '9')],
+        "graph" => [('!', '~')],
+        "lower" => [('a', 'z')],
+        "print" => [(' ', '~')],
+        "punct" => [('!', '/'), (':', '@'), ('[', '`'), ('{', '~')],
+        "space" => [(9, 13), (32, 32)],
+        "upper" => [('A', 'Z')],
+        "xdigit" => [('0', '9'), ('A', 'F'), ('a', 'f')],
+        _ => { return .None },
+    }
+    .Some((ranges, end + 2))
+}
+
+priv struct GlobSeq { toks: Vec<GlobTok>, end: u64 }
+
+/// The tokens from `from` to the end of the pattern or, inside `depth` brace groups, to the `,`
+/// or `}` that ends this alternative.
+priv fn parse_glob(p: str, from: u64, depth: u64) -> GlobSeq fails { GlobBad } {
+    let out: Vec<GlobTok> = []
+    let i = from
+    while i < p.len() {
+        let b = p.byte(i)
+        if b == '\\' {
+            if i + 1 >= p.len() { fail GlobBad { why: "dangling '\\'" } }
+            out.push(.Lit(p.byte(i + 1)))
+            i += 2
+        } else if b == '?' {
+            out.push(.Any)
+            i += 1
+        } else if b == '[' {
+            let class = class_at(p, i)?
+            out.push(class.tok.clone())
+            i = class.end
+        } else if b == '{' {
+            let parts: Vec<Vec<GlobTok>> = []
+            loop {
+                let part = parse_glob(p, i + 1, depth + 1)?
+                parts.push(part.toks.clone())
+                i = part.end
+                if p.byte(i) == '}' { break }
+            }
+            out.push(.Alternates(parts))
+            i += 1
+        } else if b == '}' && depth == 0 {
+            fail GlobBad { why: "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)" }
+        } else if depth > 0 && (b == ',' || b == '}') {
+            return GlobSeq { toks: out, end: i }
+        } else if b == '*' && i + 1 < p.len() && p.byte(i + 1) == '*' {
+            let j = i + 2
+            let slash = j < p.len() && p.byte(j) == '/'
+            let ends = j == p.len() || (depth > 0 && (p.byte(j) == ',' || p.byte(j) == '}'))
+            if out.is_empty() && (slash || j == p.len()) {
+                out.push(.PrefixDirs)
+            } else if !out.is_empty() && p.byte(i - 1) == '/' && (slash || ends) {
+                // Takes over the `/`, or the `**/`, before it.
+                let last = out.pop() ?? .Star
+                out.push(if last is .PrefixDirs { .PrefixDirs } else if ends { .SuffixDirs } else { .MidDirs })
+            } else {
+                out.push(.Star)
+                slash = false
+            }
+            i = if slash { j + 1 } else { j }
+        } else if b == '*' {
+            out.push(.Star)
+            i += 1
+        } else {
+            out.push(.Lit(b))
+            i += 1
+        }
+    }
+    if depth > 0 { fail GlobBad { why: "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)" } }
+    GlobSeq { toks: out, end: i }
+}
+
+/// The literal bytes that end the pattern, last one first.
+priv fn literal_tail(toks: Vec<GlobTok>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = toks.len()
+    while i > 0 {
+        i -= 1
+        let .Lit(b) = toks[i] else { break }
+        out.push(b)
+    }
+    out
+}
+
+priv fn ends_in(path: str, tail: Vec<u8>) -> bool {
+    if path.len() < tail.len() { return false }
+    for i in 0..tail.len() { if path.byte(path.len() - 1 - i) != tail[i] { return false } }
+    true
+}
+
+/// Any number of bytes.
+priv fn push_any_bytes(mut out: Vec<GlobStep>) {
+    let at = out.len()
+    out.push(.Split(at + 1, at + 3))
+    out.push(.AnyByte)
+    out.push(.Jump(at))
+}
+
+/// Nothing, or anything up to and including a `/`.
+priv fn push_dirs(mut out: Vec<GlobStep>) {
+    let at = out.len()
+    out.push(.Split(at + 1, at + 5))
+    push_any_bytes(mut out)
+    out.push(.Byte('/'))
+}
+
+priv fn push_steps(mut out: Vec<GlobStep>, toks: Vec<GlobTok>) {
+    for tok in toks {
+        match tok {
+            .Lit(b) => out.push(.Byte(b)),
+            .Any => out.push(.NotSlash),
+            .Class { negated, ranges } => out.push(.OneOf { negated, ranges: ranges.clone() }),
+            .Star => {
+                let at = out.len()
+                out.push(.Split(at + 1, at + 3))
+                out.push(.NotSlash)
+                out.push(.Jump(at))
+            }
+            .PrefixDirs => push_dirs(mut out),
+            .MidDirs => { out.push(.Byte('/')); push_dirs(mut out) }
+            .SuffixDirs => { out.push(.Byte('/')); push_any_bytes(mut out) }
+            .Alternates(parts) => push_alternates(mut out, parts),
+        }
+    }
+}
+
+/// One branch for each alternative that is not empty.
+priv fn push_alternates(mut out: Vec<GlobStep>, parts: Vec<Vec<GlobTok>>) {
+    let exits: Vec<u64> = []
+    let last: Option<u64> = .None
+    for part in parts {
+        let split = out.len()
+        out.push(.Jump(0))
+        push_steps(mut out, part)
+        if out.len() == split + 1 { out.truncate(split); continue }
+        exits.push(out.len())
+        out.push(.Jump(0))
+        out[split] = .Split(split + 1, out.len())
+        last = .Some(split)
+    }
+    // The last branch has nothing to fall back to.
+    if last is .Some(split) { out[split] = .Jump(split + 1) }
+    for exit in exits { out[exit] = .Jump(out.len()) }
+}
+
+/// Whether `program` reads all of `path`. It follows every branch at once, so the time grows with
+/// the two lengths and not with the number of ways to match.
+priv fn runs_through(program: Vec<GlobStep>, path: str) -> bool {
+    let from: u64 = 0
+    while from < program.len() {
+        let .Byte(want) = program[from] else { break }
+        if from >= path.len() || path.byte(from) != want { return false }
+        from += 1
+    }
+    let seen: Vec<u64> = []
+    for _ in 0..program.len() + 1 { seen.push(0) }
+    let now: Vec<u64> = []
+    reach(program, from, 1, mut seen, mut now)
+    let turn: u64 = 1
+    for i in from..path.len() {
+        let b = path.byte(i)
+        let next: Vec<u64> = []
+        turn += 1
+        for at in now {
+            if at == program.len() { continue }
+            let reads = match program[at] {
+                .Byte(want) => b == want,
+                .NotSlash => b != '/',
+                .AnyByte => true,
+                .OneOf { negated, ranges } => b != '/' && in_ranges(ranges, b) != negated,
+                .Split(_, _) => false,
+                .Jump(_) => false,
+            }
+            if reads { reach(program, at + 1, turn, mut seen, mut next) }
+        }
+        if next.is_empty() { return false }
+        now = next
+    }
+    seen[program.len()] == turn
+}
+
+priv fn in_ranges(ranges: Vec<(u8, u8)>, b: u8) -> bool {
+    for r in ranges { if b >= r.0 && b <= r.1 { return true } }
+    false
+}
+
+/// Adds to `into` each step that reads a byte, or the end, that `at` leads to.
+priv fn reach(program: Vec<GlobStep>, at: u64, turn: u64, mut seen: Vec<u64>, mut into: Vec<u64>) {
+    let todo: Vec<u64> = [at]
+    while !todo.is_empty() {
+        let step = todo.pop() ?? 0
+        if seen[step] == turn { continue }
+        seen[step] = turn
+        if step == program.len() { into.push(step); continue }
+        match program[step] {
+            .Split(a, b) => { todo.push(b); todo.push(a) }
+            .Jump(a) => todo.push(a),
+            _ => into.push(step),
+        }
+    }
+}
+
+priv fn hit(pattern: str, path: str) -> bool fails { ConfigError } {
+    GlobList.compile([pattern.clone()], "t")?.matches_str(path)
+}
+
+test "globs follow globset with literal separators" {
+    assert hit("**/*.md", "a.md")? && hit("**/*.md", "x/y/a.md")? && !hit("*.md", "x/a.md")?
+    assert hit("docs/**", "docs/a/b.md")? && !hit("docs/**", "docs")? && !hit("docs/**", "docsx/a")?
+    assert hit("a/**/b", "a/b")? && hit("a/**/b", "a/x/y/b")? && !hit("a/**/b", "ab")?
+    assert hit("{a,b/{c,d}}.md", "b/d.md")? && !hit("{a,b}.md", "c.md")?
+    assert hit("[!a-c]x", "dx")? && !hit("[!a-c]x", "bx")? && !hit("a[/]b", "a/b")?
+    assert !hit("a?c", "aéc")? && hit("a??c", "aéc")? && !hit("[é].md", "é.md")? && hit("é*", "éa")? && !hit("a?c", "a/c")? && hit("**", "x/y")?
+    assert hit("a/**/**/b", "a/b")? && hit("**/**/a", "a")? && hit("[[:alpha:]]", "x")? && !hit("[[:alpha:]]", "1")?
+    assert !hit("{a,*}{b,*}", "x/y")? && hit("{x/**,a}", "x/y/z")? && !hit("a{,b}", "a")?
+    assert !hit("**/{}", "x/y")? && hit("{a,{b,c}/**}/d", "c/x/d")?
+    // Many groups and wildcards stay cheap.
+    assert hit("${std.text.repeat("{a,b}", 40)}.md", "${std.text.repeat("ab", 20)}.md")?
+    assert !hit("${std.text.repeat("*a", 40)}b", "${std.text.repeat("a", 200)}cb")?
+    assert hit("\\*.md", "*.md")? && !hit("\\*.md", "a.md")?
+}
+
+test "malformed globs say why" {
+    let e = (try GlobList.compile(["[a"], "settings.include")).err()
+    assert e == .Some(invalid("settings.include", "invalid glob: error parsing glob '[a': unclosed character class; missing ']'"))
+    assert (try GlobList.compile(["{a"], "t")).is_err() && (try GlobList.compile(["/a"], "t")).is_err()
+}

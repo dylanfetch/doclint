@@ -1,0 +1,202 @@
+/// `STR`, `KND`, `LNK`, and `EXC` rules over hand-built documents.
+namespace doclint.rules
+
+test "heading IDs collide in every order" {
+    let doc = plain_doc("a.md", "x")
+    doc.parsed.headings = [
+        heading(1, "Top", .None, .Some("dup"), 1), heading(2, "Again", .None, .Some("dup"), 3),
+        heading(2, "Alpha", .Some("alpha"), .None, 5), heading(2, "Alpha", .Some("alpha"), .None, 7),
+        heading(2, "Dup", .Some("dup"), .None, 9), heading(3, "", .None, .None, 11),
+    ]
+    let out: Vec<doclint.Finding> = []
+    let settings = bare_settings()
+    settings.reserved_heading_ids.insert("alpha")
+    heading_ids(settings, doc, mut out)
+    assert shown(out) == [
+        "STR001 3:1 heading:dup: duplicate heading ID `{#dup}`, first used on line 1 => give this heading an ID other than `dup`",
+        "STR001 5:1 heading:alpha: heading ID `alpha` is reserved by the rendering layout => rename the heading, or give it another ID such as `{#alpha-section}`",
+        "STR001 7:1 heading:alpha: duplicate heading ID `alpha`, first used on line 5 => rename this heading or give it an explicit ID other than `alpha`",
+        "STR001 7:1 heading:alpha: heading ID `alpha` is reserved by the rendering layout => rename the heading, or give it another ID such as `{#alpha-section}`",
+        "STR001 9:1 heading:dup: duplicate heading ID `dup`, first used as `{#dup}` on line 1 => rename this heading or change `{#dup}` on line 1 so their IDs differ",
+    ]
+}
+
+test "structure rules report ghosts, raw HTML, and body H1s only where they run" {
+    let doc = plain_doc("a.md", "# Top\n\n<br>x\n")
+    doc.parsed.headings = [heading(1, "Top", .Some("top"), .None, 1), heading(3, "", .None, .None, 2)]
+    doc.parsed.raw_html = [span_of(doc.source, "<br>x", 3)]
+    let out: Vec<doclint.Finding> = []
+    let settings = bare_settings()
+    check_structure(settings, doc, Gate { rules: [.Str002, .Str003, .Str004], kind: .None }, mut out)
+    assert shown(out) == [
+        "STR002 2:1 heading:###: empty `###` heading renders no text => add the heading text, or delete the empty heading line",
+        "STR003 3:1 match:<br>: raw HTML `<br>` in the Markdown body => write it as Markdown, or remove the HTML",
+        "STR004 1:1 heading:Top: level-1 heading `Top` in the body => demote it to `## Top`",
+    ]
+    out.clear()
+    check_structure(settings, doc, Gate { rules: [], kind: .None }, mut out)
+    assert out.is_empty()
+    assert opening_fence("  ~~~sh\nx\n") == "~~~" && opening_tag("<details>\nx") == "<details>" && opening_tag("<!-- a\nb -->") == "<!-- a"
+}
+
+test "kind rules require headings and phrases" {
+    let doc = plain_doc("a.md", "Approved text\n")
+    doc.parsed.headings = [heading(2, "Decisions", .None, .None, 1), heading(2, "Status", .None, .None, 2)]
+    let kind = doclint.config.Kind {
+        name: "adr", docs: every_doc(), scope: .Live, required_headings: [" Decision ", "Status", "Zebra"],
+        required_phrases: ["Approved", "Owner:"], frontmatter: .None,
+        selection: doclint.config.RuleSelection { select: .None, ignore: std.BTreeSet.new() },
+    }
+    let out: Vec<doclint.Finding> = []
+    required_headings(kind, doc, mut out)
+    required_phrases(kind, doc, mut out)
+    assert shown(out) == [
+        "KND001 - heading:Decision: missing the `Decision` heading that kind `adr` requires => rename the `Decisions` heading to `Decision`, or add a `## Decision` section",
+        "KND001 - heading:Zebra: missing the `Zebra` heading that kind `adr` requires => add a `## Zebra` section",
+        "KND002 - match:Owner%3A: missing the phrase `Owner:` that kind `adr` requires => add `Owner:` to the document body",
+    ]
+}
+
+test "scalars and names print like Rust" {
+    let floats: Vec<(f64, str)> = [
+        (1.0, "1"), (0.1, "0.1"), (1e21, "1000000000000000000000"), (1e-7, "0.0000001"), (-0.0, "-0"),
+        (123456789.125, "123456789.125"), (1e16, "10000000000000000"), (2.5e-10, "0.00000000025"), (-2.5, "-2.5"),
+        (12345678901234567890.0, "12345678901234567000"),
+    ]
+    for c in floats { assert plain_float(c.0) == c.1 }
+    assert scalar_text(.Bool(true)) == .Some("true") && scalar_text(.Int(-3)) == .Some("-3") && scalar_text(.Null) == .None
+    assert rename_remedy("2026-99-99-x.md", false, "date", "2026-01-02") == "rename the file to start with its `date` date, such as `2026-01-02-x.md`"
+    assert rename_remedy("note.md", false, "date", "YYYY-MM-DD") == "rename the file to start with its `date` date, such as `YYYY-MM-DD-note.md`"
+    assert rename_remedy("note", true, "date", "2026-01-02") == "move the file into a directory named after its `date` date, such as `2026-01-02-topic`"
+    assert date_part("012345678é") == .None && date_part("short") == .None
+}
+
+test "unusable destinations name their rule" {
+    let doc = plain_doc("a.md", "x")
+    let out: Vec<doclint.Finding> = []
+    let links = [
+        body_link("../../x.md", .Link, .EscapesRoot { decoded: "../../x.md" }),
+        body_link("../../x", .Embed, .EscapesRoot { decoded: "../../x" }),
+        body_link("<http://x", .Link, .MalformedUrl),
+        body_link("a%00", .Image, .Invalid(.NullByte)),
+        body_link("C:\\x", .Link, .AbsoluteLocal { decoded: "C:\\x" }),
+        body_link("foo://x", .Link, .UnknownScheme { scheme: "foo" }),
+    ]
+    for link in links { unusable_target(doc, all_rules(), link, mut out) }
+    assert shown(out) == [
+        "LNK001 3:5 link:../../x.md: link `../../x.md` points outside the lint root => link to a file inside the lint root",
+        "LNK004 3:5 link:../../x: embed `![[../../x]]` points outside the lint root => link to a file inside the lint root",
+        "LNK001 3:5 link:<http%3A//x: link `<http://x` contains a malformed URL => remove stray delimiters around the URL",
+        "LNK001 3:5 link:a%2500: image `a%00` cannot name a file: its percent-escapes decode to a NUL byte => fix or remove the percent-escapes",
+        "LNK003 3:5 link:C%3A\\x: link `C:\\x` is an absolute local path => use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it",
+        "LNK001 3:5 link:foo%3A//x: link `foo://x` uses the URL scheme `foo`, which is not an external scheme => correct the scheme, or add `foo` to `settings.extend_external_schemes`",
+    ]
+    out.clear()
+    unmounted(doc, all_rules(), links[0], "names the unmounted host `h`", "file://h/x", mut out)
+    literal_space(doc, all_rules(), body_link("file:///a b", .Link, .MalformedUrl), true, mut out)
+    assert out[0].message == "link `../../x.md` names the unmounted host `h`: no `settings.file_url_roots` prefix covers `file://h/x`"
+    assert out[1].remedy == "encode each space as `%20`: `file:///a%20b`"
+}
+
+test "wikilinks are written back with their fragment" {
+    let wiki = fn_wiki("Guide", .Some(.Block("p1")))
+    assert written(wiki) == "Guide#^p1"
+    assert written(fn_wiki("Guide", .Some(.Heading("^x")))) == "Guide#\\^x"
+    assert link_label(fn_wiki("Guide", .Some(.Heading("A#B")))) == "wikilink `[[Guide#A#B]]`"
+}
+
+priv fn fn_wiki(target: str, fragment: Option<doclint.markdown.WikilinkFragment>) -> doclint.workspace.LinkOccurrence {
+    body_link(target, .Wikilink, .WikiUnresolved { target: .None, fragment: fragment.clone() })
+}
+
+test "heading paths match nested headings like Obsidian" {
+    assert heading_key("  A/B\u{b}C!  ") == "a b c" && heading_key("ΌΔΟΣ! / ΠΌΛΙΣ") == "όδος πόλις"
+    let hs: Vec<doclint.markdown.Heading> = [
+        heading(1, "Guide", .None, .None, 1), heading(2, "Install", .None, .None, 2), heading(3, "Linux", .None, .None, 3),
+        heading(2, "Usage: Advanced", .None, .None, 4),
+    ]
+    assert heading_path_exists(hs, "linux") && heading_path_exists(hs, "Install#Linux") && heading_path_exists(hs, "Guide#Linux")
+    assert heading_path_exists(hs, "Usage Advanced") && !heading_path_exists(hs, "Usage Advanced#Linux")
+    assert !heading_path_exists(hs, "Linux#Install") && !heading_path_exists(hs, "#") && !heading_path_exists(hs, "Windows")
+}
+
+test "fragment hints suggest, sample, or say there is nothing" {
+    assert fragment_hint("instal", "anchor", "#", ["install", "install", "usage"], "`g.md`") == "did you mean `#install`?"
+    assert fragment_hint("zzz", "heading", "#", ["a", "b", "a", "c", "d"], "`g.md`") == "use one of the 4 heading(s) `g.md` declares, such as `#a`, `#b`, `#c`"
+    assert fragment_hint("zzz", "block ID", "#^", [], "this document") == "this document declares no block IDs; link to the file itself, or add the block ID"
+}
+
+test "missing files rank by shared path, then by stem" {
+    let files = at_paths(["a/guide.md", "b/docs/guide.md", "b/guides.md", "docs/Guide.md", "img/guide.png", "notes/v1.2.md", "x/guide"])
+    let pool: Vec<u64> = [0, 1, 2, 3, 4, 5, 6]
+    let missing = at_path("old/docs/guide.md")
+    let named: Vec<u64> = [0, 1]
+    sort_by_tail(files, mut named, missing, false)
+    assert named == [1, 0]
+    // Exact stems first, ranked by directory; then the similar one. No other file type.
+    assert similar_stems(files, pool, missing, .ExactType) == [1, 3, 0, 2]
+    assert similar_stems(files, pool, at_path("docs/guide"), .ExactType) == [6]
+    assert similar_stems(files, pool, at_path("docs/guide"), .MarkdownFriendly([])) == [3, 1, 0, 6, 2]
+    assert similar_dotted(files, pool, at_path("v1.2"), [".md"]) == [5]
+    assert allows(.MarkdownFriendly([".mdx"]), ".html", ".mdx") && !allows(.ExactType, ".html", ".mdx") && allows(.ExactType, ".MD", ".md")
+}
+
+test "suggestions fill up from eligible candidates" {
+    let files = at_paths(["a/x.md", "b/x.md", "c/x.md", "d/x.md"])
+    let m = Moved { same_name: [0, 1, 2, 3], similar_stem: .None }
+    let missing = at_path("x.md")
+    assert suggestion(files, m, missing, "", { _ => true }) == .Some("did you mean `a/x.md`, `b/x.md`, `c/x.md`?")
+    assert suggestion(files, m, missing, "reference", { p => p != files[1] })
+        == .Some("`x.md` exists at `a/x.md`, `c/x.md`, `d/x.md`; update the reference to point there")
+    let close = Moved { same_name: [0], similar_stem: .Some([2]) }
+    assert suggestion(files, close, missing, "reference", { p => p != files[0] }) == .Some("did you mean `c/x.md`?")
+    assert suggestion(files, close, missing, "reference", { _ => false }) == .None
+}
+
+test "clean URLs choose their candidate kind" {
+    let f = doclint.config.LinkFallbacks { extensions: [".md"], index_files: [], aliases: std.BTreeMap.new() }
+    f.aliases.insert(".html", [".mdx"])
+    let link = repo_link("x", .Root)
+    let (alias_kind, none) = candidate_kind(f, link, at_path("a/x.html"), false)
+    assert allows(alias_kind, ".html", ".mdx") && none.is_empty()
+    let (dotted, appended) = candidate_kind(f, link, at_path("a/v1.2"), false)
+    assert !allows(dotted, ".2", ".md") && appended == [".md"]
+    let (_, slashed) = candidate_kind(f, link, at_path("a/v1.2"), true)
+    assert slashed.is_empty()
+}
+
+test "Git is asked only about missing targets of an active rule" {
+    let doc = plain_doc("a.md", "x")
+    doc.links = [
+        repo_link("gone/", .Missing(at_path("gone"))), repo_link("b.md", .Missing(at_path("b.md"))),
+        repo_link("c.md", .File(at_path("c.md"))), body_link("https://x", .Link, .External { scheme: "https" }),
+    ]
+    let docs = doclint.workspace.LoadedDocs { docs: [doc], is_target: [true] }
+    let asked: Vec<str> = []
+    for q in missing_queries(docs, [0], [true]) { asked.push("${q.path.as_str()}${if q.as_dir { "/" } else { "" }}") }
+    assert asked == ["b.md", "gone", "gone/"]
+    assert missing_queries(docs, [0], [false]).is_empty()
+}
+
+test "exceptions excuse one rule on one line" {
+    let source = "x <!-- e -->\ny\n"
+    let doc = plain_doc("a.md", source)
+    doc.exceptions = [exception_at(source, "<!-- e -->", "terms", .Some(2))]
+    assert doc.excuses("terms", doclint.Position.at(2, 9)) && !doc.excuses("terms", doclint.Position.at(3, 1))
+    assert !doc.excuses("other", doclint.Position.at(2, 1)) && !doc.excuses("terms", .Document)
+    assert exception_problem(doc.exceptions[0]) == ("exception for `terms` excuses nothing on line 2", "delete it, or move it to the line above the finding")
+    let last = exception_at(source, "<!-- e -->", "terms", .None)
+    assert exception_problem(last).0 == "exception for `terms` excuses nothing: no text follows it"
+}
+
+/// Settings of an empty config, as far as the tests read them.
+priv fn bare_settings() -> doclint.config.Settings {
+    doclint.config.Settings {
+        include_set: doclint.config.GlobList.empty(), ignore_set: doclint.config.GlobList.empty(), dir_prune_set: doclint.config.GlobList.empty(),
+        respect_gitignore: true, slugger: .Gfm, duplicate_heading_slugs: .Suffix, admonition_tab_files: doclint.config.GlobList.empty(),
+        jsx_component_files: doclint.config.GlobList.empty(), external_schemes: std.BTreeSet.new(), reserved_heading_ids: std.BTreeSet.new(),
+        root_link_base: .None, generated_targets: doclint.config.GlobList.empty(),
+        link_fallbacks: doclint.config.LinkFallbacks { extensions: [], index_files: [], aliases: std.BTreeMap.new() },
+        file_url_roots: [], ignore_unmounted_file_urls: [], baseline: .None,
+    }
+}

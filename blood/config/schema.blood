@@ -1,0 +1,538 @@
+/// Every accepted `doclint.toml` key, declared once (`src/schema.rs`). `doclint schema` prints
+/// this table and `check_table` validates config files with it, so they cannot drift apart.
+/// Long rows are one key per line on purpose.
+namespace doclint.config
+
+pub const SCHEMA_ROOT: str = "doclint.toml"
+
+pub fn default_include() -> Vec<str> { ["**/*.md"] }
+pub fn default_ignore() -> Vec<str> {
+    [".git/**", ".doclint/**", "node_modules/**", "target/**", ".venv/**", ".venv-ci/**", "dist/**", "build/**", "__pycache__/**", ".obsidian/**", ".trash/**"]
+}
+pub fn default_schemes() -> Vec<str> { ["ftp", "http", "https", "mailto", "tel"] }
+
+/// Value type of one key. `Table`, `Tables`, and `TableMap` name the section they hold.
+pub enum KeyType {
+    Bool, Text, Regex, Glob, RepoPath, Texts, Globs, Selectors, TextMap, TextListMap,
+    Enum(Vec<doclint.VocabRow>), Table(str), Tables(str), TableMap(str),
+}
+
+pub struct SchemaKey {
+    pub name: str
+    pub ty: KeyType
+    pub required: bool
+    /// Default as TOML; empty when the key is simply unset.
+    pub default_text: str
+    pub doc: str
+}
+
+pub struct Section {
+    pub name: str
+    pub header: str
+    pub summary: str
+    pub keys: Vec<SchemaKey>
+    pub example: str
+}
+
+priv fn req(name: str, move ty: KeyType, doc: str) -> SchemaKey {
+    SchemaKey { name: name.clone(), ty: move ty, required: true, default_text: "", doc: doc.clone() }
+}
+
+priv fn opt(name: str, move ty: KeyType, default_text: str, doc: str) -> SchemaKey {
+    SchemaKey { name: name.clone(), ty: move ty, required: false, default_text: default_text.clone(), doc: doc.clone() }
+}
+
+priv fn toml_list(values: Vec<str>) -> str {
+    let out = "["
+    for i in 0..values.len() { out.push(if i > 0 { ", \"${values[i]}\"" } else { "\"${values[i]}\"" }) }
+    out.push("]")
+    out
+}
+
+pub fn sections() -> Vec<Section> {
+    let out: Vec<Section> = [root_section(), settings_section()]
+    out.append_move(kind_sections())
+    out.append_move(text_rule_sections())
+    out.append_move(corpus_rule_sections())
+    out.append_move(facts_sections())
+    out.append_move(semantic_sections())
+    out
+}
+
+priv fn header_fields() -> Vec<SchemaKey> {
+    [
+        req("id", .Text, "Unique rule ID (`[A-Za-z0-9][A-Za-z0-9._-]*`), distinct from built-in codes and `ALL`."),
+        opt("severity", .Enum(doclint.Severity.rows()), "\"error\"", "Severity of the rule's findings."),
+        opt("description", .Text, "", "One-line summary of the rule in `doclint rules` and `--explain`; never part of a finding. Unset uses `message`, or else a summary generated from the rule's keys."),
+        opt("message", .Text, "", "Fixed text that replaces the message of every finding. Omit it to keep the per-finding message, which names the offending path, text, or check."),
+        opt("remedy", .Text, "", "Fixed text that replaces the fix guidance of every finding. Omit it to keep the per-finding remedy."),
+    ]
+}
+
+priv fn doc_rule_fields(move extra: Vec<SchemaKey>) -> Vec<SchemaKey> {
+    let fields = header_fields()
+    fields.push(opt("files", .Globs, "", "Documents the rule checks. Unset checks every linted document."))
+    fields.push(opt("exclude", .Globs, "[]", "Documents the rule skips."))
+    fields.append_move(move extra)
+    fields
+}
+
+priv fn root_section() -> Section {
+Section {
+            name: SCHEMA_ROOT, header: "doclint.toml",
+            summary: "Whole file. A missing file means zero-config defaults.",
+            keys: [
+                opt("settings", .Table("settings"), "", "Global file selection, rule selection, link settings, and the default baseline."),
+                opt("kinds", .Tables("kinds"), "", "Document kinds; the first kind that matches a document classifies it."),
+                opt("rules", .Table("rules"), "", "Custom rules by family."),
+            ],
+            example: r#"[settings]
+extend_ignore = ["vendor/**"]
+
+[[kinds]]
+name = "adr"
+files = ["docs/adr/*.md"]"#,
+        }
+}
+
+priv fn settings_section() -> Section {
+Section {
+            name: "settings", header: "[settings]",
+            summary: "Global file selection, rule selection, link settings, and the default baseline. Globs and paths are relative to the lint root; `*` stays within one directory and `**` crosses directories.",
+            keys: [
+                opt("include", .Globs, toml_list(default_include()), "Files to lint."),
+                opt("ignore", .Globs, toml_list(default_ignore()), "Files never linted. Setting it replaces the defaults; `[]` ignores nothing."),
+                opt("extend_ignore", .Globs, "[]", "Appended to `ignore` or to its defaults."),
+                opt("respect_gitignore", .Bool, "false", "Also exclude files matched by Git ignore rules (`.gitignore`, `.git/info/exclude`, and global Git excludes) when inside a Git repository. Composes with `ignore`/`extend_ignore`; hidden dotfiles (such as `.github/`) and `.ignore` files stay unfiltered, and existing relative link targets on disk still resolve."),
+                opt("select", .Selectors, "", "Exact set of enabled rules: `ALL`, rule IDs, or ID prefixes. Unset enables every default-on rule."),
+                opt("ignore_rules", .Selectors, "[]", "Rules switched off everywhere. Wins over every `select`."),
+                opt("slugger", .Enum(doclint.SluggerDialect.rows()), "\"gfm\"", "Heading anchor slugger."),
+                opt("duplicate_heading_slugs", .Enum(doclint.DuplicateHeadingSlugs.rows()), "\"suffix\"", "Repeated automatic heading slugs. An explicit heading ID always replaces the automatic slug."),
+                opt("admonition_tab_files", .Globs, "[]", "Parse four-space Markdown bodies of admonitions and quoted tabs in matching files. Does not expand include."),
+                opt("jsx_component_files", .Globs, "[]", "Parse Markdown inside balanced standalone JSX component tags in matching files. Does not expand include."),
+                opt("external_schemes", .Texts, toml_list(default_schemes()), "URL schemes treated as external links and not resolved. Setting it replaces the defaults; `[]` leaves none. Any other `scheme://` link is `LNK001`."),
+                opt("extend_external_schemes", .Texts, "[]", "Appended to `external_schemes` or to its defaults, such as `[\"app\", \"ui\"]`."),
+                opt("reserved_heading_ids", .Texts, "[]", "Heading IDs the rendering layout reserves; a heading that uses one is `STR001`."),
+                opt("root_link_base", .RepoPath, "", "Directory that root-relative links (`/guide.md`) resolve against. Unset means the lint root."),
+                opt("generated_targets", .Globs, "[]", "Allow absent build outputs at these normalized paths for links, images and in-repo `file:` URLs. Existing files still receive normal checks. Git ignore rules alone never exempt a link."),
+                opt("link_fallback_extensions", .Texts, "[]", "For a missing Markdown link without a trailing slash whose suffix is not in `link_extension_aliases`, append these dotted alphanumeric extensions in order. All link fallbacks use indexed files only, match case exactly and exclude images, wikilinks and `file:` URLs."),
+                opt("link_index_files", .Texts, "[]", "Literal filenames to try in order for Markdown links to a directory or the root. Without an indexed match the link stays a directory link."),
+                opt("link_extension_aliases", .TextListMap, "{}", "Replace a missing Markdown link's final published extension with each source extension in order, once. Use dotted alphanumeric extensions and nonempty lists without duplicates or self-aliases."),
+                opt("file_url_roots", .TextMap, "{}", "Maps a `file:` URL prefix to a directory, relative to the lint root or absolute, so links below it are checked. A key is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL, which may name a host (`file://host/share`). Hosts and drive letters match in any case, the rest of the path exactly; the longest prefix wins. A relative, root-only, `.`/`..`, or `//host/share` key is rejected."),
+                opt("ignore_unmounted_file_urls", .Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
+                opt("baseline", .RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`. The file must exist: create it with `doclint check --write-baseline PATH`. It holds one `code|file|identity` line per accepted finding. `--baseline` with an empty file bypasses it for one run."),
+            ],
+            example: r#"[settings]
+include = ["**/*.md", "**/*.mdx"]
+duplicate_heading_slugs = "error"
+admonition_tab_files = ["docs/**/*.md"]
+jsx_component_files = ["**/*.mdx"]
+extend_ignore = ["vendor/**"]
+# Skip files matched by .gitignore, .git/info/exclude, and global Git excludes.
+# respect_gitignore = true
+select = ["ALL"]
+ignore_rules = ["STR003"]
+# Read by every `doclint check`, so create it first with `--write-baseline`.
+# baseline = "doclint-baseline.txt"
+# Links such as `app://open` are external, like `https://`.
+extend_external_schemes = ["app", "ui"]
+generated_targets = ["docs/reference/*.md"]
+link_fallback_extensions = [".md", ".mdx"]
+link_index_files = ["index.md", "README.md"]
+link_extension_aliases = { ".html" = [".md", ".mdx"] }
+# Not mounted on this machine: skipped instead of reported.
+ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
+
+# `file:` URLs below a key are checked against the directory it maps to.
+[settings.file_url_roots]
+"/home/me/vault" = "."
+"/Z:/docs" = "docs"
+"file://wsl.localhost/Distro/home/me/vault" = "."
+"file://wsl$/Distro/home/me/vault" = ".""#,
+        }
+}
+
+priv fn kind_sections() -> Vec<Section> {
+    [
+        Section {
+            name: "kinds", header: "[[kinds]]",
+            summary: "Document kinds. The first kind that matches a document sets its scope, schema, and rule selection; unmatched documents are `live`.",
+            keys: [
+                req("name", .Text, "Unique kind name."),
+                req("files", .Globs, "Documents that belong to the kind."),
+                opt("exclude", .Globs, "[]", "Documents matching `files` that do not belong to the kind, such as an index or a template. A later kind may still match them."),
+                opt("scope", .Enum(doclint.DocScope.rows()), "\"live\"", "Lifecycle scope of matching documents."),
+                opt("required_headings", .Texts, "[]", "Heading texts every document must contain (`KND001`)."),
+                opt("required_phrases", .Texts, "[]", "Phrases every document must contain (`KND002`)."),
+                opt("select", .Selectors, "", "Replaces `settings.select` for this kind."),
+                opt("ignore_rules", .Selectors, "[]", "Rules switched off for this kind, on top of `settings.ignore_rules`."),
+                opt("frontmatter", .Table("kinds.frontmatter"), "", "Frontmatter schema."),
+            ],
+            example: r#"[[kinds]]
+name = "adr"
+files = ["docs/adr/*.md"]
+exclude = ["docs/adr/README.md", "docs/adr/template.md"]
+required_headings = ["Decision"]
+
+[kinds.frontmatter]
+required_block = true
+conditionals = [{ field = "status", equals = ["superseded"], require = ["superseded_by"] }]
+# `docs/adr/2024-03-01-use-rust.md` must set `date: 2024-03-01`.
+filename_date_matches = "date"
+
+[kinds.frontmatter.fields.status]
+required = true
+enum = ["proposed", "accepted", "superseded"]
+
+# Reported as a warning while existing documents catch up.
+[kinds.frontmatter.fields.date]
+required = true
+type = "date"
+severity = "warning""#,
+        },
+        Section {
+            name: "kinds.frontmatter", header: "[kinds.frontmatter]",
+            summary: "Frontmatter schema of a kind.",
+            keys: [
+                opt("required_block", .Bool, "false", "Require a frontmatter block (`FMT001`)."),
+                opt("allow_unknown", .Bool, "true", "Accept keys without a field spec; `false` reports them as `FMT003`."),
+                opt("filename_pattern", .Regex, "", "Pattern the whole file name must match (`FMT005`)."),
+                opt("dir_date_matches", .Text, "", "Date field that must equal the parent directory's `YYYY-MM-DD` prefix (`FMT005`)."),
+                opt("filename_date_matches", .Text, "", "Date field that must equal the file name's `YYYY-MM-DD` prefix (`FMT005`). A document without the field is not compared; one that has the field under an undated file name is a finding."),
+                opt("conditionals", .Tables("kinds.frontmatter.conditionals"), "[]", "Requirements that depend on another field's value."),
+                opt("fields", .TableMap("kinds.frontmatter.fields"), "{}", "Per-field constraints keyed by field name."),
+            ],
+            example: r#"[[kinds]]
+name = "adr"
+files = ["docs/adr/*.md"]
+exclude = ["docs/adr/README.md", "docs/adr/template.md"]
+required_headings = ["Decision"]
+
+[kinds.frontmatter]
+required_block = true
+conditionals = [{ field = "status", equals = ["superseded"], require = ["superseded_by"] }]
+# `docs/adr/2024-03-01-use-rust.md` must set `date: 2024-03-01`.
+filename_date_matches = "date"
+
+[kinds.frontmatter.fields.status]
+required = true
+enum = ["proposed", "accepted", "superseded"]
+
+# Reported as a warning while existing documents catch up.
+[kinds.frontmatter.fields.date]
+required = true
+type = "date"
+severity = "warning""#,
+        },
+        Section {
+            name: "kinds.frontmatter.fields", header: "[kinds.frontmatter.fields.<name>]",
+            summary: "Constraints of one frontmatter field (`FMT002`, `FMT004`, and the `FMT005` date checks).",
+            keys: [
+                opt("required", .Bool, "false", "The field must be present. Contradicts `deprecated`."),
+                opt("type", .Enum(doclint.FrontmatterType.rows()), "", "Expected YAML type. Unset accepts any type."),
+                opt("enum", .Texts, "", "Allowed values."),
+                opt("aliases", .Texts, "[]", "Alternate keys accepted for the field and reported for renaming. Must not collide with another field or alias."),
+                opt("csv", .Bool, "false", "The value is a comma-separated string validated item by item. Needs a string `type`."),
+                opt("pattern", .Regex, "", "Pattern the whole value must match."),
+                opt("deprecated", .Bool, "false", "Report any use of the field."),
+                opt("severity", .Enum(doclint.Severity.rows()), "", "Severity of every finding about this field: `FMT002`, `FMT004`, and an `FMT005` date mismatch. Unset keeps each rule's default, so a schema can be adopted field by field."),
+            ],
+            example: r#"[[kinds]]
+name = "adr"
+files = ["docs/adr/*.md"]
+exclude = ["docs/adr/README.md", "docs/adr/template.md"]
+required_headings = ["Decision"]
+
+[kinds.frontmatter]
+required_block = true
+conditionals = [{ field = "status", equals = ["superseded"], require = ["superseded_by"] }]
+# `docs/adr/2024-03-01-use-rust.md` must set `date: 2024-03-01`.
+filename_date_matches = "date"
+
+[kinds.frontmatter.fields.status]
+required = true
+enum = ["proposed", "accepted", "superseded"]
+
+# Reported as a warning while existing documents catch up.
+[kinds.frontmatter.fields.date]
+required = true
+type = "date"
+severity = "warning""#,
+        },
+        Section {
+            name: "kinds.frontmatter.conditionals", header: "[[kinds.frontmatter.conditionals]]",
+            summary: "When `field` equals one of `equals`, every `require` field must be present (`FMT002`).",
+            keys: [
+                req("field", .Text, "Field whose value triggers the requirement."),
+                req("equals", .Texts, "Trigger values."),
+                req("require", .Texts, "Fields that must then be present."),
+            ],
+            example: r#"[[kinds]]
+name = "adr"
+files = ["docs/adr/*.md"]
+exclude = ["docs/adr/README.md", "docs/adr/template.md"]
+required_headings = ["Decision"]
+
+[kinds.frontmatter]
+required_block = true
+conditionals = [{ field = "status", equals = ["superseded"], require = ["superseded_by"] }]
+# `docs/adr/2024-03-01-use-rust.md` must set `date: 2024-03-01`.
+filename_date_matches = "date"
+
+[kinds.frontmatter.fields.status]
+required = true
+enum = ["proposed", "accepted", "superseded"]
+
+# Reported as a warning while existing documents catch up.
+[kinds.frontmatter.fields.date]
+required = true
+type = "date"
+severity = "warning""#,
+        },
+    ]
+}
+
+priv fn text_rule_sections() -> Vec<Section> {
+    [
+        Section {
+            name: "rules", header: "[rules]",
+            summary: "Custom rules by family. Rules are on unless a `select` or `ignore_rules` excludes their `id`, and check `live` documents only. To excuse one finding, end the line above it with `<!-- doclint-disable-next-line RULE-ID -- reason -->`.",
+            keys: [
+                opt("pattern", .Tables("rules.pattern"), "[]", "Regex bans and requirements."),
+                opt("vocabulary", .Tables("rules.vocabulary"), "[]", "Controlled vocabulary."),
+                opt("path_refs", .Tables("rules.path_refs"), "[]", "Backticked repository paths."),
+                opt("registry", .Tables("rules.registry"), "[]", "Index document parity with files on disk."),
+                opt("generated", .Tables("rules.generated"), "[]", "Marker-bounded generated sections."),
+                opt("facts", .Tables("rules.facts"), "[]", "Typed cross-document facts."),
+                opt("semantic", .Tables("rules.semantic"), "[]", "Opt-in decision-model checks."),
+            ],
+            example: "[[rules.pattern]]\nid = \"no-todo\"\npattern = \"TODO\"",
+        },
+        Section {
+            name: "rules.pattern", header: "[[rules.pattern]]",
+            summary: "Bans a regex in the document body, or requires it at least once per document. A match that overlaps skipped text is ignored.",
+            keys: doc_rule_fields([
+                req("pattern", .Regex, "Regex searched in the document body; frontmatter is not searched."),
+                opt("require", .Bool, "false", "`true` demands at least one match per document instead of banning matches."),
+                opt("exclude_code_blocks", .Bool, "true", "Skip fenced and indented code blocks."),
+                opt("exclude_inline_code", .Bool, "true", "Skip inline code spans. Set `false` to catch names usually written in backticks, such as a retired flag or environment variable."),
+                opt("exclude_urls", .Bool, "true", "Skip link destinations, wikilink targets, and bare URLs. Link text is still searched."),
+            ]),
+            example: r#"[[rules.pattern]]
+id = "no-todo"
+pattern = '\bTODO\b'
+remedy = "Resolve the TODO or move it to an issue.""#,
+        },
+        Section {
+            name: "rules.vocabulary", header: "[[rules.vocabulary]]",
+            summary: "Flags avoided spellings and suggests the preferred term. Never flagged: the exact preferred spelling and text inside it, URLs with or without a scheme (`example.com/org/repo`), and a term that is one hyphen-joined part of an identifier (`tool-5-upgrade`). Declare inline `terms` or a `from_markdown` glossary, not both.",
+            keys: doc_rule_fields([
+                opt("terms", .Tables("rules.vocabulary.terms"), "[]", "Inline terms."),
+                opt("from_markdown", .RepoPath, "", "Glossary document read when the rule runs. Each `**Term**:` line followed by `_Avoid_: spelling, spelling` adds a term. The glossary itself is not checked."),
+                opt("skip", .Texts, "[]", "Preferred or avoided terms that are not enforced (case-insensitive)."),
+                opt("exclude_code_blocks", .Bool, "true", "Skip fenced and indented code blocks."),
+                opt("exclude_inline_code", .Bool, "true", "Skip inline code spans. Set `false` to catch names usually written in backticks, such as a retired flag or environment variable."),
+            ]),
+            example: r#"[[rules.vocabulary]]
+id = "terms"
+terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#,
+        },
+        Section {
+            name: "rules.vocabulary.terms", header: "terms = [{ ... }]",
+            summary: "One preferred term and the spellings it replaces, matched case-insensitively as whole terms. A spelling may contain a hyphen of its own, such as `e-mail`.",
+            keys: [
+                req("prefer", .Text, "Preferred spelling."),
+                req("avoid", .Texts, "Spellings to avoid."),
+            ],
+            example: r#"[[rules.vocabulary]]
+id = "terms"
+terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#,
+        },
+    ]
+}
+
+priv fn corpus_rule_sections() -> Vec<Section> {
+    let registry = header_fields()
+    registry.append_move([
+        opt("index", .RepoPath, "", "The one Markdown index document. Set exactly one of `index` and `index_glob`."),
+        opt("index_glob", .Glob, "", "Markdown index documents, each checked on its own. The run fails when no file matches."),
+        opt("source_glob", .Glob, "", "Files the index must link, other than the index itself. Relative to the lint root under `index`, and to the directory of each index under `index_glob`, where a glob that matches nothing for any index fails the run. Set exactly one of `source_glob` and `source_dir_glob`."),
+        opt("source_dir_glob", .Glob, "", "Directories the index must link, scoped like `source_glob`. Only a directory that holds a file which is not ignored, at any depth, and not the index itself counts. A link to the directory lists it, and so does one to a file directly inside it that `settings.link_index_files` names."),
+        opt("exclude", .Globs, "[]", "Files or directories the source glob matches that no index need link, always relative to the lint root. A change to one does not run the rule under `--diff-base`."),
+        opt("match_by_stem", .Bool, "false", "Compare file stems instead of paths, so a link to a file of the same stem elsewhere lists a source. Not with `source_dir_glob`."),
+    ])
+    let generated = header_fields()
+    generated.append_move([
+        req("files", .Globs, "Documents that must contain the generated section."),
+        opt("exclude", .Globs, "[]", "Documents the rule skips."),
+        req("start_marker", .Text, "Whole line, outside code blocks, that opens the section."),
+        req("end_marker", .Text, "Whole line, outside code blocks, that closes the section."),
+        opt("source_glob", .Glob, "", "Files the section must link to between its markers."),
+    ])
+    [
+        Section {
+            name: "rules.path_refs", header: "[[rules.path_refs]]",
+            summary: "Backticked repository paths must exist. A path is written from the lint root with at least one `/`; placeholders, globs, URLs, commands, and paths Git ignores are skipped. After a file name with an extension, a line number (`:12`, `:12-20`, `:12:5`) or an `#anchor` is dropped and the file is checked. A link label that names its own link's missing target is left to `LNK001` when that rule is on. A missing file's remedy names where it may have moved: files of the same name, those sharing the most trailing directories first, never one that Git ignores or that sits below `.git` or `node_modules`.",
+            keys: doc_rule_fields([
+                opt("prefix_roots", .TextMap, "{}", "Shorthand prefix mapped to a repository directory. The longest matching prefix wins, and `..` may not leave the directory."),
+                opt("check_dirs", .Bool, "false", "Also check paths that may name directories. A trailing `/`, a leading `./`, or a `prefix_roots` shorthand always marks one. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not references. A suffix without a letter, as in `org/model-1.2`, is no file extension, except after a leading `./` or a `prefix_roots` shorthand."),
+                opt("doc_relative", .Bool, "false", "Also accept a path that exists relative to its document's directory, as in a package README that names its own `src/app.py`. `prefix_roots` shorthands never resolve this way."),
+                opt("ignore_paths", .Globs, "[]", "References that are not checked, matched as written in the document apart from a leading `./` and a line number or an `#anchor`. `src/` exempts only that spelling; `ops/**` exempts everything below it."),
+                opt("fenced_flags", .Texts, "[]", "Fence info-string words whose code blocks are scanned word by word for paths too."),
+            ]),
+            example: r#"[[rules.path_refs]]
+id = "paths-exist"
+check_dirs = true
+# Names of a remote bucket and a protocol method, not repository paths.
+ignore_paths = ["artifacts/**", "tools/list"]
+
+[rules.path_refs.prefix_roots]
+"@app/" = "packages/app/src""#,
+        },
+        Section {
+            name: "rules.registry", header: "[[rules.registry]]",
+            summary: "Every file matching `source_glob`, or every directory matching `source_dir_glob`, is linked from the body of its index, and every file link there leads to an existing file. Runs once on each index that is a lint target and, under `--diff-base`, also on one that did not change when a file it must list was added, edited, deleted, or renamed, or when a directory it must list was added or removed or had its every file changed.",
+            keys: move registry,
+            example: r#"[[rules.registry]]
+id = "adr-index"
+description = "Every ADR is listed in the ADR index"
+index = "docs/adr/README.md"
+source_glob = "docs/adr/*.md"
+exclude = ["docs/adr/0000-template.md"]
+
+# Every section index lists the pages beside it and the indexes one level down.
+[[rules.registry]]
+id = "section-index"
+index_glob = "docs/**/index.md"
+source_glob = "{*.md,*/index.md}"
+exclude = ["docs/guides/preview.md"]
+
+# An index that lists directories.
+[[rules.registry]]
+id = "package-index"
+index = "packages/README.md"
+source_dir_glob = "packages/*""#,
+        },
+        Section {
+            name: "rules.generated", header: "[[rules.generated]]",
+            summary: "A generated section between two marker lines is present, non-empty, and links every `source_glob` file.",
+            keys: move generated,
+            example: r#"[[rules.generated]]
+id = "docs-toc"
+files = ["README.md"]
+start_marker = "<!-- docs:start -->"
+end_marker = "<!-- docs:end -->"
+source_glob = "docs/**/*.md""#,
+        },
+    ]
+}
+
+priv fn facts_sections() -> Vec<Section> {
+    [
+        Section {
+            name: "rules.facts", header: "[[rules.facts]]",
+            summary: "Typed cross-document checks. Each check key below adds one check, and checks run and are summarized in the order listed here; a rule needs at least one. A document's links to itself never count.",
+            keys: doc_rule_fields([
+                opt("foreign_key", .Table("rules.facts.foreign_key"), "", "Wikilinks in a frontmatter field must resolve to matching documents."),
+                opt("require_links_to", .Globs, "", "The document must link to at least one matching document."),
+                opt("forbid_target_frontmatter", .TextListMap, "", "The document must not link to targets whose frontmatter field has one of the listed values."),
+                opt("target_replacement_field", .Text, "", "Target field naming the replacement to suggest. Needs `forbid_target_frontmatter`."),
+                opt("forbid_links_to", .Globs, "", "The document must not link to any matching document."),
+                opt("allow_links_to", .Globs, "", "Every link to another file must lead to a matching one, so a hub names its allowed targets instead of every forbidden file. It requires no link, and external URLs and broken links are not its concern."),
+                opt("require_inbound_from", .Globs, "", "The document must be linked from at least one matching document."),
+                opt("date_order", .Texts, "", "Two or more date fields that must not decrease in the listed order; absent or invalid dates are skipped."),
+                opt("date_within_linked", .Table("rules.facts.date_within_linked"), "", "A date field must fall within a linked document's date range."),
+            ]),
+            example: r#"[[rules.facts]]
+id = "adr-links"
+files = ["docs/adr/*.md"]
+forbid_target_frontmatter = { status = ["superseded"] }
+target_replacement_field = "superseded_by"
+date_order = ["created", "updated"]
+foreign_key = { field = "owner", targets = ["people/*.md"] }
+date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "starts", end = "ends" }
+
+[[rules.facts]]
+id = "hub-links"
+files = ["docs/hub.md"]
+allow_links_to = ["docs/adr/*.md", "people/*.md"]"#,
+        },
+        Section {
+            name: "rules.facts.foreign_key", header: "foreign_key = { ... }",
+            summary: "Every `[[wikilink]]` held by frontmatter `field` must resolve to a document matching `targets`.",
+            keys: [
+                req("field", .Text, "Frontmatter field holding the link or links."),
+                req("targets", .Globs, "Documents the field may reference."),
+            ],
+            example: r#"[[rules.facts]]
+id = "adr-links"
+files = ["docs/adr/*.md"]
+forbid_target_frontmatter = { status = ["superseded"] }
+target_replacement_field = "superseded_by"
+date_order = ["created", "updated"]
+foreign_key = { field = "owner", targets = ["people/*.md"] }
+date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "starts", end = "ends" }
+
+[[rules.facts]]
+id = "hub-links"
+files = ["docs/hub.md"]
+allow_links_to = ["docs/adr/*.md", "people/*.md"]"#,
+        },
+        Section {
+            name: "rules.facts.date_within_linked", header: "date_within_linked = { ... }",
+            summary: "Date `field` must fall within the inclusive `start`..`end` dates of every linked document matching `targets`.",
+            keys: [
+                req("field", .Text, "Date field of the checked document."),
+                req("targets", .Globs, "Linked documents that define the range."),
+                req("start", .Text, "Target field holding the range start."),
+                req("end", .Text, "Target field holding the range end."),
+            ],
+            example: r#"[[rules.facts]]
+id = "adr-links"
+files = ["docs/adr/*.md"]
+forbid_target_frontmatter = { status = ["superseded"] }
+target_replacement_field = "superseded_by"
+date_order = ["created", "updated"]
+foreign_key = { field = "owner", targets = ["people/*.md"] }
+date_within_linked = { field = "date", targets = ["sprints/*.md"], start = "starts", end = "ends" }
+
+[[rules.facts]]
+id = "hub-links"
+files = ["docs/hub.md"]
+allow_links_to = ["docs/adr/*.md", "people/*.md"]"#,
+        },
+    ]
+}
+
+priv fn semantic_sections() -> Vec<Section> {
+    [
+        Section {
+            name: "rules.semantic", header: "[[rules.semantic]]",
+            summary: "Binary decision-model check, run only by `doclint check --semantic` and calibrated with `doclint lint-rubric`. A score of at least 0.5 is a finding. Keys of another mode are rejected.",
+            keys: doc_rule_fields([
+                opt("mode", .Enum(doclint.SemanticMode.rows()), "\"doc\"", "What one request holds: a document, a changed hunk (needs `--diff-base`), or a pair."),
+                req("criteria", .Table("rules.semantic.criteria"), "Contrastive description of the defect."),
+                opt("targets", .Globs, "", "Restricts the linked or cited documents that are read and sent. Only for `linked_pair` and `claim_citation`."),
+                opt("entity_field", .Text, "", "Frontmatter field whose equal scalar value, of the same YAML type, pairs documents. Required for, and only for, `shared_entity_pair`."),
+            ]),
+            example: r#"[[rules.semantic]]
+id = "spec-drift"
+mode = "linked_pair"
+targets = ["specs/**"]
+criteria = { true = "The document contradicts the linked spec.", false = "The document agrees with the linked spec." }"#,
+        },
+        Section {
+            name: "rules.semantic.criteria", header: "criteria = { ... }",
+            summary: "Contrastive criteria of one specific defect.",
+            keys: [
+                req("true", .Text, "Describes inputs that have the defect (reported as a finding)."),
+                req("false", .Text, "Describes inputs that are free of the defect."),
+            ],
+            example: r#"[[rules.semantic]]
+id = "spec-drift"
+mode = "linked_pair"
+targets = ["specs/**"]
+criteria = { true = "The document contradicts the linked spec.", false = "The document agrees with the linked spec." }"#,
+        },
+    ]
+}

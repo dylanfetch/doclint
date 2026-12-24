@@ -1,0 +1,112 @@
+namespace doclint.cmark
+
+/// One `event from..to` line per event, with the text of the events that carry some.
+priv fn event_rows(source: str) -> str {
+    let p = parse(source)
+    let out = ""
+    for e in p.events {
+        let name: str = match e.kind {
+            .Start(t) => "+${tag_name(p, t)}",
+            .End(t) => "-${tag_name(p, t)}",
+            .Text { .. } => "text",
+            .Code(_) => "code",
+            .Html => "html",
+            .InlineHtml => "inline-html",
+            .FootnoteReference(_) => "footnote",
+            .SoftBreak => "soft",
+            .HardBreak => "hard",
+            .Rule => "rule",
+            .TaskListMarker(done) => "task $done",
+        }
+        let text = p.text(source, e)
+        out.push("$name ${e.from}..${e.to}${if text.is_empty() { "" } else { " [$text]" }}\n")
+    }
+    out
+}
+
+priv fn tag_name(p: Parsed, t: Tag) -> str {
+    match t {
+        .Paragraph => "p",
+        .Heading(n) => "h$n",
+        .BlockQuote => "quote",
+        .CodeBlock { info } => if info is .Some(i) { "fence(${p.strings[i]})" } else { "indented" },
+        .HtmlBlock => "html-block",
+        .List { first } => if first is .Some(n) { "ol($n)" } else { "ul" },
+        .Item => "item",
+        .FootnoteDefinition(i) => "note(${p.strings[i]})",
+        .Table => "table",
+        .TableHead => "thead",
+        .TableRow => "tr",
+        .TableCell => "td",
+        .Emphasis => "em",
+        .Strong => "strong",
+        .Strikethrough => "del",
+        .Link(i) => "link(${p.links[i].destination})",
+        .Image(i) => "image(${p.links[i].destination})",
+    }
+}
+
+test "blocks and inline markup carry byte ranges" {
+    assert event_rows("# é *a*\n\nb `c`\n") ==
+        "+h1 0..9\ntext 2..5 [é ]\n+em 5..8\ntext 6..7 [a]\n-em 5..8\n-h1 0..9\n+p 10..16\ntext 10..12 [b ]\ncode 12..15 [c]\n-p 10..16\n"
+}
+
+test "lists, tasks, and quotes nest" {
+    assert event_rows("- [x] a\n> b\n") ==
+        "+ul 0..8\n+item 0..8\ntask true 2..5\ntext 6..7 [a]\n-item 0..8\n-ul 0..8\n+quote 8..12\n+p 10..12\ntext 10..11 [b]\n-p 10..12\n-quote 8..12\n"
+}
+
+test "tables split cells" {
+    assert event_rows("|a|b|\n|-|-|\n|c|\n") ==
+        "+table 0..16\n+thead 0..6\n+td 1..2\ntext 1..2 [a]\n-td 1..2\n+td 3..4\ntext 3..4 [b]\n-td 3..4\n-thead 0..6\n+tr 12..16\n+td 13..14\ntext 13..14 [c]\n-td 13..14\n+td 16..16\n-td 16..16\n-tr 12..16\n-table 0..16\n"
+}
+
+test "footnotes and strikethrough are on" {
+    assert event_rows("~~a~~[^n]\n\n[^n]: b\n") ==
+        "+p 0..10\n+del 0..5\ntext 2..3 [a]\n-del 0..5\nfootnote 5..9 [n]\n-p 0..10\n+note(n) 11..19\n+p 17..19\ntext 17..18 [b]\n-p 17..19\n-note(n) 11..19\n"
+}
+
+test "references resolve and report where they are defined" {
+    let source = "[A  b] [x][a B]\n\n[a b]: <u v> 't'\n[a b]: second\n"
+    let p = parse(source)
+    assert p.links.len() == 2
+    assert p.links[0] == Link { kind: .Shortcut, destination: "u v", title: "t" }
+    assert p.links[1] == Link { kind: .Reference, destination: "u v", title: "t" }
+    assert p.definitions.len() >= 1
+    assert source[p.definitions[0].from..p.definitions[0].to].starts_with("[a b]: <u v> 't'")
+}
+
+test "autolinks tell addresses from emails" {
+    let p = parse("<https://a.b/?q=1&amp;r> <me@example.com> <not a link>\n")
+    assert p.links.len() == 2
+    assert p.links[0].kind == .Autolink
+    assert p.links[1].kind == .Email
+    assert p.links[1].destination == "me@example.com"
+}
+
+test "labels fold case fully" {
+    // `ß` and `ẞ` both fold to `ss`.
+    assert parse("[STRASSE]\n\n[straße]: u\n").links.len() == 1
+}
+
+test "entities decode by name and number" {
+    assert named_entity("amp") == .Some("&")
+    assert named_entity("eacute") == .Some("é")
+    // Two characters, and the first and last names of the table.
+    assert named_entity("NotEqualTilde") == .Some("\u{2242}\u{338}")
+    assert named_entity("AElig") == .Some("Æ")
+    assert named_entity("zwnj") == .Some("\u{200c}")
+    assert named_entity("nope").is_none()
+    assert named_entity("").is_none()
+    assert parse("[a](b&amp;&#99;&#x64;\\*&no;)\n").links[0].destination == "b&cd*&no;"
+}
+
+test "deep nesting and unmatched openers stay linear" {
+    let deep = std.text.repeat("> ", 5000)
+    deep.push("x\n")
+    assert parse(deep).events.len() > 0
+    let open = std.text.repeat("[a](", 20000)
+    assert parse(open).links.is_empty()
+    let stars = std.text.repeat("*a **b ", 20000)
+    assert parse(stars).events.len() > 0
+}

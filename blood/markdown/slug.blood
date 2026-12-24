@@ -1,0 +1,197 @@
+/// Heading slugs (`src/markdown/slug.rs`). Both dialects lowercase, normalize to NFC, and keep
+/// letters, numbers, combining marks, connector punctuation, and hyphens. `gfm` turns every space
+/// into one `-`; `toc` collapses runs of whitespace and hyphens and drops the outer ones.
+namespace doclint.markdown
+
+/// Issues the automatic slugs of one document. A repeated slug gains `-1`, `-2`, …, skipping
+/// any that is taken.
+priv struct Slugger {
+    dialect: doclint.SluggerDialect
+    duplicates: doclint.DuplicateHeadingSlugs
+    /// Issued slug to the number of suffixes derived from it.
+    issued: Map<str, u64>
+}
+
+priv fn next_slug(mut s: Slugger, heading: str) -> str {
+    let base = slugify(heading, s.dialect)
+    if s.duplicates is .Error || base.is_empty() { return base }
+    let candidate = base.clone()
+    let count = s.issued.lookup(base) ?? 0
+    while s.issued.contains(candidate) {
+        count += 1
+        candidate = "$base-$count"
+        s.issued.insert(base.clone(), count)
+    }
+    s.issued.insert(candidate.clone(), 0)
+    candidate
+}
+
+/// Slug of `heading` without a suffix for duplicates.
+pub fn slugify(heading: str, dialect: doclint.SluggerDialect) -> str {
+    let text = if std.text.is_ascii(heading) { std.text.ascii_lower_str(heading) } else { nfc(full_lower(heading)) }
+    let out = std.text.with_capacity(text.len())
+    let dash = false
+    for c in text.chars() {
+        if dialect is .Gfm {
+            if c == ' ' { out.push("-") } else if is_slug_char(c) { out.push_scalar(c) }
+        } else if c == '-' || doclint.text.is_space(c) {
+            dash = !out.is_empty()
+        } else if is_slug_char(c) {
+            if dash { out.push("-") }
+            dash = false
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+priv fn is_slug_char(c: u32) -> bool {
+    if c < 128 { return std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_' }
+    std.text.is_alphanumeric(std.text.Char(c)) || in_ranges(MARKS, c)
+        || c == 0x203F || c == 0x2040 || c == 0x2054 || c == 0xFE33 || c == 0xFE34
+        || (c >= 0xFE4D && c <= 0xFE4F) || c == 0xFF3F
+}
+
+/// Whether one of the inclusive ranges in `table` holds `c`.
+priv fn in_ranges(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len() / 2
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c < table[mid * 2] { hi = mid } else if c > table[mid * 2 + 1] { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+/// Rust's `str::to_lowercase`, which maps `İ` to two scalars and a final `Σ` to `ς`.
+priv fn full_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c == 0x130 {
+            out.push("i\u{307}")
+        } else if d.c == 0x3A3 {
+            out.push(if ends_word(s, i, i + d.len) { "ς" } else { "σ" })
+        } else {
+            out.push_scalar(std.text.lower_char(std.text.Char(d.c)))
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Unicode's `Final_Sigma`: a cased letter before `from` and none after `to`, with ignorable
+/// characters skipped.
+priv fn ends_word(s: str, from: u64, to: u64) -> bool {
+    let i = from
+    let before = false
+    while i > 0 {
+        i = std.text.char_start_before(s, i)
+        let c = std.text.scalar_at(s, i)
+        if in_ranges(CASE_IGNORABLE, c) { continue }
+        before = in_ranges(CASED, c)
+        break
+    }
+    if !before { return false }
+    i = to
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !in_ranges(CASE_IGNORABLE, d.c) { return !in_ranges(CASED, d.c) }
+        i += d.len
+    }
+    true
+}
+
+/// Canonical combining class of `c`.
+priv fn combining_class(c: u32) -> u32 {
+    if c < 0x300 { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = COMBINING.len / 3
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c < COMBINING[mid * 3] { hi = mid } else if c > COMBINING[mid * 3 + 1] { lo = mid + 1 } else { return COMBINING[mid * 3 + 2] }
+    }
+    0
+}
+
+@derive(Copy)
+priv struct Combining { c: u32, class: u32 }
+
+/// Appends the canonical decomposition of `c`, keeping combining marks ordered by class.
+priv fn decompose(mut out: Vec<Combining>, c: u32) {
+    if c >= 0xAC00 && c <= 0xD7A3 {
+        let n = c - 0xAC00
+        out.push(Combining { c: 0x1100 + n / 588, class: 0 })
+        out.push(Combining { c: 0x1161 + n % 588 / 28, class: 0 })
+        if n % 28 != 0 { out.push(Combining { c: 0x11A7 + n % 28, class: 0 }) }
+        return
+    }
+    let lo: u64 = 0
+    let hi: u64 = DECOMP_FROM.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if DECOMP_FROM[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if c < 0xC0 || lo == DECOMP_FROM.len || DECOMP_FROM[lo] != c {
+        push_ordered(mut out, c)
+        return
+    }
+    for i in DECOMP_AT[lo].to_u64()..DECOMP_AT[lo + 1].to_u64() { push_ordered(mut out, DECOMP_TO[i]) }
+}
+
+priv fn push_ordered(mut out: Vec<Combining>, c: u32) {
+    let class = combining_class(c)
+    let i = out.len()
+    out.push(Combining { c, class })
+    if class == 0 { return }
+    while i > 0 && out[i - 1].class > class {
+        out[i] = out[i - 1]
+        i -= 1
+    }
+    out[i] = Combining { c, class }
+}
+
+/// Canonical composite of `a` and `b`, 0 without one.
+priv fn compose(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 { return 0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28 }
+    if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 { return a + b - 0x11A7 }
+    let key = (a.to_u64() << 32) | b.to_u64()
+    let lo: u64 = 0
+    let hi: u64 = COMPOSE_FROM.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if COMPOSE_FROM[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < COMPOSE_FROM.len && COMPOSE_FROM[lo] == key { COMPOSE_TO[lo] } else { 0 }
+}
+
+/// Unicode Normalization Form C of `s`.
+priv fn nfc(s: str) -> str {
+    let scalars: Vec<Combining> = Vec.with_capacity(s.len())
+    for c in s.chars() { decompose(mut scalars, c) }
+    // `starter` indexes the last starter kept; `last` is the class of the last scalar kept.
+    let starter: Option<u64> = .None
+    let last: u32 = 0
+    let kept: u64 = 0
+    for i in 0..scalars.len() {
+        let x = scalars[i]
+        if starter is .Some(at) {
+            // A mark is blocked from the starter by one of the same or a higher class.
+            if kept == at + 1 || (last != 0 && last < x.class) {
+                let composite = compose(scalars[at].c, x.c)
+                if composite != 0 {
+                    scalars[at].c = composite
+                    continue
+                }
+            }
+        }
+        if x.class == 0 { starter = .Some(kept) }
+        last = x.class
+        scalars[kept] = x
+        kept += 1
+    }
+    let out = std.text.with_capacity(s.len())
+    for i in 0..kept { out.push_scalar(scalars[i].c) }
+    out
+}

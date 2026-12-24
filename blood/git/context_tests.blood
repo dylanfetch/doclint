@@ -1,0 +1,155 @@
+namespace doclint.git
+
+priv fn repo_path(raw: str) -> doclint.RepoPath fails { doclint.RepoPathError } { doclint.RepoPath.parse(raw)? }
+
+priv fn write_file(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let at = on_disk(root, path)
+    std.sys.Fs.make_dir_all(std.path.parent(at)?)?
+    std.sys.write_text(at, text)?
+}
+
+/// Runs a fixture command with a fixed identity.
+priv fn fixture_git(root: str, args: Vec<str>) needs { std.sys.Process } fails { GitError } {
+    let all: Vec<str> = [
+        "-c", "user.name=doclint", "-c", "user.email=doclint@example.com", "-c", "commit.gpgsign=false",
+        "-c", "core.hooksPath=.no-hooks", "-c", "init.defaultBranch=main",
+    ]
+    for a in args { all.push(a.clone()) }
+    let _ = run(root, all, .None, [0])?
+}
+
+priv fn path_names(paths: Vec<doclint.RepoPath>) -> str { std.text.join([p.as_str().to_owned() for p in paths], " ") }
+
+priv fn message_of(r: Result<Option<GitContext>, GitError>) -> str {
+    match r { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "discovery separates a repository, no repository, and failure" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("git-discover")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        assert GitContext.discover(root)? == .None
+        assert (try GitContext.require(root)).err() == .Some(GitError { message: "`$root` is not inside a Git work tree" })
+        write_file(root, ".git", "not a gitfile\n")?
+        assert message_of(try GitContext.discover(root)).starts_with("`git rev-parse --is-inside-work-tree` failed with 128: fatal: invalid gitfile format")
+        let absent = "$root/absent"
+        assert message_of(try GitContext.discover(absent)) == "cannot run `git` in `$absent`: No such file or directory (os error 2)"
+        std.sys.Fs.make_dir_all("$root/bare")?
+        fixture_git("$root/bare", ["init", "--quiet", "--bare"])?
+        assert message_of(try GitContext.discover("$root/bare")) == "`$root/bare` is not inside a Git work tree"
+        std.sys.Fs.make_dir_all("$root/work/docs")?
+        fixture_git("$root/work", ["init", "--quiet"])?
+        assert GitContext.require("$root/work/docs")?.root == "$root/work/docs"
+    }
+}
+
+test "changes union all four sources with deletions and renames" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("git-changed")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        fixture_git(root, ["init", "--quiet"])?
+        write_file(root, ".gitignore", "*.log\n")?
+        for name in ["kept", "committed", "staged", "unstaged", "reverted", "deleted", "old-name"] {
+            write_file(root, "docs/$name.md", "# $name\n\noriginal body of $name\n")?
+        }
+        write_file(root, "outside.md", "# Outside\n")?
+        fixture_git(root, ["add", "-A"])?
+        fixture_git(root, ["commit", "--quiet", "-m", "base"])?
+        fixture_git(root, ["tag", "base"])?
+        write_file(root, "docs/committed.md", "# committed\n\nchanged\n")?
+        write_file(root, "outside.md", "# Outside\n\nchanged\n")?
+        fixture_git(root, ["commit", "--quiet", "-am", "change"])?
+        write_file(root, "docs/staged.md", "# staged\n\nchanged\n")?
+        write_file(root, "docs/reverted.md", "changed\n")?
+        fixture_git(root, ["add", "docs/staged.md", "docs/reverted.md"])?
+        // A staged edit, then the original content restored on disk.
+        write_file(root, "docs/reverted.md", "# reverted\n\noriginal body of reverted\n")?
+        write_file(root, "docs/unstaged.md", "# unstaged\n\nchanged\n")?
+        fixture_git(root, ["rm", "--quiet", "docs/deleted.md"])?
+        fixture_git(root, ["mv", "docs/old-name.md", "docs/new-name.md"])?
+        write_file(root, "docs/a b\u{e9}.md", "one\ntwo")?
+        write_file(root, "docs/trace.log", "ignored\n")?
+
+        let git = GitContext.require(root)?
+        let changed = git.changed_files_since("base")?
+        assert path_names(changed.paths) == "docs/a b\u{e9}.md docs/committed.md docs/deleted.md docs/new-name.md docs/old-name.md docs/reverted.md docs/staged.md docs/unstaged.md outside.md"
+        assert changed.submodules.is_empty()
+        let nested = GitContext.require("$root/docs")?.changed_files_since("base")?
+        assert path_names(nested.paths) == "a b\u{e9}.md committed.md deleted.md new-name.md old-name.md reverted.md staged.md unstaged.md"
+        assert git.changed_files_since("HEAD")?.paths.len() == 7
+
+        for bad in ["", "-x", "nope", "a\0b"] {
+            assert (try git.changed_files_since(bad)).err() == .Some(GitError { message: "`$bad` does not name a commit" })
+        }
+
+        let hunks = git.diff_hunks("base", changed.paths)?
+        let committed = hunks.get_cloned(repo_path("docs/committed.md")?) ?? []
+        assert committed.len() == 1 && committed[0].comparison == .Committed
+        assert committed[0].patch == "@@ -1,3 +1,3 @@\n # committed\n \n-original body of committed\n+changed\n"
+        let reverted = hunks.get_cloned(repo_path("docs/reverted.md")?) ?? []
+        assert reverted.len() == 2 && reverted[0].comparison == .Staged && reverted[1].comparison == .Unstaged
+        let fresh = hunks.get_cloned(repo_path("docs/a b\u{e9}.md")?) ?? []
+        assert fresh.len() == 1 && fresh[0].new == LineRange { start: 1, count: 2 }
+        assert fresh[0].patch == "@@ -0,0 +1,2 @@\n+one\n+two\n\\ No newline at end of file\n"
+        assert git.diff_hunks("base", [repo_path("docs/kept.md")?])?.is_empty()
+    }
+}
+
+test "ignore queries answer in order and stay out of links and submodules" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("git-ignored")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        fixture_git(root, ["init", "--quiet"])?
+        write_file(root, ".gitignore", "*.gen\nbuild/\n")?
+        write_file(root, "real/x.md", "")?
+        std.sys.Fs.symlink("real", "$root/link")?
+        write_file(root, "sub/s.md", "")?
+        fixture_git("$root/sub", ["init", "--quiet"])?
+        fixture_git("$root/sub", ["add", "."])?
+        fixture_git("$root/sub", ["commit", "--quiet", "-m", "s"])?
+        fixture_git(root, ["-c", "advice.addEmbeddedRepo=false", "add", "sub"])?
+        let git = GitContext.require(root)?
+        let queries: Vec<IgnoreQuery> = []
+        for raw in ["a.gen", "a.md", "a.gen", "link/x.gen", "sub/x.gen", "build", ":(top)z.gen", "real/\u{e9}.gen"] {
+            queries.push(IgnoreQuery { path: repo_path(raw)?, as_dir: false })
+        }
+        queries.push(IgnoreQuery { path: repo_path("build")?, as_dir: true })
+        assert git.ignored(queries)? == [true, false, true, false, false, false, true, true, true]
+        assert git.ignored([])?.is_empty()
+
+        // Several times a 64 KiB pipe buffer each way.
+        let many: Vec<IgnoreQuery> = []
+        for i in 0..5000 { many.push(IgnoreQuery { path: repo_path("generated/output/directory/with/a/long/name/$i.gen")?, as_dir: false }) }
+        assert !git.ignored(many)?.contains(false)
+    }
+}
+
+priv fn patch_error(patch: str) -> str {
+    let out: std.BTreeMap<doclint.RepoPath, Vec<Hunk>> = std.BTreeMap.new()
+    parse_patch(patch, .Committed, mut out) catch { e => { return e.detail.clone() } }
+    ""
+}
+
+test "malformed patches are rejected" {
+    let header = "diff --git a/a b.md b/a b.md\n--- a/a b.md\n+++ b/a b.md\n"
+    let out: std.BTreeMap<doclint.RepoPath, Vec<Hunk>> = std.BTreeMap.new()
+    parse_patch("${header}@@ -1,2 +1 @@ heading\n-x\n\n", .Committed, mut out)?
+    assert (out.get_cloned(repo_path("a b.md")?) ?? []).len() == 1
+    assert patch_error("${header}@@ -1,3 +1,3 @@\n x\n") == "a hunk of `a b.md` is shorter than its header"
+    assert patch_error("${header}@@ -1,x +1 @@\n") == "cannot read hunk header `@@ -1,x +1 @@`"
+    assert patch_error("@@ -1 +1 @@\n-a\n+b\n") == "a hunk precedes the first file header"
+    assert patch_error("diff --git a/x.md b/y.md\n") == "cannot read the path of header `diff --git a/x.md b/y.md`"
+    assert patch_error("diff --git \"a/x.md b/x.md\n").starts_with("cannot read the path")
+    assert patch_error("diff --cc x.md\n").contains("unmerged path")
+    assert header_path("\"a/t\\tab\\303\\251\\\"\" \"b/t\\tab\\303\\251\\\"\"") == .Some("t\tab\u{e9}\"")
+}
+
+test "OS errors read as Rust prints them" {
+    assert io_text(std.sys.io_of(2, "x")) == "No such file or directory (os error 2)"
+    assert io_text(std.sys.io_of(13, "x")) == "Permission denied (os error 13)"
+    assert io_text(std.sys.io_of(40, "x")) == "Too many levels of symbolic links (os error 40)"
+    assert io_text(std.sys.io_of(36, "x")) == "File name too long (os error 36)"
+}

@@ -1,0 +1,165 @@
+/// CommonMark and GFM parser: a port of `pulldown-cmark` 0.13.6 for the options doclint enables
+/// (tables, footnotes, strikethrough, task lists). It yields the same events with the same byte
+/// ranges, plus the span of every reference definition.
+///
+/// `block.blood` builds a tree of blocks with candidate inline markup; `inline.blood` resolves
+/// that markup when the walk in this file reaches it.
+namespace doclint.cmark
+
+@derive(Copy, Eq, Show)
+pub enum LinkType { Inline, Reference, Collapsed, Shortcut, Autolink, Email }
+
+@derive(Copy, Eq, Show)
+pub enum Tag {
+    Paragraph
+    Heading(u8)
+    BlockQuote
+    /// `info` indexes `Parsed.strings`; an indented block has none.
+    CodeBlock { info: Option<u64> }
+    HtmlBlock
+    /// First number of an ordered list.
+    List { first: Option<u64> }
+    Item
+    FootnoteDefinition(u64)
+    Table
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Strikethrough
+    /// Index into `Parsed.links`.
+    Link(u64)
+    Image(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    Start(Tag)
+    End(Tag)
+    /// The source at the event's range, unless `synthesized` indexes `Parsed.strings`.
+    Text { synthesized: Option<u64> }
+    /// Content of a code span, in `Parsed.strings`.
+    Code(u64)
+    Html
+    InlineHtml
+    FootnoteReference(u64)
+    SoftBreak
+    HardBreak
+    Rule
+    TaskListMarker(bool)
+}
+
+/// One event and the half-open byte range of the source it covers.
+@derive(Copy, Eq, Show)
+pub struct Event {
+    pub kind: EventKind
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Eq)
+pub struct Link {
+    pub kind: LinkType
+    pub destination: str
+    pub title: str
+}
+
+pub struct Parsed {
+    pub events: Vec<Event>
+    pub links: Vec<Link>
+    pub strings: Vec<str>
+    /// Spans of the reference definitions in effect, in document order.
+    pub definitions: Vec<doclint.text.Range>
+}
+
+/// Parses `source`, which must be the whole document the offsets refer to.
+pub fn parse(source: str) -> Parsed {
+    let p = parse_blocks(source)
+    p.tree.cur = if p.tree.nodes.len() > 1 { 1 } else { 0 }
+    let events: Vec<Event> = Vec.with_capacity(p.tree.nodes.len() * 2)
+    loop {
+        let ix = p.tree.cur
+        if ix == 0 {
+            if p.tree.spine.is_empty() { break }
+            let up = tree_pop(mut p.tree)
+            let node = p.tree.nodes[up]
+            p.tree.cur = node.next
+            if node.body is .TightParagraph { continue }
+            events.push(Event { kind: .End(body_tag(node.body)), from: node.start, to: node.end })
+            continue
+        }
+        if p.tree.nodes[ix].body is .TightParagraph {
+            tree_push(mut p.tree)
+            continue
+        }
+        if is_candidate(p.tree.nodes[ix].body) { resolve_inlines(mut p, source) }
+        let node = p.tree.nodes[ix]
+        let kind = body_event(mut p, node.body)
+        if kind is .Start(_) { tree_push(mut p.tree) } else { p.tree.cur = node.next }
+        events.push(Event { kind, from: node.start, to: node.end })
+    }
+    let definitions: Vec<doclint.text.Range> = []
+    for d in p.definitions { definitions.push(d.span) }
+    Parsed { events, links: std.mem.take(mut p.links), strings: std.mem.take(mut p.strings), definitions }
+}
+
+/// Text of a `Text`, `Code`, `Html`, `InlineHtml`, or `FootnoteReference` event, `""` otherwise.
+/// Inline HTML keeps the block quote and list prefixes of the lines it continues on.
+pub fn Parsed.text(p: Parsed, source: str, e: Event) -> view str from { p, source } {
+    match e.kind {
+        .Text { synthesized: .Some(s) } => p.strings[s],
+        .Code(s) => p.strings[s],
+        .FootnoteReference(s) => p.strings[s],
+        .Text { synthesized: .None } => source[e.from..e.to],
+        .Html => source[e.from..e.to],
+        .InlineHtml => source[e.from..e.to],
+        _ => source[0..0],
+    }
+}
+
+/// Tag of a node that holds other nodes.
+priv fn body_tag(body: Body) -> Tag {
+    match body {
+        .Paragraph => .Paragraph,
+        .Heading(level) => .Heading(level),
+        .Fenced(info) => .CodeBlock { info: .Some(info) },
+        .Indented => .CodeBlock { info: .None },
+        .HtmlBlock => .HtmlBlock,
+        .BlockQuote => .BlockQuote,
+        .List { ch, index, .. } => .List { first: if ch == '.' || ch == ')' { .Some(index) } else { .None } },
+        .ListItem(_) => .Item,
+        .FootnoteDefinition(label) => .FootnoteDefinition(label),
+        .Table(_) => .Table,
+        .TableHead => .TableHead,
+        .TableRow => .TableRow,
+        .TableCell => .TableCell,
+        .Emphasis => .Emphasis,
+        .Strong => .Strong,
+        .Strikethrough => .Strikethrough,
+        .Link(link) => .Link(link),
+        .Image(link) => .Image(link),
+        _ => .Paragraph,
+    }
+}
+
+priv fn body_event(mut p: Parser, body: Body) -> EventKind {
+    match body {
+        .Text(_) => .Text { synthesized: .None },
+        .SynthesizedText(s) => .Text { synthesized: .Some(s) },
+        .SynthesizedByte(c) => {
+            let s = ""
+            s.push_scalar(c.to_u32())
+            .Text { synthesized: .Some(keep_string(mut p, move s)) }
+        },
+        .Code(s) => .Code(s),
+        .Html => .Html,
+        .InlineHtml => .InlineHtml,
+        .SoftBreak => .SoftBreak,
+        .HardBreak(_) => .HardBreak,
+        .FootnoteReference(s) => .FootnoteReference(s),
+        .TaskListMarker(done) => .TaskListMarker(done),
+        .Rule => .Rule,
+        other => .Start(body_tag(other)),
+    }
+}

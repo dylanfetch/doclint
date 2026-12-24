@@ -1,0 +1,30 @@
+/// Entry points of the Markdown layer (`src/markdown/mod.rs`). Parsing is purely syntactic and
+/// never stops early: broken frontmatter does not hide the body.
+namespace doclint.markdown
+
+pub fn parse(source: str, options: Options) -> ParsedDoc {
+    let index = LineIndex.new(source)
+    let frontmatter = parse_frontmatter(source, index)
+    let start = match frontmatter {
+        .Absent => bom_length(source),
+        .Invalid { body_start, .. } => body_start,
+        .Parsed { body_start, .. } => body_start,
+    }
+    let body = doclint.text.range(start, source.len())
+    let doc = walk_body(source, move index, body, options)
+    doc.frontmatter = move frontmatter
+    let code: Vec<doclint.text.Range> = Vec.with_capacity(doc.code_blocks.len() + doc.inline_code.len())
+    for block in doc.code_blocks { code.push(block.span.bytes) }
+    for span in doc.inline_code { code.push(span.bytes) }
+    code.sort_by { a, b => a.from.cmp(b.from) }
+    doc.wikilinks = body_wikilinks(source, doc.line_index, body, code)
+    doc.block_ids = body_block_ids(source, doc.line_index, body, code)
+    doc
+}
+
+/// Drops the raw HTML and wikilinks that overlap a range in `gone`: the only facts the parser
+/// takes from the text of a comment.
+pub fn ParsedDoc.forget_html(mut d: ParsedDoc, gone: Vec<doclint.text.Range>) {
+    d.raw_html.retain { span => !overlaps_any(gone, span.bytes) }
+    d.wikilinks.retain { link => !overlaps_any(gone, link.span.bytes) }
+}

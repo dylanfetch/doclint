@@ -1,0 +1,160 @@
+/// Byte and scalar helpers that `std.text` does not provide. Every offset is a byte offset
+/// on a UTF-8 boundary.
+namespace doclint.text
+
+/// Half-open byte range.
+@derive(Copy, Eq, Ord, Show, Default)
+pub struct Range {
+    pub from: u64
+    pub to: u64
+}
+
+pub fn range(from: u64, to: u64) -> Range { Range { from, to } }
+pub fn Range.len(r: Range) -> u64 { if r.to > r.from { r.to - r.from } else { 0 } }
+pub fn Range.is_empty(r: Range) -> bool { r.to <= r.from }
+pub fn Range.contains(r: Range, at: u64) -> bool { at >= r.from && at < r.to }
+pub fn Range.overlaps(a: Range, b: Range) -> bool { a.from < b.to && b.from < a.to }
+
+/// Owned copy of `s[from..to]`.
+pub fn cut(s: str, from: u64, to: u64) -> str {
+    let part: view str = s[from..to]
+    part.to_owned()
+}
+
+/// Owned copy of `s[from..]`.
+pub fn tail(s: str, from: u64) -> str { cut(s, from, s.len()) }
+
+/// Offset of `needle` at or after `from`.
+pub fn find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    (try s.find_from(needle, from)).ok()
+}
+
+pub fn find(s: str, needle: str) -> Option<u64> { find_from(s, needle, 0) }
+
+pub fn rfind(s: str, needle: str) -> Option<u64> { (try std.text.rfind(s, needle)).ok() }
+
+/// Offset of the first byte equal to ASCII `b` at or after `from`.
+pub fn find_byte(s: str, b: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Text split at the first `sep`, or `None` without one.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let .Some(at) = find(s, sep) else { return .None }
+    .Some((cut(s, 0, at), tail(s, at + sep.len())))
+}
+
+pub fn rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    let .Some(at) = rfind(s, sep) else { return .None }
+    .Some((cut(s, 0, at), tail(s, at + sep.len())))
+}
+
+pub fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(tail(s, prefix.len())) } else { .None }
+}
+
+pub fn strip_suffix(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) { .Some(cut(s, 0, s.len() - suffix.len())) } else { .None }
+}
+
+/// Characters in `s[from..to]`; `0` when the range is empty or reversed.
+pub fn char_count(s: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..std.num.max(from, to) { if (s.byte(i) & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+/// Unicode `White_Space`, the set Rust's `char::is_whitespace` uses.
+pub fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+        || c == 0x205F || c == 0x3000
+}
+
+/// Offset of the first byte of `s[from..to]` that is not Unicode whitespace.
+pub fn skip_space(s: str, from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to {
+        let d = std.text.decode_char(s, i)
+        if !is_space(d.c) { return i }
+        i += d.len
+    }
+    to
+}
+
+/// End of `s[from..to]` without its trailing Unicode whitespace.
+pub fn rskip_space(s: str, from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from {
+        let p = std.text.char_start_before(s, i)
+        if !is_space(std.text.scalar_at(s, p)) { return i }
+        i = p
+    }
+    from
+}
+
+/// Rust's `str::trim`.
+pub fn trim(s: str) -> str {
+    let a = skip_space(s, 0, s.len())
+    cut(s, a, rskip_space(s, a, s.len()))
+}
+
+pub fn is_blank(s: str) -> bool { skip_space(s, 0, s.len()) == s.len() }
+
+pub fn trim_start_matches(s: str, piece: str) -> str {
+    let i: u64 = 0
+    while std.text.matches_at(s, i, piece) { i += piece.len() }
+    tail(s, i)
+}
+
+pub fn trim_end_matches(s: str, piece: str) -> str {
+    let e = s.len()
+    while e >= piece.len() && std.text.matches_at(s, e - piece.len(), piece) { e -= piece.len() }
+    cut(s, 0, e)
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() { out.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out
+}
+
+
+/// Rust's `{:?}` for a string.
+pub fn debug_quote(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if doclint.is_control(c) { out.push("\\u{${hex_scalar(c)}}") }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex_scalar(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    if c >= 16 { out.push_byte(digits.byte((c >> 4).to_u64())) }
+    out.push_byte(digits.byte((c & 15).to_u64()))
+    out
+}
+
+test "trimming and splitting follow Rust" {
+    assert trim("\u{a0} hi \n") == "hi"
+    assert split_once("a:b:c", ":") == .Some(("a", "b:c"))
+    assert rsplit_once("a/b/c", "/") == .Some(("a/b", "c"))
+    assert trim_end_matches("x///", "/") == "x"
+    assert is_blank(" \t") && !is_blank(" x")
+}

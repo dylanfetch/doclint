@@ -1,0 +1,16 @@
+/// `doclint`: agent-first Markdown linter and typechecker, ported from the Rust crate at the
+/// repository root. The Rust build is the reference.
+Package {
+    name: "doclint"
+    version: "0.3.0"
+    entry: "doclint.main"
+    toolchain: "0.0.20"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "uint", source: .Blood }
+        // `allow_ffi` covers one macOS directory call.
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

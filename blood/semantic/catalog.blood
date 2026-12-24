@@ -1,0 +1,289 @@
+/// Exact prices and the decision-model catalog (`src/semantic/catalog.rs`).
+namespace doclint.semantic
+
+/// Non-negative USD amount in picodollars (`1e-12` USD), 128 bits wide as in the Rust build.
+@derive(Copy, Eq, Ord, Default)
+pub struct Picodollars { pub raw: uint.U128 }
+
+pub fn Picodollars.zero() -> Picodollars { Picodollars { raw: uint.U128.ZERO } }
+pub fn Picodollars.of(amount: u64) -> Picodollars { Picodollars { raw: uint.U128.from_u64(amount) } }
+pub fn Picodollars.is_zero(p: Picodollars) -> bool { p.raw.is_zero() }
+
+/// `None` when the sum does not fit.
+pub fn Picodollars.plus(a: Picodollars, b: Picodollars) -> Option<Picodollars> {
+    try { .Some(Picodollars { raw: a.raw.checked_add(b.raw)? }) } catch { std.Overflow { .. } => .None }
+}
+
+/// `None` when `b` is greater than `a`.
+pub fn Picodollars.minus(a: Picodollars, b: Picodollars) -> Option<Picodollars> {
+    try { .Some(Picodollars { raw: a.raw.checked_sub(b.raw)? }) } catch { std.Overflow { .. } => .None }
+}
+
+priv fn Picodollars.times(a: Picodollars, count: u64) -> Option<Picodollars> {
+    try { .Some(Picodollars { raw: a.raw.checked_mul(uint.U128.from_u64(count))? }) } catch { std.Overflow { .. } => .None }
+}
+
+/// Rust's `str::parse::<i32>`.
+priv fn parse_i32(raw: str) -> Option<i64> {
+    let from: u64 = if raw.starts_with("+") || raw.starts_with("-") { 1 } else { 0 }
+    if raw.len() == from { return .None }
+    let v: i64 = 0
+    for i in from..raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) { return .None }
+        v = v * 10 + (raw.byte(i) - '0').to_i64()
+        if v > 2147483648 { return .None }
+    }
+    if raw.starts_with("-") { return .Some(- v) }
+    if v > 2147483647 { .None } else { .Some(v) }
+}
+
+/// Whole picodollars of a decimal, and whether a remainder was cut off.
+priv fn decimal(text: str) -> Option<(uint.U128, bool)> {
+    let e = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == 'e' || text.byte(i) == 'E' {
+            e = i
+            break
+        }
+    }
+    let exponent: i64 = 0
+    if e < text.len() {
+        let .Some(v) = parse_i32(doclint.text.tail(text, e + 1)) else { return .None }
+        exponent = v
+    }
+    let whole = doclint.text.cut(text, 0, e)
+    let fraction = ""
+    if doclint.text.split_once(whole, ".") is .Some(parts) {
+        if parts.1.is_empty() { return .None }
+        fraction = parts.1.clone()
+        whole = parts.0.clone()
+    }
+    if whole.is_empty() { return .None }
+    let digits = "$whole$fraction"
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    let shift = 12 + exponent - fraction.len().to_i64()
+    let ten = uint.U128.from_u64(10)
+    try {
+        let amount = uint.U128.ZERO
+        for i in 0..digits.len() {
+            amount = amount.checked_mul(ten)?.checked_add(uint.U128.from_u64((digits.byte(i) - '0').to_u64()))?
+        }
+        if shift >= 0 {
+            // 10^39 does not fit 128 bits.
+            if shift > 38 { return .None }
+            return .Some((amount.checked_mul(ten.checked_pow(shift.to_u64())?)?, false))
+        }
+        // Smaller than any representable divisor: only zero is exact.
+        if shift < - 38 { return .Some((uint.U128.ZERO, !amount.is_zero())) }
+        let (quotient, rest) = amount.div_rem(ten.checked_pow((- shift).to_u64())?)?
+        .Some((quotient, !rest.is_zero()))
+    } catch {
+        std.Overflow { .. } => .None,
+        std.DivByZero { .. } => .None,
+    }
+}
+
+/// Parses a non-negative decimal such as `0.000000042` or `4.2e-8`. A value finer than one
+/// picodollar is rounded up, so the amount never understates a charge.
+pub fn Picodollars.parse(text: str) -> Option<Picodollars> {
+    let .Some(parsed) = decimal(text) else { return .None }
+    let amount = Picodollars { raw: parsed.0 }
+    if parsed.1 { amount.plus(Picodollars.of(1)) } else { .Some(amount) }
+}
+
+/// Parses a spending limit, which is never rounded: a finer value is rejected.
+pub fn Picodollars.parse_exact(text: str) -> Option<Picodollars> {
+    match decimal(text) { .Some(parsed) if !parsed.1 => .Some(Picodollars { raw: parsed.0 }), _ => .None }
+}
+
+/// Reads an amount written as a JSON string or number.
+pub fn Picodollars.from_json(v: std.json.Value) -> Option<Picodollars> {
+    match v {
+        .Str { value } => Picodollars.parse(value),
+        .Number { value } => match read_number(value.text) {
+            .Some(.Unsigned(n)) => .Some(Picodollars.parse("$n") ?? { return .None }),
+            // Negative amounts are refused, and `-0` prints as `-0.0`, which is refused too.
+            .Some(.Float(f)) if !value.text.starts_with("-") => Picodollars.parse(json_f64(f)),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Exact decimal USD without trailing zeros, such as `0.000000042`.
+pub fn Picodollars.text(p: Picodollars) -> str {
+    let parts = p.raw.div_rem_u64(1000000000000) catch { std.DivByZero { .. } => (p.raw, 0u64) }
+    let out = "${parts.0}"
+    if parts.1 == 0 { return out }
+    let fraction = "${parts.1}"
+    out.push(".")
+    for _ in fraction.len()..12 { out.push("0") }
+    out.push(doclint.text.trim_end_matches(fraction, "0"))
+    out
+}
+
+/// Why a catalog entry has no price a budget can rely on.
+@derive(Eq)
+pub enum PricingGap { NoPricing, MissingRate(str), InvalidRate(str), UnsupportedCharge(str) }
+
+pub fn PricingGap.message(g: PricingGap) -> str {
+    match g {
+        .NoPricing => "the catalog lists no pricing",
+        .MissingRate(key) => "the `$key` rate is missing",
+        .InvalidRate(key) => "the ${doclint.text.debug_quote(key)} rate is not a non-negative amount",
+        .UnsupportedCharge(key) => "the ${doclint.text.debug_quote(key)} charge is not covered by a cost bound",
+    }
+}
+
+/// Rates that bound the cost of one request: USD per input token, per output token, per request.
+@derive(Copy, Eq)
+pub struct Rates { pub prompt: Picodollars, pub completion: Picodollars, pub request: Picodollars }
+
+/// Why no upper cost bound exists for a model and token bounds.
+@derive(Eq)
+pub enum QuoteError { UnknownModel, AmbiguousModel, Unavailable(PricingGap), Overflow }
+
+pub fn QuoteError.message(e: QuoteError) -> str {
+    match e {
+        .UnknownModel => "the catalog does not list this model; see `doclint models`",
+        .AmbiguousModel => "the catalog lists this model ID more than once",
+        .Unavailable(gap) => "the model has no usable price: ${gap.message()}",
+        .Overflow => "the cost bound is too large to represent",
+    }
+}
+
+/// Upper bound of one request that uses at most the given token counts.
+pub fn Rates.quote(r: Rates, input_tokens: u64, output_tokens: u64) -> Picodollars fails { QuoteError } {
+    let .Some(input) = r.prompt.times(input_tokens) else { fail .Overflow }
+    let .Some(output) = r.completion.times(output_tokens) else { fail .Overflow }
+    let .Some(tokens) = input.plus(output) else { fail .Overflow }
+    let .Some(total) = tokens.plus(r.request) else { fail .Overflow }
+    total
+}
+
+priv fn rate(pricing: std.json.Value, key: str) -> Option<Picodollars> fails { PricingGap } {
+    let .Some(v) = member(pricing, key) else { return .None }
+    let .Some(amount) = Picodollars.from_json(v) else { fail .InvalidRate(key.clone()) }
+    .Some(amount)
+}
+
+/// Compiles a catalog `pricing` table. `prompt` and `completion` are required; `request`
+/// defaults to zero only when omitted. Any other key that is not null must be zero, except a
+/// cache-read rate no higher than `prompt` and `web_search`, which is never requested.
+priv fn compile_rates(entry: std.json.Value) -> Rates fails { PricingGap } {
+    let .Some(pricing) = member(entry, "pricing") else { fail .NoPricing }
+    let .Object { keys, .. } = pricing else { fail .NoPricing }
+    let .Some(prompt) = rate(pricing, "prompt")? else { fail .MissingRate("prompt") }
+    let .Some(completion) = rate(pricing, "completion")? else { fail .MissingRate("completion") }
+    let request = rate(pricing, "request")? ?? Picodollars.zero()
+    // Rust walks the table in key order, and the first gap is the one reported.
+    let others: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..keys.len() { others.insert(keys[i].clone()) }
+    for key in others.to_vec_cloned() {
+        if key == "prompt" || key == "completion" || key == "request" || key == "web_search" { continue }
+        if member(pricing, key) is .Some(.Null) { continue }
+        let extra = rate(pricing, key)? ?? Picodollars.zero()
+        if !extra.is_zero() && !(key == "input_cache_read" && extra <= prompt) { fail .UnsupportedCharge(key.clone()) }
+    }
+    Rates { prompt, completion, request }
+}
+
+/// Pricing state of one catalog model; an unquotable model never hides the others.
+@derive(Eq)
+pub enum ModelPricing { Quotable(Rates), Unavailable(PricingGap) }
+
+/// One decision model. `context_length` is `None` when the catalog gives none or zero.
+@derive(Eq)
+pub struct CatalogModel { pub id: ModelId, pub context_length: Option<u64>, pub pricing: ModelPricing }
+
+/// Decision models offered by an endpoint, sorted by ID.
+pub struct Catalog { pub models: Vec<CatalogModel> }
+
+priv fn lists(values: std.json.Value, wanted: str) -> bool {
+    let .List { items } = values else { return false }
+    for i in 0..items.len() {
+        if items[i] is .Str { value } && value == wanted { return true }
+    }
+    false
+}
+
+/// Decodes `{"data": [...]}`, keeping entries that produce decisions on the decisions route and
+/// pass the model guard.
+pub fn Catalog.decode(body: [u8]) -> Option<Catalog> {
+    let .Some(root) = parse_json(body) else { return .None }
+    let .Some(data) = member(root, "data") else { return .None }
+    let .List { items } = data else { return .None }
+    let models: Vec<CatalogModel> = []
+    for i in 0..items.len() {
+        let .Some(id_value) = member(items[i], "id") else { return .None }
+        let .Some(raw_id) = text_of(id_value) else { return .None }
+        let decides = match member(items[i], "architecture") {
+            .Some(a) => match member(a, "output_modalities") { .Some(m) => lists(m, "decisions"), .None => false },
+            .None => false,
+        }
+        // An entry that lists its routes must list this one; a minimal local catalog may omit
+        // the list.
+        let routed = match member(items[i], "endpoints") {
+            .None | .Some(.Null) => true,
+            .Some(routes) => lists(routes, DECISIONS_ROUTE),
+        }
+        if !decides || !routed { continue }
+        let .Ok(id) = (try ModelId.parse(raw_id)) else { continue }
+        let context_length: Option<u64> = match member(items[i], "context_length") {
+            .Some(v) => match u64_of(v) { .Some(n) if n > 0 => .Some(n), _ => .None },
+            .None => .None,
+        }
+        let pricing: ModelPricing = try { .Quotable(compile_rates(items[i])?) } catch { gap => .Unavailable(gap) }
+        models.push(CatalogModel { id, context_length, pricing })
+    }
+    models.sort_by { a, b => a.id.cmp(b.id) }
+    .Some(Catalog { models })
+}
+
+/// Index of the model with exactly this ID.
+pub fn Catalog.find(c: Catalog, id: ModelId) -> u64 fails { QuoteError } {
+    let found: Option<u64> = .None
+    for i in 0..c.models.len() {
+        if c.models[i].id == id {
+            if found.is_some() { fail .AmbiguousModel }
+            found = .Some(i)
+        }
+    }
+    let .Some(at) = found else { fail .UnknownModel }
+    at
+}
+
+/// One line per model: ID, context length, and rates with their units.
+pub fn Catalog.to_text(c: Catalog) -> str {
+    let width: u64 = 0
+    for m in c.models { width = std.num.max(width, m.id.as_str().len()) }
+    let out = ""
+    for m in c.models {
+        let id = m.id.as_str()
+        out.push(id)
+        for _ in id.len()..width { out.push(" ") }
+        let context = match m.context_length { .Some(n) => "$n tokens", .None => "unknown" }
+        out.push("  context=$context  ")
+        match m.pricing {
+            .Quotable(r) => out.push("prompt=${r.prompt.text()} USD/token  completion=${r.completion.text()} USD/token  request=${r.request.text()} USD\n"),
+            .Unavailable(gap) => out.push("pricing=unavailable (${gap.message()})\n"),
+        }
+    }
+    out
+}
+
+/// Pretty-printed array of the same rows, with prices as decimal strings.
+pub fn Catalog.to_json(c: Catalog) -> str {
+    let rows: Vec<str> = []
+    for m in c.models {
+        let context = match m.context_length { .Some(n) => "$n", .None => "null" }
+        let pricing = match m.pricing {
+            .Quotable(r) => "{\"status\":\"quotable\",\"prompt_usd_per_token\":\"${r.prompt.text()}\",\"completion_usd_per_token\":\"${r.completion.text()}\",\"request_usd\":\"${r.request.text()}\"}",
+            .Unavailable(gap) => "{\"status\":\"unavailable\",\"reason\":${doclint.json.quote(gap.message())}}",
+        }
+        rows.push("{\"id\":${doclint.json.quote(m.id.as_str())},\"context_length\":$context,\"pricing\":$pricing}")
+    }
+    let out = pretty("[${std.text.join(rows, ",")}]")
+    out.push("\n")
+    out
+}

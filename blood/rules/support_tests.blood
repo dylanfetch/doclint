@@ -1,0 +1,94 @@
+/// Hand-built values for the rule tests: no test here parses Markdown, compiles a config, or
+/// touches the disk.
+namespace doclint.rules
+
+priv fn at_path(raw: str) -> doclint.RepoPath {
+    doclint.RepoPath.parse(raw) catch { _ => { assert false; doclint.RepoPath.parse("x") ?? at_path("x") } }
+}
+
+priv fn at_paths(raw: Vec<str>) -> Vec<doclint.RepoPath> {
+    let out: Vec<doclint.RepoPath> = []
+    for r in raw { out.push(at_path(r)) }
+    out
+}
+
+priv fn glob_list(patterns: Vec<str>) -> doclint.config.GlobList {
+    doclint.config.GlobList.compile(patterns, "t") catch { _ => { assert false; doclint.config.GlobList.empty() } }
+}
+
+priv fn every_doc() -> doclint.config.DocMatcher {
+    doclint.config.DocMatcher { files: .None, exclude: doclint.config.GlobList.empty() }
+}
+
+priv fn rule_header(id: str) -> doclint.config.RuleHeader {
+    doclint.config.RuleHeader { id: id.clone(), severity: .Error, description: .None, message: .None, remedy: .None }
+}
+
+/// Every built-in rule runs; the document has no kind.
+priv fn all_rules() -> Gate { Gate { rules: doclint.BuiltinRule.all(), kind: .None } }
+
+priv fn span_at(line: u64, col: u64, from: u64, to: u64) -> doclint.markdown.SourceSpan {
+    doclint.markdown.SourceSpan { bytes: doclint.text.range(from, to), line, col, end_line: line }
+}
+
+/// Span of the first `piece` in `source`, on line `line`.
+priv fn span_of(source: str, piece: str, line: u64) -> doclint.markdown.SourceSpan {
+    let from = doclint.text.find(source, piece) ?? 0
+    span_at(line, 1, from, from + piece.len())
+}
+
+/// A document whose whole source is body text without any parsed fact.
+priv fn plain_doc(file: str, source: str) -> doclint.workspace.LoadedDoc {
+    doclint.workspace.LoadedDoc {
+        path: at_path(file), source: source.clone(), links: [], exceptions: [],
+        parsed: doclint.markdown.ParsedDoc {
+            line_index: doclint.markdown.LineIndex { starts: [0] }, frontmatter: .Absent,
+            body: doclint.text.range(0, source.len()), headings: [], anchors: [], raw_html: [], tables: [], links: [],
+            link_destinations: [], wikilinks: [], block_ids: [], code_blocks: [], inline_code: [], claim_units: [],
+        },
+    }
+}
+
+priv fn heading(level: u8, shown: str, slug: Option<str>, custom_id: Option<str>, line: u64) -> doclint.markdown.Heading {
+    doclint.markdown.Heading {
+        level, text: shown.clone(), slug: slug.clone(), custom_id: custom_id.clone(), is_ghost: shown.is_empty(),
+        span: span_at(line, 1, 0, 0),
+    }
+}
+
+priv fn body_link(raw: str, kind: doclint.workspace.OccurrenceKind, move outcome: doclint.workspace.LinkOutcome) -> doclint.workspace.LinkOccurrence {
+    let origin: doclint.workspace.LinkOrigin = if kind is .Wikilink | .Embed { .BodyWikilink } else { .BodyLink }
+    doclint.workspace.LinkOccurrence { origin: move origin, kind, raw: raw.clone(), span: span_at(3, 5, 10, 20), outcome }
+}
+
+priv fn repo_link(raw: str, target: doclint.workspace.RepoTarget) -> doclint.workspace.LinkOccurrence {
+    body_link(raw, .Link, .Repo { target: target.clone(), trailing_slash: raw.ends_with("/"), fragment: .None })
+}
+
+priv fn exception_at(source: str, piece: str, rule: str, line: Option<u64>) -> doclint.workspace.InlineException {
+    let span = span_of(source, piece, 1)
+    doclint.workspace.InlineException {
+        text: piece.clone(), position: span.position(), bytes: span.bytes,
+        excuse: .Valid { rule: .Custom(rule.clone()), line },
+    }
+}
+
+/// `CODE location identity: message => remedy`, one line per finding.
+priv fn shown(found: Vec<doclint.Finding>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in found {
+        let at = match f.position { .Document => "-", .At { line, col } => "$line:$col" }
+        out.push("${f.code.code()} $at ${f.identity.canonical()}: ${f.message} => ${f.remedy}")
+    }
+    out
+}
+
+priv fn cuts(s: str, ranges: Vec<doclint.text.Range>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in ranges { out.push(doclint.text.cut(s, r.from, r.to)) }
+    out
+}
+
+priv fn compiled(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?
+}

@@ -1,0 +1,27 @@
+/// File reads with the error text of Rust's `std::io::Error`.
+namespace doclint.cli
+
+/// Failure of a command; `message` follows `doclint: error: `.
+@derive(Eq)
+pub struct CliError { pub message: str }
+
+/// Text of the UTF-8 file at `path`.
+priv fn read_text(path: std.path.OsPath) -> str needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.read_text_os(path) catch {
+        std.Malformed { .. } => { fail CliError { message: "stream did not contain valid UTF-8" } },
+        e => { fail CliError { message: doclint.git.io_text(e) } },
+    }
+}
+
+/// Compiles the config at `explicit`, or `doclint.toml` below `root`. Only that default may be
+/// absent, which means the built-in rules; a broken link in its place is an error.
+pub fn load_policy(root: str, explicit: Option<std.path.OsPath>) -> doclint.config.CompiledPolicy needs { std.sys.Fs } fails { CliError } {
+    let path = match explicit { .Some(p) => p.clone(), .None => std.path.OsPath.from_str(root).join_str("doclint.toml") }
+    if explicit.is_none() && (try std.sys.Fs.stat_os(path)) is .Err(e) {
+        if e.kind is .NotFound { return doclint.config.compile("", root) catch { e => { fail CliError { message: e.message() } } } }
+    }
+    let source = read_text(path) catch { e => {
+        fail CliError { message: (doclint.config.ConfigError.Read { path: path.to_str_lossy(), source: e.message.clone() }).message() }
+    } }
+    doclint.config.compile(source, root) catch { e => { fail CliError { message: e.message() } } }
+}

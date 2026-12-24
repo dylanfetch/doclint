@@ -1,0 +1,116 @@
+/// Regex compilation with the messages of the Rust `regex` crate.
+namespace doclint.config
+
+/// Compiles a search regex: Unicode-aware, linear time, any size.
+pub fn compile_regex(pattern: str, context: str) -> regex.Matcher fails { ConfigError } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch { e => {
+        fail invalid(context, "invalid regex: ${regex_error(pattern, e)}")
+    } }
+}
+
+/// The `regex` crate's parse error: the pattern, the span underlined, and its message. A
+/// message Blood words differently and that has no counterpart below keeps Blood's text.
+priv fn regex_error(pattern: str, e: regex.Refused) -> str {
+    let from = std.num.min(e.from, pattern.len())
+    let to = std.num.min(e.to, pattern.len())
+    let why = e.why.clone()
+    let known = [
+        ("a group needs `)`", "unclosed group"),
+        ("a repetition bound ends before it starts", "invalid repetition count range, the start must be <= the end"),
+        ("an unclosed character class", "unclosed character class"),
+        ("a repetition has nothing before it to repeat", "repetition operator missing expression"),
+        ("a repetition bound has nothing before it to repeat", "repetition operator missing expression"),
+        ("an unmatched `)`", "unopened group"),
+        ("an unknown escape", "unrecognized escape sequence"),
+        ("a class range needs one scalar on each side, in order", "invalid character class range, the start must be <= the end"),
+        ("a capture group name needs `>`", "unclosed capture group name"),
+        ("no Unicode property or script is called that", "Unicode property not found"),
+        ("duplicate capture group name", "duplicate capture group name"),
+        ("a repetition bound needs `}`", "unclosed counted repetition"),
+        ("a repetition bound needs a number", "repetition quantifier expects a valid decimal"),
+        ("number too big in {} quantifier", "decimal literal invalid"),
+        ("an unknown group prefix is refused", "unrecognized flag"),
+    ]
+    for k in known { if k.0 == why { why = k.1.clone() } }
+    if e.why == "a group needs `)`" { to = from + 1 }
+    if e.why == "a capture group name needs `>`" { from = pattern.len() }
+    if e.why == "an unclosed character class" { to = from + 1 }
+    if e.why == "a class range needs one scalar on each side, in order" && from > 0 { from -= 1; to = std.num.min(to, from + 3) }
+    if e.why == "an unknown escape" && from + 1 < pattern.len() && std.text.is_ascii_digit(pattern.byte(from + 1)) { why = "backreferences are not supported" }
+    if e.why == "an unknown escape" && from + 1 == pattern.len() { why = "incomplete escape sequence, reached end of pattern prematurely" }
+    if e.why.starts_with("`(?") && e.why.contains("is refused") { why = "look-around, including look-ahead and look-behind, is not supported" }
+    if e.why == "an unknown group prefix is refused" { from = std.num.min(from + 2, pattern.len()); to = from + 1 }
+    let lead = std.text.repeat(" ", doclint.text.char_count(pattern, 0, from))
+    let marks = std.text.repeat("^", std.num.max(doclint.text.char_count(pattern, from, to), 1))
+    "regex parse error:\n    $pattern\n    $lead$marks\nerror: $why"
+}
+
+/// Compiles `pattern` so that it must match a whole string. The bare pattern goes first, so
+/// that errors point at the user's own text.
+pub fn full_match(pattern: str, context: str) -> FullMatchRegex fails { ConfigError } {
+    let _ = compile_regex(pattern, context)?
+    let first = try compile_regex("\\A(?:$pattern)\\z", context)
+    match first {
+        .Ok(m) => FullMatchRegex { source: pattern.clone(), regex: m.clone() },
+        // A trailing extended-mode comment can swallow the closing group.
+        .Err(e) => {
+            if !pattern.contains("#") { fail e.clone() }
+            FullMatchRegex { source: pattern.clone(), regex: compile_regex("\\A(?:$pattern\n)\\z", context)? }
+        }
+    }
+}
+
+pub fn FullMatchRegex.matches(r: FullMatchRegex, value: str) -> bool { r.regex.is_match_bytes_at(value, 0) }
+
+/// `regex::escape`.
+pub fn regex_escape(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        let meta = "\\.+*?()|[]{}^$$#&-~"
+        if c < 128 && meta.contains(std.text.from_scalar(c)) { out.push("\\") }
+        out.push_scalar(c)
+    }
+    out
+}
+
+/// Rust's `str::to_lowercase`, apart from the word-final sigma.
+pub fn lowercase(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        if c == 0x130 { out.push("i\u{307}") } else { out.push_scalar(std.text.lower_char(c)) }
+    }
+    out
+}
+
+priv fn starts_word(s: str) -> bool { !s.is_empty() && is_word_char(std.text.scalar_at(s, 0)) }
+priv fn ends_word(s: str) -> bool { !s.is_empty() && is_word_char(std.text.scalar_at(s, std.text.char_start_before(s, s.len()))) }
+priv fn is_word_char(c: u32) -> bool { c == '_' || std.text.is_alphanumeric(std.text.Char(c)) }
+
+/// One preferred term with a matcher over every spelling to avoid, longest first.
+pub fn VocabEntry.compile(prefer: str, avoid: Vec<str>, context: str) -> VocabEntry fails { ConfigError } {
+    require_non_blank(prefer, "$context.prefer")?
+    if avoid.is_empty() { fail invalid(context, "`avoid` must list at least one spelling to replace with `$prefer`") }
+    let terms: Vec<str> = []
+    for t in avoid {
+        require_non_blank(t, "$context.avoid")?
+        if t == prefer { fail invalid(context, "`$t` is both preferred and avoided") }
+        terms.push(doclint.text.trim(t))
+    }
+    terms.sort_by { a, b => longest_first(a, b) }
+    let all_start = true
+    let all_end = true
+    for t in terms {
+        if !starts_word(t) { all_start = false }
+        if !ends_word(t) { all_end = false }
+    }
+    let alternatives: Vec<str> = []
+    for t in terms {
+        let a = if !all_start && starts_word(t) { "\\b" } else { "" }
+        let b = if !all_end && ends_word(t) { "\\b" } else { "" }
+        alternatives.push("$a${regex_escape(t)}$b")
+    }
+    let prefix = if all_start { "\\b" } else { "" }
+    let suffix = if all_end { "\\b" } else { "" }
+    let pattern = "(?i)$prefix(?:${std.text.join(alternatives, "|")})$suffix"
+    VocabEntry { prefer: prefer.clone(), avoid: avoid.clone(), matcher: compile_regex(pattern, context)? }
+}

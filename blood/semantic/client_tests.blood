@@ -1,0 +1,108 @@
+/// Ports of the tests in `src/semantic/client.rs`, over the scripted transport.
+namespace doclint.semantic
+
+priv const KEY: str = "sk-or-test-KEYSENTINEL"
+priv const STATE: str = "STATESENTINEL"
+
+priv fn ask(origin: str) -> DecisionRequest {
+    DecisionRequest {
+        endpoint: endpoint_of(origin), model: model_of("typesafe/jev-1.13"), instructions: "Judge.",
+        when_true: "T", when_false: "F", state: STATE,
+    }
+}
+
+priv fn answer_of(noul: str, usage: str) -> str { "{\"answers\":{\"defect\":{\"type\":\"noul\",\"noul\":$noul}},\"usage\":$usage}" }
+
+test "an answer is one noul score with whole token counts" {
+    let tokens = "\"input_tokens\":412,\"output_tokens\":1"
+    let rows: Vec<(str, str, f64, Option<Picodollars>)> = [
+        ("0", "{$tokens}", 0.0, .None), ("1", "{$tokens,\"cost\":4.2e-8}", 1.0, .Some(Picodollars.of(42000))),
+        ("0.25", "{$tokens,\"cost\":\"0.0000175\",\"other\":1}", 0.25, .Some(Picodollars.of(17500000))),
+        ("1.0", "{$tokens,\"cost\":null}", 1.0, .None),
+    ]
+    for r in rows {
+        let want = Decision { score: score_of(r.2), usage: Usage { input_tokens: 412, output_tokens: 1, cost: r.3 } }
+        assert Decision.decode(answer_of(r.0, r.1)) == .Some(want)
+    }
+    let usage = "{\"input_tokens\":1,\"output_tokens\":1}"
+    for bad in [
+        "", "not JSON", "{\"error\":\"x\"}", "{\"answers\":{\"other\":{\"type\":\"noul\",\"noul\":0.5}},\"usage\":$usage}",
+        "{\"answers\":{\"defect\":{\"type\":\"boolean\",\"noul\":0.5}},\"usage\":$usage}",
+        answer_of("1.5", usage), answer_of("-0.1", usage), answer_of("\"0.5\"", usage), answer_of("0.5", "null"),
+        answer_of("0.5", "{\"input_tokens\":-1,\"output_tokens\":1}"), answer_of("0.5", "{\"input_tokens\":1.5,\"output_tokens\":1}"),
+        answer_of("0.5", "{\"input_tokens\":1,\"output_tokens\":1,\"cost\":-1}"),
+        answer_of("0.5", "{\"input_tokens\":1,\"output_tokens\":1,\"cost\":null,\"cost\":2}"),
+        answer_of("0.5", "{\"input_tokens\":1,\"output_tokens\":1,\"cost\":2,\"cost\":null}"),
+        answer_of("0.5", "{\"input_tokens\":1,\"input_tokens\":1,\"output_tokens\":1}"),
+    ] { assert Decision.decode(bad).is_none() }
+}
+
+test "the key and the privacy policy follow the origin" {
+    let client = DecisionClient { credential: .Key(key_of(KEY)) }
+    let to_openrouter = client.inference(ask("https://openrouter.ai"))?
+    assert to_openrouter.url == "https://openrouter.ai/api/v1/decisions" && to_openrouter.bearer == .Some(key_of(KEY))
+    assert (to_openrouter.body ?? "").contains("\"provider\":{\"data_collection\":\"deny\"}")
+    // Any other origin, however similar, never sees the key and still must not retain.
+    for origin in ["https://openrouter.ai:8443", "https://openrouter.ai.example.com"] {
+        let out = client.inference(ask(origin))?
+        assert out.url == "$origin/api/v1/decisions" && out.bearer == .None && (out.body ?? "").contains("\"deny\"")
+    }
+    let local = client.inference(ask("http://localhost:8080"))?
+    assert local.bearer == .None && local.loopback && !(local.body ?? "").contains("provider")
+
+    let keyless = DecisionClient { credential: .Missing }
+    assert (try keyless.preflight(endpoint_of("https://decisions.example.com"))).is_ok()
+    let refused = try keyless.preflight(Endpoint.openrouter())
+    let .Err(e) = refused else { assert false; return }
+    assert e == ClientError { stage: .Preflight, failure: .MissingApiKey }
+    assert e.reason() == .PreconditionFailed && !e.billing_uncertain()
+    assert e.message() == "decision request not sent: OpenRouter inference needs an API key; run `doclint auth login` or set `OPENROUTER_API_KEY`"
+    assert ApiKey.new("  ") == .None && ApiKey.new("sk-or\nx-injected: 1") == .None
+}
+
+test "a failed inference is sent once, reported safely, and billing uncertain" {
+    let echo = "{\"error\":\"BODYSENTINEL $KEY $STATE\"}"
+    let rows: Vec<(Result<str, Failure>, Failure, IncompleteReason)> = [
+        (.Err(.Transport), .Transport, .TransportError), (.Err(.Timeout), .Timeout, .TransportError),
+        (.Err(.Status(500)), .Status(500), .UpstreamError), (.Err(.Status(307)), .Status(307), .UpstreamError),
+        (.Err(.ResponseTooLarge), .ResponseTooLarge, .UpstreamError), (.Ok(echo), .MalformedResponse, .UpstreamError),
+    ]
+    let client = DecisionClient { credential: .Missing }
+    for r in rows {
+        provide { Transport.Scripted } {
+            ScriptControl.reply(r.0)
+            let failed = try client.decide(ask("http://127.0.0.1:9"))
+            assert failed == .Err(ClientError { stage: .Inference, failure: r.1 })
+            let .Err(e) = failed else { assert false; return }
+            assert ScriptControl.sent().len() == 1 && e.reason() == r.2 && e.stop().billing_uncertain
+            for secret in ["BODYSENTINEL", KEY, STATE, "127.0.0.1"] { assert !e.message().contains(secret) }
+            assert e.message().ends_with("(it was not retried and may have been billed)")
+        }
+    }
+}
+
+test "a failed catalog read is never billing uncertain" {
+    provide { Transport.Scripted } {
+        ScriptControl.reply(.Err(.Status(503)))
+        ScriptControl.reply(.Ok("KEYSENTINEL"))
+        let e = endpoint_of("http://127.0.0.1:9")
+        let first = try read_catalog(e)
+        let .Err(a) = first else { assert false; return }
+        assert a.message() == "cannot read the model catalog: the server answered HTTP 503; upstream server error; try again later"
+        let second = try read_catalog(e)
+        let .Err(b) = second else { assert false; return }
+        assert b.failure == .MalformedResponse && !b.billing_uncertain() && !b.message().contains("SENTINEL")
+        let sent = ScriptControl.sent()
+        assert sent[0].url == "http://127.0.0.1:9/api/v1/models?output_modalities=decisions" && !sent[0].post
+    }
+}
+
+priv fn shown(stage: Stage, status: u64) -> str { (ClientError { stage, failure: .Status(status) }).message() }
+
+test "status wording depends on the class and the stage" {
+    for status in [500u64, 502, 503] { assert shown(.Inference, status).contains("upstream provider or server error") }
+    assert shown(.Inference, 401).contains("doclint auth status") && !shown(.Catalog, 401).contains("OPENROUTER_API_KEY")
+    assert shown(.Inference, 402).contains("insufficient credits") && shown(.Catalog, 402).contains("catalog request was rejected")
+    assert shown(.Inference, 404).contains("model ID (`doclint models`)") && shown(.Inference, 418).contains("check the endpoint and model")
+    assert shown(.Inference, 429).contains("rate limited") && shown(.Inference, 302).contains("redirects are not followed")
+}

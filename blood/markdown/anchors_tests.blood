@@ -1,0 +1,71 @@
+namespace doclint.markdown
+
+priv fn split(text: str, literal: str) -> str {
+    let l = split_custom_id(text, literal)
+    "${l.text}|${l.id ?? "-"}"
+}
+
+/// `id tag` for every anchor in `html`.
+priv fn html_ids(html: str) -> Vec<str> {
+    let raw = RawText { element: "" }
+    let out: Vec<str> = []
+    for a in scan_html_anchors(html, mut raw) { out.push("${a.id} ${text_at(html, a.tag)}") }
+    out
+}
+
+test "a custom id is split from trailing literal text" {
+    let cases: Vec<(str, str)> = [
+        ("Install {#setup}", "Install|setup"),
+        ("Install{#a.b:c-d_e}  ", "Install|a.b:c-d_e"),
+        ("History {: #early .section title=\"a b\" }", "History|early"),
+        ("History {.section}", "History|-"),
+        ("{:#2026.début}", "|2026.début"),
+        ("Next { #id }", "Next|id"),
+        ("Name {#alias .class}", "Name|alias"),
+        ("{#only-id}", "|only-id"),
+        ("Install {#setup title='A {label}'}", "Install|setup"),
+        ("Ünï {#ünï}", "Ünï|ünï"),
+    ]
+    for (text, want) in cases { assert split(text, text) == want }
+    // Earlier inline markup is fine while the marker itself is literal text.
+    assert split("Bold code {#id}", " {#id}") == "Bold code|id"
+    assert split("Back\\ {#id}", "Back\\\\ {#id}") == "Back\\|id"
+}
+
+test "text without a well-formed trailing marker stays visible" {
+    let cases: Vec<str> = [
+        "Plain heading", "Empty object {}", "Empty colon {: }", "Marker {box}", "Trailing {#early} {box}",
+        "Options {like this}", "GET /users/{id}", "Empty {#}", "Empty class {.}", "Two ids {#a #b}", "Spaced {#a b}",
+        "Double {##x}", "Missing value {#a key=}", "Unterminated {key='a b}", "Glued {key=\"a\".bad}",
+        "Trailing bare {#a bad}", "Trailing hash {#a #}", "Marker {#id} first", "Unclosed {#id", "Brace {#a}b}",
+    ]
+    for text in cases { assert split(text, text) == "$text|-" }
+}
+
+test "a marker must be literal unescaped source text" {
+    let text = "Use {#id}"
+    let cases: Vec<str> = ["", " tail", "Use \\{#id}", "Use {#id\\}", "Use &#123;#id}"]
+    for literal in cases { assert split(text, literal) == "Use {#id}|-" }
+    assert split(text, "Use {#id}  ") == "Use|id"
+}
+
+test "HTML anchors read id and name in any quoting" {
+    assert lines(html_ids("<a id=\"top\"></a> <A NAME='legacy' href=\"x\">t</a> <a id=bare>")) == lines([
+        "top <a id=\"top\">", "legacy <A NAME='legacy' href=\"x\">", "bare <a id=bare>",
+    ])
+    let both = "<a\n  href='x'\n  id = \"multi\" name=\"both\" />"
+    assert lines(html_ids(both)) == lines(["multi $both", "both $both"])
+    let encoded = "<a id=\"q&amp;a-&#x2014;-caf&eacute;\">"
+    assert lines(html_ids(encoded)) == lines(["q&a-\u{2014}-caf\u{e9} $encoded"])
+}
+
+test "HTML without anchor ids yields nothing" {
+    assert lines(html_ids("<div title=\"<a id='fake'>\">x</div><a id='real'>")) == lines(["real <a id='real'>"])
+    assert lines(html_ids("<!-- c --><a id=\"after-comment\">")) == lines(["after-comment <a id=\"after-comment\">"])
+    let cases: Vec<str> = [
+        "<a href=\"x\">link</a>", "<div name=\"not-an-anchor-tag\"></div>", "<abbr id=\"abbr\"oops>x</abbr>",
+        "<!-- <a id=\"commented\"> -->", "<a id=\"\">empty</a>", "<a data-id=\"x\" idx=\"y\">", "<a id=\"unterminated>",
+        "<a id=never-closed", "<a = id>", "a < b and <a", "trailing <", "<a <a <a id='x'", "<é id='x'>",
+    ]
+    for html in cases { assert lines(html_ids(html)) == lines([]) }
+}

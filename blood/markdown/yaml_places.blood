@@ -1,0 +1,241 @@
+/// Source ranges of YAML nodes. The `yaml` package keeps neither where a node starts nor how long
+/// it is as written, so this file walks the text again beside the parsed tree, whose node kinds
+/// and scalar styles say what to expect next.
+namespace doclint.markdown
+
+priv struct Locator {
+    /// Offset of the YAML text in the document.
+    base: u64
+    places: Vec<doclint.text.Range>
+}
+
+/// Ranges of every node of the first document by tape index, and the start of the second one.
+priv fn locate_nodes(doc: yaml.Doc, text: str, base: u64) -> (Vec<doclint.text.Range>, u64) {
+    let l = Locator { base, places: Vec.with_capacity(doc.node_count()) }
+    for _ in 0..doc.node_count() { l.places.push(doclint.text.range(base, base)) }
+    let at = document_start(text, 0)
+    if doc.doc_root(0) is .Some(root) { at = place_node(mut l, doc, text, root, at, at, 0) }
+    (move l.places, base + document_start(text, at))
+}
+
+/// Offset of the content after the directives and document markers at `from`.
+priv fn document_start(text: str, from: u64) -> u64 {
+    let i = skip_yaml_space(text, from)
+    while i < text.len() && (i == 0 || is_break(text.byte(i - 1))) {
+        if text.byte(i) == '%' {
+            while i < text.len() && !is_break(text.byte(i)) { i += 1 }
+        } else if std.text.matches_at(text, i, "---") || std.text.matches_at(text, i, "...") {
+            i += 3
+        } else {
+            break
+        }
+        i = skip_yaml_space(text, i)
+    }
+    i
+}
+
+priv fn is_break(c: u8) -> bool { c == '\n' || c == '\r' }
+
+priv fn is_yaml_space(text: str, i: u64) -> bool {
+    i >= text.len() || text.byte(i) == ' ' || text.byte(i) == '\t' || is_break(text.byte(i))
+}
+
+/// Skips whitespace, line breaks, and comments.
+priv fn skip_yaml_space(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == '#' {
+            while i < text.len() && !is_break(text.byte(i)) { i += 1 }
+        } else if is_yaml_space(text, i) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Column of `at`, in bytes.
+priv fn yaml_column(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_break(text.byte(i - 1)) { i -= 1 }
+    at - i
+}
+
+/// Records the range of node `id` and of the nodes in it, and returns the offset after it.
+/// `from` is where the node may start, `mark` the place of the indicator before it, which stands
+/// for an empty node, and `indent` the least indentation of a block scalar.
+priv fn place_node(mut l: Locator, doc: yaml.Doc, text: str, id: yaml.NodeId, from: u64, mark: u64, indent: u64) -> u64 {
+    let n = id.idx.to_u64()
+    let kind = doc.kind(id)
+    let anchors: u64 = if doc.anchor(id).is_some() { 1 } else { 0 }
+    let tags: u64 = if doc.tag(id).is_some() { 1 } else { 0 }
+    let empty = kind is .Scalar && doc.scalar_style(id) is .Plain && doc.as_bytes(id).len() == 0
+    if empty && anchors + tags == 0 {
+        l.places[n] = doclint.text.range(l.base + mark, l.base + mark)
+        return from
+    }
+    let start = skip_yaml_space(text, from)
+    let i = start
+    let after_properties = start
+    while i < text.len() && anchors + tags > 0 {
+        if text.byte(i) == '&' && anchors > 0 { anchors -= 1 } else if text.byte(i) == '!' && tags > 0 { tags -= 1 } else { break }
+        let verbatim = std.text.matches_at(text, i, "!<")
+        while !is_yaml_space(text, i) {
+            let c = text.byte(i)
+            if verbatim && c == '>' { verbatim = false } else if !verbatim && (c == ',' || c == ']' || c == '}') { break }
+            i += 1
+        }
+        after_properties = i
+        i = skip_yaml_space(text, i)
+    }
+    let end = if empty { after_properties } else {
+        match kind {
+            .Scalar => scalar_end(doc, text, id, i, indent),
+            .Seq => place_items(mut l, doc, text, id, i),
+            .Map => place_pairs(mut l, doc, text, id, i),
+            _ => alias_end(text, i),
+        }
+    }
+    l.places[n] = doclint.text.range(l.base + start, l.base + end)
+    end
+}
+
+priv fn alias_end(text: str, from: u64) -> u64 {
+    let i = from
+    while !is_yaml_space(text, i) && text.byte(i) != ',' && text.byte(i) != ']' && text.byte(i) != '}' { i += 1 }
+    i
+}
+
+priv fn place_items(mut l: Locator, doc: yaml.Doc, text: str, id: yaml.NodeId, from: u64) -> u64 {
+    let flow = doc.is_flow(id)
+    let indent = yaml_column(text, from) + 1
+    let i = if flow { from + 1 } else { from }
+    let next = doc.first_child(id)
+    while next is .Some(item) {
+        i = skip_yaml_space(text, i)
+        let mark = i
+        // The `-` of a block entry, or the `,` between flow entries.
+        if i < text.len() && (!flow || text.byte(i) == ',') { i += 1 }
+        i = place_node(mut l, doc, text, item, i, mark, indent)
+        next = doc.next_child(id, item)
+    }
+    if flow { after_closer(text, i, ']') } else { i }
+}
+
+priv fn place_pairs(mut l: Locator, doc: yaml.Doc, text: str, id: yaml.NodeId, from: u64) -> u64 {
+    // `[a: b]` holds a mapping without braces.
+    let braces = doc.is_flow(id) && from < text.len() && text.byte(from) == '{'
+    let indent = yaml_column(text, from) + 1
+    let i = if braces { from + 1 } else { from }
+    let next = doc.first_child(id)
+    while next is .Some(key) {
+        i = skip_yaml_space(text, i)
+        if braces && i < text.len() && text.byte(i) == ',' { i = skip_yaml_space(text, i + 1) }
+        let mark = i
+        if i < text.len() && text.byte(i) == '?' && is_yaml_space(text, i + 1) { i += 1 }
+        i = place_node(mut l, doc, text, key, i, mark, indent)
+        let .Some(value) = doc.next_child(id, key) else { break }
+        let colon = skip_yaml_space(text, i)
+        if colon < text.len() && text.byte(colon) == ':' {
+            mark = colon
+            i = colon + 1
+        }
+        i = place_node(mut l, doc, text, value, i, mark, indent)
+        next = doc.next_child(id, value)
+    }
+    if braces { after_closer(text, i, '}') } else { i }
+}
+
+priv fn after_closer(text: str, from: u64, closer: u8) -> u64 {
+    let i = skip_yaml_space(text, from)
+    if i < text.len() && text.byte(i) == ',' { i = skip_yaml_space(text, i + 1) }
+    if i < text.len() && text.byte(i) == closer { i + 1 } else { i }
+}
+
+priv fn scalar_end(doc: yaml.Doc, text: str, id: yaml.NodeId, from: u64, indent: u64) -> u64 {
+    match doc.scalar_style(id) {
+        .Plain => plain_end(text, from, doc.as_bytes(id)),
+        .Single => {
+            let i = from + 1
+            while i < text.len() {
+                if text.byte(i) == '\'' {
+                    if !std.text.matches_at(text, i, "''") { return after_comment(text, i + 1) }
+                    i += 1
+                }
+                i += 1
+            }
+            text.len()
+        },
+        .Double => {
+            let i = from + 1
+            while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            if i < text.len() { after_comment(text, i + 1) } else { text.len() }
+        },
+        _ => block_scalar_end(text, from, indent),
+    }
+}
+
+/// Skips the blanks and comment behind a quoted scalar, which `saphyr` counts as part of it.
+priv fn after_comment(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    if i < text.len() && text.byte(i) == '#' { while i < text.len() && !is_break(text.byte(i)) { i += 1 } }
+    i
+}
+
+/// End of the plain scalar at `from`, whose value is `value`: the text itself, except that each
+/// line break is folded into a space or line feeds.
+priv fn plain_end(text: str, from: u64, value: [u8]) -> u64 {
+    let b: [u8] = text
+    let i = from
+    let j: u64 = 0
+    while j < value.len() && i < b.len() {
+        let blank = i
+        while blank < b.len() && (b[blank] == ' ' || b[blank] == '\t') { blank += 1 }
+        if blank < b.len() && is_break(b[blank]) {
+            while i < b.len() && is_yaml_space(text, i) { i += 1 }
+            while j < value.len() && (value[j] == ' ' || value[j] == '\n') { j += 1 }
+        } else {
+            let n = blank - i + 1
+            i += n
+            j += n
+        }
+    }
+    if i < b.len() { i } else { b.len() }
+}
+
+/// End of the block scalar whose header is at `from`: after its trailing blank lines and up to
+/// `width` columns of the next line, where `saphyr` stops scanning.
+priv fn block_scalar_end(text: str, from: u64, indent: u64) -> u64 {
+    let b: [u8] = text
+    let i = from
+    let width: u64 = 0
+    while i < b.len() && !is_break(b[i]) && b[i] != '#' {
+        if std.text.is_ascii_digit(b[i]) { width = (if indent == 0 { 0 } else { indent - 1 }) + (b[i] - '0').to_u64() }
+        i += 1
+    }
+    let (_, next) = line_at(text, i)
+    i = next
+    if width == 0 {
+        // The first line with content sets the indentation, unless a blank one is wider.
+        let line = i
+        loop {
+            let c = line
+            while c < b.len() && b[c] == ' ' { c += 1 }
+            if c - line > width { width = c - line }
+            if c == b.len() || !is_break(b[c]) { break }
+            let (_, next) = line_at(text, c)
+            line = next
+        }
+        if width < indent { width = indent }
+    }
+    loop {
+        let c = i
+        while c < b.len() && c - i < width && b[c] == ' ' { c += 1 }
+        if c == b.len() { return c }
+        if !is_break(b[c]) && c - i < width { return c }
+        let (_, next) = line_at(text, c)
+        i = next
+    }
+}

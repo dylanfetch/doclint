@@ -1,0 +1,139 @@
+/// `[[rules.registry]]`: parity between the files or directories matching a glob and the links of
+/// the index document that must list them (`src/rules/custom/registry.rs`).
+namespace doclint.rules
+
+priv fn source_noun(s: doclint.config.RegistrySource) -> str { match s { .File { .. } => "file", .Directory => "directory" } }
+
+/// Fails when a glob of an `index_glob` rule matches nothing, since the rule would then pass
+/// without checking anything.
+///
+/// The whole index is judged, never what `--file` or `--diff-base` selected, and `exclude` plays
+/// no part. A link that cannot be examined counts as a match: only a selected index depends on
+/// what it is, and reading that index fails.
+priv fn require_matches(rule: doclint.config.RegistryRule, ix: doclint.workspace.PathIndex) fails { doclint.config.ConfigError } {
+    let .Each(globs) = rule.index else { return }
+    let context = "rules.registry (`${rule.header.id}`)"
+    let files: [doclint.RepoPath] = ix.known()
+    let indexes: Vec<u64> = []
+    for i in 0..files.len() { if rule.is_index(files[i]) { indexes.push(i) } }
+    if indexes.is_empty() {
+        fail doclint.config.invalid("$context.index_glob", "no file that is not ignored matches `${std.text.join(globs.patterns, ", ")}`")
+    }
+    if rule.source is .Directory {
+        for path in directories_of(files) { for i in indexes { if rule.matches_source(files[i], path) { return } } }
+    } else {
+        for path in files { for i in indexes { if rule.matches_source(files[i], path) { return } } }
+    }
+    let first: view doclint.RepoPath = files[indexes[0]]
+    let key = if rule.source is .Directory { "source_dir_glob" } else { "source_glob" }
+    fail doclint.config.invalid(
+        "$context.$key",
+        "no ${source_noun(rule.source)} matches `${std.text.join(rule.sources.patterns, ", ")}` for any index; the glob is relative to the directory of each index, so for `${first.as_str()}` it means `${rule.sources_from_root(first)}`",
+    )
+}
+
+/// Every directory below the lint root that holds one of `files` at any depth, sorted.
+priv fn directories_of(files: [doclint.RepoPath]) -> Vec<doclint.RepoPath> {
+    let dirs: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
+    for file in files {
+        let next = file.parent()
+        while next is .Some(dir) {
+            let above = dir.parent()
+            if !dirs.insert(dir.clone()) { break }
+            next = above
+        }
+    }
+    dirs.to_vec_cloned()
+}
+
+/// Checks the index document in both directions.
+///
+/// - Every indexed file matching `source_glob` and no `exclude` glob, other than the index itself,
+///   must be the target of a body link that resolves to an existing file. Targets are compared by
+///   path, or by file stem under `match_by_stem`.
+/// - Under `source_dir_glob` the same holds for every matching directory that holds an indexed
+///   file and not the index; see `listed_directory`.
+/// - Every body link that names a file must lead to one. A link to a missing file never counts as
+///   an entry, so it cannot hide an unlisted file that shares its stem.
+///
+/// External links, links to this document, and existing files outside the glob are not entries and
+/// are left alone, and so is a link to an excluded file. A repeated broken entry is reported once,
+/// not counting the ones an inline exception excuses.
+///
+/// Fails when a link the answer depends on cannot be examined.
+priv fn check_registry(rule: doclint.config.RegistryRule, settings: doclint.config.Settings, ix: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
+    let listed = registry_entries(rule, settings, doc, mut out)
+    let sources = if rule.source is .Directory {
+        ix.directories_matching({ dir => rule.is_source(doc.path, dir) })?
+    } else {
+        ix.files_matching({ file => file != doc.path && rule.is_source(doc.path, file) })?
+    }
+    let globs = rule.sources_from_root(doc.path)
+    for source in sources {
+        let key = registry_key(rule.source, source)
+        if listed.contains(key) { continue }
+        out.push(custom(rule.header, doc.path, Report {
+            position: .Document, identity: .RegistryEntry(key),
+            message: "`${source.as_str()}` matches `$globs` but this index does not link to it",
+            remedy: "add a link to `${relative_link(doc.path, source)}`, or remove the ${source_noun(rule.source)}",
+        }))
+    }
+}
+
+/// How entries and sources are compared: by path, or by file stem.
+priv fn registry_key(s: doclint.config.RegistrySource, path: doclint.RepoPath) -> str {
+    if s is .File { match_by_stem: true } { path.file_stem() } else { path_text(path) }
+}
+
+/// Keys of everything the body links of `doc` list, reporting the entries that lead nowhere.
+priv fn registry_entries(rule: doclint.config.RegistryRule, settings: doclint.config.Settings, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) -> Set<str> {
+    let noun = source_noun(rule.source)
+    let listed: Set<str> = Set.new()
+    let broken: Set<str> = Set.new()
+    for link in doc.links {
+        if link.origin is .FrontmatterWikilink { .. } { continue }
+        if rule.source is .Directory {
+            if listed_directory(settings, link.outcome) is .Some(dir) {
+                listed.insert(registry_key(rule.source, dir))
+                continue
+            }
+        }
+        if link.outcome.target_file() is .Some(target) {
+            if target != doc.path { listed.insert(registry_key(rule.source, target)) }
+            continue
+        }
+        if !leads_nowhere(link.outcome) { continue }
+        let entry = written(link)
+        // An excused entry is hidden later, so it must not stand for its repeats.
+        if !doc.excuses(rule.header.id, link.span.position()) && !broken.insert(entry.clone()) { continue }
+        out.push(custom(rule.header, doc.path, Report {
+            position: link.span.position(), identity: .RegistryEntry(entry.clone()),
+            message: "index entry `$entry` leads to no existing $noun",
+            remedy: "point the entry at an existing $noun, or remove it",
+        }))
+    }
+    listed
+}
+
+/// Directory a link lists: the one it resolves to, or the one directly holding the file it
+/// resolves to when `settings.link_index_files` names that file, since such a link may be written
+/// as a link to the directory.
+priv fn listed_directory(settings: doclint.config.Settings, o: doclint.workspace.LinkOutcome) -> Option<doclint.RepoPath> {
+    if repo_target(o) is .Some(target) { if target is .Directory(dir) { return .Some(dir.clone()) } }
+    let .Some(file) = o.target_file() else { return .None }
+    if settings.link_fallbacks.index_files.contains(file.file_name()) { file.parent() } else { .None }
+}
+
+/// `true` for a link that names a file inside the lint root and resolves to none, or a malformed
+/// URL or URL of an undeclared scheme. An exempt `file:` URL is no entry at all.
+priv fn leads_nowhere(o: doclint.workspace.LinkOutcome) -> bool {
+    if repo_target(o) is .Some(target) { return target is .Missing(_) | .Generated(_) }
+    match o {
+        .WikiUnresolved { .. } => true,
+        .EscapesRoot { .. } => true,
+        .MalformedUrl => true,
+        .Invalid(_) => true,
+        .UnknownScheme { .. } => true,
+        _ => false,
+    }
+}

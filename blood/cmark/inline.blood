@@ -1,0 +1,549 @@
+/// Second pass (`parse.rs`): resolves the candidate inline markup of one block or link.
+namespace doclint.cmark
+
+/// Resolves the siblings from the current node on.
+priv fn resolve_inlines(mut p: Parser, s: str) {
+    let block_end = p.tree.nodes[tree_up(p.tree)].end
+    let block: view str = s[..block_end]
+    resolve_links(mut p, s, block)
+    resolve_emphasis(mut p, s)
+}
+
+@derive(Copy, Eq)
+priv enum OpenerKind { Link, Image, Disabled }
+
+@derive(Copy)
+priv struct Opener { ix: u64, kind: OpenerKind }
+
+/// Closing delimiters of each length seen so far, which keeps code spans linear.
+priv struct CodeDelimiters {
+    by_length: Map<u64, u64>
+    queues: Vec<Vec<u64>>
+    heads: Vec<u64>
+    seen_first: bool
+}
+
+priv fn new_code_delimiters() -> CodeDelimiters {
+    CodeDelimiters { by_length: Map.new(), queues: [], heads: [], seen_first: false }
+}
+
+priv fn add_code_delimiter(mut d: CodeDelimiters, length: u64, ix: u64) {
+    // The first delimiter can only open a span.
+    if !d.seen_first {
+        d.seen_first = true
+        return
+    }
+    if d.by_length.lookup(length) is .Some(q) {
+        d.queues[q].push(ix)
+    } else {
+        d.by_length.insert(length, d.queues.len())
+        d.queues.push([ix])
+        d.heads.push(0)
+    }
+}
+
+/// Next delimiter of `length` after node `open`, 0 without one.
+priv fn next_code_delimiter(mut d: CodeDelimiters, open: u64, length: u64) -> u64 {
+    let .Some(q) = d.by_length.lookup(length) else { return 0 }
+    while d.heads[q] < d.queues[q].len() {
+        let ix = d.queues[q][d.heads[q]]
+        d.heads[q] += 1
+        if ix > open { return ix }
+    }
+    0
+}
+
+/// Resolves code spans, inline HTML, autolinks, links, images, and footnote references.
+priv fn resolve_links(mut p: Parser, s: str, block: str) {
+    let b: [u8] = block
+    let openers: Vec<Opener> = []
+    // Openers below this one are already disabled.
+    let disabled: u64 = 0
+    let codes = new_code_delimiters()
+    let previous: u64 = 0
+    let ix = p.tree.cur
+    while ix != 0 {
+        let n = p.tree.nodes[ix]
+        match n.body {
+            .MaybeHtml => {
+                p.tree.nodes[ix].body = .Text(false)
+                if n.next != 0 { resolve_html(mut p, b, ix) }
+            },
+            .MaybeCode { count, escaped } => {
+                p.tree.nodes[ix].body = .Text(false)
+                let length = if escaped { count - 1 } else { count }
+                if length > 0 { resolve_code(mut p, s, ix, length, escaped, mut codes) }
+            },
+            .MaybeLinkOpen => {
+                p.tree.nodes[ix].body = .Text(false)
+                openers.push(Opener { ix, kind: .Link })
+            },
+            .MaybeImage => {
+                p.tree.nodes[ix].body = .Text(false)
+                openers.push(Opener { ix, kind: .Image })
+            },
+            .MaybeLinkClose(may_refer) => {
+                p.tree.nodes[ix].body = .Text(false)
+                let count = openers.len()
+                if count > 0 {
+                    let opener = openers[count - 1]
+                    openers.truncate(count - 1)
+                    if disabled > count - 1 { disabled = count - 1 }
+                    match resolve_bracket(mut p, s, block, opener, ix, previous, may_refer) {
+                        .None => (),
+                        .Link => {
+                            ix = opener.ix
+                            if opener.kind is .Link {
+                                for i in disabled..openers.len() {
+                                    if openers[i].kind is .Link { openers[i].kind = .Disabled }
+                                }
+                                disabled = openers.len()
+                            }
+                        },
+                        .Footnote(reference) => {
+                            ix = reference
+                            openers.clear()
+                            disabled = 0
+                        },
+                    }
+                }
+            },
+            _ => (),
+        }
+        previous = ix
+        ix = p.tree.nodes[ix].next
+    }
+}
+
+/// Skips the siblings of `ix` that end by `end`, where its markup ends.
+priv fn end_node_at(mut t: Tree, ix: u64, end: u64) {
+    let next = node_after(t, t.nodes[ix].next, end)
+    t.nodes[ix].end = end
+    t.nodes[ix].next = next
+    if next != 0 && t.nodes[next].start < end { t.nodes[next].start = end }
+}
+
+/// Reads an autolink or inline HTML from the `<` at node `ix`.
+priv fn resolve_html(mut p: Parser, b: [u8], ix: u64) {
+    let from = p.tree.nodes[p.tree.nodes[ix].next].start
+    if scan_autolink(b, from) is .Some(found) {
+        let (end, kind) = found
+        let start = p.tree.nodes[ix].start + 1
+        let text = tree_create(mut p.tree, node(start, end - 1, .Text(false)))
+        let destination = std.text.from_utf8_lossy(b[from..end - 1])
+        p.links.push(Link { kind, destination, title: "" })
+        end_node_at(mut p.tree, ix, end)
+        p.tree.nodes[ix].body = .Link(p.links.len() - 1)
+        p.tree.nodes[ix].child = text
+        return
+    }
+    let c = at(b, from)
+    let end = if c == '!' {
+        scan_inline_declaration(b, from + 1, mut p.guard)
+    } else if c == '?' {
+        scan_processing(b, from + 1, mut p.guard)
+    } else {
+        scan_html_tag(mut p.tree, b, from - 1, true)
+    }
+    if end is .Some(end) {
+        end_node_at(mut p.tree, ix, end)
+        p.tree.nodes[ix].body = .InlineHtml
+    }
+}
+
+/// Looks for the delimiter that closes the code span opened by `length` backticks at `ix`.
+priv fn resolve_code(mut p: Parser, s: str, ix: u64, length: u64, escaped: bool, mut codes: CodeDelimiters) {
+    if codes.queues.len() > 0 {
+        let close = next_code_delimiter(mut codes, ix, length)
+        if close != 0 { make_code_span(mut p, s, ix, close, escaped) }
+        return
+    }
+    let scan = p.tree.nodes[ix].next
+    while scan != 0 {
+        let n = p.tree.nodes[scan]
+        if n.body is .MaybeCode { count, .. } {
+            if count == length {
+                make_code_span(mut p, s, ix, scan, escaped)
+                codes = new_code_delimiters()
+                return
+            }
+            add_code_delimiter(mut codes, count, scan)
+        }
+        scan = n.next
+    }
+}
+
+priv fn make_code_span(mut p: Parser, s: str, open: u64, close: u64, escaped: bool) {
+    let b: [u8] = s
+    let start = p.tree.nodes[open].end
+    let end = p.tree.nodes[close].start
+    let table = in_table(p.tree)
+    let text = std.text.with_capacity(end - start)
+    let mark = start
+    let i = start
+    while i < end {
+        if b[i] == '\r' || b[i] == '\n' {
+            text.push(s[mark..i])
+            text.push(" ")
+            i = skip_containers(mut p.tree, b[..end], i + 1)
+            mark = i
+        } else if table && b[i] == '\\' && i + 1 < end && b[i + 1] == '|' {
+            text.push(s[mark..i])
+            text.push("|")
+            i += 2
+            mark = i
+        } else {
+            i += 1
+        }
+    }
+    text.push(s[mark..end])
+    let n = text.len()
+    let blank = true
+    for i in 0..n {
+        if text.byte(i) != ' ' {
+            blank = false
+            break
+        }
+    }
+    if !blank && text.byte(0) == ' ' && text.byte(n - 1) == ' ' { text = doclint.text.cut(text, 1, n - 1) }
+    let code = Body.Code(keep_string(mut p, move text))
+    if escaped {
+        // The first backtick stays text.
+        let first = p.tree.nodes[open].start
+        p.tree.nodes[open].body = .Text(true)
+        p.tree.nodes[open].end = first + 1
+        p.tree.nodes[open].next = close
+        p.tree.nodes[close].body = code
+        p.tree.nodes[close].start = first + 1
+    } else {
+        p.tree.nodes[open].body = code
+        p.tree.nodes[open].end = p.tree.nodes[close].end
+        p.tree.nodes[open].next = p.tree.nodes[close].next
+    }
+}
+
+/// What a closing bracket turned out to end.
+@derive(Copy, Eq)
+priv enum Bracket {
+    None
+    /// A link or image, now at the opener's node.
+    Link
+    /// A footnote reference at this node.
+    Footnote(u64)
+}
+
+/// Resolves the bracket pair from `opener` to node `close`; `previous` precedes `close`.
+priv fn resolve_bracket(
+    mut p: Parser, s: str, block: str, opener: Opener, close: u64, previous: u64, may_refer: bool,
+) -> Bracket {
+    let image = opener.kind is .Image
+    if opener.kind is .Disabled { return .None }
+    // Links do not nest, but an image may sit in one.
+    if !image && p.tree.nodes[tree_up(p.tree)].body is .Link(_) { return .None }
+    let next = p.tree.nodes[close].next
+    if scan_inline_link(mut p.tree, block, p.tree.nodes[close].end, next) is .Some(target) {
+        let after = node_after(p.tree, next, target.end)
+        if previous != 0 { p.tree.nodes[previous].next = 0 }
+        p.links.push(Link { kind: .Inline, destination: target.destination.clone(), title: target.title.clone() })
+        let link = p.links.len() - 1
+        p.tree.nodes[opener.ix].body = if image { .Image(link) } else { .Link(link) }
+        p.tree.nodes[opener.ix].child = p.tree.nodes[opener.ix].next
+        p.tree.nodes[opener.ix].next = after
+        p.tree.nodes[opener.ix].end = target.end
+        if after != 0 && p.tree.nodes[after].start < target.end { p.tree.nodes[after].start = target.end }
+        return .Link
+    }
+
+    // `[text][label]`, `[label][]`, or `[label]`.
+    let kind: LinkType = .Shortcut
+    let after = next
+    let found: Option<ReferenceLabel> = .None
+    let b: [u8] = block
+    if next != 0 {
+        let from = p.tree.nodes[next].start
+        if at(b, from) == '[' && at(b, from + 1) == ']' {
+            kind = .Collapsed
+            after = p.tree.nodes[p.tree.nodes[next].next].next
+        } else if scan_reference_label(mut p.tree, block, from) is .Some(label) {
+            if !label.footnote {
+                let reference_close = node_after(p.tree, next, label.end - 1)
+                if reference_close == 0 { return .None }
+                // Skip this label later if it names nothing.
+                p.tree.nodes[reference_close].body = .MaybeLinkClose(false)
+                after = p.tree.nodes[reference_close].next
+                kind = .Reference
+                found = .Some(label)
+            }
+        }
+    }
+    if !(kind is .Reference) {
+        if !may_refer { return .None }
+        let label_end = p.tree.nodes[close].end
+        let own: view str = s[..label_end]
+        found = scan_reference_label(mut p.tree, own, p.tree.nodes[opener.ix].end - 1)
+        if found is .Some(label) { if label.end != label_end { return .None } }
+    }
+    let .Some(label) = found else { return .None }
+
+    let key = fold_label(label.text)
+    if label.footnote {
+        if !p.footnotes.contains(key) { return .None }
+        let name = keep_string(mut p, label.text.clone())
+        let reference = opener.ix
+        if image {
+            // The `!` is not part of the reference.
+            let bang = p.tree.nodes[opener.ix].start
+            p.tree.nodes[opener.ix].next = close
+            p.tree.nodes[opener.ix].child = 0
+            p.tree.nodes[opener.ix].body = .SynthesizedByte('!')
+            p.tree.nodes[opener.ix].end = bang + 1
+            p.tree.nodes[close].start = bang + 1
+            reference = close
+        }
+        // Footnotes have no collapsed form, so whatever follows stays.
+        p.tree.nodes[reference].next = next
+        p.tree.nodes[reference].child = 0
+        p.tree.nodes[reference].body = .FootnoteReference(name)
+        p.tree.nodes[reference].end = label.end
+        return .Footnote(reference)
+    }
+
+    if p.expansion_left == 0 { return .None }
+    let .Some(definition) = p.by_label.lookup(key) else { return .None }
+    let destination = p.definitions[definition].destination.clone()
+    let title = p.definitions[definition].title.clone()
+    let cost = destination.len() + title.len()
+    p.expansion_left = if cost < p.expansion_left { p.expansion_left - cost } else { 0 }
+    p.links.push(Link { kind, destination, title })
+    let link = p.links.len() - 1
+    p.tree.nodes[opener.ix].body = if image { .Image(link) } else { .Link(link) }
+    let text = p.tree.nodes[opener.ix].next
+    p.tree.nodes[opener.ix].next = after
+    if text != close {
+        p.tree.nodes[opener.ix].child = text
+        if previous != 0 { p.tree.nodes[previous].next = 0 }
+    }
+    p.tree.nodes[opener.ix].end = label.end
+    .Link
+}
+
+priv struct ReferenceLabel {
+    footnote: bool
+    /// Offset after the closing bracket.
+    end: u64
+    text: str
+}
+
+/// Reads the `[label]` or `[^label]` at `from`.
+priv fn scan_reference_label(mut t: Tree, s: str, from: u64) -> Option<ReferenceLabel> {
+    let b: [u8] = s
+    if at(b, from) != '[' || from + 2 > b.len() { return .None }
+    if b[from + 1] == '^' && at(b, from + 2) != ']' {
+        if scan_label(mut t, s, from + 2, .Refuse) is .Some(label) {
+            return .Some(ReferenceLabel { footnote: true, end: label.end, text: label.text.clone() })
+        }
+    }
+    let .Some(label) = scan_label(mut t, s, from + 1, .Continue) else { return .None }
+    .Some(ReferenceLabel { footnote: false, end: label.end, text: label.text.clone() })
+}
+
+priv struct Target {
+    end: u64
+    destination: str
+    title: str
+}
+
+/// Reads the `(destination "title")` at `from`. `next` is the node after the bracket.
+priv fn scan_inline_link(mut t: Tree, s: str, from: u64, next: u64) -> Option<Target> {
+    let b: [u8] = s
+    if at(b, from) != '(' { return .None }
+    let table = in_table(t)
+    let ix = skip_separator(mut t, b, from + 1)
+    let .Some((after, written)) = scan_destination(b, ix) else { return .None }
+    ix = skip_separator(mut t, b, after)
+    let title = ""
+    if scan_link_title(t, s, ix, next, table) is .Some(found) {
+        title = found.text.clone()
+        ix = skip_separator(mut t, b, found.end)
+    }
+    if at(b, ix) != ')' { return .None }
+    .Some(Target { end: ix + 1, destination: unescape(s, written, table), title })
+}
+
+/// Skips blanks and at most one line break.
+priv fn skip_separator(mut t: Tree, b: [u8], from: u64) -> u64 {
+    let ix = skip_blanks(b, from)
+    if after_eol(b, ix) is .Some(next) { ix = skip_containers(mut t, b, next) }
+    skip_blanks(b, ix)
+}
+
+/// Reads the title of an inline link at `from`, unescaped.
+priv fn scan_link_title(t: Tree, s: str, from: u64, next: u64, table: bool) -> Option<Label> {
+    let b: [u8] = s
+    let open = at(b, from)
+    if open != '\'' && open != '"' && open != '(' { return .None }
+    let close: u8 = if open == '(' { ')' } else { open }
+    let text = ""
+    let mark = from + 1
+    let i = from + 1
+    while i < b.len() {
+        let c = b[i]
+        if c == close {
+            text.push(s[mark..i])
+            return .Some(Label { end: i + 1, text })
+        }
+        if c == open { return .None }
+        if c == '\n' || c == '\r' {
+            let n = node_after(t, next, i + 1)
+            if n != 0 && t.nodes[n].start > i {
+                text.push(s[mark..i])
+                text.push("\n")
+                i = t.nodes[n].start
+                mark = i
+                continue
+            }
+        }
+        if c == '&' {
+            if scan_entity(b, i) is .Some(e) {
+                text.push(s[mark..i])
+                push_entity(mut text, e)
+                i = e.end
+                mark = i
+                continue
+            }
+        }
+        if table && c == '\\' && at(b, i + 1) == '\\' && at(b, i + 2) == '|' {
+            text.push(s[mark..i])
+            i += 2
+            mark = i
+        }
+        if c == '\\' && is_punct(at(b, i + 1)) {
+            text.push(s[mark..i])
+            i += 1
+            mark = i
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Run of emphasis delimiters that may still open.
+@derive(Copy)
+priv struct Run {
+    ix: u64
+    /// Delimiters left of the run's original `length`.
+    count: u64
+    length: u64
+    c: u8
+    both: bool
+}
+
+/// Open runs, with a lower bound for each kind of closer below which no match exists.
+priv struct Runs {
+    open: Vec<Run>
+    bounds: Vec<u64>
+}
+
+/// Indexes into `Runs.bounds`; the `_BASE` ones are followed by one entry per length modulo 3.
+priv const UNDERSCORE_NOT_BOTH: u64 = 0
+priv const ASTERISK_NOT_BOTH: u64 = 1
+priv const ASTERISK_BASE: u64 = 2
+priv const TILDES: u64 = 5
+priv const UNDERSCORE_BASE: u64 = 6
+
+/// Indexes of the bound for closers of any kind and of the one for runs that only close.
+priv fn bound_slots(c: u8, length: u64) -> (u64, u64) {
+    if c == '_' { return (UNDERSCORE_BASE + length % 3, UNDERSCORE_NOT_BOTH) }
+    if c == '*' { return (ASTERISK_BASE + length % 3, ASTERISK_NOT_BOTH) }
+    (TILDES, TILDES)
+}
+
+/// Removes and returns the opener that the closing run matches. Unmatched runs above it become
+/// text.
+priv fn match_run(mut runs: Runs, mut t: Tree, c: u8, length: u64, both: bool) -> Option<Run> {
+    let (any, only) = bound_slots(c, length)
+    let bound = runs.bounds[any]
+    if !both && runs.bounds[only] < bound { bound = runs.bounds[only] }
+    let i = runs.open.len()
+    while i > bound {
+        i -= 1
+        let run = runs.open[i]
+        if run.c != c || (c == '~' && run.length != length) { continue }
+        if !(!both && !run.both || (length + run.length) % 3 != 0 || length % 3 == 0) { continue }
+        for j in i + 1..runs.open.len() { drop_run(mut t, runs.open[j]) }
+        runs.open.truncate(i)
+        for j in 0..runs.bounds.len() { if runs.bounds[j] > i { runs.bounds[j] = i } }
+        return .Some(run)
+    }
+    runs.bounds[any] = runs.open.len()
+    if !both { runs.bounds[only] = runs.open.len() }
+    .None
+}
+
+/// Turns the unmatched delimiters of a run into text.
+priv fn drop_run(mut t: Tree, run: Run) {
+    for i in run.ix..run.ix + run.count { t.nodes[i].body = .Text(false) }
+}
+
+priv fn push_run(mut runs: Runs, run: Run) {
+    if run.c == '~' && runs.bounds[TILDES] > runs.open.len() { runs.bounds[TILDES] = runs.open.len() }
+    runs.open.push(run)
+}
+
+/// Resolves emphasis and strikethrough. The delimiters of a run are consecutive nodes.
+priv fn resolve_emphasis(mut p: Parser, s: str) {
+    let runs = Runs { open: [], bounds: [0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let previous: u64 = 0
+    let ix = p.tree.cur
+    while ix != 0 {
+        let n = p.tree.nodes[ix]
+        if n.body is .MaybeEmphasis { count, can_open, can_close } {
+            let length = count
+            let left = count
+            let c = s.byte(n.start)
+            let both = can_open && can_close
+            let next: u64 = 0
+            while can_close && left > 0 {
+                let .Some(open) = match_run(mut runs, mut p.tree, c, length, both) else { break }
+                if previous != 0 { p.tree.nodes[previous].next = 0 }
+                let matched = if left < open.count { left } else { open.count }
+                // Wrap from the inside out, two delimiters at a time.
+                let outer = open.ix + open.count - matched
+                let start = open.ix + open.count
+                let end = ix - 1
+                while start > outer {
+                    let step: u64 = if start > outer + 1 { 2 } else { 1 }
+                    let root = start - step
+                    end += step
+                    p.tree.nodes[root].body = if c == '~' { .Strikethrough } else if step == 2 { .Strong } else { .Emphasis }
+                    p.tree.nodes[root].end = p.tree.nodes[end].end
+                    p.tree.nodes[root].child = start
+                    p.tree.nodes[root].next = 0
+                    start = root
+                }
+                previous = outer
+                next = p.tree.nodes[ix + matched - 1].next
+                p.tree.nodes[outer].next = next
+                if open.count > matched { push_run(mut runs, Run { count: open.count - matched, ..open }) }
+                left -= matched
+                if left > 0 { ix = next }
+            }
+            if left > 0 {
+                if can_open {
+                    push_run(mut runs, Run { ix, count: left, length, c, both })
+                } else {
+                    for i in ix..ix + left { p.tree.nodes[i].body = .Text(false) }
+                }
+                previous = ix + left - 1
+                next = p.tree.nodes[previous].next
+            }
+            ix = next
+            continue
+        }
+        // A backslash at the end of the block is text.
+        if n.body is .HardBreak(true) && n.next == 0 { p.tree.nodes[ix].body = .SynthesizedByte('\\') }
+        previous = ix
+        ix = n.next
+    }
+    for run in runs.open { drop_run(mut p.tree, run) }
+}

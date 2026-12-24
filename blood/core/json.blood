@@ -1,0 +1,59 @@
+/// Pretty JSON exactly as `serde_json::to_string_pretty` prints it: two-space indents,
+/// `": "` after keys, and `[]` / `{}` for empty containers.
+namespace doclint.json
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Num(u64)
+    Str(str)
+    /// Already rendered JSON.
+    Raw(str)
+    List(Vec<Value>)
+    /// Members in output order.
+    Object(Vec<(str, Value)>)
+}
+
+pub fn string(s: str) -> Value { .Str(s.clone()) }
+pub fn strings(items: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for s in items { out.push(.Str(s.clone())) }
+    .List(out)
+}
+
+/// `s` as a JSON string token.
+pub fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn Value.render(v: Value) -> str {
+    let compact = v.compact()
+    std.json.format_pretty(compact) ?? compact
+}
+
+pub fn Value.compact(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => "$n",
+        .Str(s) => quote(s),
+        .Raw(s) => s.clone(),
+        .List(items) => {
+            let parts: Vec<str> = []
+            for i in items { parts.push(i.compact()) }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Object(members) => {
+            let parts: Vec<str> = []
+            for m in members { parts.push("${quote(m.0)}:${m.1.compact()}") }
+            "{${std.text.join(parts, ",")}}"
+        }
+    }
+}
+
+test "pretty JSON matches serde_json" {
+    let v: Value = .Object([("a", .List([.Num(1), .Str("x\"\u{1}é")])), ("b", .List([])), ("c", .Raw("{\n  \"d\": 1\n}"))])
+    assert v.render() == "{\n  \"a\": [\n    1,\n    \"x\\\"\\u0001é\"\n  ],\n  \"b\": [],\n  \"c\": {\n    \"d\": 1\n  }\n}"
+}

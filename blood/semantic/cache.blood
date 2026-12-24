@@ -1,0 +1,103 @@
+/// Replay cache of validated decision scores (`src/semantic/cache.rs`): one JSON line per
+/// inference, shared with the Rust build.
+///
+/// A record counts once its newline is written, so a crash mid-append leaves a fragment that is
+/// ignored on read and removed before the next append.
+namespace doclint.semantic
+
+/// Cache file, relative to the lint root.
+pub const CACHE_FILE: str = ".doclint/cache/decisions.jsonl"
+
+/// Failure to read or extend the cache; a miss is not an error. `line` is 1-based.
+@derive(Eq)
+pub enum CacheError { Io { path: str, source: str }, Corrupt { path: str, line: u64 } }
+
+pub fn CacheError.message(e: CacheError) -> str {
+    match e {
+        .Io { path, source } => "cannot use decision cache `$path`: $source",
+        .Corrupt { path, line } => "decision cache `$path` has an invalid record on line $line; delete the file to rebuild it",
+    }
+}
+
+/// Scores of earlier inferences by `inference_sha256`.
+pub struct DecisionCache { priv path: str, priv scores: Map<str, Score> }
+
+priv fn parse_record(line: [u8]) -> Option<(str, Score)> {
+    let .Some(record) = parse_json(line) else { return .None }
+    if member_count(record) != 3 { return .None }
+    let .Some(version) = sole_member(record, "v") else { return .None }
+    let .Some(key) = sole_member(record, "inference_sha256") else { return .None }
+    let .Some(noul) = sole_member(record, "noul") else { return .None }
+    let .Some(digest) = text_of(key) else { return .None }
+    let .Some(value) = f64_of(noul) else { return .None }
+    let .Some(score) = Score.new(value) else { return .None }
+    if u64_of(version) != .Some(1) || !is_digest(digest) { return .None }
+    .Some((digest, score))
+}
+
+/// Offset just past the last newline.
+priv fn record_boundary(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
+    end
+}
+
+/// Reads the whole file under `how`, so a concurrent append is seen whole or not at all.
+priv fn read_all(fd: std.os.Fd, how: std.os.FlockMode) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(fd, how)?
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, std.sys.Fs.size(fd)?, mut bytes)?
+    bytes
+}
+
+priv fn read_locked(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    read_all(fd, .Shared)?
+}
+
+/// Loads the cache below the lint root; a missing file is an empty cache. Every record that ends
+/// in a newline must be valid, and the last record of a key wins.
+pub fn DecisionCache.open(root: str) -> DecisionCache needs { std.sys.Fs } fails { CacheError } {
+    let path = doclint.git.on_disk(root, CACHE_FILE)
+    let bytes = read_locked(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail .Io { path, source: doclint.git.io_text(std.sys.io(kind, "")) } }
+            std.bytes.Bytes.new()
+        },
+    }
+    let scores: Map<str, Score> = Map.new()
+    let end = record_boundary(bytes)
+    let from: u64 = 0
+    let line: u64 = 1
+    for i in 0..end {
+        if bytes.view_of()[i] != '\n' { continue }
+        let .Some(record) = parse_record(bytes.view_of()[from..i]) else { fail .Corrupt { path, line } }
+        scores.insert(record.0.clone(), record.1)
+        from = i + 1
+        line += 1
+    }
+    DecisionCache { path, scores }
+}
+
+pub fn DecisionCache.lookup(c: DecisionCache, key: str) -> Option<Score> { c.scores.lookup(key) }
+
+/// Persists a validated score, then makes it visible to `lookup`.
+pub fn DecisionCache.record(mut c: DecisionCache, key: str, score: Score) needs { std.sys.Fs } fails { CacheError } {
+    let line = "{\"v\":1,\"inference_sha256\":\"$key\",\"noul\":${score.text()}}\n"
+    append(c.path, line) catch { std.sys.IoError { kind, .. } => { fail .Io { path: c.path.clone(), source: doclint.git.io_text(std.sys.io(kind, "")) } } }
+    c.scores.insert(key.clone(), score)
+}
+
+/// Appends one record under an exclusive lock, after removing a torn tail.
+priv fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if doclint.text.rsplit_once(path, "/") is .Some(parts) { std.sys.Fs.make_dir_all(parts.0)? }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.close_quiet(move fd)
+    // Writers serialize here, so the boundary cannot move before the write.
+    let bytes = read_all(fd, .Exclusive)?
+    let end = record_boundary(bytes)
+    if end != bytes.len() { std.sys.Fs.truncate(fd, end)? }
+    let _ = std.sys.Fs.write_at(fd, end, line)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}

@@ -1,0 +1,158 @@
+/// The command line. `std.cli` derives parsing, help, and usage errors from these types.
+namespace doclint.cli
+
+@derive(cli.Value, Copy, Eq)
+pub enum Format { Text, Json }
+
+/// Fast, agent-first Markdown linter and typechecker.
+@derive(cli.Command)
+@cli.Command(name: "doclint")
+pub enum Command {
+    @cli.Command(help: "Describe `doclint.toml`: an overview, one section, or every section with `--all`")
+    Schema {
+        @cli.Command(positional: true, help: "Section to describe, such as `settings` or `rules.pattern`")
+        section: Option<str>,
+        @cli.Command(conflicts: "section", help: "Print every section with its keys and example")
+        all: bool,
+        @cli.Command(default: "text", help: "Output format; `json` prints JSON Schema")
+        format: Format,
+    }
+    @cli.Command(help: "List built-in and custom rules with their effective state under the config")
+    Rules {
+        config: ConfigFlag,
+        @cli.Command(default: "text", help: "Output format")
+        format: Format,
+    }
+    @cli.Command(help: "Write a starter `doclint.toml`; never overwrites an existing file")
+    Init {
+        @cli.Command(value_name: "PATH", default: "doclint.toml", help: "Where to create the config")
+        path: std.path.OsPath,
+    }
+    @cli.Command(help: "Lint the Markdown documents below ROOT with the active built-in and custom rules")
+    Check { args: CheckArgs }
+    @cli.Command(help: "Calibrate one semantic rule: check that its criteria decide labeled documents as labeled")
+    LintRubric { args: RubricArgs }
+    @cli.Command(help: "List the pay-as-you-go decision models of the catalog with context length and prices")
+    Models {
+        config: ConfigFlag,
+        @cli.Command(default: "text", help: "Output format")
+        format: Format,
+    }
+    @cli.Command(help: "Authenticate with OpenRouter for Tier 3 semantic checks")
+    Auth { action: AuthCommand }
+}
+
+@derive(cli.Command)
+pub enum AuthCommand {
+    @cli.Command(help: "Authenticate with OpenRouter via browser OAuth PKCE and store the API key locally")
+    Login {
+        @cli.Command(help: "Print the authorization URL without attempting to open a browser")
+        no_browser: bool,
+    }
+    @cli.Command(help: "Show whether OpenRouter authentication is configured and which source is active")
+    Status {
+        @cli.Command(default: "text", help: "Output format")
+        format: Format,
+    }
+    @cli.Command(help: "Remove locally stored OpenRouter credentials")
+    Logout
+}
+
+/// `--config`, shared by every command that reads `doclint.toml`.
+@derive(cli.Command)
+pub struct ConfigFlag {
+    @cli.Command(value_name: "PATH", help: "Config file to read instead of `<ROOT>/doclint.toml` (ROOT is `.` for a command without a ROOT argument); a relative PATH starts at the working directory")
+    pub config: Option<std.path.OsPath>,
+}
+
+@derive(cli.Command)
+pub struct CheckArgs {
+    @cli.Command(positional: true, default: ".", help: "Lint root holding the documents and `doclint.toml`")
+    pub root: str,
+    pub config: ConfigFlag,
+    @cli.Command(default: "text", help: "Output format")
+    pub format: Format,
+    @cli.Command(value_name: "REV", help: "Lint only files changed since the merge base with this revision. A registry rule also checks an unchanged index when a file or directory it must list changed")
+    pub diff_base: Option<str>,
+    @cli.Command(long: "file", value_name: "PATH", help: "Lint only this file, relative to ROOT; repeatable")
+    pub files: Vec<str>,
+    @cli.Command(help: "Report only the counts and the verdict")
+    pub summary: bool,
+    @cli.Command(help: "Exit 1 instead of 2 when warnings are the only findings")
+    pub deny_warnings: bool,
+    @cli.Command(value_name: "PATH", conflicts: "write_baseline", help: "Hide the findings this baseline file accepts, instead of the `[settings] baseline`")
+    pub baseline: Option<std.path.OsPath>,
+    @cli.Command(value_name: "PATH", help: "Record every current finding in this baseline file and exit 0")
+    pub write_baseline: Option<std.path.OsPath>,
+    @cli.Command(conflicts: "summary deny_warnings baseline write_baseline", help: "Print the files that would be linted, without parsing them. An index that only a registry rule checks is not one of them; `--explain` shows it")
+    pub list_files: bool,
+    @cli.Command(conflicts: "summary deny_warnings baseline write_baseline", help: "Describe the selected files, their kinds, and what every rule runs on")
+    pub explain: bool,
+    @cli.Command(help: "Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`")
+    pub semantic: bool,
+    pub execution: ExecutionArgs,
+}
+
+/// Flags that let a Tier 3 run send requests and spend money. They stay text here, so a rejected
+/// value, which for an endpoint may hold credentials, is never echoed by the parser.
+@derive(cli.Command)
+pub struct ExecutionArgs {
+    @cli.Command(value_name: "ID", help: "Decision model ID, as listed by `doclint models`")
+    pub model: Option<str>,
+    @cli.Command(value_name: "USD", help: "Hard spending cap of this run in USD [default: 0, which only free models and cache replays fit]")
+    pub max_cost: Option<str>,
+    @cli.Command(value_name: "ORIGIN", help: "Loopback decision server to use instead of OpenRouter, such as `http://127.0.0.1:8080`")
+    pub endpoint: Option<str>,
+}
+
+@derive(cli.Command)
+pub struct RubricArgs {
+    @cli.Command(positional: true, default: ".", help: "Lint root holding the documents and `doclint.toml`")
+    pub root: str,
+    pub config: ConfigFlag,
+    @cli.Command(value_name: "ID", help: "ID of the `[[rules.semantic]]` rule to calibrate")
+    pub rule: str,
+    @cli.Command(value_name: "PATH", help: "Document the rule must judge free of the defect, relative to ROOT; repeatable")
+    pub pass: Vec<str>,
+    @cli.Command(long: "fail", value_name: "PATH", help: "Document the rule must judge defective, relative to ROOT; repeatable")
+    pub fail_docs: Vec<str>,
+    @cli.Command(value_name: "REV", help: "Changed hunks since the merge base with this revision; for a `diff` rule only")
+    pub diff_base: Option<str>,
+    @cli.Command(default: "text", help: "Output format")
+    pub format: Format,
+    pub execution: ExecutionArgs,
+}
+
+priv fn word(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+/// Reads the words after the program name. Paths keep every byte; other text must be UTF-8.
+/// `doclint help check` reads as `doclint check --help`, and no words at all as a call for help.
+pub fn parse_words(words: Vec<std.bytes.Bytes>) -> Command fails { cli.Usage } {
+    let asks = words.is_empty() || (words[0].to_str() ?? "") == "help"
+    let given: Vec<std.bytes.Bytes> = []
+    for i in 0..words.len() { if i > 0 || !asks { given.push(words[i].clone()) } }
+    if asks { given.push(word("--help")) }
+    cli.parse_versioned_bytes<Command>("doclint", "doclint ${doclint.VERSION}", given.view_of())?
+}
+
+priv fn read(line: str) -> Result<Command, cli.Usage> {
+    let words: Vec<std.bytes.Bytes> = []
+    for w in line.split(" ") { words.push(word(w)) }
+    try parse_words(words)
+}
+
+test "the command line reads into typed commands" {
+    let .Ok(.Check { args }) = read("check docs --file a.md --file b.md --format json") else { assert false; return }
+    assert args.root == "docs" && args.files == ["a.md", "b.md"] && args.format == .Json && !args.semantic
+    let .Ok(.Schema { section, format, .. }) = read("schema rules.pattern") else { assert false; return }
+    assert section == .Some("rules.pattern") && format == .Text
+    // What a reader asked for goes to standard output, a refused line does not.
+    for line in ["help check", "check --help", "--version"] { assert read(line) is .Err(u) && u.code == 0 }
+    for line in ["frob", "check --summary --explain", "check --baseline a --write-baseline b", "schema x --all", "check --format xml", "lint-rubric"] {
+        assert read(line) is .Err(u) && u.code != 0
+    }
+}

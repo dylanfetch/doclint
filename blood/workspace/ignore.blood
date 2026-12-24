@@ -1,0 +1,67 @@
+/// Git ignore rules for a walk, on the `walk` package's rule stack. They come from files alone,
+/// never from the index, so a tracked file that a rule matches is ignored too.
+namespace doclint.workspace
+
+/// The rules in force at one directory of the repository at `top`. Paths are relative to `top`.
+pub struct GitRules { priv top: str, priv stack: walk.Ignore }
+
+/// What `GitRules.leave` puts back.
+@derive(Copy)
+pub struct Entered { priv mark: (u64, u64), priv repo: u64 }
+
+pub fn GitRules.none() -> GitRules { GitRules { top: "", stack: walk.Ignore.empty() } }
+
+/// The global rules of the repository at `top`.
+pub fn GitRules.new(top: str) -> GitRules needs { std.sys.Fs, std.sys.Env } {
+    let rules = GitRules { top: top.clone(), stack: walk.Ignore.empty() }
+    if walk.resolve_global_ignore_env() is .Some(path) { rules.read(path, "", .Global) }
+    rules
+}
+
+/// Adds the rules of the file at `path` for what is below `base`. An unreadable file has none.
+priv fn GitRules.read(mut r: GitRules, path: str, base: str, tier: walk.Tier) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return } }
+    r.stack.add_bytes_tiered(base, .UnderRoot, bytes.view_of(), tier)
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try doclint.git.follow_kind(path)).is_ok() }
+
+/// Adds the rules that the directory `rel` holds. A nested repository starts afresh.
+pub fn GitRules.enter(mut r: GitRules, rel: str) -> Entered needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { r.top.clone() } else { doclint.git.on_disk(r.top, rel) }
+    let before = Entered { mark: r.stack.mark(), repo: r.stack.peek_repo() }
+    let dot_git = try doclint.git.follow_kind(doclint.git.on_disk(dir, ".git"))
+    if dot_git.is_ok() || exists(doclint.git.on_disk(dir, ".jj")) { let _ = r.stack.enter_repo() }
+    if dot_git is .Ok(kind) {
+        if git_common_dir(dir, kind) is .Some(common) { r.read(doclint.git.on_disk(common, "info/exclude"), rel, .Exclude) }
+    }
+    r.read(doclint.git.on_disk(dir, ".gitignore"), rel, .Gitignore)
+    before
+}
+
+pub fn GitRules.leave(mut r: GitRules, before: Entered) {
+    r.stack.rewind(before.mark)
+    r.stack.restore_repo(before.repo)
+}
+
+pub fn GitRules.ignores(r: GitRules, rel: [u8], is_dir: bool) -> bool {
+    r.stack.ignored_bytes(rel, if is_dir { .Dir } else { .File })
+}
+
+/// First line of the file at `path`.
+priv fn first_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => { return .None } }
+    if text.is_empty() { return .None }
+    .Some(doclint.text.trim_end_matches(text.split("\n")[0], "\r"))
+}
+
+/// Directory holding `info/exclude`: `.git` itself, or what the `commondir` of a linked
+/// worktree names. A submodule has none, so its exclude file is not read.
+priv fn git_common_dir(dir: str, kind: std.sys.FileKind) -> Option<str> needs { std.sys.Fs } {
+    let dot_git = doclint.git.on_disk(dir, ".git")
+    if !(kind is .File) { return .Some(dot_git) }
+    let .Some(line) = first_line(dot_git) else { return .None }
+    let .Some(real) = doclint.text.strip_prefix(line, "gitdir: ") else { return .None }
+    let .Some(common) = first_line(doclint.git.on_disk(real, "commondir")) else { return .None }
+    if common.starts_with(".") { .Some(doclint.git.on_disk(real, common)) } else { .Some(common.clone()) }
+}
