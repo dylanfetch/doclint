@@ -5,10 +5,10 @@
 
 mod exceptions;
 
-use crate::CheckError;
 use crate::config::{CompiledPolicy, CustomRule, Severity};
 use crate::testutil::TempTree;
 use crate::workspace::{Selection, SelectionRequest, WorkspaceError};
+use crate::{CheckError, CheckReport, MemoryCheckOptions, MemorySnapshot, check_memory};
 
 mod registry_scopes;
 
@@ -54,6 +54,22 @@ fn custom_severity(policy: &CompiledPolicy, id: &str) -> Severity {
 
 fn lint(tree: &TempTree, config: &str) -> Vec<String> {
     try_lint(tree, config, None).expect("lint")
+}
+
+/// Report of an in-memory check of `documents`.
+fn memory_report(documents: &[(&str, &str)], config: &str) -> CheckReport {
+    let documents = documents.iter();
+    let tree = MemorySnapshot {
+        documents: documents
+            .map(|&(path, text)| (path.to_owned(), text.to_owned()))
+            .collect(),
+        assets: Vec::new(),
+    };
+    let options = MemoryCheckOptions {
+        config_toml: config.to_owned(),
+        baseline: None,
+    };
+    check_memory(tree, &options).expect("check")
 }
 
 const NONE: [&str; 0] = [];
@@ -1670,7 +1686,7 @@ fn skipped_file_urls_are_counted_only_where_lnk003_would_report_them() {
         ("ref/extra.md", "# Top\n\n[x](file://offline/x.md)\n"),
     ];
     let count = |config: &str| {
-        let report = exceptions::report(&documents, config);
+        let report = memory_report(&documents, config);
         let codes = report
             .findings()
             .iter()
