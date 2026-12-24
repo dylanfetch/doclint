@@ -107,6 +107,18 @@ fn exceptions_are_no_document_content() {
 }
 
 #[test]
+fn an_exception_in_the_body_leaves_frontmatter_matches_alone() {
+    let config =
+        "[[rules.pattern]]\nid = 'old'\npattern = '\\bold\\b'\ninclude_frontmatter = true\n";
+    let source = format!(
+        "---\ntitle: x\nstate: an old one\n---\nText. {}\nAn old flag.\nMore old text.\n",
+        except("old")
+    );
+    let left = ["old 3:11", "old 7:6"].map(str::to_owned);
+    assert_eq!(check(&source, config), (left.to_vec(), 1));
+}
+
+#[test]
 fn an_exception_at_the_end_of_a_line_leaves_pattern_matches_there_alone() {
     let link = except("LNK001");
     let forbid = "[[rules.pattern]]\nid = 'old'\npattern = '(?m)^.*deprecated.*$'\n";
