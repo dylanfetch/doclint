@@ -5,10 +5,10 @@
 
 mod exceptions;
 
-use crate::CheckError;
 use crate::config::{CompiledPolicy, CustomRule, Severity};
 use crate::testutil::TempTree;
 use crate::workspace::{Selection, SelectionRequest, WorkspaceError};
+use crate::{CheckError, CheckReport, MemoryCheckOptions, MemorySnapshot, check_memory};
 
 mod registry_scopes;
 
@@ -54,6 +54,22 @@ fn custom_severity(policy: &CompiledPolicy, id: &str) -> Severity {
 
 fn lint(tree: &TempTree, config: &str) -> Vec<String> {
     try_lint(tree, config, None).expect("lint")
+}
+
+/// Report of an in-memory check of `documents`.
+fn memory_report(documents: &[(&str, &str)], config: &str) -> CheckReport {
+    let documents = documents.iter();
+    let tree = MemorySnapshot {
+        documents: documents
+            .map(|&(path, text)| (path.to_owned(), text.to_owned()))
+            .collect(),
+        assets: Vec::new(),
+    };
+    let options = MemoryCheckOptions {
+        config_toml: config.to_owned(),
+        baseline: None,
+    };
+    check_memory(tree, &options).expect("check")
 }
 
 const NONE: [&str; 0] = [];
@@ -1650,6 +1666,41 @@ forbid_links_to = ["virtual/**"]
     assert_eq!(matching("add a link to `pages/topic.md`"), 2);
     assert_eq!(matching("require_links_to:pages/*.md"), 1);
     assert_eq!(matching("remove stray delimiters around the URL"), 1);
+}
+
+#[test]
+fn skipped_file_urls_are_counted_only_where_lnk003_would_report_them() {
+    let config = "[settings]\ninclude = ['docs/**']\n\
+                  ignore_unmounted_file_urls = ['file://offline']\n\
+                  [settings.file_url_roots]\n'/repo' = '.'\n\
+                  [[kinds]]\nname = 'quiet'\nfiles = ['docs/quiet.md']\nignore_rules = ['LNK003']\n\
+                  [[kinds]]\nname = 'old'\nfiles = ['docs/old.md']\nscope = 'archive'\n";
+    let skipped = "[x](file://offline/x.md)\n";
+    let live = "[one](file://offline/a.md) [again](file://offline/a.md)\n\n\
+                [mounted](file:///repo/ref/extra.md#top) [reported](file://server/a.md)\n";
+    let documents = [
+        ("docs/live.md", live),
+        ("docs/quiet.md", skipped),
+        ("docs/old.md", skipped),
+        // Loaded for its anchors, but not a lint target.
+        ("ref/extra.md", "# Top\n\n[x](file://offline/x.md)\n"),
+    ];
+    let count = |config: &str| {
+        let report = memory_report(&documents, config);
+        let codes = report
+            .findings()
+            .iter()
+            .map(|found| found.code().to_owned());
+        (codes.collect::<Vec<_>>(), report.skipped_links())
+    };
+    assert_eq!(count(config), (vec!["LNK003".to_owned()], 2));
+    // The other links are skipped too once their documents run `LNK003`.
+    let everywhere = config
+        .replace("ignore_rules = ['LNK003']\n", "")
+        .replace("scope = 'archive'\n", "");
+    assert_eq!(count(&everywhere), (vec!["LNK003".to_owned()], 4));
+    let off = config.replacen("[settings]\n", "[settings]\nignore_rules = ['LNK003']\n", 1);
+    assert_eq!(count(&off), (Vec::new(), 0));
 }
 
 #[test]

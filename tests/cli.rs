@@ -517,7 +517,7 @@ fn undeclared_schemes_and_unmounted_file_urls_are_reported_as_written_until_decl
     .expect("write config");
     assert_eq!(
         report(&doclint(&dir, &["check"]), 0),
-        "verdict: pass (1 file, 0 errors, 0 warnings)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings, 1 link skipped)\n"
     );
     // Replacing the schemes instead drops the defaults.
     fs::write(

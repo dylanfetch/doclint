@@ -13,6 +13,7 @@ use std::fmt;
 
 use baseline::{Baseline, BaselineError};
 use config::{CompiledPolicy, ConfigError};
+use diagnostic::HiddenCounts;
 #[cfg(feature = "semantic")]
 use diagnostic::SemanticReport;
 #[cfg(feature = "semantic")]
@@ -93,6 +94,8 @@ struct Collected {
     findings: Vec<Finding>,
     /// How many more findings inline exceptions hid.
     excused: usize,
+    /// How many links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
+    skipped_links: usize,
     #[cfg(feature = "semantic")]
     semantic: Option<SemanticReport>,
 }
@@ -116,8 +119,11 @@ impl Collected {
             remaining,
             #[cfg(feature = "semantic")]
             self.semantic,
-            self.excused,
-            baselined,
+            HiddenCounts {
+                excused: self.excused,
+                baselined,
+                skipped_links: self.skipped_links,
+            },
         )
     }
 }
@@ -223,19 +229,37 @@ impl From<serde_json::Error> for CheckError {
     }
 }
 
+/// What the deterministic checks of one run produced.
+struct Deterministic {
+    /// The loaded documents, which the semantic rules read next.
+    #[cfg(feature = "semantic")]
+    docs: LoadedDocs,
+    /// Findings left after inline exceptions.
+    findings: Vec<Finding>,
+    /// How many more findings inline exceptions hid.
+    excused: usize,
+    /// How many links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
+    skipped_links: usize,
+}
+
 /// Load all required text and finish deterministic checks before any semantic request.
-/// Returns the findings left after inline exceptions beside how many those hid.
 fn deterministic(
     policy: &CompiledPolicy,
     selection: &Selection,
     index: &PathIndex,
-) -> Result<(LoadedDocs, Vec<Finding>, usize), CheckError> {
+) -> Result<Deterministic, CheckError> {
     let mut docs = LoadedDocs::load(selection, index, policy)?;
     let extras = docs.check_extras(&selection.registries, index, policy);
     docs.load_extras(extras, index, policy)?;
-    let mut findings = rules::check_builtins(policy, selection, index, &docs)?;
+    let (mut findings, skipped_links) = rules::check_builtins(policy, selection, index, &docs)?;
     findings.extend(rules::custom::check(policy, selection, index, &docs)?);
     let excused = rules::exceptions::apply(policy, &docs, &mut findings);
 
-    Ok((docs, findings, excused))
+    Ok(Deterministic {
+        #[cfg(feature = "semantic")]
+        docs,
+        findings,
+        excused,
+        skipped_links,
+    })
 }

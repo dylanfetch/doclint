@@ -638,10 +638,11 @@ pub(crate) fn collect_findings(
         std::mem::take(&mut selection.inventory),
         std::mem::take(&mut selection.unresolved),
     );
+    let checked = deterministic(policy, &selection, &index)?;
     #[cfg(feature = "semantic")]
-    let (mut docs, mut findings, excused) = deterministic(policy, &selection, &index)?;
+    let (mut docs, mut findings) = (checked.docs, checked.findings);
     #[cfg(not(feature = "semantic"))]
-    let (_, findings, excused) = deterministic(policy, &selection, &index)?;
+    let findings = checked.findings;
 
     #[cfg(feature = "semantic")]
     let semantic = match tier3 {
@@ -668,7 +669,8 @@ pub(crate) fn collect_findings(
     Ok(Collected {
         files: selection.targets.len(),
         findings,
-        excused,
+        excused: checked.excused,
+        skipped_links: checked.skipped_links,
         #[cfg(feature = "semantic")]
         semantic,
     }

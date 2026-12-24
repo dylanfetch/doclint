@@ -189,10 +189,9 @@ ignore_unmounted_file_urls = ['file://skip']
         ],
         &[],
     );
-    assert_eq!(
-        codes(&check_memory(tree, &options(config)).expect("mounts")),
-        ["LNK002", "LNK001"]
-    );
+    let report = check_memory(tree, &options(config)).expect("mounts");
+    assert_eq!(codes(&report), ["LNK002", "LNK001"]);
+    assert_eq!(report.skipped_links(), 1);
 }
 
 #[test]
