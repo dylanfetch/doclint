@@ -74,15 +74,36 @@ impl GlobList {
         self.set.is_match(path)
     }
 
+    /// Returns `true` when one of the first `count` patterns matches `path`; `None` asks
+    /// for any pattern, which is faster.
+    #[cfg(any(feature = "native", test))]
+    pub(crate) fn is_match_among(&self, path: &str, count: Option<usize>) -> bool {
+        match count {
+            None => self.is_match_str(path),
+            Some(count) => self.set.matches(path).iter().any(|&found| found < count),
+        }
+    }
+
     /// Patterns that match none of `paths`, in declaration order.
     #[cfg(any(feature = "native", test))]
     pub fn unmatched<'p>(&self, paths: impl IntoIterator<Item = &'p RepoPath>) -> Vec<&str> {
+        self.unmatched_from(0, paths)
+    }
+
+    /// [`GlobList::unmatched`] for the patterns from position `first` on.
+    #[cfg(any(feature = "native", test))]
+    pub fn unmatched_from<'p>(
+        &self,
+        first: usize,
+        paths: impl IntoIterator<Item = &'p RepoPath>,
+    ) -> Vec<&str> {
         let mut matched = BTreeSet::new();
         for path in paths {
             matched.extend(self.set.matches(path.as_str()));
         }
         let patterns = self.patterns.iter().enumerate();
         patterns
+            .skip(first)
             .filter(|(position, _)| !matched.contains(position))
             .map(|(_, pattern)| pattern.as_str())
             .collect()
@@ -124,6 +145,12 @@ impl DocMatcher {
     /// Returns `true` when the document at `path` is matched and not excluded.
     pub fn is_match(&self, path: &RepoPath) -> bool {
         self.files.as_ref().is_none_or(|files| files.is_match(path)) && !self.exclude.is_match(path)
+    }
+
+    /// Globs of `files`; empty when it is unset.
+    #[cfg(feature = "native")]
+    pub fn files(&self) -> &[String] {
+        self.files.as_ref().map_or(&[], GlobList::patterns)
     }
 
     /// Globs of `files` that match none of `paths`; `exclude` plays no part.

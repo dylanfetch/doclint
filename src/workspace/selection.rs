@@ -124,7 +124,7 @@ impl Selection {
     ) -> Result<Self, WorkspaceError> {
         let settings = &policy.settings;
         let walk_roots = WalkRoots::resolve(root, settings)?;
-        let (inventory, unresolved) = walk(&walk_roots, settings)?;
+        let (inventory, unresolved) = walk(&walk_roots, settings, Ignores::All)?;
         let gitignored = match diff.paths() {
             Some(paths) if walk_roots.git_root.is_some() => {
                 gitignored_changed(&walk_roots, settings, paths)?
@@ -357,14 +357,18 @@ fn explicit_files(
     Ok(Some(files))
 }
 
-/// Every file below `root`, and every link whose target cannot be examined, that
-/// `settings` does not ignore.
+/// Every file below `root`, and every link whose target cannot be examined, that is not
+/// ignored once `settings.extend_ignore` is left out.
 #[cfg(feature = "native")]
-pub(crate) fn files_below(
+pub(crate) fn files_without_extend_ignore(
     root: &Path,
     settings: &Settings,
 ) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
-    let (mut files, mut unresolved) = walk(&WalkRoots::resolve(root, settings)?, settings)?;
+    let (mut files, mut unresolved) = walk(
+        &WalkRoots::resolve(root, settings)?,
+        settings,
+        Ignores::WithoutExtend,
+    )?;
     files.append(&mut unresolved);
     Ok(files)
 }
@@ -476,13 +480,26 @@ fn gitignored_changed(
     Ok(ignored)
 }
 
+/// Which ignore globs of the settings a walk follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "native")]
+enum Ignores {
+    All,
+    WithoutExtend,
+}
+
 /// Lists every file below `roots.walk_root` that `settings.ignore` (and optional Git
 /// ignores) do not exclude, beside the symbolic links whose target cannot be examined.
 #[cfg(feature = "native")]
 fn walk(
     roots: &WalkRoots,
     settings: &Settings,
+    ignores: Ignores,
 ) -> Result<(BTreeSet<RepoPath>, BTreeSet<RepoPath>), WorkspaceError> {
+    let (globs, prunes) = match ignores {
+        Ignores::All => (None, None),
+        Ignores::WithoutExtend => (Some(settings.own_ignores), Some(settings.own_prunes)),
+    };
     let prune = settings.dir_prune_set.clone();
     let base = roots.walk_root.clone();
     let mut builder = roots.builder();
@@ -496,9 +513,9 @@ fn walk(
             return true;
         };
         if RepoPath::is_normalized(raw) {
-            !prune.is_match_str(raw)
+            !prune.is_match_among(raw, prunes)
         } else {
-            !RepoPath::parse(raw).is_ok_and(|dir| prune.is_match(&dir))
+            !RepoPath::parse(raw).is_ok_and(|dir| prune.is_match_among(dir.as_str(), prunes))
         }
     });
     let walker = builder.build();
@@ -524,7 +541,7 @@ fn walk(
                 path: entry.path().to_path_buf(),
                 source,
             })?;
-        if settings.ignore_set.is_match(&path) {
+        if settings.ignore_set.is_match_among(path.as_str(), globs) {
             continue;
         }
         // A symbolic link counts when it leads to a file; a dangling one names nothing.

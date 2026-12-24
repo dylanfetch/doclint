@@ -124,6 +124,14 @@ impl LinkFallbacks {
         &self.extensions
     }
 
+    /// Whether some link could resolve to a file named `name` only through an alternative.
+    #[cfg(feature = "native")]
+    pub fn may_resolve_to(&self, name: &str) -> bool {
+        let mut extensions = self.aliases.values().flatten().chain(&self.extensions);
+        self.index_files.iter().any(|index| index == name)
+            || extensions.any(|extension| name.ends_with(extension.as_str()))
+    }
+
     /// Literal filenames to try beneath an existing directory or the root.
     pub fn index_files(&self) -> &[String] {
         &self.index_files
@@ -169,11 +177,15 @@ pub struct Settings {
     pub include_set: GlobList,
     /// Files never linted; wins over `include_set`.
     pub ignore_set: GlobList,
-    /// The `extend_ignore` part of `ignore_set`, which holds these globs last.
+    /// How many globs of `ignore_set` come from `ignore` or its defaults; the ones after
+    /// them are `extend_ignore`.
     #[cfg(any(feature = "native", test))]
-    pub extend_ignore: GlobList,
+    pub own_ignores: usize,
     /// Directories whose whole subtree is ignored, so a walker may skip them unread.
     pub dir_prune_set: GlobList,
+    /// How many globs of `dir_prune_set` come from the first `own_ignores` ones.
+    #[cfg(any(feature = "native", test))]
+    pub own_prunes: usize,
     /// When `true`, also exclude files matched by Git ignore rules inside a Git repository.
     #[cfg(any(feature = "native", test))]
     pub respect_gitignore: bool,
@@ -208,15 +220,28 @@ impl Settings {
     pub(super) fn compile(raw: &RawSettings, lint_root: &Path) -> Result<Self, ConfigError> {
         let include = owned_or_default(raw.include.as_deref(), DEFAULT_INCLUDE);
         let mut ignore = owned_or_default(raw.ignore.as_deref(), DEFAULT_IGNORE);
+        #[cfg(any(feature = "native", test))]
+        let own_ignores = ignore.len();
         ignore.extend(raw.extend_ignore.iter().cloned());
         let ignore_set = GlobList::compile(&ignore, "settings.ignore")?;
+        let prunable: Vec<&str> = ignore_set
+            .patterns()
+            .iter()
+            .filter_map(|pattern| prunable_dir(pattern))
+            .collect();
+
         let file_url_roots = compile_mounts(raw, lint_root)?;
         Ok(Self {
             include_set: GlobList::compile(&include, "settings.include")?,
-            dir_prune_set: prune_set(&ignore_set)?,
+            dir_prune_set: GlobList::compile(&prunable, "settings.ignore")?,
+            #[cfg(any(feature = "native", test))]
+            own_prunes: {
+                let own = ignore_set.patterns().iter().take(own_ignores);
+                own.filter(|glob| prunable_dir(glob).is_some()).count()
+            },
             ignore_set,
             #[cfg(any(feature = "native", test))]
-            extend_ignore: GlobList::compile(&raw.extend_ignore, "settings.extend_ignore")?,
+            own_ignores,
             #[cfg(any(feature = "native", test))]
             respect_gitignore: raw.respect_gitignore,
             slugger: raw.slugger,
@@ -243,20 +268,6 @@ impl Settings {
         })
     }
 
-    /// The same settings as if `extend_ignore` were empty.
-    #[cfg(any(feature = "native", test))]
-    pub fn without_extend_ignore(&self) -> Result<Self, ConfigError> {
-        let all = self.ignore_set.patterns();
-        let own = all.len() - self.extend_ignore.patterns().len();
-        let ignore_set = GlobList::compile(&all[..own], "settings.ignore")?;
-        Ok(Self {
-            dir_prune_set: prune_set(&ignore_set)?,
-            ignore_set,
-            extend_ignore: GlobList::compile::<&str>(&[], "settings.extend_ignore")?,
-            ..self.clone()
-        })
-    }
-
     /// Returns `true` when `path` is selected for linting.
     pub fn is_included(&self, path: &RepoPath) -> bool {
         self.include_set.is_match(path) && !self.ignore_set.is_match(path)
@@ -268,13 +279,6 @@ fn owned_or_default(explicit: Option<&[String]>, default: &[&str]) -> Vec<String
         || default.iter().map(|&glob| glob.to_owned()).collect(),
         <[String]>::to_vec,
     )
-}
-
-/// Directories a walker may skip under `ignore_set`.
-fn prune_set(ignore_set: &GlobList) -> Result<GlobList, ConfigError> {
-    let patterns = ignore_set.patterns().iter();
-    let prunable: Vec<&str> = patterns.filter_map(|glob| prunable_dir(glob)).collect();
-    GlobList::compile(&prunable, "settings.ignore")
 }
 
 /// Directory glob for an ignore pattern that covers an entire subtree (`dir/**`).
@@ -568,10 +572,14 @@ mod tests {
         // A file-level ignore never prunes its directory.
         assert!(extended.dir_prune_set.is_match(&path("vendor")));
         assert!(!extended.dir_prune_set.is_match(&path("docs")));
-        let own = extended.without_extend_ignore().expect("compile");
-        assert!(own.is_included(&path("vendor/a.md")));
-        assert!(!own.dir_prune_set.is_match(&path("vendor")));
-        assert!(own.dir_prune_set.is_match(&path("target")));
+        // The same globs tell what is ignored without `extend_ignore`.
+        let own = Some(extended.own_prunes);
+        assert!(!extended.dir_prune_set.is_match_among("vendor", own));
+        assert!(extended.dir_prune_set.is_match_among("target", own));
+        assert_eq!(
+            extended.ignore_set.patterns()[extended.own_ignores..],
+            ["vendor/**", "docs/*.tmp.md"]
+        );
 
         let overridden =
             compile_for_test("[settings]\nignore = ['drafts/**']\nextend_ignore = ['**/tmp/**']")

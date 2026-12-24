@@ -159,9 +159,9 @@ It reports:
 - an `extend_ignore` glob that hides nothing, or only files no rule would read
 - a `prefix_roots` entry whose directory does not exist
 
-An entry can be there on purpose, for example in a config that several repositories share, so read the remedy before you remove one. A rule that `select` or `ignore_rules` turns off is not reported. When `extend_ignore` covers a directory that cannot be read, the output says that these globs were not checked, and the exit code does not change.
+An entry can be there on purpose, for example in a config that several repositories share, so read the remedy before you remove one. A rule that `select` or `ignore_rules` turns off is not reported. An `extend_ignore` or `prefix_roots` entry that cannot be judged because a directory is unreadable is listed as not checked, and does not change the exit code.
 
-With `--format json` the output is `{"targets": 17, "unused": [...]}`. Every entry has `key`, `reason`, and `remedy`, and where they apply `name` (the kind or rule ID) and `value` (the glob or prefix). `unchecked` is present only when `extend_ignore` was not checked.
+With `--format json` the output is `{"targets": 17, "unused": [...]}`. Every entry has `key`, `reason`, and `remedy`, and where they apply `name` (the kind or rule ID) and `value` (the glob or prefix). `unchecked` is a list of the same shape for the entries that could not be judged, and is absent when there are none.
 
 The flag judges the whole tree, so it cannot be combined with `--file`, `--diff-base`, or any flag that shapes a report or a semantic run.
 

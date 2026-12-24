@@ -368,7 +368,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         }
         CheckMode::UnusedConfig => {
             selection.require_targets(&policy)?;
-            let unused = UnusedConfig::find(root, &policy, selection)?;
+            let unused = UnusedConfig::find(root, &policy, selection);
             return Ok(CheckOutput {
                 stdout: if json {
                     to_json(&unused)?

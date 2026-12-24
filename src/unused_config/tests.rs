@@ -13,13 +13,13 @@ fn tree(name: &str, files: &[&str]) -> TempTree {
 fn find(tree: &TempTree, config: &str) -> UnusedConfig {
     let policy = CompiledPolicy::compile(config, tree.path()).expect("compile");
     let selection = Selection::select(tree.path(), &policy, SelectionRequest::default());
-    UnusedConfig::find(tree.path(), &policy, selection.expect("select")).expect("judge")
+    UnusedConfig::find(tree.path(), &policy, selection.expect("select"))
 }
 
 /// Reported entries as `key name value` without the absent parts, each with its reason.
 fn unused(tree: &TempTree, config: &str) -> Vec<(String, Reason)> {
     let found = find(tree, config);
-    assert!(found.unchecked.is_none(), "{:?}", found.unchecked);
+    assert!(found.unchecked.is_empty(), "{:?}", found.unchecked);
     let entries = found.unused.into_iter();
     entries
         .map(|entry| {
@@ -77,7 +77,10 @@ fn a_rule_that_runs_nowhere_is_unused_unless_it_is_off_on_purpose() {
     let typo = format!("{PATTERN}files = ['doc/*.md']\n");
     assert_eq!(
         unused(&tree, &typo),
-        one("rules.pattern.files p doc/*.md", Reason::MatchesNoDocument)
+        one(
+            "rules.pattern.files p doc/*.md",
+            Reason::ListMatchesNoDocument
+        )
     );
     for settings in ["ignore_rules = ['p']", "select = ['LNK']"] {
         let off = format!("[settings]\n{settings}\n\n{typo}");
@@ -110,6 +113,42 @@ fn a_registry_rule_is_judged_by_its_indexes() {
     assert_eq!(unused(&tree, &off), []);
 }
 
+#[test]
+fn an_extend_ignore_glob_that_decides_whether_registry_globs_match_is_used() {
+    // The indexes lie outside `include`, so none is selected. The run still fails when
+    // `index_glob` or the source glob matches nothing, and `exclude` plays no part.
+    let files = [
+        "docs/a.md",
+        "pkg/one/README.md",
+        "pkg/one/src/a.rs",
+        "pkg/x.txt",
+    ];
+    let tree = tree("unused-registry-globs", &files);
+    let config = |glob: &str, source: &str| {
+        format!(
+            "[settings]\ninclude = ['docs/**']\nextend_ignore = ['{glob}']\n\n\
+             [[rules.registry]]\nid = 'r'\nindex_glob = 'pkg/*/README.md'\n{source}\n"
+        )
+    };
+    let ignores = |config: &str| {
+        let entries = unused(&tree, config).into_iter();
+        let ignores = entries.filter(|(entry, _)| entry.starts_with(EXTEND_IGNORE));
+        ignores.count()
+    };
+    for source in [
+        "source_glob = 'src/*.rs'",
+        "source_dir_glob = 'src'",
+        "source_glob = 'src/*.rs'\nexclude = ['pkg/one/src/**']",
+    ] {
+        for glob in ["pkg/one/src/**", "pkg/one/README.md", "pkg/one/**"] {
+            assert_eq!(ignores(&config(glob, source)), 0, "{glob} {source}");
+        }
+        assert_eq!(ignores(&config("pkg/x.txt", source)), 1, "{source}");
+        let off = config("pkg/one/**", source).replace("\n\n", "\nignore_rules = ['r']\n\n");
+        assert_eq!(ignores(&off), 1, "{source}");
+    }
+}
+
 const PAIRS: &str = "[[rules.semantic]]\nid = 's'\nmode = 'shared_entity_pair'\n\
     entity_field = 'topic'\ncriteria = { true = 'Bad.', false = 'Good.' }\n";
 
@@ -125,7 +164,7 @@ fn an_entity_rule_and_the_kinds_also_judge_documents_outside_include() {
     let without_pairs = format!("{include}{ARCHIVE}");
     assert_eq!(
         unused(&tree, &without_pairs),
-        one("kinds.files old old/**", Reason::MatchesNoDocument)
+        one("kinds.files old old/**", Reason::ListMatchesNoDocument)
     );
     // No linted document starts a pair, so the rule never sends anything.
     let idle = format!("{include}{PAIRS}files = ['wiki/*.md']\n");
@@ -205,6 +244,18 @@ fn an_extend_ignore_glob_is_used_when_a_check_would_read_what_it_hides() {
         );
     }
 
+    // A link may resolve to a file by an alias, an extension, or an index name.
+    for (setting, used) in [
+        ("link_extension_aliases = { '.html' = ['.md'] }", true),
+        ("link_fallback_extensions = ['.md']", true),
+        ("link_index_files = ['a.md']", true),
+        ("link_index_files = ['index.md']", false),
+        ("link_fallback_extensions = ['.mdx']", false),
+    ] {
+        let linked = config("wiki/**", "").trim_end().to_owned() + "\n" + setting;
+        assert_eq!(unused(&tree, &linked).is_empty(), used, "{setting}");
+    }
+
     // Overlapping globs both count, and one idle glob shows beside a working one.
     let both = config("docs/draft.md', 'docs/d*.md', 'doc/**", "");
     assert_eq!(
@@ -215,7 +266,7 @@ fn an_extend_ignore_glob_is_used_when_a_check_would_read_what_it_hides() {
 
 #[cfg(unix)]
 #[test]
-fn an_unreadable_ignored_directory_leaves_only_extend_ignore_unchecked() {
+fn an_unreadable_directory_leaves_only_what_depends_on_it_unchecked() {
     use std::fs::{Permissions, read_dir, set_permissions};
     use std::os::unix::fs::PermissionsExt;
 
@@ -224,6 +275,8 @@ fn an_unreadable_ignored_directory_leaves_only_extend_ignore_unchecked() {
     set_permissions(&locked, Permissions::from_mode(0o000)).expect("lock directory");
     // Root can read any directory, which leaves nothing to observe.
     let observable = read_dir(&locked).is_err();
+    let prefixes = "[[rules.path_refs]]\nid = 'refs'\n\
+         prefix_roots = { 'in/' = 'locked/pkg', 'no/' = 'gone' }\n";
     let ignore = "[settings]\nextend_ignore = ['locked/**', 'nothing/**']\n\n";
     let clean = observable.then(|| find(&tree, ignore));
     let typo = observable.then(|| {
@@ -232,10 +285,16 @@ fn an_unreadable_ignored_directory_leaves_only_extend_ignore_unchecked() {
             &format!("{ignore}{PATTERN}files = ['docs/*.md', 'doc/*']\n"),
         )
     });
+    let judged = observable.then(|| find(&tree, &format!("{ignore}{prefixes}")));
     set_permissions(&locked, Permissions::from_mode(0o755)).expect("unlock directory");
-    let (Some(clean), Some(typo)) = (clean, typo) else {
+    let (Some(clean), Some(typo), Some(judged)) = (clean, typo, judged) else {
         return;
     };
+    let values = |entries: &[Entry]| -> Vec<Option<String>> {
+        entries.iter().map(|entry| entry.value.clone()).collect()
+    };
+    assert_eq!(values(&judged.unchecked), [None, Some("in/".to_owned())]);
+    assert_eq!(values(&judged.unused), [Some("no/".to_owned())]);
 
     assert_eq!(clean.verdict(), Verdict::Pass);
     let text = clean.to_text();
@@ -248,7 +307,7 @@ fn an_unreadable_ignored_directory_leaves_only_extend_ignore_unchecked() {
         "{text}"
     );
     let json = serde_json::to_value(&typo).expect("JSON");
-    assert_eq!(json["unchecked"]["key"], EXTEND_IGNORE);
+    assert_eq!(json["unchecked"][0]["key"], EXTEND_IGNORE);
     assert_eq!(json["unused"].as_array().map(Vec::len), Some(1));
     assert_eq!(json["unused"][0]["value"], "doc/*");
     assert_eq!(typo.verdict(), Verdict::Warn);
