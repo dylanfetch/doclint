@@ -14,10 +14,14 @@ use crate::link_url::{Authority, FileAddress, below};
 pub const DEFAULT_INCLUDE: &[&str] = &["**/*.md"];
 
 /// Safe ignores applied when `settings.ignore` is unset.
+///
+/// Only `node_modules` is ignored at any depth, since every package of a monorepo can
+/// have its own. The other names cover the lint root alone: a nested `docs/build/` can
+/// hold real documents.
 pub const DEFAULT_IGNORE: &[&str] = &[
     ".git/**",
     ".doclint/**",
-    "node_modules/**",
+    "**/node_modules/**",
     "target/**",
     ".venv/**",
     ".venv-ci/**",
@@ -31,8 +35,8 @@ pub const DEFAULT_IGNORE: &[&str] = &[
 /// Directory names that hold Git internals or installed dependencies wherever they sit.
 ///
 /// A file below one is never a place a missing file "moved to", so remedies skip them at
-/// any depth, even when `settings.ignore` replaces [`DEFAULT_IGNORE`], which lists the
-/// same names at the lint root.
+/// any depth, even when `settings.ignore` replaces [`DEFAULT_IGNORE`]. The defaults
+/// ignore the same names, but `.git` only at the lint root.
 pub const UNSUGGESTED_DIRS: &[&str] = &[".git", "node_modules"];
 
 /// URL schemes treated as external links when `settings.external_schemes` is unset.
@@ -474,12 +478,9 @@ mod tests {
         let settings = compile_for_test("").expect("zero config").settings;
         assert_eq!(settings.include_set.patterns(), DEFAULT_INCLUDE);
         assert_eq!(settings.ignore_set.patterns(), DEFAULT_IGNORE);
-        // The names remedies never suggest are the ones ignored by default at the root.
+        // The names remedies never suggest are also ignored by default at the root.
         for dir in UNSUGGESTED_DIRS {
-            assert!(
-                DEFAULT_IGNORE.contains(&format!("{dir}/**").as_str()),
-                "{dir}"
-            );
+            assert!(settings.dir_prune_set.is_match(&path(dir)), "{dir}");
         }
         assert_eq!(settings.slugger, SluggerDialect::Gfm);
         assert_eq!(
@@ -505,11 +506,22 @@ mod tests {
 
         assert!(settings.is_included(&path("docs/guide.md")));
         assert!(!settings.is_included(&path("docs/guide.txt")));
-        assert!(!settings.is_included(&path("node_modules/pkg/README.md")));
         assert!(!settings.is_included(&path(".doclint/notes.md")));
-        assert!(settings.dir_prune_set.is_match(&path("node_modules")));
         assert!(settings.dir_prune_set.is_match(&path(".doclint")));
         assert!(!settings.dir_prune_set.is_match(&path("docs")));
+
+        // `node_modules` is ignored whole at any depth, but not a file of that name.
+        for dir in ["node_modules", "packages/a/node_modules"] {
+            assert!(settings.dir_prune_set.is_match(&path(dir)), "{dir}");
+            assert!(!settings.is_included(&path(&format!("{dir}/pkg/README.md"))));
+            assert!(!settings.ignore_set.is_match(&path(dir)), "{dir}");
+        }
+        assert!(settings.is_included(&path("docs/my_node_modules/a.md")));
+        // Every other default covers the lint root only.
+        for dir in ["build", "dist", "target"] {
+            assert!(!settings.is_included(&path(&format!("{dir}/a.md"))));
+            assert!(settings.is_included(&path(&format!("docs/{dir}/a.md"))));
+        }
 
         // Obsidian's own folders are ignored whole; other dot directories are not.
         for dir in [".obsidian", ".trash"] {
