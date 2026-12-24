@@ -305,6 +305,7 @@ def parse_check_json(
             "warnings": None,
             "excused": None,
             "baselined": None,
+            "stale": None,
             "skipped_links": None,
             "findings": None,
         }
@@ -319,6 +320,7 @@ def parse_check_json(
             "warnings": None,
             "excused": None,
             "baselined": None,
+            "stale": None,
             "skipped_links": None,
             "findings": None,
         }
@@ -332,6 +334,7 @@ def parse_check_json(
         "warnings": parsed.get("warnings"),
         "excused": parsed.get("excused", 0),
         "baselined": parsed.get("baselined"),
+        "stale": parsed.get("stale", 0),
         "skipped_links": parsed.get("skipped_links", 0),
         "findings": parsed.get("findings", []),
     }

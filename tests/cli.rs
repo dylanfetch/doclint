@@ -960,6 +960,52 @@ fn inline_exceptions_are_counted_and_apply_before_the_baseline() {
 }
 
 #[test]
+fn only_entries_a_whole_tree_check_could_match_are_stale() {
+    let dir = workdir("check-stale-baseline");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nignore_rules = ['STR002']\n\n\
+         [[kinds]]\nname = 'legal'\nfiles = ['legal/**']\nscope = 'frozen'\n\n\
+         [[rules.semantic]]\nid = 'tone'\nmode = 'doc'\nfiles = ['**']\n\
+         criteria = { true = 'The tone is hostile.', false = 'The tone is neutral.' }\n",
+    )
+    .expect("write config");
+    fs::write(dir.join("a.md"), BROKEN_LINK).expect("write document");
+    fs::write(dir.join("b.md"), "Text.\n").expect("write document");
+    let check = |extra: &[&str]| {
+        let args = [&["check", "--baseline", "accepted.txt"][..], extra].concat();
+        report(&doclint(&dir, &args), 0)
+    };
+    // Neither of the last two rules reports in an ordinary check, so nothing is known
+    // about their entries.
+    let kept = "LNK001|a.md|link:gone.md\nFRZ001|legal/terms.md|doc\n\
+                tone|a.md|semantic:doc:document\n";
+    fs::write(dir.join("accepted.txt"), kept).expect("write baseline");
+    let clean = "verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined)\n";
+    assert_eq!(check(&[]), clean);
+
+    // Stale: a fixed finding, a deleted file, a rule that is off, and a removed rule.
+    let stale = "LNK001|b.md|link:fixed.md\nLNK001|deleted.md|link:gone.md\n\
+                 STR002|a.md|doc\nremoved-rule|a.md|match:TODO\n";
+    fs::write(dir.join("accepted.txt"), format!("{kept}{stale}")).expect("write baseline");
+    let counted = "verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined, 4 stale)\n";
+    assert_eq!(check(&["--summary", "--deny-warnings"]), counted);
+
+    // A check limited to some files does not know about the rest.
+    assert_eq!(
+        check(&["--file", "a.md"]),
+        "verdict: pass (1 file, 0 errors, 0 warnings, 1 baselined)\n"
+    );
+    git(&dir, &["init", "--quiet"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    assert_eq!(
+        check(&["--diff-base", "HEAD"]),
+        "verdict: pass (0 files, 0 errors, 0 warnings, 0 baselined)\n"
+    );
+}
+
+#[test]
 fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     let dir = workdir("check-settings-baseline");
     let config = "[settings]\nbaseline = 'lint/accepted.txt'\n";
@@ -998,8 +1044,8 @@ fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
         })
     );
 
-    // Only hidden occurrences count: a moved duplicate is one new finding, and a stale
-    // record hides nothing.
+    // Only hidden occurrences count: a moved duplicate is one new finding, and a record
+    // that hides nothing is stale.
     fs::write(
         dir.join("a.md"),
         format!("Intro.\n\n{BROKEN_LINK}{BROKEN_LINK}"),
@@ -1011,14 +1057,16 @@ fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     let regressed = report(&check(&[]), 1);
     assert!(
         regressed.starts_with("error[LNK001] a.md:4:1")
-            && regressed
-                .ends_with("\n\nverdict: fail (2 files, 1 error, 0 warnings, 2 baselined)\n"),
+            && regressed.ends_with(
+                "\n\nverdict: fail (2 files, 1 error, 0 warnings, 2 baselined, 1 stale)\n"
+            ),
         "{regressed}"
     );
     assert_eq!(
         json(&check(&["--format", "json", "--summary"]), 1),
         serde_json::json!({
             "verdict": "fail", "files": 2, "errors": 1, "warnings": 0, "baselined": 2,
+            "stale": 1,
         })
     );
 
