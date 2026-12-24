@@ -83,11 +83,6 @@ impl<'a> Part<'a> {
         }
     }
 
-    /// `true` for the YAML text, which lies before the body.
-    const fn is_frontmatter(&self) -> bool {
-        self.range.start < self.doc.parsed.body.start
-    }
-
     /// Offset in `text` of byte `written` of the written part.
     fn offset(&self, written: usize) -> usize {
         let before = self.gaps.iter().take_while(|gap| gap.start < written);
@@ -154,11 +149,12 @@ impl<'a> SearchText<'a> {
                 Some(link.span.bytes.start + open..link.span.bytes.start + close)
             });
             ranges.extend(targets);
-            // `[https://example.com/a,b]` is a list of two values: only the first is a URL.
-            let in_yaml = part.is_frontmatter();
-            let ends = move |c: char| in_yaml && matches!(c, ',' | '[' | ']' | '{' | '}');
-            let urls = bare_urls(written, ends);
-            ranges.extend(urls.map(|url| start + url.start..start + url.end));
+            let urls = bare_urls(written).map(|url| start + url.start..start + url.end);
+            if start < parsed.body.start {
+                ranges.extend(urls.filter_map(|url| parsed.frontmatter.within_scalar(url)));
+            } else {
+                ranges.extend(urls);
+            }
         }
         if skip.urls == UrlSkip::UrlsAndDomainPaths {
             let paths = domain_paths(written);
@@ -241,8 +237,7 @@ impl<'a> SearchText<'a> {
 }
 
 /// Byte ranges of the bare URLs (`scheme://…`) in `text`, without trailing punctuation.
-/// A URL also ends at a character that `also_ends` it.
-fn bare_urls(text: &str, also_ends: impl Fn(char) -> bool) -> impl Iterator<Item = Range<usize>> {
+fn bare_urls(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     text.match_indices("://").filter_map(move |(colon, _)| {
         let before = text.get(..colon)?;
         let is_scheme_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-');
@@ -255,7 +250,7 @@ fn bare_urls(text: &str, also_ends: impl Fn(char) -> bool) -> impl Iterator<Item
             return None;
         }
         let rest = text.get(colon..)?;
-        let url = address(rest, &also_ends);
+        let url = address(rest, |_| false);
         Some(colon - scheme.len()..colon + url.len())
     })
 }
@@ -376,9 +371,7 @@ mod tests {
     #[test]
     fn bare_urls_start_at_their_scheme_and_drop_trailing_punctuation() {
         let text = "See https://example.com/a_(b). Or (git+ssh://host/x), 1.http://y and ://z.\n";
-        let urls: Vec<&str> = bare_urls(text, |_| false)
-            .map(|range| &text[range])
-            .collect();
+        let urls: Vec<&str> = bare_urls(text).map(|range| &text[range]).collect();
         assert_eq!(
             urls,
             ["https://example.com/a_(b", "git+ssh://host/x", "http://y"]

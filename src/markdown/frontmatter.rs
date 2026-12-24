@@ -26,6 +26,8 @@ pub enum FrontmatterState {
         wikilinks: Vec<FrontmatterWikilink>,
         /// Byte range of the YAML text between the delimiter lines.
         yaml: Range<usize>,
+        /// Byte range of every key and scalar value as written, in no fixed order.
+        scalars: Vec<Range<usize>>,
         /// Byte offset of the first body byte, after the closing delimiter line.
         body_start_offset: usize,
         /// 1-based line of `body_start_offset`.
@@ -84,6 +86,18 @@ impl FrontmatterState {
             Self::Parsed { yaml, .. } => Some(yaml.clone()),
             Self::Invalid { yaml, .. } => yaml.clone(),
         }
+    }
+
+    /// `span` cut off where the key or value it starts in ends: `[https://a.io,b]` holds two
+    /// values, while the comma in `"https://a.io?q=1,2"` belongs to one. A span in a comment
+    /// stays whole. `None` unless the block parsed, because its values are then unknown.
+    pub fn within_scalar(&self, span: Range<usize>) -> Option<Range<usize>> {
+        let Self::Parsed { scalars, .. } = self else {
+            return None;
+        };
+        let around = scalars.iter().filter(|scalar| scalar.contains(&span.start));
+        let end = around.map(|scalar| scalar.end).fold(span.end, usize::min);
+        Some(span.start..end)
     }
 
     /// Top-level entry named `key`, if the block parsed and declares it.
@@ -237,6 +251,7 @@ pub(super) fn parse(source: &str, index: &LineIndex) -> FrontmatterState {
             entries,
             wikilinks: mapper.wikilinks,
             yaml: block.yaml.clone(),
+            scalars: mapper.scalars,
             body_start_offset,
             body_start_line: index.line(body_start_offset),
         },
@@ -338,6 +353,8 @@ struct Mapper<'a> {
     /// ASCII and character indices equal byte offsets.
     char_starts: Option<Vec<usize>>,
     wikilinks: Vec<FrontmatterWikilink>,
+    /// Document byte range of every key and scalar value read so far.
+    scalars: Vec<Range<usize>>,
 }
 
 impl<'a> Mapper<'a> {
@@ -351,6 +368,7 @@ impl<'a> Mapper<'a> {
             yaml,
             char_starts,
             wikilinks: Vec::new(),
+            scalars: Vec::new(),
         }
     }
 
@@ -400,7 +418,9 @@ impl<'a> Mapper<'a> {
     ) -> Result<Vec<FrontmatterEntry>, Defect> {
         let mut entries = Vec::with_capacity(map.len());
         for (key_node, value_node) in map {
-            let key_start = self.range(key_node).start;
+            let key_range = self.range(key_node);
+            let key_start = key_range.start;
+            self.scalars.push(key_range);
             let YamlData::Value(Scalar::String(key)) = &key_node.data else {
                 return Err(Defect::new("frontmatter keys must be strings", key_start));
             };
@@ -425,6 +445,9 @@ impl<'a> Mapper<'a> {
             alias: scan.alias.or_else(|| is_alias.then(|| range.clone())),
             ..scan
         });
+        if matches!(untagged(node), YamlData::Value(_)) {
+            self.scalars.push(range.clone());
+        }
         Ok(match untagged(node) {
             YamlData::Value(Scalar::Null) => FrontmatterValue::Null,
             YamlData::Value(Scalar::Boolean(value)) => FrontmatterValue::Bool(*value),

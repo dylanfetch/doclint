@@ -922,20 +922,31 @@ fn pattern_rules_search_the_frontmatter_on_request() {
         found(links, "TODO", &format!("{on}\nexclude_urls = false")),
         ["2:26", "2:33", "3:8", "3:15", "5:2", "5:8"]
     );
-    // A URL in a compact list or mapping ends before the next value.
-    for next in [
+    // A URL ends with its value: a comma separates two values only in an unquoted list or
+    // mapping. Only the last TODO of each line is outside a URL.
+    for value in [
         "[https://x.io/TODO,TODO]",
-        "['https://x.io/TODO','TODO']",
+        "['https://x.io/?q=TODO,TODO','TODO']",
         "{a: https://x.io/TODO,b: TODO}",
+        "\"Ünï https://x.io/?q=TODO,TODO TODO\"",
+        "https://x.io/?q=TODO,TODO TODO",
+        "|\n  https://x.io/?q=TODO,TODO TODO",
+        "x # https://x.io/?q=TODO,TODO TODO",
     ] {
-        let column = 4 + next.rfind("TODO").expect("value");
-        let source = format!("---\nk: {next}\n---\n");
-        assert_eq!(
-            found(&source, "TODO", on),
-            [format!("2:{column}")],
-            "{next}"
+        let yaml = format!("k: {value}");
+        let last = yaml.lines().last().expect("line");
+        let before = &last[..last.rfind("TODO").expect("value")];
+        let at = format!(
+            "{}:{}",
+            1 + yaml.lines().count(),
+            1 + before.chars().count()
         );
+        let source = format!("---\n{yaml}\n---\n");
+        assert_eq!(found(&source, "TODO", on), [at], "{value}");
     }
+    // Where values end is unknown in YAML that does not parse, so nothing is skipped.
+    let broken = "---\nk: [https://x.io/TODO,TODO\n---\n";
+    assert_eq!(found(broken, "TODO", on), ["2:18", "2:23"]);
     let url = "---\nurl: https://example.com/TODO\n---\n";
     assert_eq!(found(url, "TODO", &require), [""]);
 }
