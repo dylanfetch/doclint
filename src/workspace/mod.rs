@@ -48,6 +48,8 @@ pub use links::{
 };
 #[cfg(feature = "native")]
 pub use selection::SelectionRequest;
+#[cfg(feature = "native")]
+pub(crate) use selection::files_below;
 pub use selection::{DiffScope, Selection};
 
 /// Failure to select, index, or load the workspace.

@@ -42,6 +42,9 @@ VALUE_FLAGS = frozenset(
     }
 )
 
+# `check` flags whose output is no lint result, whatever a config value in it looks like.
+INSPECT_FLAGS = frozenset({"--explain", "--list-files", "--unused-config"})
+
 TEXT_VERDICT_RE = re.compile(
     # Builds before 0.3.0 print no file count.
     r"verdict:\s+(\w+)\s+\((?:\d+\s+files?,\s+)?(\d+)\s+errors?,\s+(\d+)\s+warnings?"
@@ -132,7 +135,7 @@ def classify_outcome(
         "skipped_links": None,
     }
 
-    if subcmd == "check" and "--explain" not in argv and "--list-files" not in argv:
+    if subcmd == "check" and INSPECT_FLAGS.isdisjoint(argv):
         stripped = stdout_text.strip()
         if stripped.startswith("{"):
             try:

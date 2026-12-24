@@ -673,7 +673,23 @@ impl CustomRule {
         }
     }
 
-    fn docs(&self) -> Option<&DocMatcher> {
+    /// Name of the family, as in the table `[[rules.<family>]]`.
+    #[cfg(feature = "native")]
+    pub const fn family(&self) -> &'static str {
+        match self {
+            Self::Pattern(_) => "pattern",
+            Self::Vocabulary(_) => "vocabulary",
+            Self::PathRefs(_) => "path_refs",
+            Self::Registry(_) => "registry",
+            Self::Generated(_) => "generated",
+            Self::Facts(_) => "facts",
+            Self::Semantic(_) => "semantic",
+        }
+    }
+
+    /// Matcher of the documents the rule checks; `None` for a registry rule, which names
+    /// its index instead.
+    pub fn docs(&self) -> Option<&DocMatcher> {
         match self {
             Self::Pattern(rule) => Some(&rule.docs),
             Self::Vocabulary(rule) => Some(&rule.docs),

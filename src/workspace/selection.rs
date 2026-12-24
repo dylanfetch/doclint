@@ -198,6 +198,24 @@ impl Selection {
         }
     }
 
+    /// Selected files custom `rule` runs on: the targets it applies to, or the indexes
+    /// selected for a registry rule, which under a diff base need not be targets.
+    #[cfg(feature = "native")]
+    pub(crate) fn documents_of<'a>(
+        &'a self,
+        policy: &CompiledPolicy,
+        rule: &CustomRule,
+    ) -> Vec<&'a RepoPath> {
+        if let CustomRule::Registry(rule) = rule {
+            let selected = self.registries.get(&rule.header.id);
+            return selected.into_iter().flatten().collect();
+        }
+        let targets = self.targets.iter();
+        targets
+            .filter(|path| policy.for_doc(path).custom_applies(rule))
+            .collect()
+    }
+
     /// Fails when no document was selected.
     ///
     /// For a run nothing narrowed, where a mistyped `settings.include` would otherwise
@@ -337,6 +355,18 @@ fn explicit_files(
         files.insert(path);
     }
     Ok(Some(files))
+}
+
+/// Every file below `root`, and every link whose target cannot be examined, that
+/// `settings` does not ignore.
+#[cfg(feature = "native")]
+pub(crate) fn files_below(
+    root: &Path,
+    settings: &Settings,
+) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
+    let (mut files, mut unresolved) = walk(&WalkRoots::resolve(root, settings)?, settings)?;
+    files.append(&mut unresolved);
+    Ok(files)
 }
 
 /// Resolved traversal root and optional enclosing Git worktree root.

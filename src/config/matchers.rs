@@ -1,5 +1,8 @@
 //! Glob and regex matchers compiled once at the config boundary.
 
+#[cfg(any(feature = "native", test))]
+use std::collections::BTreeSet;
+
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
 
@@ -71,6 +74,20 @@ impl GlobList {
         self.set.is_match(path)
     }
 
+    /// Patterns that match none of `paths`, in declaration order.
+    #[cfg(any(feature = "native", test))]
+    pub fn unmatched<'p>(&self, paths: impl IntoIterator<Item = &'p RepoPath>) -> Vec<&str> {
+        let mut matched = BTreeSet::new();
+        for path in paths {
+            matched.extend(self.set.matches(path.as_str()));
+        }
+        let patterns = self.patterns.iter().enumerate();
+        patterns
+            .filter(|(position, _)| !matched.contains(position))
+            .map(|(_, pattern)| pattern.as_str())
+            .collect()
+    }
+
     /// Normalized source patterns in declaration order.
     pub fn patterns(&self) -> &[String] {
         &self.patterns
@@ -107,6 +124,14 @@ impl DocMatcher {
     /// Returns `true` when the document at `path` is matched and not excluded.
     pub fn is_match(&self, path: &RepoPath) -> bool {
         self.files.as_ref().is_none_or(|files| files.is_match(path)) && !self.exclude.is_match(path)
+    }
+
+    /// Globs of `files` that match none of `paths`; `exclude` plays no part.
+    #[cfg(any(feature = "native", test))]
+    pub fn unmatched_files<'p>(&self, paths: impl IntoIterator<Item = &'p RepoPath>) -> Vec<&str> {
+        self.files
+            .as_ref()
+            .map_or_else(Vec::new, |files| files.unmatched(paths))
     }
 
     /// Describes the restriction for rule summaries, or `None` when every document matches.
@@ -197,6 +222,17 @@ mod tests {
             assert!(GlobList::compile(&[bad], "ctx").is_err(), "`{bad}`");
         }
         assert!(GlobList::compile_non_empty::<&str>(&[], "ctx").is_err());
+    }
+
+    #[test]
+    fn every_glob_is_matched_on_its_own() {
+        let files = ["docs/*.md", "doc/*.md", "**/a.md"].map(str::to_owned);
+        let docs = DocMatcher::compile(Some(&files), &["**".to_owned()], "rule").expect("compile");
+        // One path may match several globs, and `exclude` does not count.
+        assert_eq!(docs.unmatched_files(&[path("docs/a.md")]), ["doc/*.md"]);
+        assert_eq!(docs.unmatched_files(&[]), files);
+        let all = DocMatcher::compile(None, &[], "rule").expect("compile");
+        assert_eq!(all.unmatched_files(&[]), [] as [&str; 0]);
     }
 
     #[test]
