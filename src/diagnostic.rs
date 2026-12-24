@@ -1001,13 +1001,16 @@ pub(crate) struct HiddenCounts {
     pub excused: usize,
     /// Occurrences hidden by a baseline, or `None` when the run read no baseline.
     pub baselined: Option<usize>,
+    /// Baseline entries that hid nothing although the run could have matched them.
+    pub stale: usize,
     /// Links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
     pub skipped_links: usize,
 }
 
 /// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, `excused` is
 /// present only when an inline exception hid something, `baselined` only when a baseline was read,
-/// `skipped_links` only when a link was skipped, and `semantic` only when Tier 3 was requested.
+/// `stale` only when an entry of it is stale, `skipped_links` only when a link was skipped, and
+/// `semantic` only when Tier 3 was requested.
 #[derive(Serialize)]
 struct CheckReportWire<'a> {
     verdict: Verdict,
@@ -1018,6 +1021,8 @@ struct CheckReportWire<'a> {
     excused: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     baselined: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_links: Option<NonZeroUsize>,
     #[cfg(feature = "semantic")]
@@ -1047,6 +1052,11 @@ impl CheckReport {
     /// Occurrences hidden by a baseline, or `None` when the check read no baseline.
     pub const fn baselined(&self) -> Option<usize> {
         self.hidden.baselined
+    }
+    /// Baseline entries that hid nothing. Zero when the check read no baseline or was
+    /// limited to some files; entries of `FRZ001` and of semantic rules never count.
+    pub const fn stale(&self) -> usize {
+        self.hidden.stale
     }
     /// Links that `settings.ignore_unmounted_file_urls` kept from an `LNK003` finding.
     pub const fn skipped_links(&self) -> usize {
@@ -1098,8 +1108,8 @@ impl CheckReport {
     /// Renders every finding, the Tier 3 lines of a semantic run, and the verdict line;
     /// `summary` leaves the findings out. Findings hidden by inline exceptions are
     /// counted when there are any, those hidden by a baseline whenever one was read, and
-    /// skipped links when there are any, as in
-    /// `verdict: pass (17 files, 0 errors, 0 warnings, 2 excused, 12 baselined, 84 links skipped)`.
+    /// stale baseline entries and skipped links when there are any, as in `verdict: pass
+    /// (17 files, 0 errors, 0 warnings, 2 excused, 12 baselined, 3 stale, 84 links skipped)`.
     pub fn to_text(&self, summary: bool) -> String {
         let mut out = String::new();
         if !summary {
@@ -1119,6 +1129,8 @@ impl CheckReport {
             .hidden
             .baselined
             .map_or_else(String::new, |hidden| format!(", {hidden} baselined"));
+        let stale = NonZeroUsize::new(self.hidden.stale)
+            .map_or_else(String::new, |entries| format!(", {entries} stale"));
         let skipped = NonZeroUsize::new(self.hidden.skipped_links)
             .map_or_else(String::new, |links| {
                 format!(", {links} link{} skipped", plural(links.get()))
@@ -1126,7 +1138,7 @@ impl CheckReport {
         // Writing to a `String` cannot fail.
         let _ = writeln!(
             out,
-            "verdict: {} ({} file{}, {} error{}, {} warning{}{excused}{baselined}{skipped})",
+            "verdict: {} ({} file{}, {} error{}, {} warning{}{excused}{baselined}{stale}{skipped})",
             self.verdict,
             self.files,
             plural(self.files),
@@ -1147,6 +1159,7 @@ impl CheckReport {
             warnings: self.warnings,
             excused: NonZeroUsize::new(self.hidden.excused),
             baselined: self.hidden.baselined,
+            stale: NonZeroUsize::new(self.hidden.stale),
             skipped_links: NonZeroUsize::new(self.hidden.skipped_links),
             #[cfg(feature = "semantic")]
             semantic: self.semantic.as_ref(),
@@ -1815,7 +1828,7 @@ mod tests {
 
     #[test]
     fn hidden_counts_follow_the_warnings_in_text_and_json() {
-        let report = |excused, baselined, skipped_links| {
+        let report = |excused, baselined, stale, skipped_links| {
             CheckReport::build(
                 17,
                 Vec::new(),
@@ -1824,21 +1837,27 @@ mod tests {
                 HiddenCounts {
                     excused,
                     baselined,
+                    stale,
                     skipped_links,
                 },
             )
         };
         for (report, text, json) in [
-            (report(0, None, 0), "", ""),
+            (report(0, None, 0, 0), "", ""),
             (
-                report(0, None, 1),
+                report(0, None, 0, 1),
                 ", 1 link skipped",
                 ",\n  \"skipped_links\": 1",
             ),
             (
-                report(2, Some(0), 84),
-                ", 2 excused, 0 baselined, 84 links skipped",
-                ",\n  \"excused\": 2,\n  \"baselined\": 0,\n  \"skipped_links\": 84",
+                report(0, Some(12), 3, 0),
+                ", 12 baselined, 3 stale",
+                ",\n  \"baselined\": 12,\n  \"stale\": 3",
+            ),
+            (
+                report(2, Some(0), 1, 84),
+                ", 2 excused, 0 baselined, 1 stale, 84 links skipped",
+                ",\n  \"excused\": 2,\n  \"baselined\": 0,\n  \"stale\": 1,\n  \"skipped_links\": 84",
             ),
         ] {
             for (summary, findings) in [(true, ""), (false, ",\n  \"findings\": []")] {

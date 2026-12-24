@@ -230,7 +230,11 @@ fn explicit_baseline_wins_and_suppresses_only_accepted_occurrences() {
         "tone|a.md|semantic:doc:document\nLNK001|a.md|link:gone.md\n".into(),
     );
     let report = check_memory(tree.clone(), &opts).expect("mixed baseline");
-    assert_eq!((report.baselined(), report.errors()), (Some(1), 1));
+    // No rule `tone` is configured, so its entry is stale.
+    assert_eq!(
+        (report.baselined(), report.stale(), report.errors()),
+        (Some(1), 1, 1)
+    );
     opts.baseline = Some("LNK001|a.md|link:gone.md\ninvalid".into());
     tree.assets.push("b.md".into());
     let err = check_memory(tree, &opts)

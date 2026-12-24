@@ -106,13 +106,23 @@ impl Collected {
         self
     }
 
-    fn into_report(self, accepted: Option<Baseline>) -> CheckReport {
-        let (remaining, baselined) = match accepted {
+    /// Applies the `accepted` baseline and builds the report.
+    ///
+    /// `whole_tree` is the policy of a run that checked every selected document. A run
+    /// limited to some of them passes `None` and counts no stale baseline entry.
+    fn into_report(
+        self,
+        accepted: Option<Baseline>,
+        whole_tree: Option<&CompiledPolicy>,
+    ) -> CheckReport {
+        let (remaining, baselined, stale) = match accepted {
             Some(accepted) => {
-                let (remaining, hidden) = accepted.suppress_counted(self.findings);
-                (remaining, Some(hidden))
+                let applied = accepted.suppress(self.findings, |rule| {
+                    whole_tree.is_some_and(|policy| policy.settles_baseline_entries_of(rule))
+                });
+                (applied.remaining, Some(applied.hidden), applied.stale)
             }
-            None => (self.findings, None),
+            None => (self.findings, None, 0),
         };
         CheckReport::build(
             self.files,
@@ -122,6 +132,7 @@ impl Collected {
             HiddenCounts {
                 excused: self.excused,
                 baselined,
+                stale,
                 skipped_links: self.skipped_links,
             },
         )

@@ -67,7 +67,7 @@ pub fn check_memory(
         semantic: None,
     }
     .sorted()
-    .into_report(accepted))
+    .into_report(accepted, Some(&policy)))
 }
 
 #[derive(Debug, Clone)]

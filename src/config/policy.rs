@@ -30,8 +30,8 @@ use crate::diagnostic::RepoPath;
 #[cfg(any(feature = "native", test))]
 use crate::diagnostic::RuleSummary;
 #[cfg(any(feature = "native", test))]
-use crate::rules::{BUILTIN_RULES, RuleId, RuleTier};
-use crate::rules::{BuiltinRule, BuiltinRuleSpec};
+use crate::rules::{BUILTIN_RULES, RuleTier};
+use crate::rules::{BuiltinRule, BuiltinRuleSpec, RuleId};
 
 /// File name of the config looked up in the lint root.
 #[cfg(feature = "native")]
@@ -163,6 +163,21 @@ impl CompiledPolicy {
     ) -> impl Iterator<Item = (Activity, Option<&'a Kind>)> {
         let kinds = iter::once(None).chain(self.kinds.iter().map(Some));
         kinds.map(move |kind| (self.activity(subject, kind), kind))
+    }
+
+    /// Whether a check of the whole tree could match every baseline entry of `rule`, so
+    /// that an unmatched one is stale.
+    ///
+    /// `FRZ001` reports only under `--diff-base`, and a semantic rule runs only under
+    /// `--semantic`, for some modes also only under `--diff-base`, and may stop early.
+    /// A rule that is off or no longer configured reports nothing, which settles its entries.
+    pub fn settles_baseline_entries_of(&self, rule: &RuleId) -> bool {
+        match rule {
+            RuleId::Builtin(rule) => *rule != BuiltinRule::Frz001,
+            RuleId::Custom(id) => !self.custom_rules.iter().any(|custom| {
+                matches!(custom, CustomRule::Semantic(_)) && custom.header().id == *id
+            }),
+        }
     }
 
     /// Returns `false` when custom `rule` is off for every kind and for unclassified

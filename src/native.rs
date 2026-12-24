@@ -343,7 +343,8 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     };
 
     // A scoped run may have nothing to do; a run of the whole tree never should.
-    if options.files.is_empty() && diff_base.is_none() {
+    let whole_tree = options.files.is_empty() && diff_base.is_none();
+    if whole_tree {
         selection.require_targets(&policy)?;
     }
 
@@ -373,7 +374,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     if let (BaselineAction::Write(path), true) = (&baseline, complete) {
         return Ok(success(collected.write_baseline(path, json)?));
     }
-    let report = collected.into_report(accepted);
+    let report = collected.into_report(accepted, whole_tree.then_some(&policy));
     Ok(CheckOutput {
         stdout: if json {
             report.to_json(summary)? + "\n"
