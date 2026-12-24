@@ -21,6 +21,7 @@ A config that works on 0.2.0 stays valid. Two changes can turn a passing check i
 - **`[[rules.path_refs]]`:** `ignore_paths` exempts names that only look like paths, and `doc_relative` also accepts paths beside the document.
 - **`[[rules.registry]]`:** `index_glob` checks every matching index with one rule, and `source_dir_glob` lists directories instead of files.
 - **`[[kinds]]`:** `exclude` leaves files out of a kind.
+- **Skipped links are counted:** the verdict ends with, for example, `84 links skipped` (`"skipped_links": 84` in JSON) when `settings.ignore_unmounted_file_urls` kept links from `LNK003`. Scripts that parse the verdict line must allow it.
 - **`doclint schema --all`** prints every config section with its example in one call.
 
 ### Config you can simplify

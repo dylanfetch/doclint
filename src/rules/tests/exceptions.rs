@@ -6,7 +6,7 @@ use crate::{CheckReport, MemoryCheckOptions, MemorySnapshot, check_memory};
 const VOCAB: &str = "[[rules.vocabulary]]\nid = 'terms'\n\
                      terms = [{ prefer = 'lockfile', avoid = ['lock file'] }]\n";
 
-fn report(documents: &[(&str, &str)], config: &str) -> CheckReport {
+pub(super) fn report(documents: &[(&str, &str)], config: &str) -> CheckReport {
     let documents = documents.iter();
     let tree = MemorySnapshot {
         documents: documents

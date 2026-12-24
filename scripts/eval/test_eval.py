@@ -75,11 +75,14 @@ class TraceShimTests(unittest.TestCase):
         )
 
     def test_shim_reads_every_verdict_count(self) -> None:
-        for counts, excused, baselined in [
-            ("", 0, None),
-            (", 2 excused", 2, None),
-            (", 12 baselined", 0, 12),
-            (", 2 excused, 12 baselined", 2, 12),
+        for counts, excused, baselined, skipped in [
+            ("", 0, None, 0),
+            (", 2 excused", 2, None, 0),
+            (", 12 baselined", 0, 12, 0),
+            (", 2 excused, 12 baselined", 2, 12, 0),
+            (", 1 link skipped", 0, None, 1),
+            (", 2 excused, 84 links skipped", 2, None, 84),
+            (", 2 excused, 12 baselined, 84 links skipped", 2, 12, 84),
         ]:
             # An evaluated build may predate the file count.
             for files in ("", "1 file, ", "17 files, "):
@@ -89,8 +92,13 @@ class TraceShimTests(unittest.TestCase):
                     (out["verdict"], out["warnings"], out["excused"], out["baselined"]),
                     ("warn", 1, excused, baselined),
                 )
+                self.assertEqual(out["skipped_links"], skipped)
         out = trace_shim.classify_outcome(["check"], 0, '{"verdict": "pass", "excused": 3}', "")
-        self.assertEqual(out["excused"], 3)
+        self.assertEqual((out["excused"], out["skipped_links"]), (3, 0))
+        out = trace_shim.classify_outcome(
+            ["check"], 0, '{"verdict": "pass", "skipped_links": 84}', ""
+        )
+        self.assertEqual((out["excused"], out["skipped_links"]), (0, 84))
 
     def test_shim_records_null_uncertainty_and_preserves_closed_pipe_exit(self) -> None:
         doclint_bin = locate_doclint_bin()

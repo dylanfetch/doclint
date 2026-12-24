@@ -98,13 +98,15 @@ impl IgnoreEvidence {
 }
 
 /// Runs the link rules that apply to the document over each of its link occurrences.
+/// Returns how many of them `settings.ignore_unmounted_file_urls` kept from `LNK003`.
 ///
 /// Fails only when a mapped external `file:` target can be neither found nor ruled out.
 pub(super) fn check(
     ctx: &DocContext<'_>,
     evidence: &IgnoreEvidence,
     findings: &mut Vec<Finding>,
-) -> Result<(), WorkspaceError> {
+) -> Result<usize, WorkspaceError> {
+    let mut skipped = 0;
     for link in &ctx.doc.links {
         let site = Site {
             ctx,
@@ -121,7 +123,7 @@ pub(super) fn check(
                 site.repo_target(target, fragment.as_deref(), *trailing_slash, findings);
             }
             LinkOutcome::FileUrl { url, fragment } => {
-                site.file_url(url, fragment.as_deref(), findings)?;
+                skipped += usize::from(site.file_url(url, fragment.as_deref(), findings)?);
             }
             LinkOutcome::Wiki {
                 candidates,
@@ -173,7 +175,7 @@ pub(super) fn check(
             }
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 /// `LNK003` remedy for an absolute path that is not a `file:` URL.
@@ -385,7 +387,8 @@ impl Site<'_> {
     }
 
     /// `LNK003` for a `file:` URL no mount covers, unless it is exempt; `LNK001` and
-    /// `LNK002` for a mapped one.
+    /// `LNK002` for a mapped one. Returns `true` when only the exemption kept `LNK003`
+    /// from reporting the link: with the rule off, nothing was skipped.
     #[cfg_attr(
         not(feature = "native"),
         expect(
@@ -398,10 +401,10 @@ impl Site<'_> {
         url: &FileUrl,
         fragment: Option<&str>,
         findings: &mut Vec<Finding>,
-    ) -> Result<(), WorkspaceError> {
+    ) -> Result<bool, WorkspaceError> {
         match &url.location {
             // Exempt by `settings.ignore_unmounted_file_urls`: nothing to check.
-            FileLocation::Ignored { .. } => {}
+            FileLocation::Ignored { .. } => return Ok(self.ctx.applies(BuiltinRule::Lnk003)),
             FileLocation::Unmounted => {
                 self.unmounted("is an unmounted local path", &url.path, findings);
             }
@@ -420,7 +423,7 @@ impl Site<'_> {
                 self.external_target(mount, path, findings)?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// `LNK003`: no mount covers the `file:` URL at `address`, and nothing exempts it.
