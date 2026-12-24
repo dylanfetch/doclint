@@ -19,6 +19,7 @@ A config that works on 0.2.0 stays valid. Two changes can turn a passing check i
 
 - **Inline exceptions:** `<!-- doclint-disable-next-line RULE-ID -- reason -->` excuses one rule on the next line. The verdict counts them, and the new warning `EXC001` reports one that is malformed or excuses nothing.
 - **`[[rules.path_refs]]`:** `ignore_paths` exempts names that only look like paths, and `doc_relative` also accepts paths beside the document.
+- **`[[rules.pattern]]`:** `include_frontmatter = true` also searches the YAML frontmatter, including its keys and comments.
 - **`[[rules.registry]]`:** `index_glob` checks every matching index with one rule, and `source_dir_glob` lists directories instead of files.
 - **`[[kinds]]`:** `exclude` leaves files out of a kind.
 - **`doclint schema --all`** prints every config section with its example in one call.

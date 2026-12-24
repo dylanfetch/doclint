@@ -23,8 +23,8 @@ mod semantic;
 mod settings;
 
 pub use custom::{
-    CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, RegistryIndex,
-    RegistryRule, RegistrySource, RuleHeader, VocabEntry, VocabSet, VocabularyRule,
+    CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, PatternScope,
+    RegistryIndex, RegistryRule, RegistrySource, RuleHeader, VocabEntry, VocabSet, VocabularyRule,
     VocabularySource,
 };
 pub use enums::{

@@ -1,5 +1,6 @@
-//! `[[rules.pattern]]`: regex bans and requirements over the document body, plus the
-//! searchable-text model shared with the vocabulary rule.
+//! `[[rules.pattern]]`: regex bans and requirements over the document body and,
+//! on request, its frontmatter, plus the searchable-text model shared with the vocabulary
+//! rule.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -7,12 +8,13 @@ use std::ops::Range;
 use regex::{Match, Regex};
 
 use super::{Report, excerpt, finding};
-use crate::config::{PatternExpectation, PatternRule};
+use crate::config::{PatternExpectation, PatternRule, PatternScope};
 use crate::diagnostic::{Finding, FindingIdentity, Position};
+use crate::markdown::SpanProvenance;
 use crate::rules::DocContext;
 use crate::workspace::LoadedDoc;
 
-/// Parts of a document body a text rule does not search.
+/// Text a rule does not search.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Skip {
     /// Fenced and indented code blocks.
@@ -35,22 +37,35 @@ pub(super) enum UrlSkip {
     UrlsAndDomainPaths,
 }
 
-/// The body of one document without its valid inline exceptions, so that adding one never
-/// changes what a regex matches on its line.
-pub(super) struct Body<'a> {
+/// The body or the frontmatter of one document without its valid inline exceptions, so that
+/// adding one never changes what a regex matches on its line.
+pub(super) struct Part<'a> {
     doc: &'a LoadedDoc,
+    /// Bytes of the part as written in the document.
+    range: Range<usize>,
     text: Cow<'a, str>,
-    /// What was taken out, relative to the written body: each exception with the spaces
+    /// What was taken out, relative to the written part: each exception with the spaces
     /// before it, in order.
     gaps: Vec<Range<usize>>,
 }
 
-impl<'a> Body<'a> {
-    pub(super) fn new(doc: &'a LoadedDoc) -> Self {
-        let start = doc.parsed.body.start;
-        let written = doc.source.get(doc.parsed.body.clone()).unwrap_or_default();
+impl<'a> Part<'a> {
+    /// The Markdown body.
+    pub(super) fn body(doc: &'a LoadedDoc) -> Self {
+        Self::new(doc, doc.parsed.body.clone())
+    }
+
+    /// The YAML text between the `---` lines, if the document has a closed block.
+    fn frontmatter(doc: &'a LoadedDoc) -> Option<Self> {
+        Some(Self::new(doc, doc.parsed.frontmatter.yaml()?))
+    }
+
+    fn new(doc: &'a LoadedDoc, range: Range<usize>) -> Self {
+        let start = range.start;
+        let written = doc.source.get(range.clone()).unwrap_or_default();
         let gaps: Vec<Range<usize>> = doc
             .blanked()
+            .filter(|bytes| range.contains(&bytes.start))
             .map(|bytes| {
                 let before = written.get(..bytes.start - start).unwrap_or_default();
                 before.trim_end_matches([' ', '\t']).len()..bytes.end - start
@@ -60,10 +75,15 @@ impl<'a> Body<'a> {
         for gap in gaps.iter().rev() {
             text.to_mut().replace_range(gap.clone(), "");
         }
-        Self { doc, text, gaps }
+        Self {
+            doc,
+            range,
+            text,
+            gaps,
+        }
     }
 
-    /// Offset in `text` of byte `written` of the written body.
+    /// Offset in `text` of byte `written` of the written part.
     fn offset(&self, written: usize) -> usize {
         let before = self.gaps.iter().take_while(|gap| gap.start < written);
         written
@@ -72,7 +92,7 @@ impl<'a> Body<'a> {
                 .sum::<usize>()
     }
 
-    /// Offset in the written body of byte `offset` of `text`.
+    /// Offset in the written part of byte `offset` of `text`.
     fn written(&self, offset: usize) -> usize {
         let gaps = self.gaps.iter();
         gaps.fold(offset, |at, gap| {
@@ -87,22 +107,22 @@ impl<'a> Body<'a> {
     }
 }
 
-/// The body of one document together with the ranges a text rule skips.
+/// One part of a document together with the ranges a text rule skips.
 ///
-/// The regex always runs over the whole body, so a skipped span never invents a line
+/// The regex always runs over the whole part, so a skipped span never invents a line
 /// start, a line end, or a word boundary next to it.
 pub(super) struct SearchText<'a> {
-    body: Body<'a>,
-    /// Skipped byte ranges of the text of `body`: sorted, merged, and non-empty.
+    part: Part<'a>,
+    /// Skipped byte ranges of the text of `part`: sorted, merged, and non-empty.
     skipped: Vec<Range<usize>>,
 }
 
 impl<'a> SearchText<'a> {
-    pub(super) fn new(text: Body<'a>, skip: Skip) -> Self {
-        let doc = text.doc;
+    pub(super) fn new(part: Part<'a>, skip: Skip) -> Self {
+        let doc = part.doc;
         let parsed = &doc.parsed;
-        let body_start = parsed.body.start;
-        let body = doc.source.get(parsed.body.clone()).unwrap_or_default();
+        let start = part.range.start;
+        let written = doc.source.get(part.range.clone()).unwrap_or_default();
         let mut ranges: Vec<Range<usize>> = Vec::new();
         if skip.code_blocks {
             ranges.extend(
@@ -117,24 +137,31 @@ impl<'a> SearchText<'a> {
         }
         if skip.urls != UrlSkip::None {
             ranges.extend(parsed.link_destinations.iter().cloned());
-            let targets = parsed.wikilinks.iter().filter_map(|link| {
+            let in_frontmatter = parsed.frontmatter.wikilinks().iter();
+            let in_frontmatter = in_frontmatter
+                .filter(|found| found.provenance == SpanProvenance::Exact)
+                .map(|found| &found.link);
+            let wikilinks = parsed.wikilinks.iter().chain(in_frontmatter);
+            let targets = wikilinks.filter_map(|link| {
                 let written = link.span.slice(&doc.source);
                 let open = written.find("[[")? + 2;
                 let close = written.find('|').or_else(|| written.rfind("]]"))?;
                 Some(link.span.bytes.start + open..link.span.bytes.start + close)
             });
             ranges.extend(targets);
-            ranges.extend(bare_urls(body).map(|url| body_start + url.start..body_start + url.end));
+            ranges.extend(bare_urls(written).map(|url| start + url.start..start + url.end));
         }
         if skip.urls == UrlSkip::UrlsAndDomainPaths {
-            let paths = domain_paths(body);
-            ranges.extend(paths.map(|path| body_start + path.start..body_start + path.end));
+            let paths = domain_paths(written);
+            ranges.extend(paths.map(|path| start + path.start..start + path.end));
         }
+        // The parser reports the code and links of the whole document.
+        ranges.retain(|range| part.range.contains(&range.start));
 
         ranges.sort_by_key(|range| range.start);
         let mut skipped: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
         for range in ranges {
-            let offset = |at: usize| text.offset(at.saturating_sub(body_start));
+            let offset = |at: usize| part.offset(at.saturating_sub(start));
             let range = offset(range.start)..offset(range.end);
             match skipped.last_mut() {
                 Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
@@ -142,29 +169,26 @@ impl<'a> SearchText<'a> {
                 _ => skipped.push(range),
             }
         }
-        Self {
-            body: text,
-            skipped,
-        }
+        Self { part, skipped }
     }
 
-    /// The searched body.
-    pub(super) fn body(&self) -> &str {
-        &self.body.text
+    /// The searched text.
+    pub(super) fn text(&self) -> &str {
+        &self.part.text
     }
 
-    /// Matches of `regex` that do not overlap any skipped range, in body order.
+    /// Matches of `regex` that do not overlap any skipped range, in text order.
     ///
     /// A match that starts inside or crosses into a skipped range is dropped and the
     /// search resumes where that range ends, so excluded code or URLs cannot trigger a
     /// ban or satisfy a requirement. Whitespace on both sides of an inline exception is not
     /// adjacent in the document, so each side is matched on its own.
     pub(super) fn matches<'s>(&'s self, regex: &'s Regex) -> impl Iterator<Item = Match<'s>> + 's {
-        let body = self.body();
+        let text = self.text();
         let mut at = 0;
         std::iter::from_fn(move || {
-            while at <= body.len() {
-                let found = regex.find_at(body, at)?;
+            while at <= text.len() {
+                let found = regex.find_at(text, at)?;
                 let next = self
                     .skipped
                     .partition_point(|range| range.end <= found.start());
@@ -179,13 +203,13 @@ impl<'a> SearchText<'a> {
                     continue;
                 }
                 // An empty match must still advance, by one whole character.
-                let rest = body.get(found.end()..).unwrap_or_default();
+                let rest = text.get(found.end()..).unwrap_or_default();
                 let step = rest.chars().next().map_or(1, char::len_utf8);
                 at = found.end() + if found.is_empty() { step } else { 0 };
                 if found.as_str().trim().is_empty()
-                    && let Some(gap) = self.body.gap_in(&found.range())
+                    && let Some(gap) = self.part.gap_in(&found.range())
                 {
-                    let before = regex.find_at(body.get(..gap)?, found.start());
+                    let before = regex.find_at(text.get(..gap)?, found.start());
                     let before = before.filter(|before| !before.is_empty());
                     at = before.map_or(gap, |before| before.end());
                     if before.is_none() {
@@ -199,10 +223,10 @@ impl<'a> SearchText<'a> {
         })
     }
 
-    /// Diagnostic position of byte `offset` of the searched body.
+    /// Diagnostic position of byte `offset` of the searched text.
     pub(super) fn position(&self, offset: usize) -> Position {
-        let doc = self.body.doc;
-        let written = doc.parsed.body.start + self.body.written(offset);
+        let doc = self.part.doc;
+        let written = self.part.range.start + self.part.written(offset);
         doc.parsed.line_index.position(&doc.source, written)
     }
 }
@@ -281,31 +305,9 @@ fn is_host_name(host: &str) -> bool {
 }
 
 /// Reports every match of a banned pattern, or one finding for a required pattern that
-/// matches nowhere in the searched body.
+/// matches nowhere in the searched text.
 pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec<Finding>) {
-    let body = Body::new(ctx.doc);
     let pattern = rule.regex.as_str();
-    let missing_required = || {
-        finding(
-            &rule.header,
-            ctx.path,
-            Report {
-                position: Position::Document,
-                identity: FindingIdentity::TextMatch(pattern.to_owned()),
-                message: format!(
-                    "nothing in the document matches the required pattern `{pattern}`"
-                ),
-                remedy: format!("add text that matches `{pattern}`"),
-            },
-        )
-    };
-    if !rule.regex.is_match(&body.text) {
-        if rule.expectation == PatternExpectation::Require {
-            findings.push(missing_required());
-        }
-        return;
-    }
-
     let skip = Skip {
         code_blocks: rule.exclude_code_blocks,
         inline_code: rule.exclude_inline_code,
@@ -315,27 +317,45 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec
             UrlSkip::None
         },
     };
-    let text = SearchText::new(body, skip);
-    let mut matches = text.matches(&rule.regex);
-    match rule.expectation {
-        // An empty match names no text to remove.
-        PatternExpectation::Forbid => {
-            for found in matches.filter(|found| !found.is_empty()) {
-                let shown = excerpt(found.as_str());
-                let report = Report {
-                    position: text.position(found.start()),
-                    identity: FindingIdentity::TextMatch(found.as_str().to_owned()),
-                    message: format!("`{shown}` matches the forbidden pattern `{pattern}`"),
-                    remedy: format!("remove or rewrite `{shown}`"),
-                };
-                findings.push(finding(&rule.header, ctx.path, report));
+    let frontmatter = match rule.scope {
+        PatternScope::Body => None,
+        PatternScope::FrontmatterAndBody => Part::frontmatter(ctx.doc),
+    };
+    for part in frontmatter.into_iter().chain([Part::body(ctx.doc)]) {
+        if !rule.regex.is_match(&part.text) {
+            continue;
+        }
+        let text = SearchText::new(part, skip);
+        let mut matches = text.matches(&rule.regex);
+        match rule.expectation {
+            // An empty match names no text to remove.
+            PatternExpectation::Forbid => {
+                for found in matches.filter(|found| !found.is_empty()) {
+                    let shown = excerpt(found.as_str());
+                    let report = Report {
+                        position: text.position(found.start()),
+                        identity: FindingIdentity::TextMatch(found.as_str().to_owned()),
+                        message: format!("`{shown}` matches the forbidden pattern `{pattern}`"),
+                        remedy: format!("remove or rewrite `{shown}`"),
+                    };
+                    findings.push(finding(&rule.header, ctx.path, report));
+                }
+            }
+            PatternExpectation::Require => {
+                if matches.next().is_some() {
+                    return;
+                }
             }
         }
-        PatternExpectation::Require => {
-            if matches.next().is_none() {
-                findings.push(missing_required());
-            }
-        }
+    }
+    if rule.expectation == PatternExpectation::Require {
+        let report = Report {
+            position: Position::Document,
+            identity: FindingIdentity::TextMatch(pattern.to_owned()),
+            message: format!("nothing in the document matches the required pattern `{pattern}`"),
+            remedy: format!("add text that matches `{pattern}`"),
+        };
+        findings.push(finding(&rule.header, ctx.path, report));
     }
 }
 

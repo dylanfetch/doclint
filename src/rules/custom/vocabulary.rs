@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::pattern::{Body, SearchText, Skip, UrlSkip};
+use super::pattern::{Part, SearchText, Skip, UrlSkip};
 use super::{Report, finding, prose_lines};
 use crate::CheckError;
 use crate::config::{ConfigError, VocabEntry, VocabSet, VocabularyRule, VocabularySource};
@@ -56,8 +56,8 @@ pub(super) fn check(
         inline_code: rule.exclude_inline_code,
         urls: UrlSkip::UrlsAndDomainPaths,
     };
-    let text = SearchText::new(Body::new(ctx.doc), skip);
-    let body = text.body();
+    let text = SearchText::new(Part::body(ctx.doc), skip);
+    let body = text.text();
     let mut hits: Vec<(Range<usize>, &VocabEntry)> = Vec::new();
     if let Some(indices) = matched_indices {
         for idx in indices {

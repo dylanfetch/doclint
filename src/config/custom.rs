@@ -70,6 +70,15 @@ pub enum PatternExpectation {
     Require,
 }
 
+/// Which parts of a document a pattern rule searches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternScope {
+    /// The Markdown body.
+    Body,
+    /// The YAML text of the frontmatter, then the body, each on its own.
+    FrontmatterAndBody,
+}
+
 /// `[[rules.pattern]]`: AST-aware regex ban or requirement.
 #[derive(Debug, Clone)]
 pub struct PatternRule {
@@ -81,6 +90,8 @@ pub struct PatternRule {
     pub regex: Regex,
     /// Ban or requirement.
     pub expectation: PatternExpectation,
+    /// Searched parts of a document.
+    pub scope: PatternScope,
     /// Skip fenced and indented code blocks.
     pub exclude_code_blocks: bool,
     /// Skip inline code spans.
@@ -99,6 +110,11 @@ impl PatternRule {
                 PatternExpectation::Require
             } else {
                 PatternExpectation::Forbid
+            },
+            scope: if raw.include_frontmatter {
+                PatternScope::FrontmatterAndBody
+            } else {
+                PatternScope::Body
             },
             exclude_code_blocks: raw.exclude_code_blocks.unwrap_or(true),
             exclude_inline_code: raw.exclude_inline_code.unwrap_or(true),
@@ -827,12 +843,14 @@ mod tests {
         assert_eq!(rule.header.severity, Severity::Error);
         assert_eq!(rule.expectation, PatternExpectation::Forbid);
         assert!(rule.exclude_code_blocks && rule.exclude_inline_code && rule.exclude_urls);
+        assert_eq!(rule.scope, PatternScope::Body);
         assert!(rule.regex.is_match("a TODO here"));
 
         let custom = only_rule(
             "[[rules.pattern]]\nid = 'owner'\npattern = '^Owner:'\nrequire = true\nseverity = 'warning'\n\
              message = 'Docs name an owner'\nremedy = 'Add an Owner: line'\nfiles = ['docs/**']\n\
-             exclude = ['docs/drafts/**']\nexclude_code_blocks = false\nexclude_inline_code = false\nexclude_urls = false",
+             exclude = ['docs/drafts/**']\nexclude_code_blocks = false\nexclude_inline_code = false\nexclude_urls = false\n\
+             include_frontmatter = true",
         );
         assert!(custom.applies_to(&path("docs/a.md")));
         assert!(!custom.applies_to(&path("docs/drafts/a.md")));
@@ -847,6 +865,7 @@ mod tests {
         assert_eq!(rule.header.remedy.as_deref(), Some("Add an Owner: line"));
         assert_eq!(rule.expectation, PatternExpectation::Require);
         assert!(!rule.exclude_code_blocks && !rule.exclude_inline_code && !rule.exclude_urls);
+        assert_eq!(rule.scope, PatternScope::FrontmatterAndBody);
     }
 
     #[test]
