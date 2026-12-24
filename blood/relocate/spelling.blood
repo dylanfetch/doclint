@@ -1,0 +1,148 @@
+/// How a link names its target after a move, in the style its author used.
+namespace doclint.relocate
+
+/// The two sides of one move, below the lint root.
+pub struct Request { pub from: doclint.RepoPath, pub to: doclint.RepoPath }
+
+/// The path that `path` has after the move.
+pub fn Request.after(r: Request, path: doclint.RepoPath) -> doclint.RepoPath {
+    let raw = path.as_str().to_owned()
+    let .Some(rest) = doclint.below(raw, r.from.as_str().to_owned()) else { return path.clone() }
+    if rest.is_empty() { return r.to.clone() }
+    r.to.join(rest) catch { _ => path.clone() }
+}
+
+/// Percent-encodes what a file name may hold and a destination may not: what would end the
+/// destination, start a query, a fragment, or a scheme, or mean something to Markdown.
+priv fn encode_path(path: str, keep_spaces: bool) -> str { encode(path, if keep_spaces { "%#?:()<>\\&`|\"" } else { " %#?:()<>\\&`|\"" }) }
+
+/// The same for a wikilink target, which sits between brackets and may sit in YAML.
+priv fn encode_wiki(path: str) -> str { encode(path, "%#|[]&\"'\\") }
+
+priv fn encode(text: str, special: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in bytes {
+        if b < 32 || b == 127 || doclint.text.find_byte(special, b, 0).is_some() {
+            out.push_byte('%')
+            out.push_byte("0123456789ABCDEF".byte((b / 16).to_u64()))
+            out.push_byte("0123456789ABCDEF".byte((b % 16).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn directory_of(path: doclint.RepoPath) -> str { path.parent_str() ?? "" }
+
+/// `target` as seen from the directory of `doc`; `.None` is the lint root.
+priv fn relative_to(doc: doclint.RepoPath, target: Option<doclint.RepoPath>) -> str {
+    let to = match target { .Some(t) => "/${t.as_str()}", .None => "/" }
+    std.path.relative("/${directory_of(doc)}", to)
+}
+
+/// The path in the repository that a written link path names, or `.None` for the lint root.
+priv fn named_path(settings: doclint.config.Settings, doc: doclint.RepoPath, decoded: str) -> Result<Option<doclint.RepoPath>, doclint.RepoPathError> {
+    let resolved = if decoded.starts_with("/") {
+        doclint.workspace.below_root_base(settings, doclint.text.trim_start_matches(decoded, "/"))
+    } else { try doc.resolve_relative(decoded) }
+    match resolved { .Ok(p) => .Ok(.Some(p.clone())), .Err(.Empty) => .Ok(.None), .Err(e) => .Err(e.clone()) }
+}
+
+/// What a link must name so that it leads to `target` after the move. The link names `named`
+/// today, which may be short for it: without its extension, with a published one, or as the
+/// directory whose index file `target` is.
+priv fn name_after(r: Request, named: Option<doclint.RepoPath>, target: Option<doclint.RepoPath>) -> Option<doclint.RepoPath> {
+    let .Some(t) = target else { return .None }
+    let to = r.after(t)
+    if to == t { return named.clone() }
+    let .Some(n) = named else { return .Some(to) }
+    if n == t { return .Some(to) }
+    if n.as_str() == directory_of(t) && to.file_name() == t.file_name() { return to.parent() }
+    let (stem, published) = doclint.split_name(n.file_name())
+    let (_, ext) = doclint.split_name(t.file_name())
+    let (to_stem, to_ext) = doclint.split_name(to.file_name())
+    if to_ext != ext { return .Some(to) }
+    let short = if "${n.file_name()}$ext" == t.file_name() { to_stem } else if "$stem$ext" == t.file_name() { "$to_stem$published" } else { return .Some(to) }
+    .Some(to.resolve_relative(short) catch { _ => to.clone() })
+}
+
+/// The part of a destination that ends at its query or fragment, and the rest.
+priv fn split_path(destination: str) -> (str, str) {
+    let end = destination.len()
+    for i in 0..destination.len() { if destination.byte(i) == '#' || destination.byte(i) == '?' { end = i; break } }
+    (doclint.text.cut(destination, 0, end), doclint.text.tail(destination, end))
+}
+
+/// The new destination of a Markdown `link` in `doc`, or `.None` when it can
+/// stay. `doc` is the path before the move.
+priv fn markdown_destination(r: Request, settings: doclint.config.Settings, doc: doclint.RepoPath, link: doclint.workspace.LinkOccurrence, target: Option<doclint.RepoPath>) -> Option<str> {
+    let raw = link.raw.clone()
+    let (path, rest) = split_path(raw)
+    // `#section` and `?query` name the document itself.
+    if path.is_empty() { return .None }
+    let decoded = doclint.percent_decode(path) catch { _ => { return .None } }
+    let .Ok(named) = named_path(settings, doc, decoded) else { return .None }
+    let wanted = name_after(r, named, target)
+    let new_doc = r.after(doc)
+    if named_path(settings, new_doc, decoded) is .Ok(now) { if now == wanted { return .None } }
+    let spelled = relative_to(new_doc, wanted)
+    if decoded.starts_with("./") && !spelled.starts_with(".") { spelled = "./$spelled" }
+    if decoded.starts_with("/") {
+        let base = match settings.root_link_base { .Some(b) => "/${b.as_str()}", .None => "" }
+        let full = match wanted { .Some(w) => "/${w.as_str()}", .None => "/" }
+        if doclint.below(full, base) is .Some(below) { spelled = "/$below" }
+    }
+    // `docs/` for `docs/index.md` becomes a file's own name when that is no index any more.
+    let is_file_now = target is .Some(t) && named != target && wanted == .Some(r.after(t))
+    let ends = !is_file_now && (decoded.ends_with("/") || decoded.ends_with("\\"))
+    if ends && !spelled.ends_with("/") { spelled.push("/") }
+    .Some("${encode_path(spelled, path.contains(" "))}$rest")
+}
+
+/// The new destination of a `file:` link whose mounted target moves. The mount and everything
+/// before the target stay as written.
+priv fn file_destination(r: Request, settings: doclint.config.Settings, raw: str, mount: str, target: doclint.RepoPath) -> Result<str, str> {
+    let base: Option<str> = .None
+    for m in settings.file_url_roots {
+        if m.prefix != mount { continue }
+        base = match m.target { .LintRoot => .Some(""), .Repo(dir) => .Some(dir.as_str().to_owned()), .External(_) => .None }
+    }
+    let .Some(dir) = base else { return .Err("its mount is not below the lint root") }
+    let inside = if dir.is_empty() { Option.Some(r.after(target).as_str().to_owned()) } else { doclint.below(r.after(target).as_str().to_owned(), dir) }
+    let .Some(new_tail) = inside else { return .Err("the new place is below no mount of `settings.file_url_roots`") }
+    let old_tail = if dir.is_empty() { target.as_str().to_owned() } else { doclint.below(target.as_str().to_owned(), dir) ?? "" }
+    let (path, rest) = split_path(raw)
+    let slash = if path.ends_with("/") { "/" } else { "" }
+    let trimmed = doclint.text.trim_end_matches(path, "/")
+    for spelled in [old_tail.clone(), encode_path(old_tail, false), old_tail.replace(" ", "%20")] {
+        if !spelled.is_empty() && trimmed.ends_with("/$spelled") {
+            return .Ok("${doclint.text.cut(trimmed, 0, trimmed.len() - spelled.len())}${encode_path(new_tail, raw.contains(" "))}$slash$rest")
+        }
+    }
+    .Err("its path is written in a way that cannot be carried over")
+}
+
+/// `path` without its `.md` when `bare`.
+priv fn note(path: str, bare: bool) -> str { if bare { doclint.text.cut(path, 0, path.len() - 3) } else { path.clone() } }
+
+/// Ways to write a wikilink to `target`, the author's own style first and the full path last.
+/// `raw` is the decoded target today.
+priv fn wiki_spellings(raw: str, doc: doclint.RepoPath, target: doclint.RepoPath) -> Vec<str> {
+    let full = target.as_str().to_owned()
+    let is_note = target.extension() == .Some("md")
+    let bare = is_note && !raw.ends_with(".md")
+    let out: Vec<str> = []
+    if raw.starts_with("./") || raw.starts_with("../") {
+        let near = relative_to(doc, .Some(target.clone()))
+        out.push(note(if near.starts_with(".") { near } else { "./$near" }, bare))
+    } else if raw.starts_with("/") {
+        out.push("/${note(full, bare)}")
+    } else if !raw.contains("/") {
+        out.push(note(target.file_name(), bare))
+    }
+    out.push(note(full, bare))
+    out.push("/$full")
+    out
+}

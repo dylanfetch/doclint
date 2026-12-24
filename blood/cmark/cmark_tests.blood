@@ -70,8 +70,8 @@ test "references resolve and report where they are defined" {
     let source = "[A  b] [x][a B]\n\n[a b]: <u v> 't'\n[a b]: second\n"
     let p = parse(source)
     assert p.links.len() == 2
-    assert p.links[0] == Link { kind: .Shortcut, destination: "u v", title: "t" }
-    assert p.links[1] == Link { kind: .Reference, destination: "u v", title: "t" }
+    assert p.links[0] == Link { kind: .Shortcut, destination: "u v", title: "t", definition: .Some(0) }
+    assert p.links[1] == Link { kind: .Reference, destination: "u v", title: "t", definition: .Some(0) }
     assert p.definitions.len() >= 1
     assert source[p.definitions[0].from..p.definitions[0].to].starts_with("[a b]: <u v> 't'")
 }

@@ -117,7 +117,7 @@ priv fn missing_ref(target: str, spelling: Spelling) -> PathRef {
 }
 
 priv fn survey_of(missing: Vec<str>, move moved: Vec<Moved>) -> Survey {
-    let s = Survey { kept: [], kinds: std.BTreeMap.new(), unknown: std.BTreeMap.new(), missing: at_paths(missing), moved }
+    let s = Survey { kept: [], kinds: std.BTreeMap.new(), unknown: std.BTreeMap.new(), missing: at_paths(missing), moved, pool: StemPool { stems: [], exts: [] } }
     for i in 0..missing.len() { s.kept.push(i); s.kinds.insert(at_path(missing[i]), .Missing) }
     s
 }

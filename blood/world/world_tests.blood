@@ -1,0 +1,143 @@
+/// Imagined trees against real ones.
+namespace doclint.world
+
+priv const RULES: str = "[settings]\nexternal_schemes = [\"https\"]\n[[rules.path_refs]]\nid = \"paths\"\ndescription = \"d\"\nremedy = \"r\"\n"
+
+/// The findings of an ordinary check of the files on disk, which asks `git` what is ignored.
+priv fn on_disk_now(root: str, policy: doclint.config.CompiledPolicy) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError, doclint.rules.RulesError } {
+    let selection = doclint.workspace.Selection.with_diff(root, policy, [], .NotRequested)?
+    let linted = provide { doclint.git.IgnoreRules.Git } { doclint.lint(root, policy, move selection)? }
+    [f.format_text() for f in linted.findings]
+}
+
+/// Takes the work tree through commits that each change what a link can lead to.
+priv fn change(root: str, step: u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, doclint.git.GitError } {
+    match step {
+        0 => {
+            std.sys.Fs.make_dir_all("$root/docs")?
+            std.sys.Fs.write("$root/a.md", std.bytes.of_str("# A\n\n[g](docs/g.md#top) [log](docs/x.log) [s](notes/g.md) [up](up.md) `docs/g.md` `docs/made.md`\n"))?
+            std.sys.Fs.write("$root/docs/g.md", std.bytes.of_str("# Top\n\n[a](../a.md) [gone](gone.md)\n"))?
+        }
+        1 => std.sys.Fs.write("$root/docs/g.md", std.bytes.of_str("# Other\n\n[a](../A.md)\n"))?,
+        // `notes` leads to `docs`, and `loop` nowhere.
+        2 => {
+            // From `deep`, `..` is `docs/in`, not the root that holds the link.
+            std.sys.Fs.make_dir_all("$root/docs/in/deep")?
+            std.sys.Fs.write("$root/docs/in/deep/x.md", std.bytes.of_str("# X\n"))?
+            std.sys.Fs.write("$root/docs/in/up.md", std.bytes.of_str("# Up\n"))?
+            std.sys.Fs.symlink("docs/in/deep", "$root/deep")?
+            std.sys.Fs.symlink("deep/../up.md", "$root/up.md")?
+            std.sys.Fs.symlink("docs", "$root/notes")?
+            std.sys.Fs.symlink("loop", "$root/loop")?
+        }
+        3 => {
+            std.sys.Fs.write("$root/.gitignore", std.bytes.of_str("*.log\n"))?
+            std.sys.Fs.write("$root/docs/x.log", std.bytes.of_str("ignored\n"))?
+        }
+        // Tracked in spite of the rules.
+        4 => doclint.git.fixture_git(root, ["add", "-f", "docs/x.log"])?,
+        5 => { std.sys.Fs.remove("$root/notes")?; doclint.git.fixture_git(root, ["mv", "docs", "notes"])? }
+        _ => std.sys.Fs.write("$root/.gitignore", std.bytes.of_str("notes\n"))?,
+    }
+}
+
+test "history finds in every commit what a check of its checkout finds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("doclint-history")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let policy = doclint.config.compile(RULES, root)?
+        doclint.git.fixture_git(root, ["init", "--quiet"])?
+        // Only the repository's own config names this file, which no commit has.
+        std.sys.Fs.write("$root/excludes", std.bytes.of_str("made.md\n/excludes\n"))?
+        doclint.git.fixture_git(root, ["config", "core.excludesFile", "excludes"])?
+        let excludes = doclint.git.excludes_file(root)?
+        let real: Vec<Vec<str>> = []
+        for step in 0..7u64 {
+            change(root, step)?
+            doclint.git.fixture_git(root, ["add", "-A"])?
+            doclint.git.fixture_git(root, ["commit", "--quiet", "-m", "step $step"])?
+            // An ignored file that is in no commit is not there for `history`.
+            if step == 3 { std.sys.Fs.remove("$root/docs/x.log")? }
+            real.push(on_disk_now(root, policy)?)
+            if step == 3 { std.sys.Fs.write("$root/docs/x.log", std.bytes.of_str("ignored\n"))? }
+        }
+        let line = doclint.history.read(root, policy, "HEAD", 50, excludes)?
+        for f in real[0] { assert !f.contains("made.md") }
+        let past: Vec<Vec<str>> = []
+        for c in line.commits { if c.outcome is .Linted(findings) { past.push([f.format_text() for f in findings]) } }
+        for i in 0..real.len() { assert std.text.join(past[i], "\n") == std.text.join(real[i], "\n") }
+        // Neighbors differ, so the commits were told apart.
+        for i in 1..past.len() { assert past[i] != past[i - 1] }
+        // `--last` starts later, but says the same about the commits it covers.
+        let recent = doclint.history.read(root, policy, "HEAD~1", 2, excludes)?
+        assert recent.commits.len() == 2 && recent.base.is_some() && recent.commits[1].id == line.commits[5].id
+    }
+}
+
+test "a shallow clone shows the commits it has and blames none for what it cannot know" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("doclint-shallow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$root/full")?
+        doclint.git.fixture_git("$root/full", ["init", "--quiet"])?
+        for step in 0..2u64 {
+            std.sys.Fs.write("$root/full/a.md", std.bytes.of_str("[x](gone.md)\n\n$step\n"))?
+            doclint.git.fixture_git("$root/full", ["add", "-A"])?
+            doclint.git.fixture_git("$root/full", ["commit", "--quiet", "-m", "step"])?
+        }
+        doclint.git.fixture_git(root, ["clone", "--quiet", "--depth=1", "file://$root/full", "part"])?
+        let line = doclint.history.read("$root/part", doclint.config.compile("", root)?, "HEAD", 50, .None)?
+        assert line.commits.len() == 1 && line.base.is_some()
+        assert doclint.history.effects(line)[0].introduced.is_empty()
+        assert doclint.history.to_text(line).contains("1")
+        // The whole history knows who it was.
+        let whole = doclint.history.read("$root/full", doclint.config.compile("", root)?, "HEAD", 50, .None)?
+        assert whole.commits.len() == 2 && whole.base.is_none() && doclint.history.effects(whole)[0].introduced.len() == 1
+    }
+}
+
+test "a relative excludes file belongs to the work tree, also for a lint root below it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("doclint-excludes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        doclint.git.fixture_git(root, ["init", "--quiet"])?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.write("$root/sub/a.md", std.bytes.of_str("See `out/made.md`.\n"))?
+        doclint.git.fixture_git(root, ["add", "-A"])?
+        doclint.git.fixture_git(root, ["commit", "--quiet", "-m", "a"])?
+        std.sys.Fs.write("$root/excludes", std.bytes.of_str("made.md\n"))?
+        doclint.git.fixture_git(root, ["config", "core.excludesFile", "excludes"])?
+        let policy = doclint.config.compile(RULES, "$root/sub")?
+        let excludes = doclint.git.excludes_file(root)?
+        assert excludes == .Some("$root/excludes")
+        for (file, count) in [(excludes, 0u64), (.None, 1)] {
+            let line = doclint.history.read("$root/sub", policy, "HEAD", 1, file)?
+            assert line.commits[0].outcome is .Linted(findings) && findings.len() == count
+        }
+    }
+}
+
+priv fn is_refused<T>(r: Result<T, std.sys.IoError>) -> bool { match r { .Err(e) => (if e.kind is .Other { code } { code == std.os.EROFS } else { false }), .Ok(_) => false } }
+
+test "nothing can be written through an imagined tree" {
+    provide { std.sys.MemFs, Blobs.Nowhere } {
+        std.sys.Fs.make_dir_all("/w/d")?
+        std.sys.Fs.write("/w/a.md", std.bytes.of_str("a"))?
+        provide { Imagined(.Disk(Index { tracked: Set.new(), modules: Set.new() })) } {
+            assert std.sys.Fs.read_text("/w/a.md")? == "a"
+            assert is_refused(try std.sys.Fs.write("/w/a.md", std.bytes.of_str("b")))
+            assert is_refused(try std.sys.Fs.write("/w/new.md", std.bytes.of_str("b")))
+            assert is_refused(try std.sys.Fs.write_atomic("/w/a.md", "b"))
+            match try std.sys.Fs.open("/w/a.md", .Append) { .Ok(fd) => { std.sys.Fs.close(move fd)?; assert false }, .Err(_) => {} }
+            assert is_refused(try std.sys.Fs.remove("/w/a.md"))
+            assert is_refused(try std.sys.Fs.remove_tree("/w/d"))
+            assert is_refused(try std.sys.Fs.rename("/w/a.md", "/w/b.md"))
+            assert is_refused(try std.sys.Fs.make_dir_all("/w/e/f"))
+            assert is_refused(try std.sys.Fs.symlink("a.md", "/w/l"))
+        }
+        assert std.sys.Fs.read_text("/w/a.md")? == "a" && std.sys.Fs.list("/w")?.len() == 2
+    }
+}

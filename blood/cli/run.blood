@@ -26,7 +26,7 @@ pub fn write_error(text: str) needs { std.sys.Stdio } {
 
 priv fn failed(message: str) -> CliError { CliError { message: message.clone() } }
 
-pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
+pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { CliError } {
     match command {
         .Schema { section, all, format } => {
             let view: doclint.config.SchemaView = if section is .Some(name) { .Section(name.clone()) } else if all { .All } else { .Overview }
@@ -44,6 +44,9 @@ pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks } fai
             printed("Created ${path.to_str_lossy()}. Run `doclint schema` to see every section.\n")
         }
         .Check { args } => run_check(args)?,
+        .History { args } => run_history(args)?,
+        .Mv { args } => run_mv(args)?,
+        .Watch { args } => Done { stdout: "", exit: run_watch(args)? },
         .LintRubric { args } => run_rubric(args)?,
         .Models { config, format } => {
             let _ = load_policy(".", config.config)?
@@ -67,6 +70,41 @@ priv fn require_directory(root: str, flags: str) needs { std.sys.Fs } fails { Cl
     if stat is .Ok(s) {
         if s.kind is .File { fail failed("ROOT `$root` is a file; pass the directory to lint as ROOT and the file with $flags, relative to it") }
     }
+}
+
+/// The canonical path of a lint root.
+priv fn real_root(root: str) -> str needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.resolve(root) catch { e => { fail failed("cannot lint `$root`: ${doclint.git.io_text(e)}") } }
+}
+
+/// `doclint.git.excludes_file`. Without a repository, `git` need not even be installed.
+priv fn excludes_file(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CliError } {
+    let roots = doclint.workspace.git_roots(root) catch { e => { fail failed(e.message()) } }
+    let .Some(found) = roots else { return .None }
+    doclint.git.excludes_file(found.1) catch { e => { fail failed(e.message) } }
+}
+
+/// `doclint mv`: checks the tree as it would be, and only then writes.
+priv fn run_mv(a: MoveArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
+    let root = real_root(a.root)?
+    let policy = load_policy(root, a.config.config)?
+    let request = doclint.relocate.Request.read(root, a.from, a.to) catch { e => { fail failed(e.message) } }
+    let excludes = excludes_file(root)?
+    let plan = doclint.relocate.plan(root, policy, request, excludes) catch { e => { fail failed(e.message) } }
+    if !plan.is_clear(a.force) { fail failed(plan.objections()) }
+    if !a.dry_run { plan.apply() catch { e => { fail failed(e.message) } } }
+    printed(plan.to_text(!a.dry_run))
+}
+
+/// `doclint history`: every commit is judged by the config on disk, so the rules stay the same
+/// along the line.
+priv fn run_history(a: HistoryArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
+    if a.last == 0 { fail failed("`--last` needs at least 1 commit") }
+    let root = real_root(a.root)?
+    let policy = load_policy(root, a.config.config)?
+    let excludes = excludes_file(root)?
+    let line = doclint.history.read(root, policy, a.rev, a.last, excludes) catch { e => { fail failed(e.message) } }
+    printed(match a.format { .Json => doclint.history.to_json(line), .Text => doclint.history.to_text(line) })
 }
 
 priv fn run_rubric(a: RubricArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
@@ -138,12 +176,9 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
     }
     // A scoped run may have nothing to do; a run of the whole tree never should.
     if a.files.is_empty() && a.diff_base.is_none() { selection.require_targets(policy) catch { e => { fail failed(e.message()) } } }
-    let index = doclint.workspace.PathIndex.new(root, std.mem.replace(mut selection.inventory, []), std.mem.replace(mut selection.unresolved, []))
-    let docs = doclint.workspace.LoadedDocs.load(selection, index, policy) catch { e => { fail failed(e.message()) } }
-    let extras = docs.check_extras(selection, index, policy)
-    docs.load_extras(extras, index, policy) catch { e => { fail failed(e.message()) } }
-    let checked = doclint.rules.check(policy, selection, index, docs) catch { e => { fail failed(match e { .Workspace(w) => w.message(), .Config(c) => c.message() }) } }
-    let findings = checked.findings.clone()
+    let doclint.Linted { targets, index, docs, findings, excused } = provide { doclint.git.IgnoreRules.Git } {
+        doclint.lint(root, policy, move selection) catch { e => { fail failed(e.message()) } }
+    }
     let semantic: Option<doclint.semantic.Report> = .None
     if setup is .Some(ready) {
         let rules: Vec<u64> = []
@@ -166,7 +201,7 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
         findings = rest
         baselined = .Some(hidden)
     }
-    let report = CheckReport { files: selection.targets.len(), findings, excused: checked.excused, baselined, semantic }
+    let report = CheckReport { files: targets, findings, excused, baselined, semantic }
     Done {
         stdout: if json { report.to_json(a.summary) } else { report.to_text(a.summary) },
         exit: report.verdict().exit(a.deny_warnings),

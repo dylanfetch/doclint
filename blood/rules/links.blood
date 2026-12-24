@@ -30,17 +30,26 @@ priv fn missing_queries(docs: doclint.workspace.LoadedDocs, targets: Vec<u64>, a
     asked.to_vec_cloned()
 }
 
+/// The names to suggest from, or none when every link leads somewhere.
+priv fn stem_pool(ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, targets: Vec<u64>) -> StemPool {
+    for at in targets {
+        for link in docs.docs[at].links {
+            let is_missing = link.outcome is .WikiUnresolved { .. } || repo_target(link.outcome) is .Some(.Missing(_))
+            if is_missing { return new_stem_pool(ix.files, ix.remedy_files()) }
+        }
+    }
+    StemPool { stems: [], exts: [] }
+}
+
 /// Git supplies optional context for a remedy, never permission to drop a finding, so a failing
 /// Git leaves no flags instead of an error. Without a missing target Git is not started.
-priv fn gather_ignored(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, targets: Vec<u64>) -> IgnoreFlags needs { std.sys.Fs, std.sys.Process } {
+priv fn gather_ignored(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, targets: Vec<u64>) -> IgnoreFlags needs { doclint.git.IgnoreRules } {
     let active: Vec<bool> = []
     for at in targets { active.push(policy.for_doc(docs.docs[at].path).builtin_applies(policy, .Lnk001)) }
     let flags = IgnoreFlags { known: std.BTreeMap.new() }
     let queries = missing_queries(docs, targets, active)
     if queries.is_empty() { return flags }
-    let answers: Vec<bool> = try {
-        match doclint.git.GitContext.discover(ix.root)? { .Some(git) => git.ignored(queries)?, .None => [] }
-    } catch { doclint.git.GitError { .. } => [] }
+    let answers = (doclint.git.IgnoreRules.answer(ix.root, queries) catch { doclint.git.GitError { .. } => .None }) ?? []
     for i in 0..answers.len() { flags.known.insert(queries[i].clone(), answers[i]) }
     flags
 }
@@ -50,12 +59,12 @@ priv fn gather_ignored(policy: doclint.config.CompiledPolicy, ix: doclint.worksp
 /// Fails only when a mapped external `file:` target can be neither found nor ruled out.
 priv fn check_links(
     settings: doclint.config.Settings, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs,
-    doc: doclint.workspace.LoadedDoc, g: Gate, ignored: IgnoreFlags, mut out: Vec<doclint.Finding>,
+    doc: doclint.workspace.LoadedDoc, g: Gate, ignored: IgnoreFlags, pool: StemPool, mut out: Vec<doclint.Finding>,
 ) needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
     for link in doc.links {
         match link.outcome {
             .External { .. } => {}
-            .Repo { target, fragment, .. } => check_repo_target(settings, ix, docs, doc, g, ignored, link, target, fragment, mut out),
+            .Repo { target, fragment, .. } => check_repo_target(settings, ix, docs, doc, g, ignored, pool, link, target, fragment, mut out),
             .FileUrl { url, fragment } => {
                 match url.location {
                     // Exempt by `settings.ignore_unmounted_file_urls`: nothing to check.
@@ -67,7 +76,7 @@ priv fn check_links(
                     }
                     .Repo { target, .. } => {
                         literal_space(doc, g, link, url.literal_space, mut out)
-                        check_repo_target(settings, ix, docs, doc, g, ignored, link, target, fragment, mut out)
+                        check_repo_target(settings, ix, docs, doc, g, ignored, pool, link, target, fragment, mut out)
                     }
                     .External { mount, path } => {
                         literal_space(doc, g, link, url.literal_space, mut out)
@@ -78,7 +87,7 @@ priv fn check_links(
             .Wiki { candidates, fragment } => {
                 if fragment is .Some(part) { if !candidates.is_empty() { wiki_fragment(docs, doc, g, link, candidates[0], part, mut out) } }
             }
-            .WikiUnresolved { target, .. } => unresolved_wiki(ix, doc, g, link, target, mut out),
+            .WikiUnresolved { target, .. } => unresolved_wiki(ix, pool, doc, g, link, target, mut out),
             _ => unusable_target(doc, g, link, mut out),
         }
     }
@@ -119,7 +128,7 @@ priv fn report_link(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.wor
 
 /// A link's destination as written, which for a Markdown link includes its fragment. A wikilink
 /// stores its target alone, so its typed fragment is added back in wikilink spelling.
-priv fn written(link: doclint.workspace.LinkOccurrence) -> str {
+pub fn written(link: doclint.workspace.LinkOccurrence) -> str {
     match link.outcome {
         .Wiki { fragment, .. } => spelled(link.raw, fragment),
         .WikiUnresolved { fragment, .. } => spelled(link.raw, fragment),
@@ -151,7 +160,7 @@ priv fn link_label(link: doclint.workspace.LinkOccurrence) -> str {
 /// `LNK001` for a missing path, `LNK002` for a fragment of an existing document.
 priv fn check_repo_target(
     settings: doclint.config.Settings, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs,
-    doc: doclint.workspace.LoadedDoc, g: Gate, ignored: IgnoreFlags, link: doclint.workspace.LinkOccurrence,
+    doc: doclint.workspace.LoadedDoc, g: Gate, ignored: IgnoreFlags, pool: StemPool, link: doclint.workspace.LinkOccurrence,
     target: doclint.workspace.RepoTarget, fragment: Option<str>, mut out: Vec<doclint.Finding>,
 ) {
     match target {
@@ -161,7 +170,7 @@ priv fn check_repo_target(
             let remedy = if git_ignores(ignored, path, false) || (slash && git_ignores(ignored, path, true)) {
                 "Git ignores this path. It may be generated at build time. Verify the build output before adding it to `settings.generated_targets`."
             } else {
-                missing_remedy(settings.link_fallbacks, ix, link, path, slash)
+                missing_remedy(settings.link_fallbacks, ix, pool, link, path, slash)
             }
             report_link(doc, g, link, .Lnk001, "${link_label(link)} points at `${path.as_str()}`, which does not exist", remedy, mut out)
         }
@@ -186,9 +195,9 @@ priv fn candidate_kind(f: doclint.config.LinkFallbacks, link: doclint.workspace.
     (.MarkdownFriendly([]), f.extensions.clone())
 }
 
-priv fn missing_remedy(f: doclint.config.LinkFallbacks, ix: doclint.workspace.PathIndex, link: doclint.workspace.LinkOccurrence, path: doclint.RepoPath, slash: bool) -> str {
+priv fn missing_remedy(f: doclint.config.LinkFallbacks, ix: doclint.workspace.PathIndex, pool: StemPool, link: doclint.workspace.LinkOccurrence, path: doclint.RepoPath, slash: bool) -> str {
     let (kind, appended) = candidate_kind(f, link, path, slash)
-    let found = all_candidates(ix, path, kind, appended)
+    let found = all_candidates(ix, pool, path, kind, appended)
     suggestion(ix.files, found, path, "", { _ => true }) ?? "fix the link path, or create `${path.as_str()}`"
 }
 
@@ -232,12 +241,12 @@ priv fn check_wiki_fragment(target: doclint.workspace.LoadedDoc, doc: doclint.wo
 }
 
 /// `LNK004`: no file matches the wikilink target.
-priv fn unresolved_wiki(ix: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, target: Option<doclint.RepoPath>, mut out: Vec<doclint.Finding>) {
+priv fn unresolved_wiki(ix: doclint.workspace.PathIndex, pool: StemPool, doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, target: Option<doclint.RepoPath>, mut out: Vec<doclint.Finding>) {
     if !runs(g, .Lnk004) { return }
     let remedy = "fix the target name, or create the note"
     if target is .Some(path) {
         let reference = if link.kind is .Embed { "embed" } else { "wikilink" }
-        let found = all_candidates(ix, path, .MarkdownFriendly([]), [])
+        let found = all_candidates(ix, pool, path, .MarkdownFriendly([]), [])
         if suggestion(ix.files, found, path, reference, { _ => true }) is .Some(better) { remedy = better.clone() }
     }
     report_link(doc, g, link, .Lnk004, "${link_label(link)} matches no file", remedy, mut out)

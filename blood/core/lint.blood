@@ -1,0 +1,27 @@
+/// The offline check, from selected files to findings. It reads files through whatever
+/// `std.sys.Fs` its caller provides, so it checks a disk, a commit, or a move that has not
+/// happened, and it can start no process and open no connection.
+namespace doclint
+
+pub struct Linted {
+    /// Lint targets checked.
+    pub targets: u64
+    pub index: workspace.PathIndex
+    pub docs: workspace.LoadedDocs
+    /// Sorted, before any baseline.
+    pub findings: Vec<Finding>
+    /// Findings that inline exceptions hid.
+    pub excused: u64
+}
+
+/// Loads and checks what `selection` found below `root`.
+pub fn lint(root: str, policy: config.CompiledPolicy, move selection: workspace.Selection) -> Linted needs { std.sys.Fs, git.IgnoreRules, std.tasks.Tasks } fails { rules.RulesError } {
+    let index = workspace.PathIndex.new(root, std.mem.replace(mut selection.inventory, []), std.mem.replace(mut selection.unresolved, []))
+    let docs = workspace.LoadedDocs.load(selection, index, policy) catch { e => { fail .Workspace(e) } }
+    let extras = docs.check_extras(selection, index, policy)
+    docs.load_extras(extras, index, policy) catch { e => { fail .Workspace(e) } }
+    let checked = rules.check(policy, selection, index, docs)?
+    let findings = move checked.findings
+    findings.sort()
+    Linted { targets: selection.targets.len(), index, docs, findings, excused: checked.excused }
+}

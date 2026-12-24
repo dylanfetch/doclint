@@ -17,6 +17,11 @@ priv struct OpenCode {
     content_end: Option<u64>
 }
 
+/// A link or image being read. `text_end` is where the text of an inline one read so far ends:
+/// the `](destination)` tail can begin there.
+@derive(Copy)
+priv struct OpenLink { link: u64, text_end: Option<u64> }
+
 priv struct Walk {
     doc: ParsedDoc
     slugger: Slugger
@@ -26,9 +31,9 @@ priv struct Walk {
     in_code: bool
     code: OpenCode
     image_depth: u64
-    /// For each open link or image, where its text read so far ends if it is an inline one: the
-    /// `](destination)` tail can begin there.
-    open_links: Vec<Option<u64>>
+    open_links: Vec<OpenLink>
+    /// Reference links and the definition each uses, by their places in the two lists.
+    references: Vec<(u64, u64)>
     claims: ClaimTracker
 }
 
@@ -39,7 +44,7 @@ priv fn walk_body(source: str, move index: LineIndex, body: doclint.text.Range, 
             links: [], link_destinations: [], wikilinks: [], block_ids: [], code_blocks: [], inline_code: [], claim_units: [],
         },
         slugger: Slugger { dialect: options.dialect, duplicates: options.duplicates, issued: Map.new() },
-        raw: RawText { element: "" }, image_depth: 0, open_links: [], claims: new_claims(),
+        raw: RawText { element: "" }, image_depth: 0, open_links: [], references: [], claims: new_claims(),
         in_heading: false, heading: OpenHeading { level: 0, text: "", literal: .None, has_image: false },
         in_code: false, code: OpenCode { info: .None, content_end: .None },
     }
@@ -69,7 +74,7 @@ priv fn walk_events(mut w: Walk, source: str, input: str, exposed: ExposedBody) 
         }
         let links = w.open_links.len()
         if !closes_link && links > 0 {
-            if w.open_links[links - 1] is .Some(end) { if r.to > end { w.open_links[links - 1] = .Some(r.to) } }
+            if w.open_links[links - 1].text_end is .Some(end) { if r.to > end { w.open_links[links - 1].text_end = .Some(r.to) } }
         }
         match e.kind {
             .Start(tag) => start_tag(mut w, source, parsed, tag, r),
@@ -84,10 +89,13 @@ priv fn walk_events(mut w: Walk, source: str, input: str, exposed: ExposedBody) 
             _ => (),
         }
     }
-    for span in parsed.definitions {
-        let r = document_range(exposed, span, w.doc.body.from)
+    for i in 0..parsed.definitions.len() {
+        let r = document_range(exposed, parsed.definitions[i], w.doc.body.from)
         let definition: view str = text_at(source, r)
-        if doclint.text.find(definition, "]:") is .Some(close) { add_destination(mut w, definition, close + 2, r.from) }
+        if doclint.text.find(definition, "]:") is .Some(close) {
+            let written = add_destination(mut w, definition, close + 2, r.from)
+            for use_ in w.references { if use_.1 == i { w.doc.links[use_.0].written = written } }
+        }
     }
 }
 
@@ -212,36 +220,46 @@ priv fn add_link(mut w: Walk, source: str, link: doclint.cmark.Link, kind: LinkK
     let syntax: LinkSyntax = match link.kind { .Autolink => .Autolink, .Email => .Email, _ => .Standard }
     // The range of a collapsed reference stops before its `[]`.
     let end = if link.kind is .Collapsed && std.text.matches_at(source, r.to, "[]") { r.to + 2 } else { r.to }
-    w.open_links.push(if link.kind is .Inline { .Some(r.from + (if kind is .Image { 2 } else { 1 })) } else { .None })
-    if !(syntax is .Standard) && r.len() > 2 { w.doc.link_destinations.push(doclint.text.range(r.from + 1, r.to - 1)) }
+    let at = w.doc.links.len()
+    let text_end: Option<u64> = if link.kind is .Inline { .Some(r.from + (if kind is .Image { 2 } else { 1 })) } else { .None }
+    w.open_links.push(OpenLink { link: at, text_end })
+    if link.definition is .Some(definition) { w.references.push((at, definition)) }
+    let written: Option<doclint.text.Range> = .None
+    if !(syntax is .Standard) && r.len() > 2 {
+        written = .Some(doclint.text.range(r.from + 1, r.to - 1))
+        w.doc.link_destinations.push(doclint.text.range(r.from + 1, r.to - 1))
+    }
     let span = w.doc.line_index.span(source, doclint.text.range(r.from, end))
-    w.doc.links.push(Link { destination: link.destination.clone(), kind, syntax, span })
+    w.doc.links.push(Link { destination: link.destination.clone(), kind, syntax, span, written })
 }
 
 /// Records the destination of the inline link that ends at `end`, after the `](` behind its text.
 priv fn close_link(mut w: Walk, source: str, end: u64) {
     let n = w.open_links.len()
     if n == 0 { return }
-    let text_end = w.open_links[n - 1]
+    let open = w.open_links[n - 1]
     w.open_links.truncate(n - 1)
-    if text_end is .Some(from) {
+    if open.text_end is .Some(from) {
         let tail: view str = text_at(source, doclint.text.range(from, end))
-        if doclint.text.find(tail, "](") is .Some(close) { add_destination(mut w, tail, close + 2, from) }
+        if doclint.text.find(tail, "](") is .Some(close) { w.doc.links[open.link].written = add_destination(mut w, tail, close + 2, from) }
     }
 }
 
 /// Records the destination written in `text` at or after `from`: `<bracketed>`, or a bare run
-/// that ends at whitespace or at the `)` that closes the link. `text` starts at `base`.
-priv fn add_destination(mut w: Walk, text: str, from: u64, base: u64) {
+/// that ends at whitespace or at the `)` that closes the link. `text` starts at `base`. Returns
+/// the place, if there is one.
+priv fn add_destination(mut w: Walk, text: str, from: u64, base: u64) -> Option<doclint.text.Range> {
     let start = doclint.text.skip_space(text, from, text.len())
-    if start >= text.len() { return }
+    if start >= text.len() { return .None }
     if text.byte(start) == '<' {
         let end = start + 1
         while end < text.len() && text.byte(end) != '>' && text.byte(end) != '\n' { end += 1 }
-        if end < text.len() && text.byte(end) == '>' {
-            w.doc.link_destinations.push(doclint.text.range(base + start + 1, base + end))
-        }
-        return
+        if end >= text.len() || text.byte(end) != '>' { return .None }
+        w.doc.link_destinations.push(doclint.text.range(base + start + 1, base + end))
+        // `link_destinations` ends where the Rust build ends it, which is at an escaped `>` too.
+        let real = start + 1
+        while real < text.len() && text.byte(real) != '>' { real += if text.byte(real) == '\\' { 2 } else { 1 } }
+        return if real < text.len() { .Some(doclint.text.range(base + start + 1, base + real)) } else { .None }
     }
     let depth: u64 = 0
     let escaped = false
@@ -255,5 +273,8 @@ priv fn add_destination(mut w: Walk, text: str, from: u64, base: u64) {
         escaped = d.c == '\\' && !escaped
         end += d.len
     }
-    if end > start { w.doc.link_destinations.push(doclint.text.range(base + start, base + end)) }
+    if end == start { return .None }
+    let bare = doclint.text.range(base + start, base + end)
+    w.doc.link_destinations.push(bare)
+    .Some(bare)
 }

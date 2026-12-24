@@ -232,7 +232,7 @@ priv struct Walker {
 }
 
 /// Canonical lint root and the nearest directory above it, or itself, that holds `.git`.
-priv fn git_roots(root: str) -> Option<(str, str)> needs { std.sys.Fs } fails { WorkspaceError } {
+pub fn git_roots(root: str) -> Option<(str, str)> needs { std.sys.Fs } fails { WorkspaceError } {
     let canonical = std.sys.Fs.resolve(root) catch { e => {
         fail .Root { root: root.clone(), source: doclint.git.io_text(e) }
     } }
@@ -251,16 +251,21 @@ priv fn git_roots(root: str) -> Option<(str, str)> needs { std.sys.Fs } fails { 
 }
 
 priv fn Walker.new(root: str, settings: doclint.config.Settings) -> Walker needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
+    Walker.at(root, if settings.respect_gitignore { .Some(.Found) } else { .None })?
+}
+
+/// Git rules apply when `global` says where the global ones come from.
+priv fn Walker.at(root: str, global: Option<GlobalRules>) -> Walker needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
     let kind = doclint.git.follow_kind(root) catch { e => {
         fail .Root { root: root.clone(), source: doclint.git.io_text(e) }
     } }
     // Rust names this error itself, so it carries no OS code.
     if !(kind is .Dir) { fail .Root { root: root.clone(), source: "not a directory" } }
     let w = Walker { root: root.clone(), below: "", git: false, rules: GitRules.none(), inventory: [], unresolved: [] }
-    if !settings.respect_gitignore { return w }
+    let .Some(source) = global else { return w }
     if git_roots(root)? is .Some(roots) {
         w.root = roots.0.clone()
-        let rules = GitRules.new(roots.1)
+        let rules = GitRules.new(roots.1, source)
         // The rules above the lint root, from the top of its repository down.
         if roots.0 != roots.1 {
             w.below = doclint.text.tail(roots.0, if roots.1 == "/" { 1 } else { roots.1.len() + 1 })
@@ -345,21 +350,60 @@ priv fn Walker.visit(mut w: Walker, rel: str, settings: doclint.config.Settings)
 /// Paths of `changed` that Git rules exclude. One that `settings.ignore` already excludes is
 /// skipped, so a pruned directory is never inspected.
 priv fn gitignored_changed(root: str, settings: doclint.config.Settings, changed: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
-    let w = Walker.new(root, settings)?
+    let tour = start_tour(Walker.new(root, settings)?)
     let out: Vec<doclint.RepoPath> = []
     for path in changed {
-        if settings.ignore_set.matches(path) { continue }
-        let raw = path.as_str().to_owned()
-        let start = w.enter("")
-        let ignored = false
-        for i in 0..raw.len() {
-            if ignored || raw.byte(i) != '/' { continue }
-            let dir = doclint.text.cut(raw, 0, i)
-            ignored = w.ignores(w.in_repo(dir), true)
-            if !ignored { let _ = w.enter(dir) }
-        }
-        if ignored || w.ignores(w.in_repo(raw), false) { out.push(path.clone()) }
-        w.leave(start)
+        if !settings.ignore_set.matches(path) && tour_excludes(mut tour, path, false) { out.push(path.clone()) }
     }
     out
+}
+
+/// A directory whose rules are in force, or one that they exclude.
+priv struct Visited { dir: str, before: Option<Entered>, ignored: bool }
+
+/// Goes from path to path below one lint root. Each directory's rules are read when a path
+/// below it comes up and dropped after the last one, so sorted paths read every file once.
+priv struct Tour { w: Walker, open: Vec<Visited> }
+
+priv fn start_tour(move w: Walker) -> Tour needs { std.sys.Fs } {
+    let t = Tour { w, open: [] }
+    let before = t.w.enter("")
+    t.open.push(Visited { dir: "", before, ignored: false })
+    t
+}
+
+/// Whether the Git rules exclude `path` itself or a directory above it.
+priv fn tour_excludes(mut t: Tour, path: doclint.RepoPath, is_dir: bool) -> bool needs { std.sys.Fs } {
+    let raw = path.as_str().to_owned()
+    // The first entry is the lint root, which holds every path.
+    while t.open.len() > 1 && !raw.starts_with("${t.open[t.open.len() - 1].dir}/") {
+        t.w.leave(t.open[t.open.len() - 1].before)
+        t.open.truncate(t.open.len() - 1)
+    }
+    let known = t.open[t.open.len() - 1].dir.len()
+    for i in known..raw.len() {
+        if t.open[t.open.len() - 1].ignored { return true }
+        if raw.byte(i) != '/' || i == known { continue }
+        let dir = doclint.text.cut(raw, 0, i)
+        let ignored = t.w.ignores(t.w.in_repo(dir), true)
+        let before: Option<Entered> = if ignored { .None } else { t.w.enter(dir) }
+        t.open.push(Visited { dir, before, ignored })
+    }
+    t.open[t.open.len() - 1].ignored || t.w.ignores(t.w.in_repo(raw), is_dir)
+}
+
+/// Answers `queries` from the ignore files alone, or `.None` when `root` is in no repository.
+/// Unlike Git, this knows no index, so a tracked file that a rule matches counts as ignored.
+/// `excludes` is `doclint.git.excludes_file`.
+pub fn excluded_by_rules(root: str, queries: Vec<doclint.git.IgnoreQuery>, excludes: Option<str>) -> Option<Vec<bool>> needs { std.sys.Fs, std.sys.Env } fails { WorkspaceError } {
+    let w = Walker.at(root, .Some(GlobalRules.File(excludes.clone())))?
+    if !w.git { return .None }
+    let at = w.root.clone()
+    let tour = start_tour(w)
+    let out: Vec<bool> = []
+    for q in queries {
+        let is_dir = q.as_dir || (try doclint.git.follow_kind(doclint.git.on_disk(at, q.path.as_str().to_owned()))) == .Ok(.Dir)
+        out.push(tour_excludes(mut tour, q.path, is_dir))
+    }
+    .Some(out)
 }

@@ -1,0 +1,29 @@
+/// `doclint mv` output.
+namespace doclint.relocate
+
+/// Whether the move may go ahead. `force` accepts new findings, never a link that breaks.
+pub fn Plan.is_clear(p: Plan, force: bool) -> bool {
+    p.obstacles.is_empty() && (force || (p.new_findings.is_empty() && p.unchecked.is_empty()))
+}
+
+pub fn Plan.to_text(p: Plan, is_done: bool) -> str {
+    let r: view Request = p.request
+    let out = ""
+    for w in p.rewrites { out.push("  ${w.doc.as_str()}:${w.line}  ${w.from}  ->  ${w.to}\n") }
+    out.push(if is_done { "Moved" } else { "Would move" })
+    out.push(" `${r.from.as_str()}` to `${r.to.as_str()}`")
+    if p.rewrites.is_empty() { out.push("; no link had to change.\n") } else {
+        out.push(" and ${if is_done { "rewrote" } else { "rewrite" }} ${doclint.text.counted(p.rewrites.len(), "link")} in ${doclint.text.counted(p.edits.len(), "document")}.\n")
+    }
+    out
+}
+
+/// Why the move does not go ahead.
+pub fn Plan.objections(p: Plan) -> str {
+    let out = "moving `${p.request.from.as_str()}` to `${p.request.to.as_str()}` would break something; nothing was changed\n"
+    for o in p.obstacles { out.push("  $o\n") }
+    for d in p.unchecked { out.push("  `${d.as_str()}` would no longer be linted\n") }
+    for f in p.new_findings { out.push("  new ${f.format_text().replace("\n", "\n  ")}\n") }
+    if p.obstacles.is_empty() { out.push("Fix these first, or pass `--force` to move anyway.") } else { out.push("Fix these first.") }
+    out
+}

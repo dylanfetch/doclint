@@ -11,10 +11,20 @@ pub struct Entered { priv mark: (u64, u64), priv repo: u64 }
 
 pub fn GitRules.none() -> GitRules { GitRules { top: "", stack: walk.Ignore.empty() } }
 
+/// Where the rules for all repositories come from.
+pub enum GlobalRules {
+    /// The user's own config, read as the Rust build does. It misses `core.excludesFile` in the
+    /// repository's config, in the system's, and in an included file.
+    Found
+    /// The file that Git itself uses, if any.
+    File(Option<str>)
+}
+
 /// The global rules of the repository at `top`.
-pub fn GitRules.new(top: str) -> GitRules needs { std.sys.Fs, std.sys.Env } {
+pub fn GitRules.new(top: str, global: GlobalRules) -> GitRules needs { std.sys.Fs, std.sys.Env } {
     let rules = GitRules { top: top.clone(), stack: walk.Ignore.empty() }
-    if walk.resolve_global_ignore_env() is .Some(path) { rules.read(path, "", .Global) }
+    let file: Option<str> = match global { .Found => walk.resolve_global_ignore_env(), .File(path) => path.clone() }
+    if file is .Some(path) { rules.read(path, "", .Global) }
     rules
 }
 

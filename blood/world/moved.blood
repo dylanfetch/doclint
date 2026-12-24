@@ -1,0 +1,58 @@
+/// The disk as it will be once a file or directory has moved and some documents have changed.
+namespace doclint.world
+
+/// Absolute paths. `from` holds no symbolic link and nothing stands at `to`.
+pub struct Move {
+    pub from: str
+    pub to: str
+    /// New text of the documents that change, by the path they will have.
+    pub edits: Map<str, str>
+    /// Before the move.
+    pub index: Index
+}
+
+/// `path` with `from` in place of its leading `to`.
+priv fn swap_prefix(path: str, to: str, from: str) -> Option<str> {
+    let .Some(rest) = doclint.below(path, to) else { return .None }
+    if rest.is_empty() { .Some(from.clone()) } else { .Some("$from/$rest") }
+}
+
+/// The path that a file at `path` has after the move.
+pub fn Move.after(m: Move, path: str) -> str { swap_prefix(path, m.from, m.to) ?? path }
+
+/// The path that the file at `path` had before the move.
+pub fn Move.before(m: Move, path: str) -> str { swap_prefix(path, m.to, m.from) ?? path }
+
+/// What stands at `path` itself, which no link leads to.
+pub fn Move.entry(m: Move, path: str) -> Place needs { std.sys.Fs } {
+    if m.edits.get_view(path) is .Some(text) { return .Text(text.to_owned()) }
+    if swap_prefix(path, m.to, m.from) is .Some(old) { return .Disk(old) }
+    if doclint.below(path, m.from).is_some() { return .Nothing }
+    // The directories that the move creates on the way to `to`.
+    if doclint.below(m.to, path) is .Some(rest) {
+        if (try std.sys.Fs.lstat(path)).is_err() { return .Directory([m.step(rest)]) }
+    }
+    .Disk(path.clone())
+}
+
+/// The entry that leads along `rest`, the way from a directory to `to`.
+priv fn Move.step(m: Move, rest: str) -> std.sys.DirEntry needs { std.sys.Fs } {
+    std.sys.DirEntry { name: rest.split("/")[0].clone(), kind: if rest.contains("/") { .Dir } else { m.kind() } }
+}
+
+priv fn Move.kind(m: Move) -> std.sys.FileKind needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(m.from) { .Ok(st) => st.kind, .Err(_) => .File }
+}
+
+/// Removes the old name from the listing of its directory and adds the new one to its own.
+pub fn Move.amend(m: Move, dir: str, mut entries: Vec<std.sys.DirEntry>) needs { std.sys.Fs } {
+    if parent_of(m.from) == dir {
+        let gone = doclint.text.tail(m.from, dir.len() + 1)
+        entries.retain { e => e.name != gone }
+    }
+    let .Some(rest) = doclint.below(m.to, dir) else { return }
+    if rest.is_empty() { return }
+    let step = m.step(rest)
+    for e in entries { if e.name == step.name { return } }
+    entries.push(step)
+}

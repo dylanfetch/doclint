@@ -22,7 +22,7 @@ priv struct DocResult { findings: Vec<doclint.Finding>, refs: Vec<PathRef> }
 ///
 /// Fails when a glossary an active rule reads is invalid, when a registry glob matches nothing, or
 /// when Git or the disk cannot say whether a referenced path or a source exists.
-priv fn check_custom(policy: doclint.config.CompiledPolicy, s: doclint.workspace.Selection, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs) -> Vec<doclint.Finding> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RulesError } {
+priv fn check_custom(policy: doclint.config.CompiledPolicy, s: doclint.workspace.Selection, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs) -> Vec<doclint.Finding> needs { std.sys.Fs, doclint.git.IgnoreRules, std.tasks.Tasks } fails { RulesError } {
     if policy.custom_rules.is_empty() { return [] }
     let targets = target_indexes(docs)
     let shared = prepare_shared(policy, docs, targets)?

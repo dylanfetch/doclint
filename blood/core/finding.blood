@@ -169,6 +169,24 @@ impl std.Ord for Finding {
     fn unordered(_f: Finding) -> bool { false }
 }
 
+/// `code|file|identity`: what makes a finding the same one in a baseline and between commits.
+pub fn Finding.record(f: Finding) -> str {
+    "${f.code.code()}|${encode_component(f.file.as_str())}|${f.identity.canonical()}"
+}
+
+/// The findings of `of` that `than` does not have, counting repeats.
+pub fn extra_findings(of: Vec<Finding>, than: Vec<Finding>) -> Vec<Finding> {
+    let left: Map<str, u64> = Map.new()
+    for f in than { let n = left.get_cloned(f.record()) ?? 0; left.insert(f.record(), n + 1) }
+    let out: Vec<Finding> = []
+    for f in of {
+        let key = f.record()
+        let n = left.get_cloned(key) ?? 0
+        if n > 0 { left.insert(key, n - 1) } else { out.push(f.clone()) }
+    }
+    out
+}
+
 /// `file` or `file:line:col`.
 pub fn format_location(file: RepoPath, position: Position) -> str {
     match position { .Document => file.as_str().to_owned(), .At { line, col } => "${file.as_str()}:$line:$col" }

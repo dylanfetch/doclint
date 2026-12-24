@@ -1,0 +1,155 @@
+/// One commit seen as the work tree a checkout of it would leave.
+namespace doclint.world
+
+priv enum Node {
+    File(git.Oid)
+    Link(str)
+    Directory(Vec<std.sys.DirEntry>)
+}
+
+/// Every path of one commit. `top` is the canonical root of the work tree, and `.git` in it is
+/// left to the disk, so the repository's own settings still apply. So is `excludes`, the file that
+/// `core.excludesFile` names, unless the commit has it: a checkout leaves an untracked file alone.
+pub struct Snapshot { pub top: str, priv excludes: Option<str>, priv nodes: Map<str, Node> }
+
+/// Whether a check that gave a result for `old`, reading only the objects in `read`, must give
+/// it for `new`: the same paths stand in both, and what differs was never opened. This holds
+/// because a check has no other way to see a commit than the layers of this namespace.
+pub fn same_answers(old: Snapshot, new: Snapshot, read: Set<git.Oid>) -> bool {
+    if old.nodes.len() != new.nodes.len() { return false }
+    let same = true
+    new.nodes.for_each { path, node =>
+        if same {
+            same = match old.nodes.get_view(path) {
+                .Some(.File(was)) => node is .File(id) && (id == was || !read.contains(was)),
+                .Some(.Link(was)) => node is .Link(target) && target == was,
+                .Some(.Directory(was)) => node is .Directory(entries) && entries.is_empty() == was.is_empty(),
+                .None => false,
+            }
+        }
+    }
+    same
+}
+
+priv fn child_of(dir: str, name: str) -> str { if dir.is_empty() { name.clone() } else { "$dir/$name" } }
+
+priv fn parent_of(path: str) -> str { doclint.text.cut(path, 0, doclint.text.rfind(path, "/") ?? 0) }
+
+/// Reads the tree of `commit` with every directory below it.
+pub fn Snapshot.read(top: str, tree: git.Oid, mut trees: Trees, excludes: Option<str>) -> Snapshot needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let s = Snapshot { top: top.clone(), excludes: excludes.clone(), nodes: Map.new() }
+    let todo: Vec<(str, git.Oid)> = [("", tree)]
+    while (try todo.pop()).ok() is .Some(next) {
+        let (dir, id) = next
+        let listed: Vec<std.sys.DirEntry> = []
+        for e in trees.read(id)? {
+            let path = child_of(dir, e.name)
+            let kind: std.sys.FileKind = if e.is_dir() {
+                todo.push((path, e.oid))
+                .Dir
+            } else if e.is_gitlink() {
+                // A checkout leaves an empty directory for a submodule.
+                s.nodes.insert(path, .Directory([]))
+                .Dir
+            } else if e.is_symlink() {
+                s.nodes.insert(path, .Link(std.text.from_utf8_lossy(trees.store.read_blob(e.oid)?)))
+                .Symlink
+            } else {
+                s.nodes.insert(path, .File(e.oid))
+                .File
+            }
+            listed.push(std.sys.DirEntry { name: e.name.clone(), kind })
+        }
+        s.nodes.insert(dir, .Directory(listed))
+    }
+    s
+}
+
+/// Tree objects read so far. Neighboring commits share almost all of theirs.
+pub struct Trees { priv store: git.object.Store, priv known: Map<git.Oid, Vec<git.object.TreeEntry>> }
+
+pub fn Trees.new(move store: git.object.Store) -> Trees { Trees { store, known: Map.new() } }
+
+priv fn Trees.read(mut t: Trees, id: git.Oid) -> Vec<git.object.TreeEntry> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if t.known.get_view(id) is .Some(entries) { return entries.to_owned() }
+    let tree = t.store.read_tree(id)?
+    t.known.insert(id, tree.entries.clone())
+    move tree.entries
+}
+
+/// `path` below `top`, or `.None` for what is left to the disk.
+pub fn Snapshot.below(s: Snapshot, path: str) -> Option<str> {
+    let .Some(rel) = doclint.below(path, s.top) else { return .None }
+    if rel == ".git" || rel.starts_with(".git/") { .None } else { .Some(rel) }
+}
+
+/// What the commit has at `path` itself, which no link leads to.
+pub fn Snapshot.entry(s: Snapshot, path: str) -> Place {
+    let .Some(rel) = s.below(path) else { return .Disk(path.clone()) }
+    match s.nodes.get_view(rel) {
+        .Some(.File(id)) => .Blob(id),
+        .Some(.Link(target)) => .Link(target.clone()),
+        .Some(.Directory(entries)) => .Directory(entries.clone()),
+        .None => if s.excludes == .Some(path.clone()) { .Disk(path.clone()) } else { .Nothing },
+    }
+}
+
+/// Why nothing stands at `rel`, or `.None` when a link on the way may still lead somewhere. Most
+/// broken links end here, before anything is followed.
+pub fn Snapshot.absent(s: Snapshot, rel: str) -> Option<Place> {
+    for i in 1..rel.len() + 1 {
+        if i < rel.len() && rel.byte(i) != '/' { continue }
+        match s.nodes.get_view(rel[..i]) {
+            .Some(.Directory(_)) => {}
+            .Some(.Link(_)) => { return .None }
+            .Some(.File(_)) => { return .Some(.Blocked) }
+            .None => { return .Some(.Nothing) }
+        }
+    }
+    .None
+}
+
+/// Git's objects, with the contents read so far.
+pub struct Objects { priv store: git.object.Store, priv known: Map<git.Oid, Vec<u8>>, priv read: Set<git.Oid> }
+
+pub fn Objects.new(move store: git.object.Store) -> Objects { Objects { store, known: Map.new(), read: Set.new() } }
+
+/// The objects read since this was last asked.
+pub fn Objects.take_read(mut o: Objects) -> Set<git.Oid> { std.mem.replace(mut o.read, Set.new()) }
+
+priv fn Objects.read(mut o: Objects, id: git.Oid) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let _ = o.read.insert(id)
+    if o.known.get_view(id) is .Some(bytes) { return .Ok(bytes.to_owned()) }
+    let bytes = o.store.read_blob(id) catch {
+        std.sys.IoError { kind, path } => { return .Err(doclint.git.io_text(std.sys.io(kind, path))) }
+        _ => { return .Err("unreadable object") }
+    }
+    o.known.insert(id, bytes.clone())
+    .Ok(bytes)
+}
+
+pub layer Blobs.Git(objects: std.sync.Mutex<Objects>): Blobs needs { std.sys.Fs } {
+    fn read(id: git.Oid) -> Vec<u8> fails { std.sys.IoError } {
+        let got: Result<Vec<u8>, str> = .Err("")
+        objects.with { mut o => got = o.read(id) }
+        match move got { .Ok(bytes) => bytes, .Err(_) => { fail std.sys.io_of(std.os.EIO, "$id") } }
+    }
+    fn size(id: git.Oid) -> u64 fails { std.sys.IoError } { Blobs.Git.read_len(objects, id)? }
+}
+
+priv fn Blobs.Git.read_len(objects: std.sync.Mutex<Objects>, id: git.Oid) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let got: Option<u64> = .None
+    objects.with { mut o => got = match o.read(id) { .Ok(bytes) => .Some(bytes.len()), .Err(_) => .None } }
+    let .Some(len) = got else { fail std.sys.io_of(std.os.EIO, "$id") }
+    len
+}
+
+pub fn Snapshot.tracks(s: Snapshot, path: str) -> bool {
+    match s.below(path) { .Some(rel) => s.nodes.contains(rel), .None => false }
+}
+
+/// Git records no empty directory, so one in a commit is a submodule.
+pub fn Snapshot.is_module(s: Snapshot, path: str) -> bool {
+    let .Some(rel) = s.below(path) else { return false }
+    s.nodes.get_view(rel) is .Some(.Directory(entries)) && entries.is_empty()
+}

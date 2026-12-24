@@ -151,6 +151,9 @@ priv fn hex_scalar(c: u32) -> str {
     out
 }
 
+/// `1 file`, `2 files`.
+pub fn counted(n: u64, noun: str) -> str { if n == 1 { "$n $noun" } else { "$n ${noun}s" } }
+
 test "trimming and splitting follow Rust" {
     assert trim("\u{a0} hi \n") == "hi"
     assert split_once("a:b:c", ":") == .Some(("a", "b:c"))

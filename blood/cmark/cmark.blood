@@ -63,6 +63,8 @@ pub struct Link {
     pub kind: LinkType
     pub destination: str
     pub title: str
+    /// Place in `Parsed.definitions` of the definition that a reference link uses.
+    pub definition: Option<u64>
 }
 
 pub struct Parsed {

@@ -131,7 +131,7 @@ priv fn resolve_html(mut p: Parser, b: [u8], ix: u64) {
         let start = p.tree.nodes[ix].start + 1
         let text = tree_create(mut p.tree, node(start, end - 1, .Text(false)))
         let destination = std.text.from_utf8_lossy(b[from..end - 1])
-        p.links.push(Link { kind, destination, title: "" })
+        p.links.push(Link { kind, destination, title: "", definition: .None })
         end_node_at(mut p.tree, ix, end)
         p.tree.nodes[ix].body = .Link(p.links.len() - 1)
         p.tree.nodes[ix].child = text
@@ -244,7 +244,7 @@ priv fn resolve_bracket(
     if scan_inline_link(mut p.tree, block, p.tree.nodes[close].end, next) is .Some(target) {
         let after = node_after(p.tree, next, target.end)
         if previous != 0 { p.tree.nodes[previous].next = 0 }
-        p.links.push(Link { kind: .Inline, destination: target.destination.clone(), title: target.title.clone() })
+        p.links.push(Link { kind: .Inline, destination: target.destination.clone(), title: target.title.clone(), definition: .None })
         let link = p.links.len() - 1
         p.tree.nodes[opener.ix].body = if image { .Image(link) } else { .Link(link) }
         p.tree.nodes[opener.ix].child = p.tree.nodes[opener.ix].next
@@ -314,7 +314,7 @@ priv fn resolve_bracket(
     let title = p.definitions[definition].title.clone()
     let cost = destination.len() + title.len()
     p.expansion_left = if cost < p.expansion_left { p.expansion_left - cost } else { 0 }
-    p.links.push(Link { kind, destination, title })
+    p.links.push(Link { kind, destination, title, definition: .Some(definition) })
     let link = p.links.len() - 1
     p.tree.nodes[opener.ix].body = if image { .Image(link) } else { .Link(link) }
     let text = p.tree.nodes[opener.ix].next
