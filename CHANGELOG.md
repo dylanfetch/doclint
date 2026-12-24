@@ -1,6 +1,6 @@
 # Changelog
 
-What each version changes for users of `doclint`. For versions before 0.3.0, see the [GitHub releases](https://github.com/dylanfetch/doclint/releases).
+What each version changes for users of `doclint`. The 0.2.0 section lists only config you can simplify; for everything else before 0.3.0, see the [GitHub releases](https://github.com/dylanfetch/doclint/releases).
 
 ## 0.3.0 (unreleased)
 
@@ -31,3 +31,10 @@ A config that works on 0.2.0 stays valid. Two changes can turn a passing check i
 - **One `[[rules.path_refs]]` table per package** for paths relative to that package: use `doc_relative = true`.
 - **A `[[kinds]]` table that only keeps files out of a later kind:** use `exclude` on that kind.
 - **A whole file exempted for one legitimate use:** use an inline exception.
+
+## 0.2.0 (2026-12-22)
+
+### Config you can simplify
+
+- **An `LNK003` ignore that exists because of `file://host/...` links:** remove it and map the host's directory in `settings.file_url_roots`, as in `"file://host/share" = "."`. Links below that prefix are then checked instead of skipped, so broken ones are reported.
+- **`.obsidian/**` and `.trash/**` in `extend_ignore`:** remove them; both are ignored by default. Keep them if you set `ignore`, which replaces the defaults.
