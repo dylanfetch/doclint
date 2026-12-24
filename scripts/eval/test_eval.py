@@ -105,6 +105,11 @@ class TraceShimTests(unittest.TestCase):
             ["check"], 0, '{"verdict": "pass", "baselined": 12, "stale": 3}', ""
         )
         self.assertEqual((out["baselined"], out["stale"]), (12, 3))
+        # An inspection prints no verdict of its own, even when a config value looks like one.
+        for flag in ("--explain", "--list-files", "--unused-config"):
+            text = "verdict: warn (1 file, 0 errors, 1 warning)\n"
+            out = trace_shim.classify_outcome(["check", flag], 2, text, "")
+            self.assertEqual((out["kind"], out["verdict"]), ("ok", None))
 
     def test_shim_records_null_uncertainty_and_preserves_closed_pipe_exit(self) -> None:
         doclint_bin = locate_doclint_bin()

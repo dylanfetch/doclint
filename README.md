@@ -123,6 +123,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | `--baseline PATH` | Hide the findings recorded in `PATH`, instead of the configured `[settings] baseline`; only new findings are reported and decide the verdict |
 | `--list-files` | Print the files that would be linted, without parsing them; an index that only a registry rule checks is shown by `--explain` instead |
 | `--explain` | Show the selected files per kind and what every rule runs on; add `--list-files` to expand the counts into paths |
+| `--unused-config` | List the config entries that have no effect, without linting; see [Unused config](#unused-config) |
 | `--semantic` | Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`. With `--explain` it only describes what they would run on |
 | `--model ID` | Decision model, as listed by `doclint models` |
 | `--max-cost USD` | Hard spending cap of the run (default `0`) |
@@ -136,7 +137,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
 
-- **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files` and `--explain` never open a baseline.
+- **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files`, `--explain`, and `--unused-config` never open a baseline.
 - **After adding an [inline exception](#inline-exceptions)** for a finding the baseline already records, delete its line from the baseline. The spare record would otherwise hide the next identical finding.
 - **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (17 files, 0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. Without a baseline the count is absent.
 - **Stale entries:** `3 stale` after that count (`"stale": 3` in JSON) means that three lines of the baseline hid nothing, because the finding was fixed, its file is gone, or its rule is off. It never changes the verdict. Only a check without `--file` and `--diff-base` counts them, and it leaves out lines of `FRZ001` and of `[[rules.semantic]]` rules, which it may not have evaluated.
@@ -146,6 +147,23 @@ The result is the full check report even for warnings or failures. Errors have t
   fresh=$(mktemp) && doclint check --write-baseline "$fresh" &&
     comm -23 <(tr -d '\r' < doclint-baseline.txt | sort) <(sort "$fresh")
   ```
+
+### Unused config
+
+`doclint check --unused-config` lists the config entries that have no effect on the tree, such as a rule whose `files` has a typo. It lints nothing, and an ordinary check never mentions these entries. It exits `0` when there are none and `2` otherwise, so it can be its own CI step.
+
+It reports:
+
+- a glob in the `files` of a kind or custom rule that matches no linted document
+- a kind or custom rule that no document is left for, because of `exclude`, an earlier kind, or a scope that is not `live`, and a `[[rules.registry]]` rule without an index to check
+- an `extend_ignore` glob that hides nothing, or only files no rule would read
+- a `prefix_roots` entry whose directory does not exist
+
+An entry can be there on purpose, for example in a config that several repositories share, so read the remedy before you remove one. A rule that `select` or `ignore_rules` turns off is not reported. An `extend_ignore` or `prefix_roots` entry that cannot be judged because a directory is unreadable is listed as not checked, and does not change the exit code.
+
+With `--format json` the output is `{"targets": 17, "unused": [...]}`. Every entry has `key`, `reason`, and `remedy`, and where they apply `name` (the kind or rule ID) and `value` (the glob or prefix). `unchecked` is a list of the same shape for the entries that could not be judged, and is absent when there are none.
+
+The flag judges the whole tree, so it cannot be combined with `--file`, `--diff-base`, or any flag that shapes a report or a semantic run.
 
 ### Inline exceptions
 

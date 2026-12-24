@@ -1245,6 +1245,76 @@ fn check_lists_and_explains_without_linting() {
 }
 
 #[test]
+fn unused_config_is_reported_with_its_own_exit_status() {
+    let dir = workdir("unused-config");
+    // The baseline does not exist, so opening it would fail.
+    let settings = "[settings]\nbaseline = 'absent.txt'\n\n";
+    let rule = "[[rules.pattern]]\nid = 'no-todo'\npattern = 'TODO'\nfiles = ";
+    fs::write(
+        dir.join("doclint.toml"),
+        format!("{settings}{rule}['*.md', 'doc/*.md']\n"),
+    )
+    .expect("write config");
+    fs::write(dir.join("notes.md"), BROKEN_LINK).expect("write document");
+
+    let check = ["check", "--unused-config"];
+    assert_eq!(
+        report(&doclint(&dir, &check), 2),
+        "rules.pattern.files (no-todo): `doc/*.md`: matches no linted document\n  \
+         remedy: correct the glob, or remove it; `dir/**` covers a directory, `dir` does not\n\
+         unused config: 1 entry (1 file)\n"
+    );
+    let json = report(
+        &doclint(&dir, &[&check[..], &["--format", "json"]].concat()),
+        2,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).expect("JSON"),
+        serde_json::json!({"targets": 1, "unused": [{
+            "key": "rules.pattern.files",
+            "name": "no-todo",
+            "value": "doc/*.md",
+            "reason": "matches no linted document",
+            "remedy": "correct the glob, or remove it; `dir/**` covers a directory, `dir` does not",
+        }]})
+    );
+
+    for (extra, needle) in [
+        (&["--file", "notes.md"][..], "`--file` cannot be combined"),
+        (&["--diff-base", "HEAD"], "`--diff-base` cannot be combined"),
+        (&["--list-files"], "cannot be used with"),
+        (&["--explain"], "cannot be used with"),
+        (&["--summary"], "cannot be used with"),
+        (&["--deny-warnings"], "cannot be used with"),
+        (&["--baseline", "b.txt"], "cannot be used with"),
+        (&["--write-baseline", "b.txt"], "cannot be used with"),
+        #[cfg(feature = "semantic")]
+        (&["--semantic"], "`--semantic` cannot be combined"),
+        #[cfg(feature = "semantic")]
+        (&["--model", "local/free"], "`--model` cannot be combined"),
+        #[cfg(feature = "semantic")]
+        (&["--max-cost", "1"], "`--max-cost` cannot be combined"),
+        #[cfg(feature = "semantic")]
+        (&["--endpoint", "x"], "`--endpoint` cannot be combined"),
+    ] {
+        let err = failure(&doclint(&dir, &[&check[..], extra].concat()));
+        assert!(err.contains(needle), "{extra:?}: {err}");
+    }
+
+    fs::write(
+        dir.join("doclint.toml"),
+        format!("{settings}{rule}['*.md']\n"),
+    )
+    .expect("write config");
+    assert_eq!(
+        stdout(&doclint(&dir, &check)),
+        "unused config: 0 entries (1 file)\n"
+    );
+    fs::remove_file(dir.join("notes.md")).expect("remove document");
+    assert!(failure(&doclint(&dir, &check)).contains("nothing to lint"));
+}
+
+#[test]
 fn explain_and_rules_report_kind_configured_applicability() {
     let dir = workdir("explain-kind-applicability");
     fs::write(

@@ -43,6 +43,8 @@ pub(crate) mod workspace;
 mod native;
 #[cfg(all(feature = "native", not(feature = "semantic")))]
 mod unavailable;
+#[cfg(feature = "native")]
+mod unused_config;
 
 #[cfg(feature = "native")]
 pub use config::CONFIG_FILE_NAME;
