@@ -1315,6 +1315,54 @@ fn unused_config_is_reported_with_its_own_exit_status() {
 }
 
 #[test]
+fn unused_config_checks_the_documents_to_judge_ignored_rules() {
+    let dir = workdir("unused-ignored-rules");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nignore_rules = ['LNK001', 'LNK003']\n",
+    )
+    .expect("write config");
+    fs::write(dir.join("notes.md"), BROKEN_LINK).expect("write document");
+
+    let check = ["check", "--unused-config"];
+    let json = [&check[..], &["--format", "json"]].concat();
+    let remedy = "remove it together with every other `ignore_rules` entry listed as unused, \
+                  so that the rules check new text, or keep it if they are off on purpose";
+    assert_eq!(
+        report(&doclint(&dir, &check), 2),
+        format!(
+            "settings.ignore_rules: `LNK003`: the rules it turns off would report nothing\n  \
+             remedy: {remedy}\nunused config: 1 entry (1 file)\n"
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&report(&doclint(&dir, &json), 2)).expect("JSON"),
+        serde_json::json!({"targets": 1, "unused": [{
+            "key": "settings.ignore_rules",
+            "value": "LNK003",
+            "reason": "the rules it turns off would report nothing",
+            "remedy": remedy,
+        }]})
+    );
+
+    // A document that cannot be read leaves the entries unjudged and fails nothing.
+    fs::write(dir.join("binary.md"), b"\xff\xfe").expect("write invalid document");
+    let text = stdout(&doclint(&dir, &check));
+    let prefix = "settings.ignore_rules: `LNK001`: not checked: the check without it failed: ";
+    assert!(
+        text.starts_with(prefix) && text.contains("binary.md"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("\nunused config: 0 entries (2 files)\n"),
+        "{text}"
+    );
+    let json: Value = serde_json::from_str(&stdout(&doclint(&dir, &json))).expect("JSON");
+    assert_eq!(json["unused"], serde_json::json!([]));
+    assert_eq!(json["unchecked"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
 fn explain_and_rules_report_kind_configured_applicability() {
     let dir = workdir("explain-kind-applicability");
     fs::write(

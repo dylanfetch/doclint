@@ -1,7 +1,10 @@
 //! `doclint check --unused-config`: config entries that have no effect on the whole tree.
 //!
-//! An inspection of the selection: no document is parsed. A glob counts as used whenever
-//! that leaves a doubt, since removing a working entry costs more than keeping a dead one.
+//! Globs, kinds, and rules are judged by the selection alone, and one counts as used
+//! whenever that leaves a doubt, since removing a working entry costs more than keeping a
+//! dead one. Only `ignore_rules` entries need the documents: the deterministic checks run
+//! without the entries, to see whether the rules they turn off find anything. No semantic
+//! rule ever runs.
 
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
@@ -10,13 +13,16 @@ use std::path::Path;
 use serde::{Serialize, Serializer};
 
 use crate::config::{
-    CompiledPolicy, CustomRule, DocMatcher, FactCheck, GlobList, RegistryIndex, RegistryRule,
-    RegistrySource, SemanticMode,
+    CompiledPolicy, CustomRule, DocMatcher, FactCheck, GlobList, PlacedIgnore, RegistryIndex,
+    RegistryRule, RegistrySource, SemanticMode,
 };
-use crate::diagnostic::{RepoPath, Verdict};
+use crate::deterministic;
+use crate::diagnostic::{Finding, RepoPath, Verdict};
 use crate::native::single_line;
+use crate::rules::RuleId;
 use crate::workspace::{
-    PathIndex, PathKind, Selection, directories_of, files_without_extend_ignore, is_document,
+    PathIndex, PathKind, Selection, SelectionRequest, directories_of, files_without_extend_ignore,
+    is_document,
 };
 
 const EXTEND_IGNORE: &str = "settings.extend_ignore";
@@ -38,6 +44,8 @@ enum Reason {
     HidesNothing,
     /// An `extend_ignore` glob hides only files a check would leave alone.
     HidesUnreadFiles,
+    /// The rules of an `ignore_rules` entry find nothing.
+    HidesNoFinding,
     /// A `prefix_roots` entry expands to something that is no directory.
     NoDirectory(RepoPath),
     /// Not judged: the walk without `extend_ignore` failed with this message.
@@ -45,6 +53,11 @@ enum Reason {
     /// Not judged: looking up the directory of a `prefix_roots` entry failed with this
     /// message.
     DirectoryUnknown(String),
+    /// Not judged: an `ignore_rules` entry keeps off this rule, whose findings a
+    /// deterministic check of the whole tree does not show.
+    RuleNotEvaluated(RuleId),
+    /// Not judged: the check without the `ignore_rules` entry failed with this message.
+    CheckFailed(String),
 }
 
 impl fmt::Display for Reason {
@@ -64,6 +77,16 @@ impl fmt::Display for Reason {
             Self::HidesNothing => "matches no file that is not ignored already",
             Self::HidesUnreadFiles => "hides only files that no rule reads",
             Self::NoDirectory(root) => return write!(f, "`{root}` is not a directory"),
+            Self::HidesNoFinding => "the rules it turns off would report nothing",
+            Self::RuleNotEvaluated(rule) => {
+                return write!(
+                    f,
+                    "it turns off `{rule}`, which runs only with `--diff-base` or `--semantic`"
+                );
+            }
+            Self::CheckFailed(error) => {
+                return write!(f, "the check without it failed: {error}");
+            }
             Self::HiddenFilesUnknown(error) | Self::DirectoryUnknown(error) => error,
         })
     }
@@ -112,6 +135,19 @@ impl Reason {
             Self::DirectoryUnknown(_) => {
                 "keep the entry, or run where its directory can be read to judge it"
             }
+            // Entries can depend on each other, so only removing all of them is judged.
+            Self::HidesNoFinding => {
+                "remove it together with every other `ignore_rules` entry listed as unused, \
+                 so that the rules check new text, or keep it if they are off on purpose"
+            }
+            Self::RuleNotEvaluated(_) => {
+                "keep the entry; to judge the other rules of a prefix or `ALL`, list their IDs \
+                 instead"
+            }
+            Self::CheckFailed(_) => {
+                "keep the entry if a rule it turns off causes the error; otherwise correct the \
+                 error to judge the entry"
+            }
         }
     }
 }
@@ -124,7 +160,7 @@ struct Entry {
     /// Kind name or rule ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    /// The glob or prefix; `None` for a whole kind, rule, or setting.
+    /// The glob, prefix, or rule selector; `None` for a whole kind, rule, or setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<String>,
     reason: Reason,
@@ -150,7 +186,7 @@ pub(crate) struct UnusedConfig {
     targets: usize,
     /// In config order: settings, kinds, then rules.
     unused: Vec<Entry>,
-    /// Entries that something unreadable kept from being judged.
+    /// Entries that could not be judged, in the same order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unchecked: Vec<Entry>,
 }
@@ -175,7 +211,17 @@ impl UnusedConfig {
             unchecked: Vec::new(),
         };
         tree.ignores(&mut found);
-        tree.kinds(&mut found.unused);
+        let kinds = tree.kinds();
+        let mut ignored = IgnoredRules::judge(root, policy, |kind| {
+            // Without documents, the entries of a kind go with the kind.
+            let mut kinds = kinds.iter();
+            !kinds.any(|(name, _, idle)| *idle && Some(*name) == kind)
+        });
+        ignored.report(None, &mut found);
+        for (name, entries, _) in kinds {
+            found.unused.extend(entries);
+            ignored.report(Some(name), &mut found);
+        }
         tree.rules(&mut found);
         found
     }
@@ -212,6 +258,101 @@ impl UnusedConfig {
         let _ = writeln!(out, "unused config: {count} {entries} ({files} {noun})");
         out
     }
+}
+
+/// The `ignore_rules` entries that hide nothing, and those that could not be judged.
+struct IgnoredRules<'a> {
+    unneeded: Vec<PlacedIgnore<'a>>,
+    unchecked: Vec<(PlacedIgnore<'a>, Reason)>,
+}
+
+impl<'a> IgnoredRules<'a> {
+    /// Judges the entries of `[settings]` and of the kinds that `is_judged` accepts.
+    ///
+    /// Leaving out all of `unneeded` at once adds no finding of a rule they name. What a
+    /// rule reports can depend on which others are on, so that holds only because the last
+    /// check ran without exactly these entries: whenever one turns out to stay in the
+    /// config, the rest are checked again beside it.
+    fn judge(
+        root: &Path,
+        policy: &'a CompiledPolicy,
+        is_judged: impl Fn(Option<&str>) -> bool,
+    ) -> Self {
+        let entries = policy.ignore_entries();
+        let mut left: Vec<_> = entries.filter(|entry| is_judged(entry.kind)).collect();
+        let mut unchecked = Vec::new();
+        while !left.is_empty() {
+            let count = left.len();
+            let trial = policy.without_ignores(&left);
+            let findings = match findings(root, &trial) {
+                Ok(findings) => findings,
+                Err(error) => {
+                    let why = Reason::CheckFailed(error);
+                    unchecked.extend(left.drain(..).map(|entry| (entry, why.clone())));
+                    break;
+                }
+            };
+            left.retain(|ignored| {
+                !findings.iter().any(|finding| {
+                    let kind = trial.for_doc(&finding.file).kind();
+                    let covers = ignored.kind.is_none()
+                        || ignored.kind == kind.map(|kind| kind.name.as_str());
+                    covers && ignored.entry.rules.contains(finding.code())
+                })
+            });
+            if left.len() < count {
+                continue;
+            }
+            left.retain(|ignored| {
+                let rule = trial.unsettled_rule_of(ignored);
+                unchecked
+                    .extend(rule.map(|rule| (*ignored, Reason::RuleNotEvaluated(rule.clone()))));
+                rule.is_none()
+            });
+            if left.len() == count {
+                break;
+            }
+        }
+        Self {
+            unneeded: left,
+            unchecked,
+        }
+    }
+
+    /// Moves the entries of `kind`, or of `[settings]`, to `found`.
+    fn report(&mut self, kind: Option<&str>, found: &mut UnusedConfig) {
+        let key = if kind.is_some() {
+            "kinds.ignore_rules"
+        } else {
+            "settings.ignore_rules"
+        };
+        let entry = |ignored: PlacedIgnore<'_>, why| {
+            Entry::new(key, kind, Some(&ignored.entry.selector), why)
+        };
+        let unneeded = self.unneeded.extract_if(.., |ignored| ignored.kind == kind);
+        let unneeded = unneeded.map(|ignored| entry(ignored, Reason::HidesNoFinding));
+        found.unused.extend(unneeded);
+        let unchecked = self
+            .unchecked
+            .extract_if(.., |(ignored, _)| ignored.kind == kind);
+        let unchecked = unchecked.map(|(ignored, why)| entry(ignored, why));
+        found.unchecked.extend(unchecked);
+    }
+}
+
+/// Findings of a deterministic check of the whole tree below `root`, or why it failed.
+/// Inline exceptions apply, a baseline does not.
+fn findings(root: &Path, policy: &CompiledPolicy) -> Result<Vec<Finding>, String> {
+    // Selected again because the indexes of a registry rule depend on which rules are on.
+    let mut selection = Selection::select(root, policy, SelectionRequest::default())
+        .map_err(|err| err.to_string())?;
+    let index = PathIndex::new(
+        root,
+        std::mem::take(&mut selection.inventory),
+        std::mem::take(&mut selection.unresolved),
+    );
+    let checked = deterministic(policy, &selection, &index).map_err(|err| err.to_string())?;
+    Ok(checked.findings)
 }
 
 /// What a rule looks up among the files that are not ignored.
@@ -347,7 +488,8 @@ impl<'a> Tree<'a> {
             })
     }
 
-    fn kinds(&self, unused: &mut Vec<Entry>) {
+    /// Each kind with its unused entries, and whether they say that it has no document.
+    fn kinds(&self) -> Vec<(&'a str, Vec<Entry>, bool)> {
         // The kind of a document outside `include` still decides whether a
         // `shared_entity_pair` rule reads it.
         let documents = if self.policy.custom_rules.iter().any(pairs_entities) {
@@ -355,7 +497,8 @@ impl<'a> Tree<'a> {
         } else {
             self.selection.targets.iter().collect()
         };
-        for kind in &self.policy.kinds {
+        let judged = self.policy.kinds.iter().map(|kind| {
+            let mut unused = Vec::new();
             let name = Some(kind.name.as_str());
             let globs = kind.docs.unmatched_files(documents.iter().copied());
             let mut classified = self
@@ -365,8 +508,16 @@ impl<'a> Tree<'a> {
                 let why = Reason::ClassifiesNoDocument;
                 unused.push(Entry::new("kinds", name, None, why));
             }
-            report_globs("kinds", name, &kind.docs, &globs, unused);
-        }
+            report_globs("kinds", name, &kind.docs, &globs, &mut unused);
+            let idle = unused.iter().any(|entry| {
+                matches!(
+                    entry.reason,
+                    Reason::ClassifiesNoDocument | Reason::ListMatchesNoDocument
+                )
+            });
+            (kind.name.as_str(), unused, idle)
+        });
+        judged.collect()
     }
 
     /// Reports what is unused in each custom rule, except one that rule selection turns

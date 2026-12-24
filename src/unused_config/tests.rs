@@ -82,10 +82,12 @@ fn a_rule_that_runs_nowhere_is_unused_unless_it_is_off_on_purpose() {
             Reason::ListMatchesNoDocument
         )
     );
-    for settings in ["ignore_rules = ['p']", "select = ['LNK']"] {
-        let off = format!("[settings]\n{settings}\n\n{typo}");
-        assert_eq!(unused(&tree, &off), [], "{settings}");
-    }
+    let off = |settings: &str| unused(&tree, &format!("[settings]\n{settings}\n\n{typo}"));
+    assert_eq!(off("select = ['LNK']"), []);
+    assert_eq!(
+        off("ignore_rules = ['p']"),
+        one("settings.ignore_rules p", Reason::HidesNoFinding)
+    );
 }
 
 #[test]
@@ -110,7 +112,10 @@ fn a_registry_rule_is_judged_by_its_indexes() {
     // The kind of the only index turns the rule off, although other kinds leave it on.
     let guide = "[[kinds]]\nname = 'guide'\nfiles = ['docs/**']\nignore_rules = ['r']\n";
     let off = rule("index = 'docs/index.md'") + guide;
-    assert_eq!(unused(&tree, &off), []);
+    assert_eq!(
+        unused(&tree, &off),
+        one("kinds.ignore_rules guide r", Reason::HidesNoFinding)
+    );
 }
 
 #[test]
@@ -131,9 +136,8 @@ fn an_extend_ignore_glob_that_decides_whether_registry_globs_match_is_used() {
         )
     };
     let ignores = |config: &str| {
-        let entries = unused(&tree, config).into_iter();
-        let ignores = entries.filter(|(entry, _)| entry.starts_with(EXTEND_IGNORE));
-        ignores.count()
+        let entries = find(&tree, config).unused.into_iter();
+        entries.filter(|entry| entry.key == EXTEND_IGNORE).count()
     };
     for source in [
         "source_glob = 'src/*.rs'",
@@ -237,11 +241,9 @@ fn an_extend_ignore_glob_is_used_when_a_check_would_read_what_it_hides() {
         } else {
             one(&entry(glob), Reason::HidesUnreadFiles)
         };
-        assert_eq!(
-            unused(&tree, &config(glob, rest)),
-            expected,
-            "{glob} {rest}"
-        );
+        let mut found = unused(&tree, &config(glob, rest));
+        found.retain(|(entry, _)| entry.starts_with(EXTEND_IGNORE));
+        assert_eq!(found, expected, "{glob} {rest}");
     }
 
     // A link may resolve to a file by an alias, an extension, or an index name.
@@ -329,4 +331,249 @@ fn a_prefix_root_must_be_a_directory() {
             (entry("f/"), root("vendor/lib/a.txt")),
         ]
     );
+}
+
+/// `ignore_rules` entries reported as unused and as unchecked, as `selector` or
+/// `kind selector`.
+///
+/// Also checks the promise behind the first list: with all of them removed from the
+/// config, a check finds nothing of the rules they name.
+fn ignored(tree: &TempTree, config: &str) -> (Vec<String>, Vec<String>) {
+    let found = find(tree, config);
+    let of = |entries: Vec<Entry>| -> Vec<(Option<String>, String)> {
+        let entries = entries.into_iter();
+        let entries = entries.filter(|entry| entry.key.ends_with(".ignore_rules"));
+        entries
+            .map(|entry| (entry.name, entry.value.expect("a selector")))
+            .collect()
+    };
+    let (unused, unchecked) = (of(found.unused), of(found.unchecked));
+
+    // Every case has its list on one line, after the name of the kind.
+    let mut name = None;
+    let lines = config.lines().map(|line| {
+        if let Some(value) = line.strip_prefix("name = ") {
+            name = Some(value.trim_matches('\'').to_owned());
+        }
+        let Some((key, selectors)) = line.split_once("ignore_rules = [") else {
+            return format!("{line}\n");
+        };
+        let selectors = selectors.trim_end_matches(']').split(", ");
+        let kept = selectors.filter(|selector| {
+            let selector = selector.trim_matches('\'');
+            let mut unused = unused.iter();
+            !unused.any(|(kind, value)| *kind == name && value == selector)
+        });
+        let kept: Vec<_> = kept.collect();
+        format!("{key}ignore_rules = [{}]\n", kept.join(", "))
+    });
+    let without: String = lines.collect();
+    let without = CompiledPolicy::compile(&without, tree.path()).expect("compile");
+    let policy = CompiledPolicy::compile(config, tree.path()).expect("compile");
+    if !unused.is_empty() {
+        for finding in findings(tree.path(), &without).expect("check") {
+            let kind = without.for_doc(&finding.file).kind();
+            let kind = kind.map(|kind| kind.name.as_str());
+            let hidden = policy.ignore_entries().find(|ignored| {
+                let mut unused = unused.iter();
+                unused.any(|(name, value)| {
+                    name.as_deref() == ignored.kind && *value == ignored.entry.selector
+                }) && (ignored.kind.is_none() || ignored.kind == kind)
+                    && ignored.entry.rules.contains(finding.code())
+            });
+            assert!(hidden.is_none(), "{config}\n{hidden:?} hides {finding:?}");
+        }
+    }
+
+    let render = |entries: Vec<(Option<String>, String)>| {
+        let entries = entries.into_iter();
+        let parts = entries.map(|(kind, value)| [kind, Some(value)]);
+        parts
+            .map(|parts| parts.into_iter().flatten().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    (render(unused), render(unchecked))
+}
+
+/// Asserts what [`ignored`] returns for each `(config, unused, unchecked)`.
+fn assert_ignored(tree: &TempTree, cases: &[(&str, &[&str], &[&str])]) {
+    for (config, unused, unchecked) in cases {
+        let expected = (
+            unused.iter().map(ToString::to_string).collect(),
+            unchecked.iter().map(ToString::to_string).collect(),
+        );
+        assert_eq!(ignored(tree, config), expected, "{config}");
+    }
+}
+
+const TONE: &str = "[[rules.semantic]]\nid = 'LNKtone'\nmode = 'doc'\n\
+    criteria = { true = 'Bad.', false = 'Good.' }\n";
+
+#[test]
+fn an_ignored_rule_is_needed_only_while_it_would_find_something() {
+    let tree = TempTree::new("unused-ignored-rules");
+    tree.write("a.md", "[gone](gone.md)\n");
+    assert_ignored(
+        &tree,
+        &[
+            ("settings.ignore_rules = ['LNK001']", &[], &[]),
+            (
+                "settings.ignore_rules = ['LNK003', 'LNK001', 'STR']",
+                &["LNK003", "STR"],
+                &[],
+            ),
+            ("settings.ignore_rules = ['LNK']", &[], &[]),
+            ("settings.ignore_rules = ['ALL']", &[], &[]),
+            // Off anyway: opt-in, or missing from `select`.
+            ("settings.ignore_rules = ['STR003']", &["STR003"], &[]),
+            (
+                "settings.select = ['STR']\nsettings.ignore_rules = ['LNK001']",
+                &["LNK001"],
+                &[],
+            ),
+            // Each of two entries for one finding would look unneeded by itself.
+            ("settings.ignore_rules = ['LNK001', 'LNK']", &[], &[]),
+        ],
+    );
+}
+
+#[test]
+fn an_ignored_rule_of_a_kind_is_judged_by_the_documents_of_that_kind() {
+    let tree = TempTree::new("unused-ignored-kinds");
+    tree.write("a/x.md", "[gone](gone.md)\n");
+    tree.write("b/x.md", "Text.\n");
+    let kind = |name: &str, files: &str| {
+        format!("[[kinds]]\nname = '{name}'\nfiles = ['{files}']\nignore_rules = ['LNK001']\n")
+    };
+    let both = kind("a", "a/*") + &kind("b", "b/*");
+    let everywhere = format!("settings.ignore_rules = ['LNK001']\n{both}");
+    // The kind itself is reported, so its entry is not.
+    let (typo, late) = (kind("c", "c/*"), kind("a", "a/*") + &kind("late", "a/*"));
+    assert_ignored(
+        &tree,
+        &[
+            (&both, &["b LNK001"], &[]),
+            (&everywhere, &["b LNK001"], &[]),
+            (&typo, &[], &[]),
+            (&late, &[], &[]),
+        ],
+    );
+    assert_eq!(
+        unused(&tree, &typo),
+        one("kinds.files c c/*", Reason::ListMatchesNoDocument)
+    );
+
+    // Settings, then each kind with everything about it.
+    let globs = kind("b", "b/*', 'typo/*") + &kind("d", "d/*");
+    let ordered = format!("settings.ignore_rules = ['STR']\n{globs}");
+    let entries = unused(&tree, &ordered).into_iter();
+    assert_eq!(
+        entries.map(|(entry, _)| entry).collect::<Vec<_>>(),
+        [
+            "settings.ignore_rules STR",
+            "kinds.files b typo/*",
+            "kinds.ignore_rules b LNK001",
+            "kinds.files d d/*",
+        ]
+    );
+}
+
+#[test]
+fn ignored_rules_that_depend_on_each_other_are_judged_together() {
+    let missing = TempTree::new("unused-ignored-refs");
+    missing.write("a.md", "[`docs/gone.md`](docs/gone.md)\n");
+    let refs = "[[rules.path_refs]]\nid = 'refs'\n";
+    // `refs` leaves the missing link to `LNK001`, but only while that rule is on.
+    let both = format!("settings.ignore_rules = ['LNK001', 'refs']\n{refs}");
+    assert_ignored(&missing, &[(&both, &[], &[])]);
+
+    let excused = TempTree::new("unused-ignored-exceptions");
+    let exception = |rule: &str, link: &str| {
+        format!("<!-- doclint-disable-next-line {rule} -- known -->\n[x]({link})\n")
+    };
+    excused.write("a.md", exception("LNK003", "file:///srv/x.md"));
+    assert_ignored(
+        &excused,
+        &[
+            ("settings.ignore_rules = ['LNK003']", &["LNK003"], &[]),
+            // The exception is unused while `LNK003` is off.
+            ("settings.ignore_rules = ['EXC001']", &["EXC001"], &[]),
+            (
+                "settings.ignore_rules = ['EXC001', 'LNK003']",
+                &["EXC001", "LNK003"],
+                &[],
+            ),
+        ],
+    );
+
+    // `LNK` stays because of the semantic rule, so `EXC001` is judged with it in place.
+    let linked = TempTree::new("unused-ignored-unchecked");
+    linked.write("a.md", exception("LNK001", "gone.md"));
+    let tone = format!("settings.ignore_rules = ['EXC001', 'LNK']\n{TONE}");
+    assert_ignored(&linked, &[(&tone, &[], &["LNK"])]);
+}
+
+#[test]
+fn a_finding_accepted_by_the_baseline_keeps_its_ignored_rule() {
+    let tree = TempTree::new("unused-ignored-baseline");
+    tree.write("a.md", "[gone](gone.md)\n");
+    let on = CompiledPolicy::compile("", tree.path()).expect("compile");
+    let accepted = findings(tree.path(), &on).expect("check");
+    assert_eq!(accepted.len(), 1);
+    crate::Baseline::write(&tree.path().join("base.txt"), &accepted).expect("write baseline");
+    let config = "settings.baseline = 'base.txt'\nsettings.ignore_rules = ['LNK001']";
+    assert_ignored(&tree, &[(config, &[], &[])]);
+}
+
+#[test]
+fn an_ignored_registry_rule_is_judged_by_its_indexes() {
+    let tree = tree("unused-ignored-registry", &["docs/index.md", "docs/a.md"]);
+    let rule = |index: &str| {
+        format!(
+            "settings.ignore_rules = ['STR', 'r']\n[[rules.registry]]\nid = 'r'\n\
+             {index}\nsource_glob = '*.md'\n"
+        )
+    };
+    let (matches, nothing) = (
+        rule("index_glob = 'docs/index.md'"),
+        rule("index_glob = 'pkg/*/index.md'"),
+    );
+    assert_ignored(
+        &tree,
+        &[(&matches, &["STR"], &[]), (&nothing, &[], &["STR", "r"])],
+    );
+    let failed = find(&tree, &nothing).unchecked;
+    let reason = failed[0].reason.to_string();
+    assert!(
+        reason.starts_with("the check without it failed: ") && reason.contains("pkg/*/index.md"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn an_ignored_rule_that_a_plain_check_does_not_run_is_unchecked() {
+    let tree = tree("unused-ignored-tiers", &["docs/a.md", "legal/a.md"]);
+    let frozen = "[[kinds]]\nname = 'legal'\nfiles = ['legal/**']\nscope = 'frozen'\n";
+    let frz = "settings.ignore_rules = ['FRZ001']\n";
+    let docs = "[[kinds]]\nname = 'docs'\nfiles = ['docs/**']\nignore_rules = ['FRZ001']\n";
+    let tone = "settings.ignore_rules = ['LNKtone', 'STR']\n";
+    assert_ignored(
+        &tree,
+        &[
+            (frz, &["FRZ001"], &[]),
+            (&format!("{frz}{frozen}"), &[], &["FRZ001"]),
+            // The rule runs for frozen documents only, which this kind has none of.
+            (&format!("{frozen}{docs}"), &["docs FRZ001"], &[]),
+            (&format!("{tone}{TONE}"), &["STR"], &["LNKtone"]),
+            (
+                &format!("settings.select = ['STR']\n{tone}{TONE}"),
+                &["LNKtone", "STR"],
+                &[],
+            ),
+        ],
+    );
+    let found = find(&tree, &format!("{frz}{frozen}"));
+    assert_eq!(found.verdict(), Verdict::Pass);
+    assert!(matches!(&found.unchecked[0].reason,
+        Reason::RuleNotEvaluated(rule) if rule.as_str() == "FRZ001"));
 }

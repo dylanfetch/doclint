@@ -120,7 +120,7 @@ impl Collected {
         let (remaining, baselined, stale) = match accepted {
             Some(accepted) => {
                 let applied = accepted.suppress(self.findings, |rule| {
-                    whole_tree.is_some_and(|policy| policy.settles_baseline_entries_of(rule))
+                    whole_tree.is_some_and(|policy| policy.whole_tree_settles(rule))
                 });
                 (applied.remaining, Some(applied.hidden), applied.stale)
             }
