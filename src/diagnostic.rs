@@ -1009,7 +1009,8 @@ pub(crate) struct HiddenCounts {
 
 /// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, `excused` is
 /// present only when an inline exception hid something, `baselined` only when a baseline was read,
-/// `stale` only when an entry of it is stale, `skipped_links` only when a link was skipped, and `semantic` only when Tier 3 was requested.
+/// `stale` only when an entry of it is stale, `skipped_links` only when a link was skipped, and
+/// `semantic` only when Tier 3 was requested.
 #[derive(Serialize)]
 struct CheckReportWire<'a> {
     verdict: Verdict,
