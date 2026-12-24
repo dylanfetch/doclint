@@ -331,12 +331,18 @@ fn walk_errors_propagate_unless_the_directory_is_pruned() {
     symlink("guide.md", tree.path().join("docs/alias.md")).expect("file symlink");
     symlink("absent.md", tree.path().join("docs/dangling.md")).expect("dangling symlink");
     symlink("../docs", tree.path().join("docs/loop")).expect("directory symlink");
-    let locked = tree.path().join("locked");
-    let set_mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode));
+    // Ignored by default at any depth, so it may be unreadable under both configs below.
+    tree.write("a/node_modules/pkg/README.md", "");
+    let locked = ["locked", "a/node_modules"].map(|dir| tree.path().join(dir));
+    let set_mode = |mode| {
+        locked
+            .iter()
+            .try_for_each(|dir| fs::set_permissions(dir, fs::Permissions::from_mode(mode)))
+    };
     set_mode(0o000).expect("lock directory");
 
     // Root can read any directory, which leaves nothing to observe.
-    if fs::read_dir(&locked).is_err() {
+    if fs::read_dir(&locked[0]).is_err() {
         let err = select(&tree, "", &[]).expect_err("unreadable directory");
         assert!(matches!(err, WorkspaceError::Walk(_)), "{err}");
         assert!(err.to_string().contains("locked"), "{err}");
@@ -646,6 +652,7 @@ fn path_index_reports_disk_state_beyond_the_inventory() {
     let tree = TempTree::new("ws-kinds");
     tree.write("docs/guide.md", "");
     tree.write("node_modules/pkg/README.md", "");
+    tree.write("packages/a/node_modules/pkg/README.md", "");
     let selection = select(&tree, "", &[]).expect("selection");
     let index = PathIndex::new(tree.path(), selection.inventory, selection.unresolved);
     assert_eq!(names(index.files()), ["docs/guide.md"]);
@@ -653,6 +660,7 @@ fn path_index_reports_disk_state_beyond_the_inventory() {
     for (raw, kind) in [
         ("docs/guide.md", PathKind::File),
         ("node_modules/pkg/README.md", PathKind::File),
+        ("packages/a/node_modules/pkg/README.md", PathKind::File),
         ("docs", PathKind::Directory),
         ("node_modules/pkg", PathKind::Directory),
         ("docs/absent.md", PathKind::Missing),

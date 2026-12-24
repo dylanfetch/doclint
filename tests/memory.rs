@@ -97,6 +97,21 @@ check_dirs = true
 }
 
 #[test]
+fn nested_dependency_directories_are_ignored_by_default_but_stay_link_targets() {
+    let dependency = "packages/a/node_modules/p/README.md";
+    let index = format!("# Index\n\n[dependency]({dependency}#p)\n");
+    let tree = snapshot(
+        &[
+            ("index.md", &index),
+            (dependency, "# P\n\n[broken](gone.md)\n"),
+        ],
+        &[],
+    );
+    let report = check_memory(tree, &options("")).expect("check");
+    assert_eq!(codes(&report), [""; 0]);
+}
+
+#[test]
 fn validates_the_entire_tree_before_filtering() {
     use std::error::Error;
 
@@ -174,10 +189,9 @@ ignore_unmounted_file_urls = ['file://skip']
         ],
         &[],
     );
-    assert_eq!(
-        codes(&check_memory(tree, &options(config)).expect("mounts")),
-        ["LNK002", "LNK001"]
-    );
+    let report = check_memory(tree, &options(config)).expect("mounts");
+    assert_eq!(codes(&report), ["LNK002", "LNK001"]);
+    assert_eq!(report.skipped_links(), 1);
 }
 
 #[test]
