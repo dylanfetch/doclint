@@ -48,7 +48,7 @@ pub fn LineIndex.span(ix: LineIndex, source: str, bytes: doclint.text.Range) -> 
 }
 
 /// `s[r]`, or `""` when the range does not fit `s`.
-priv fn text_at(s: str, r: doclint.text.Range) -> view str from { s } {
+priv fn text_at(s: view str, r: doclint.text.Range) -> view str {
     if r.from > r.to || r.to > s.len() || !s.is_char_boundary(r.from) || !s.is_char_boundary(r.to) { return s[0..0] }
     s[r.from..r.to]
 }

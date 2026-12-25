@@ -124,7 +124,7 @@ priv fn settled(written: str, rule: doclint.config.PathRefsRule, files: Vec<str>
     if !failed.is_empty() { return failed }
     if found.is_empty() { return "ok" }
     // Without the rule, the position, and the identity.
-    (doclint.text.split_once(found[0], ": ") ?? ("", "")).1
+    (doclint.text.split_once(found[0], ": ") ?? ("", "")).1.to_owned()
 }
 
 test "a reference that holds never asks Git" {

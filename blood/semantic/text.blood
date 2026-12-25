@@ -30,7 +30,7 @@ priv fn shortest_digits(x: f64) -> (str, i64) {
             if !seen_point { point += 1 }
         }
     }
-    (doclint.text.trim_end_matches(digits, "0"), point - 1 + exponent)
+    (doclint.text.trim_end_matches(digits, "0").to_owned(), point - 1 + exponent)
 }
 
 /// `x` as Rust's `Display` prints it: shortest digits, never an exponent, `1` for `1.0`.
@@ -63,7 +63,7 @@ pub fn json_f64(x: f64) -> str {
         if !out.contains(".") { out.push(".0") }
         return out
     }
-    let out = doclint.text.cut(digits, 0, 1)
+    let out = doclint.text.cut(digits, 0, 1).to_owned()
     if digits.len() > 1 {
         out.push(".")
         out.push(digits[1..])

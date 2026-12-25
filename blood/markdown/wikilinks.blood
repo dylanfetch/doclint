@@ -42,7 +42,7 @@ priv fn parse_wikilink(inner: str, bytes: doclint.text.Range, embed: bool) -> Op
         // Tables spell the pipe `\|`.
         if pipe > 0 && inner.byte(pipe - 1) == '\\' { link_end = pipe - 1 }
         let shown = doclint.text.trim(inner[pipe + 1..])
-        if !shown.is_empty() { alias = .Some(shown) }
+        if !shown.is_empty() { alias = .Some(shown.to_owned()) }
     }
     let target_end = link_end
     let fragment: Option<WikilinkFragment> = .None
@@ -51,15 +51,15 @@ priv fn parse_wikilink(inner: str, bytes: doclint.text.Range, embed: bool) -> Op
             target_end = hash
             let name = doclint.text.trim(inner[hash + 1..link_end])
             if name.starts_with("^") {
-                fragment = .Some(.Block(doclint.text.trim(name[1..])))
+                fragment = .Some(.Block(doclint.text.trim(name[1..]).to_owned()))
             } else if !name.is_empty() {
-                fragment = .Some(.Heading(name))
+                fragment = .Some(.Heading(name.to_owned()))
             }
         }
     }
     let target = doclint.text.trim(inner[..target_end])
     if target.is_empty() && fragment.is_none() { return .None }
-    .Some(ScannedWikilink { bytes, target, fragment, alias, embed })
+    .Some(ScannedWikilink { bytes, target: target.to_owned(), fragment, alias, embed })
 }
 
 /// Whether an odd number of backslashes precedes `at`.
@@ -103,7 +103,7 @@ priv fn body_block_ids(source: str, index: LineIndex, body: doclint.text.Range, 
             let from = id - 1
             let alone = from == line || doclint.text.is_space(std.text.scalar_at(source, std.text.char_start_before(source, from)))
             if alone && !overlaps_any(code, doclint.text.range(from, end)) {
-                ids.push(BlockId { id: doclint.text.cut(source, id, end), span: index.span(source, doclint.text.range(from, end)) })
+                ids.push(BlockId { id: doclint.text.cut(source, id, end).to_owned(), span: index.span(source, doclint.text.range(from, end)) })
             }
         }
         line = next

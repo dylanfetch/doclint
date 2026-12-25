@@ -32,21 +32,18 @@ priv fn has_drive(p: str) -> bool {
 pub fn RepoPath.is_normalized(raw: str) -> bool {
     if raw.is_empty() || raw.starts_with("/") || raw.ends_with("/") || raw.contains("\0")
         || raw.contains("\\") || has_drive(raw) { return false }
-    for seg in raw.split("/") {
-        if seg.is_empty() || seg == "." || seg == ".." { return false }
-    }
-    true
+    !doclint.text.pieces(raw, '/').any({ seg => seg.is_empty() || seg == "." || seg == ".." })
 }
 
-pub fn RepoPath.parse(raw: str) -> RepoPath fails { RepoPathError } {
-    if RepoPath.is_normalized(raw) { return RepoPath { raw: raw.clone() } }
+pub fn RepoPath.parse(raw: view str) -> RepoPath fails { RepoPathError } {
+    if RepoPath.is_normalized(raw) { return RepoPath { raw: raw.to_owned() } }
     normalize_segments([], raw)?
 }
 
 pub fn RepoPath.as_str(p: RepoPath) -> view str { p.raw }
 
-pub fn RepoPath.file_name(p: RepoPath) -> str {
-    match text.rfind(p.raw, "/") { .Some(at) => text.tail(p.raw, at + 1), .None => p.raw.clone() }
+pub fn RepoPath.file_name(p: RepoPath) -> view str {
+    match text.rfind(p.raw, "/") { .Some(at) => text.tail(p.raw, at + 1), .None => p.raw }
 }
 
 /// Offset of the dot before the extension in `name`, by Rust's `Path::extension` rules.
@@ -54,62 +51,69 @@ priv fn ext_dot(name: str) -> Option<u64> {
     match text.rfind(name, ".") { .Some(at) if at > 0 => .Some(at), _ => .None }
 }
 
-pub fn RepoPath.file_stem(p: RepoPath) -> str {
+pub fn RepoPath.file_stem(p: RepoPath) -> view str {
     let name = p.file_name()
-    match ext_dot(name) { .Some(at) => text.cut(name, 0, at), .None => name.clone() }
+    match ext_dot(name) { .Some(at) => text.cut(name, 0, at), .None => name }
 }
 
-pub fn RepoPath.extension(p: RepoPath) -> Option<str> {
+pub fn RepoPath.extension(p: RepoPath) -> Option<view str> {
     let name = p.file_name()
     match ext_dot(name) { .Some(at) => .Some(text.tail(name, at + 1)), .None => .None }
 }
 
-pub fn RepoPath.parent_str(p: RepoPath) -> Option<str> {
-    match text.rfind(p.raw, "/") { .Some(at) => .Some(text.cut(p.raw, 0, at)), .None => .None }
-}
+/// The directory that holds `p`; `None` for one in the lint root.
+pub fn RepoPath.parent_str(p: RepoPath) -> Option<view str> { text.parent(p.raw) }
 
 pub fn RepoPath.parent(p: RepoPath) -> Option<RepoPath> {
-    match p.parent_str() { .Some(dir) => .Some(RepoPath { raw: dir.clone() }), .None => .None }
+    match p.parent_str() { .Some(dir) => .Some(RepoPath { raw: dir.to_owned() }), .None => .None }
+}
+
+/// Names of the directories above `p`, outermost first.
+pub fn RepoPath.dirs(p: RepoPath) -> Vec<view str> {
+    let .Some(dir) = p.parent_str() else { return [] }
+    doclint.text.pieces(dir, '/')
 }
 
 /// Resolves `relative` against the directory that holds this file.
-pub fn RepoPath.resolve_relative(p: RepoPath, relative: str) -> RepoPath fails { RepoPathError } {
-    let base: Vec<str> = match p.parent_str() { .Some(dir) => dir.split("/"), .None => [] }
-    normalize_segments(move base, relative)?
+pub fn RepoPath.resolve_relative(p: RepoPath, relative: view str) -> RepoPath fails { RepoPathError } {
+    normalize_segments(p.dirs(), relative)?
 }
 
 /// Resolves `relative` treating this path as a directory.
-pub fn RepoPath.join(p: RepoPath, relative: str) -> RepoPath fails { RepoPathError } {
-    normalize_segments(p.raw.split("/"), relative)?
+pub fn RepoPath.join(p: RepoPath, relative: view str) -> RepoPath fails { RepoPathError } {
+    normalize_segments(doclint.text.pieces(p.raw, '/'), relative)?
 }
 
-priv fn normalize_segments(move base: Vec<str>, raw: str) -> RepoPath fails { RepoPathError } {
+priv fn normalize_segments(base: Vec<view str>, raw: view str) -> RepoPath fails { RepoPathError } {
     if raw.contains("\0") { fail .NullByte }
-    let unified = raw.replace("\\", "/")
-    if unified.starts_with("/") || has_drive(unified) { fail .Absolute(raw.clone()) }
-    let segs = move base
-    for seg in unified.split("/") {
+    let unified = raw.to_owned().replace("\\", "/")
+    if unified.starts_with("/") || has_drive(unified) { fail .Absolute(raw.to_owned()) }
+    let segs: Vec<view str> = base.clone()
+    for seg in move doclint.text.pieces(unified, '/') {
         if seg.is_empty() || seg == "." { continue }
         if seg == ".." {
-            if segs.is_empty() { fail .EscapesRoot(raw.clone()) }
+            if segs.is_empty() { fail .EscapesRoot(raw.to_owned()) }
             segs.truncate(segs.len() - 1)
         } else {
-            segs.push(seg.clone())
+            let kept: view str = seg
+            segs.push(kept)
         }
     }
     if segs.is_empty() { fail .Empty }
-    if has_drive(segs[0]) { fail .Absolute(raw.clone()) }
-    RepoPath { raw: std.text.join(segs, "/") }
+    if has_drive(segs[0]) { fail .Absolute(raw.to_owned()) }
+    let joined = std.text.with_capacity(unified.len())
+    for i in 0..segs.len() {
+        if i > 0 { joined.push("/") }
+        joined.push(segs[i])
+    }
+    RepoPath { raw: joined }
 }
 
 /// Splits a leaf into its stem and dotted alphanumeric suffix, `""` when it has none.
-pub fn split_name(name: str) -> (str, str) {
-    let .Some(at) = text.rfind(name, ".") else { return (name.clone(), "") }
-    if at == 0 || at + 1 == name.len() { return (name.clone(), "") }
-    let ext: view str = name[at + 1..]
-    for c in ext.chars() {
-        if !std.text.is_alphanumeric(c) { return (name.clone(), "") }
-    }
+pub fn split_name(name: view str) -> (view str, view str) {
+    let .Some(at) = text.rfind(name, ".") else { return (name, "") }
+    if at == 0 || at + 1 == name.len() { return (name, "") }
+    for c in text.tail(name, at + 1).chars() { if !std.text.is_alphanumeric(c) { return (name, "") } }
     (text.cut(name, 0, at), text.tail(name, at))
 }
 
@@ -123,4 +127,5 @@ test "paths normalize or say why not" {
     assert p.resolve_relative("../x.md")?.as_str() == "x.md"
     assert split_name("v1.2 notes") == ("v1.2 notes", "")
     assert split_name(".env") == (".env", "")
+    assert split_name("école") == ("école", "") && split_name("é.é") == ("é", ".é")
 }

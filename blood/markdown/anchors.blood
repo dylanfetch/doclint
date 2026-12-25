@@ -21,11 +21,11 @@ priv fn split_custom_id(text: str, literal: str) -> HeadingLabel {
         let written: view str = literal[..source_end]
         if heading_attributes(text[open + 1..end - 1]) is .Some(found) {
             if written.ends_with(list) && !is_escaped(written, source_end - list.len()) {
-                return HeadingLabel { text: doclint.text.trim(text[..open]), id: found.id.clone() }
+                return HeadingLabel { text: doclint.text.trim(text[..open]).to_owned(), id: found.id.clone() }
             }
         }
     }
-    HeadingLabel { text: doclint.text.trim(text), id: .None }
+    HeadingLabel { text: doclint.text.trim(text).to_owned(), id: .None }
 }
 
 /// Offset of the `{` that a `}` before `end` closes. Braces in quoted values do not count.

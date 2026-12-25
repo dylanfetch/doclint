@@ -91,7 +91,7 @@ test "avoided spellings skip slugs, longer terms, and preferred text" {
     let t = body_text(plain_doc("a.md", "A Lock File, my-file-x, file."))
     let hits = avoided_hits(rule, entries, [0, 1], t)
     let left: Vec<str> = []
-    for h in hits { if !is_covered(h.at, preferred_ranges(entries, t.body), hits) { left.push(doclint.text.cut(t.body, h.at.from, h.at.to)) } }
+    for h in hits { if !is_covered(h.at, preferred_ranges(entries, t.body), hits) { left.push(doclint.text.cut(t.body, h.at.from, h.at.to).to_owned()) } }
     assert left == ["Lock File", "file"]
     rule.skip.insert("lock file")
     assert avoided_hits(rule, entries, [0], t).is_empty()

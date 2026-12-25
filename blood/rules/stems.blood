@@ -24,22 +24,32 @@ priv fn letter_counts(letters: Vec<u32>) -> [u8; 32] {
 }
 
 /// Position of `value` in `known`, where it is added when missing.
-priv fn intern(mut known: Map<str, u64>, value: str) -> (u64, bool) {
+priv fn intern(mut known: Map<str, u64>, value: view str) -> (u64, bool) {
     if known.get_cloned(value) is .Some(at) { return (at, false) }
     let at = known.len()
-    known.insert(value.clone(), at)
+    known.insert(value.to_owned(), at)
     (at, true)
 }
 
-/// Prepares the names of `pool`, which holds positions in `files`.
-priv fn new_stem_pool(files: Vec<doclint.RepoPath>, pool: Vec<u64>) -> StemPool {
+/// Files that one pool covers.
+priv const POOL_FILES: u64 = 16384
+
+/// The suggestable names of `files`, prepared in parallel.
+priv fn stem_pools(files: Vec<doclint.RepoPath>) -> Vec<StemPool> needs { std.tasks.Tasks } {
+    let parts = [i for i in 0..(files.len() + POOL_FILES - 1) / POOL_FILES]
+    std.tasks.par_map(parts) { part => new_stem_pool(files, part * POOL_FILES, std.num.min((part + 1) * POOL_FILES, files.len())) }
+}
+
+/// Prepares the suggestable names among `files[from..to]`.
+priv fn new_stem_pool(files: Vec<doclint.RepoPath>, from: u64, to: u64) -> StemPool {
     let out = StemPool { stems: [], exts: [] }
     let stem_at: Map<str, u64> = Map.new()
     let ext_at: Map<str, u64> = Map.new()
-    for file in pool {
+    for file in from..to {
+        if !doclint.workspace.is_suggestable(files[file]) { continue }
         let (stem, suffix) = doclint.split_name(files[file].file_name())
         let (ext, is_new_ext) = intern(mut ext_at, suffix)
-        if is_new_ext { out.exts.push(suffix) }
+        if is_new_ext { out.exts.push(suffix.to_owned()) }
         let lower = lowercase(stem)
         let (at, is_new) = intern(mut stem_at, lower)
         if is_new {
@@ -67,17 +77,19 @@ priv fn may_match(a: Vec<u32>, a_counts: [u8; 32], s: Stem) -> bool {
 
 /// The files whose stem is close to `wanted` and which `accepts` lets through, closest first and
 /// then in path order: what `similar` gives for the stems of those files.
-priv fn similar_in(p: StemPool, wanted: str, accepts: (str, bool) -> bool) -> Vec<Scored> {
+priv fn similar_in(pools: Vec<StemPool>, wanted: str, accepts: (str, bool) -> bool) -> Vec<Scored> {
     let want = scalars(lowercase(wanted))
     let counts = letter_counts(want)
-    let ok_plain = [accepts(e, false) for e in p.exts]
-    let ok_dotted = [accepts(e, true) for e in p.exts]
     let out: Vec<Scored> = []
-    for s in p.stems {
-        if !may_match(want, counts, s) { continue }
-        let score = jaro_winkler(want, s.letters)
-        if !(score >= MIN_SIMILARITY) { continue }
-        for m in s.members { if (if s.has_dot { ok_dotted[m.ext] } else { ok_plain[m.ext] }) { out.push(Scored { score, at: m.file }) } }
+    for p in pools {
+        let ok_plain = [accepts(e, false) for e in p.exts]
+        let ok_dotted = [accepts(e, true) for e in p.exts]
+        for s in p.stems {
+            if !may_match(want, counts, s) { continue }
+            let score = jaro_winkler(want, s.letters)
+            if !(score >= MIN_SIMILARITY) { continue }
+            for m in s.members { if (if s.has_dot { ok_dotted[m.ext] } else { ok_plain[m.ext] }) { out.push(Scored { score, at: m.file }) } }
+        }
     }
     out.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.at.cmp(b.at) } }
     out

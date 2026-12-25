@@ -205,7 +205,7 @@ priv fn make_code_span(mut p: Parser, s: str, open: u64, close: u64, escaped: bo
             break
         }
     }
-    if !blank && text.byte(0) == ' ' && text.byte(n - 1) == ' ' { text = doclint.text.cut(text, 1, n - 1) }
+    if !blank && text.byte(0) == ' ' && text.byte(n - 1) == ' ' { text = doclint.text.cut(text, 1, n - 1).to_owned() }
     let code = Body.Code(keep_string(mut p, move text))
     if escaped {
         // The first backtick stays text.

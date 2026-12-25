@@ -162,7 +162,7 @@ priv fn is_beyond_symlink(root: str, path: doclint.RepoPath, include_self: bool,
             .None => {
                 let at = on_disk(root, dir)
                 let v = is_symlink(at)?
-                known.insert(dir.clone(), v)
+                known.insert(dir.to_owned(), v)
                 v
             }
         }

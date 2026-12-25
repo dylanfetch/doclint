@@ -82,7 +82,7 @@ priv fn check_registry(run: Run, rule: doclint.config.RegistryRule, doc: doclint
 
 /// How entries and sources are compared: by path, or by file stem.
 priv fn registry_key(s: doclint.config.RegistrySource, path: doclint.RepoPath) -> str {
-    if s is .File { match_by_stem: true } { path.file_stem() } else { path_text(path) }
+    if s is .File { match_by_stem: true } { path.file_stem().to_owned() } else { path_text(path) }
 }
 
 /// Keys of everything the body links of `doc` list, reporting the entries that lead nowhere.

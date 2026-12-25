@@ -11,7 +11,7 @@ priv fn serve_one(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } 
         if text.contains("\r\n\r\n") {
             let parts = doclint.text.split_once(text, "\r\n\r\n") ?? ("", "")
             let head = doclint.text.ascii_lower(parts.0)
-            let length: u64 = if doclint.text.split_once(head, "content-length: ") is .Some(f) { std.num.parse_u64(f.1.split("\r\n")[0]) ?? 0 } else { 0 }
+            let length: u64 = if doclint.text.split_once(head, "content-length: ") is .Some(f) { std.num.parse_u64(doclint.text.pieces(f.1, '\r')[0]) ?? 0 } else { 0 }
             if parts.1.len() >= length { break }
         }
         let n = std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0

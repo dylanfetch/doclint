@@ -41,13 +41,13 @@ priv fn test_policy() -> doclint.config.CompiledPolicy fails { doclint.config.Co
     }
 }
 
-priv fn select_error(root: str, policy: doclint.config.CompiledPolicy, files: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn select_error(root: str, policy: doclint.config.CompiledPolicy, files: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let _ = Selection.select(root, policy, files, .None) catch { e => { return e.message() } }
     ""
 }
 
 test "selection keeps hidden files and scopes by --file" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.with_prefix("ws-select")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -85,7 +85,7 @@ test "selection keeps hidden files and scopes by --file" {
 }
 
 test "respect_gitignore applies nested rules, the exclude file, and the nearest repository" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.with_prefix("ws-gitignore")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = std.sys.Fs.resolve(t.path())?
@@ -154,7 +154,7 @@ test "remedies leave out Git and dependency directories at any depth" {
     let files = test_paths([".git/config.json", "config.json", "docs/node_modules", "node_modules/pkg/config.json",
         "packages/x/config.json", "packages/x/node_modules/dep/config.json"])?
     let ix = PathIndex.new(move files, [])
-    assert ix.remedy_files() == [1, 2, 4]
+    assert [i for i in 0..ix.files.len() if is_suggestable(ix.files[i])] == [1, 2, 4]
     assert ix.remedy_files_named("config.json") == [1, 4] && ix.remedy_files_named("node_modules") == [2]
     assert ix.remedy_files_named("absent").is_empty()
 }
@@ -382,5 +382,30 @@ test "loading fails with the first error in path order" {
         let s = Selection { inventory: [], unresolved: [], targets, diff: .NotRequested, frozen_changed: [], registries: std.BTreeMap.new() }
         let why = (try LoadedDocs.load(s, ix, test_policy()?)).err()
         assert why == .Some(.Io { path: "d10.md", source: "not listed" })
+    }
+}
+
+test "a tree that several workers share keeps the rules of every directory above" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.tasks.PoolTasks } {
+        let root = "/repo"
+        write_test_file(root, ".git/HEAD", "")?
+        write_test_file(root, ".gitignore", "skip.md\n")?
+        write_test_file(root, "b/.gitignore", "*.tmp.md\n!keep.tmp.md\n")?
+        // More directories than one worker lists, before, inside, and after the one with rules.
+        let expected: Vec<str> = ["a-z.md", "a.md", "è.md", "é.md"]
+        for name in expected { write_test_file(root, name, "")? }
+        for top in ["a", "b", "c"] {
+            for i in 0..ROOM + 3 {
+                let dir = "$top/${1000 + i}/deep"
+                for name in ["skip.md", "x.tmp.md", "keep.tmp.md"] { write_test_file(root, "$dir/$name", "")? }
+                expected.push("$dir/keep.tmp.md")
+                if top != "b" { expected.push("$dir/x.tmp.md") }
+            }
+        }
+        let policy = test_policy()?
+        policy.settings.respect_gitignore = true
+        // `a.md` comes before what is in `a`.
+        expected.sort()
+        assert shown(Selection.with_diff(root, policy, [], .NotRequested)?.targets) == std.text.join(expected, " ")
     }
 }

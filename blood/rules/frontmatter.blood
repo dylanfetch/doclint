@@ -108,12 +108,12 @@ priv fn scalar_text(v: doclint.markdown.FrontmatterValue) -> Option<str> {
 priv fn plain_float(x: f64) -> str {
     let shown = ""
     shown.push_f64_shortest(x)
-    let (mantissa, exponent) = doclint.text.split_once(shown, "e") ?? (shown.clone(), "0")
-    let (sign, digits) = if mantissa.starts_with("-") { ("-", doclint.text.tail(mantissa, 1)) } else { ("", mantissa.clone()) }
+    let (mantissa, exponent) = doclint.text.split_once(shown, "e") ?? (shown, "0")
+    let (sign, digits) = if mantissa.starts_with("-") { ("-", doclint.text.tail(mantissa, 1)) } else { ("", mantissa) }
     if digits == "NaN" { return "NaN" }
     if digits == "inf" { return "${sign}inf" }
-    let (whole, part) = doclint.text.split_once(digits, ".") ?? (digits.clone(), "")
-    let frac = if part == "0" { "" } else { part }
+    let (whole, part) = doclint.text.split_once(digits, ".") ?? (digits, "")
+    let frac: view str = if part == "0" { "" } else { part }
     let shift = std.num.parse_i64(exponent) ?? 0
     let run = "$whole$frac"
     let point = whole.len().to_i64() + shift
@@ -323,8 +323,8 @@ priv fn naming(schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.ma
         }
     }
     if schema.dir_date_matches is .Some(field) {
-        let directory = match file.parent() { .Some(dir) => dir.file_name(), .None => "" }
-        date_prefix(schema, entries, file, field, directory, true, mut out)
+        let dirs = file.dirs()
+        date_prefix(schema, entries, file, field, if dirs.is_empty() { "" } else { dirs[dirs.len() - 1].to_owned() }, true, mut out)
     }
     if schema.filename_date_matches is .Some(field) {
         date_prefix(schema, entries, file, field, file_name, false, mut out)
@@ -332,7 +332,7 @@ priv fn naming(schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.ma
 }
 
 /// The first ten bytes of `name`, unless that would cut a character.
-priv fn date_part(name: str) -> Option<str> {
+priv fn date_part(name: view str) -> Option<view str> {
     if name.len() < 10 || !name.is_char_boundary(10) { return .None }
     .Some(doclint.text.cut(name, 0, 10))
 }
@@ -369,8 +369,8 @@ priv fn date_prefix(
     let key: view str = entries[at].key
     let value = scalar_text(entries[at].value) ?? ""
     let label = if is_dir { "directory `$name`" } else { "file name `$name`" }
-    let dated = match date_part(name) {
-        .Some(prefix) => if doclint.markdown.is_calendar_date(prefix) { prefix.clone() } else { "" },
+    let dated: view str = match date_part(name) {
+        .Some(prefix) => if doclint.markdown.is_calendar_date(prefix) { prefix } else { "" },
         .None => "",
     }
     if !dated.is_empty() && dated == value { return }
@@ -408,7 +408,7 @@ priv fn required_headings(kind: doclint.config.Kind, doc: doclint.workspace.Load
             "rename the `${close[0]}` heading to `$wanted`, or add a `## $wanted` section"
         }
         out.push(builtin(
-            .Knd001, doc.path, .Document, .Heading(wanted.clone()),
+            .Knd001, doc.path, .Document, .Heading(wanted.to_owned()),
             "missing the `$wanted` heading that kind `${kind.name}` requires", remedy,
         ))
     }

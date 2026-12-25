@@ -43,7 +43,7 @@ priv fn judged(doc: doclint.workspace.LoadedDoc, files: Vec<str>, rules: Vec<doc
     }
     let ix = doclint.workspace.PathIndex.new(at_paths(files), [])
     let docs = doclint.workspace.LoadedDocs { docs: [doc.clone()] }
-    let run = Run { policy, ix, docs, stems: new_stem_pool(ix.files, ix.remedy_files()) }
+    let run = Run { policy, ix, docs, stems: [new_stem_pool(ix.files, 0, ix.files.len())] }
     let out: Vec<doclint.Finding> = []
     judge(Visit { run, doc: run.docs.docs[0], rules: rules.clone(), kind: .None }, mut out)
     shown(out)
@@ -115,7 +115,7 @@ priv fn shown(found: Vec<doclint.Finding>) -> Vec<str> {
 
 priv fn cuts(s: str, ranges: Vec<doclint.text.Range>) -> Vec<str> {
     let out: Vec<str> = []
-    for r in ranges { out.push(doclint.text.cut(s, r.from, r.to)) }
+    for r in ranges { out.push(doclint.text.cut(s, r.from, r.to).to_owned()) }
     out
 }
 

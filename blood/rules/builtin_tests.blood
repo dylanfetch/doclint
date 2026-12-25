@@ -123,7 +123,7 @@ test "fragment hints suggest, sample, or say there is nothing" {
 
 test "missing files rank by shared path, then by stem" {
     let files = at_paths(["a/guide.md", "b/docs/guide.md", "b/guides.md", "docs/Guide.md", "img/guide.png", "notes/v1.2.md", "x/guide"])
-    let pool = new_stem_pool(files, [0, 1, 2, 3, 4, 5, 6])
+    let pool: Vec<StemPool> = [new_stem_pool(files, 0, 3), new_stem_pool(files, 3, files.len())]
     let missing = at_path("old/docs/guide.md")
     let named: Vec<u64> = [0, 1]
     sort_by_tail(files, mut named, missing, false)

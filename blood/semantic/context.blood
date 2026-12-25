@@ -79,7 +79,7 @@ pub fn excerpt(text: str) -> str {
 }
 
 /// The range header of a hunk, without the section text Git appends to it.
-priv fn hunk_header(patch: str) -> str {
+priv fn hunk_header(patch: view str) -> view str {
     let line = doclint.text.cut(patch, 0, doclint.text.find(patch, "\n") ?? patch.len())
     let .Some(first) = doclint.text.find(line, "@@") else { return line }
     let .Some(second) = doclint.text.find_from(line, "@@", first + 2) else { return line }
@@ -175,7 +175,7 @@ pub fn diff_items(rule: u64, doc: u64, hunks: Vec<doclint.git.Hunk>) -> Vec<Item
     let items: Vec<Item> = []
     for h in hunks {
         let comparison = h.comparison.name()
-        let body = match doclint.text.split_once(h.patch, "\n") { .Some(parts) => parts.1.clone(), .None => "" }
+        let body = match doclint.text.split_once(h.patch, "\n") { .Some(parts) => parts.1.to_owned(), .None => "" }
         items.push(Item {
             rule, mode: .Diff, file: doc, also: .None, position: .Document, subject: digest([comparison.clone(), body]),
             input: .Diff { doc, comparison, patch: h.patch.clone() },
@@ -202,7 +202,7 @@ pub fn peer_item(docs: Vec<doclint.workspace.LoadedDoc>, rule: u64, mode: doclin
         let span = docs[doc].parsed.claim_units[u].span
         let claim = doclint.text.cut(docs[doc].source, span.bytes.from, span.bytes.to)
         return Item {
-            rule, mode, file: doc, also: .None, position: span.position(), subject: digest([claim, path.to_owned()]),
+            rule, mode, file: doc, also: .None, position: span.position(), subject: digest([claim.to_owned(), path.to_owned()]),
             input: .ClaimCitation { doc, claim: span.bytes, cited: linked },
         }
     }

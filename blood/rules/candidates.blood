@@ -67,14 +67,14 @@ priv fn same_name(ix: doclint.workspace.PathIndex, missing: doclint.RepoPath) ->
     found
 }
 
-/// Files of `pool` whose extension fits `kind` and whose stem is close to the one of `missing`,
+/// Files of `pools` whose extension fits `kind` and whose stem is close to the one of `missing`,
 /// closest first. Files with the very same stem are ranked by their directory.
-priv fn similar_stems(files: Vec<doclint.RepoPath>, pool: StemPool, missing: doclint.RepoPath, kind: CandidateKind) -> Vec<u64> {
+priv fn similar_stems(files: Vec<doclint.RepoPath>, pools: Vec<StemPool>, missing: doclint.RepoPath, kind: CandidateKind) -> Vec<u64> {
     let (stem, ext) = doclint.split_name(missing.file_name())
     let exact: Vec<u64> = []
     let rest: Vec<u64> = []
     // Only the very same stem scores a full 1.
-    for s in similar_in(pool, stem, { suffix, _ => allows(kind, ext, suffix) }) { if s.score == 1.0 { exact.push(s.at) } else { rest.push(s.at) } }
+    for s in similar_in(pools, stem, { suffix, _ => allows(kind, ext, suffix) }) { if s.score == 1.0 { exact.push(s.at) } else { rest.push(s.at) } }
     let home = missing.parent_str()
     exact.sort_by { a, b =>
         let near_a = files[a].parent_str() == home
@@ -98,10 +98,10 @@ priv fn same_name_with_fallbacks(ix: doclint.workspace.PathIndex, missing: docli
     found
 }
 
-/// Files of `pool` with a fallback extension whose dotted stem (`0.4.0` in `0.4.0.md`) is close
+/// Files of `pools` with a fallback extension whose dotted stem (`0.4.0` in `0.4.0.md`) is close
 /// to the full file name of `missing`.
-priv fn similar_dotted(pool: StemPool, missing: doclint.RepoPath, fallbacks: Vec<str>) -> Vec<u64> {
-    [s.at for s in similar_in(pool, missing.file_name(), { ext, has_dot => has_dot && !ext.is_empty() && fallbacks.contains(ext) })]
+priv fn similar_dotted(pools: Vec<StemPool>, missing: doclint.RepoPath, fallbacks: Vec<str>) -> Vec<u64> {
+    [s.at for s in similar_in(pools, missing.file_name(), { ext, has_dot => has_dot && !ext.is_empty() && fallbacks.contains(ext) })]
 }
 
 /// Where a missing link target may have gone. The stems are only compared when no file has the
@@ -117,10 +117,10 @@ priv fn all_candidates(run: Run, missing: doclint.RepoPath, kind: CandidateKind,
 
 /// The names to suggest from. Preparing them costs a pass over every file, so a run without a
 /// reference that may be missing leaves them out.
-priv fn suggestable_stems(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs) -> StemPool {
+priv fn suggestable_stems(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs) -> Vec<StemPool> needs { std.tasks.Tasks } {
     let is_needed = policy.custom_rules.any({ r => r is .PathRefs(_) })
         || docs.docs.any({ doc => doc.links.any({ link => link.outcome is .WikiUnresolved { .. } || repo_target(link.outcome) is .Some(.Missing(_)) }) })
-    new_stem_pool(ix.files, if is_needed { ix.remedy_files() } else { [] })
+    if is_needed { stem_pools(ix.files) } else { [] }
 }
 
 /// The first `MAX_SUGGESTIONS` of the files `ranked`, as text.

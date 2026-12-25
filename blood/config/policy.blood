@@ -160,15 +160,14 @@ pub fn RegistryRule.is_source(r: RegistryRule, index: doclint.RepoPath, path: do
 /// glob syntax is taken to match.
 pub fn RegistryRule.may_match_below(r: RegistryRule, index: doclint.RepoPath, dir: doclint.RepoPath) -> bool {
     let .Some(from) = anchor_end(r, index, dir) else { return false }
-    let below = doclint.text.tail(dir.as_str(), from)
-    for glob in r.sources.patterns { if reaches(glob.split("/"), below.split("/")) { return true } }
-    false
+    let below = doclint.text.pieces(doclint.text.tail(dir.as_str(), from), '/')
+    r.sources.patterns.any { glob => reaches(doclint.text.pieces(glob, '/'), below) }
 }
 
-priv fn reaches(segments: Vec<str>, names: Vec<str>) -> bool {
+priv fn reaches(segments: Vec<view str>, names: Vec<view str>) -> bool {
     for i in 0..names.len() {
         if i >= segments.len() { return false }
-        let s = segments[i].clone()
+        let s: view str = segments[i]
         if s == "**" || s.contains("{") { return true }
         let open = s.contains("*") || s.contains("?") || s.contains("[") || s.contains("\\")
         if !open && s != names[i] { return false }

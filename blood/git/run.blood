@@ -30,8 +30,8 @@ pub fn follow_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } fails { s
 }
 
 /// `path` below `root`, as Rust's `Path::join` spells it.
-pub fn on_disk(root: str, path: str) -> str {
-    if root.is_empty() { return path.clone() }
+pub fn on_disk(root: str, path: view str) -> str {
+    if root.is_empty() { return path.to_owned() }
     if root.ends_with("/") { "$root$path" } else { "$root/$path" }
 }
 
@@ -108,7 +108,7 @@ priv fn finish(move child: std.sys.IoChild, args: Vec<str>, move unwritten: Opti
     let status = std.sys.IoChild.close_exit(move child) catch { e => {
         fail GitError { message: "cannot read `git ${std.text.join(args, " ")}` output: ${io_text(e)}" }
     } }
-    let ran = Ran { status, stdout, stderr: doclint.text.trim(std.text.from_utf8_lossy(stderr)), unwritten }
+    let ran = Ran { status, stdout, stderr: doclint.text.trim(std.text.from_utf8_lossy(stderr)).to_owned(), unwritten }
     if unavailable(ran) is .Some(why) { fail GitError { message: why.clone() } }
     ran
 }

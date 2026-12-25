@@ -66,12 +66,12 @@ priv fn extract_exceptions(mut source: str, mut parsed: doclint.markdown.ParsedD
                 after: rest_of_line(source, bytes.to),
             }
             let excuse: Excuse = .Valid { rule: parse_exception(text, place, policy)?, line: .None } catch { d => .Defect(d) }
-            found.push(InlineException { text, position: parsed.line_index.position(source, bytes.from), excuse, bytes })
+            found.push(InlineException { text: text.to_owned(), position: parsed.line_index.position(source, bytes.from), excuse, bytes })
         }
     }
     for bytes in after_table_rows(source, parsed) {
         found.push(InlineException {
-            text: doclint.text.cut(source, bytes.from, bytes.to),
+            text: doclint.text.cut(source, bytes.from, bytes.to).to_owned(),
             position: parsed.line_index.position(source, bytes.from),
             excuse: .Defect(.AfterTableRow),
             bytes,
@@ -185,7 +185,7 @@ priv fn parse_exception(comment: str, place: CommentPlace, policy: doclint.confi
     let tail = doclint.text.trim(place.after)
     if !(tail.is_empty() || (place.in_table && tail == "|")) { fail .TrailingText }
     let (directive, names) = next_word(comment_content(comment))
-    if directive != DIRECTIVE { fail .UnknownDirective(directive) }
+    if directive != DIRECTIVE { fail .UnknownDirective(directive.to_owned()) }
     let (id, rest) = next_word(names)
     if id.is_empty() || id == "--" { fail .MissingRule }
     let (separator, reason) = next_word(rest)
@@ -196,10 +196,10 @@ priv fn parse_exception(comment: str, place: CommentPlace, policy: doclint.confi
     }
     for custom in policy.custom_rules {
         if rule_id(custom) != id { continue }
-        if custom is .Semantic(_) { fail .SemanticRule(id) }
-        return .Custom(id)
+        if custom is .Semantic(_) { fail .SemanticRule(id.to_owned()) }
+        return .Custom(id.to_owned())
     }
-    fail .UnknownRule(id)
+    fail .UnknownRule(id.to_owned())
 }
 
 priv fn rule_id(rule: doclint.config.CustomRule) -> str {
@@ -215,7 +215,7 @@ priv fn rule_id(rule: doclint.config.CustomRule) -> str {
 }
 
 /// First whitespace-delimited word of `text` and the trimmed rest.
-priv fn next_word(text: str) -> (str, str) {
+priv fn next_word(text: view str) -> (view str, view str) {
     let i: u64 = 0
     while i < text.len() {
         let d = std.text.decode_char(text, i)

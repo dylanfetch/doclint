@@ -126,14 +126,14 @@ priv fn compile_registry(raw: Node, move header: RuleHeader, context: str) -> Re
     let by_dir = dirs.is_some()
     let by_stem = raw.flag("match_by_stem", false)
     // A directory path never ends in `/`, so the slash would match nothing.
-    let glob = if dirs is .Some(d) { doclint.text.trim_end_matches(d, "/") } else { files ?? "" }
+    let glob = if dirs is .Some(d) { doclint.text.trim_end_matches(d, "/").to_owned() } else { files ?? "" }
     let key = if by_dir { "$context.source_dir_glob" } else { "$context.source_glob" }
     if index is .Each(_) && climbs(glob) {
         fail invalid(key, "glob `$glob` must stay below the directory of each index, which it is relative to under `index_glob`")
     }
     if by_dir && by_stem { fail invalid("$context.match_by_stem", "compares file stems, so it cannot be used with `source_dir_glob`") }
     let exclude: Vec<str> = []
-    for g in raw.list("exclude") { exclude.push(if by_dir { doclint.text.trim_end_matches(g, "/") } else { g.clone() }) }
+    for g in raw.list("exclude") { exclude.push(if by_dir { doclint.text.trim_end_matches(g, "/").to_owned() } else { g.clone() }) }
     RegistryRule {
         header: move header, index: move index,
         source: if by_dir { .Directory } else { .File { match_by_stem: by_stem } },

@@ -164,7 +164,7 @@ priv fn compile_field(raw: Node, context: str) -> FieldSpec fails { ConfigError 
 
 // Settings.
 
-priv fn prunable_dir(pattern: str) -> Option<str> {
+priv fn prunable_dir(pattern: view str) -> Option<view str> {
     let .Some(dir) = doclint.text.strip_suffix(pattern, "/**") else { return .None }
     if dir.is_empty() || dir == "**" { .None } else { .Some(dir) }
 }
@@ -174,7 +174,7 @@ priv fn compile_settings(raw: Node, lint_root: str) -> Settings fails { ConfigEr
     ignore.append_move(raw.list("extend_ignore"))
     let ignore_set = GlobList.compile(ignore, "settings.ignore")?
     let prunable: Vec<str> = []
-    for p in ignore_set.patterns { if prunable_dir(p) is .Some(dir) { prunable.push(dir) } }
+    for p in ignore_set.patterns { if prunable_dir(p) is .Some(dir) { prunable.push(dir.to_owned()) } }
     let mounts = compile_mounts(raw, lint_root)?
     let include_set = GlobList.compile(raw.texts("include") ?? default_include(), "settings.include")?
     let dir_prune_set = GlobList.compile(prunable, "settings.ignore")?
@@ -225,7 +225,7 @@ priv fn normalize_scheme(raw: str, setting: str) -> str fails { ConfigError } {
         if !(std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-') { ok = false }
     }
     if !ok { fail invalid(setting, "`$raw` is not a URL scheme such as `https`") }
-    s
+    s.to_owned()
 }
 
 priv fn compile_root_link_base(raw: Node) -> Option<doclint.RepoPath> fails { ConfigError } {

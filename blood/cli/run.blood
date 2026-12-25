@@ -20,7 +20,7 @@ pub fn write_output(out: str, exit: u8) -> u8 needs { std.sys.Process, std.sys.S
 
 /// Nothing is left to report to when standard error itself is closed.
 pub fn write_error(text: str) needs { std.sys.Stdio } {
-    let line = if text.ends_with("\n") { doclint.text.cut(text, 0, text.len() - 1) } else { text.clone() }
+    let line = doclint.text.strip_suffix(text, "\n") ?? text
     std.sys.Stdio.eprintln(line)
 }
 

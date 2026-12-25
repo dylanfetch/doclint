@@ -16,7 +16,7 @@ priv struct Run {
     policy: view doclint.config.CompiledPolicy
     ix: view doclint.workspace.PathIndex
     docs: view doclint.workspace.LoadedDocs
-    stems: StemPool
+    stems: Vec<StemPool>
 }
 
 /// One document under the built-in rules that apply to it.

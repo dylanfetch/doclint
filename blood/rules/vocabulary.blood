@@ -31,7 +31,7 @@ priv fn check_vocabulary(rule: doclint.config.VocabularyRule, entries: Vec<docli
         let written = doclint.text.cut(t.body, hit.at.from, hit.at.to)
         let prefer: view str = entries[hit.entry].prefer
         out.push(custom(rule.header, doc.path, Report {
-            position: search_position(t, doc, hit.at.from), identity: .TextMatch(written.clone()),
+            position: search_position(t, doc, hit.at.from), identity: .TextMatch(written.to_owned()),
             message: "`$written` is an avoided spelling of `$prefer`",
             remedy: "write `$prefer`",
         }))
@@ -127,7 +127,7 @@ priv fn glossary_items(doc: doclint.workspace.LoadedDoc) -> Vec<GlossaryItem> {
     for r in prose_lines(doc) {
         let rest = trimmed(doclint.text.cut(doc.source, r.from, r.to))
         if term_line(rest) is .Some(entry) {
-            term = entry.0.clone()
+            term = entry.0.to_owned()
             rest = entry.1.clone()
         }
         if term.is_empty() { continue }
@@ -135,7 +135,7 @@ priv fn glossary_items(doc: doclint.workspace.LoadedDoc) -> Vec<GlossaryItem> {
         if cut.is_none() { cut = doclint.text.split_once(rest, "*Avoid*:") }
         let .Some(parts) = cut else { continue }
         let avoid: Vec<str> = []
-        for spelling in parts.1.split(",") { avoid.push(trimmed(spelling)) }
+        for spelling in doclint.text.pieces(parts.1, ',') { avoid.push(trimmed(spelling).to_owned()) }
         out.push(GlossaryItem { offset: r.from, prefer: term.clone(), avoid })
     }
     out
@@ -143,7 +143,7 @@ priv fn glossary_items(doc: doclint.workspace.LoadedDoc) -> Vec<GlossaryItem> {
 
 /// Splits a `**Term**: rest` line, with or without a list marker, into the term and the text
 /// after its colon.
-priv fn term_line(line: str) -> Option<(str, str)> {
+priv fn term_line(line: view str) -> Option<(view str, view str)> {
     let marked = line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ")
     let item = trimmed(doclint.text.tail(line, if marked { 2 } else { 0 }))
     let .Some(bold) = doclint.text.strip_prefix(item, "**") else { return .None }

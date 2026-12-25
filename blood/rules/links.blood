@@ -173,7 +173,7 @@ priv fn check_wiki_fragment(v: Visit, target: doclint.workspace.LoadedDoc, link:
         .Heading(path) => {
             if heading_path_exists(target.parsed.headings, path) { return }
             for h in target.parsed.headings { if !h.is_ghost { known.push(h.text.clone()) } }
-            let leaf = match doclint.text.rfind(path, "#") { .Some(i) => doclint.text.tail(path, i + 1), .None => path.clone() }
+            let leaf: view str = match doclint.text.rfind(path, "#") { .Some(i) => doclint.text.tail(path, i + 1), .None => path }
             ("heading `$path`", fragment_remedy(trimmed(leaf), "heading", "#", known, target, at))
         }
         .Block(id) => {

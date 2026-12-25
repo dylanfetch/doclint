@@ -56,7 +56,7 @@ pub fn GlobList.compile(patterns: Vec<str>, context: str) -> GlobList fails { Co
         // `**` alone matches everything.
         if parsed.toks.len() == 1 && parsed.toks[0] is .PrefixDirs { push_any_bytes(mut program) } else { push_steps(mut program, parsed.toks) }
         out.programs.push(GlobProgram { steps: program, tail: literal_tail(parsed.toks) })
-        out.patterns.push(pattern)
+        out.patterns.push(pattern.to_owned())
     }
     out
 }

@@ -49,8 +49,8 @@ priv fn trailing_slash(o: doclint.workspace.LinkOutcome) -> bool {
 priv fn at_line(line: u64) -> doclint.Position { doclint.Position.at(line, 1) }
 
 /// First line of `s` as Rust's `str::lines` cuts it.
-priv fn first_line(s: str) -> str {
-    let .Some(end) = doclint.text.find_byte(s, '\n', 0) else { return s.clone() }
+priv fn first_line(s: view str) -> view str {
+    let .Some(end) = doclint.text.find_byte(s, '\n', 0) else { return s }
     let stop = if end > 0 && s.byte(end - 1) == '\r' { end - 1 } else { end }
     doclint.text.cut(s, 0, stop)
 }
@@ -68,7 +68,7 @@ priv fn excerpt(s: str) -> str {
     shown
 }
 
-priv fn trimmed(s: str) -> str { doclint.text.trim(s) }
+priv fn trimmed(s: view str) -> view str { doclint.text.trim(s) }
 
 /// Body lines of `doc` outside code blocks, line break included.
 priv fn prose_lines(doc: doclint.workspace.LoadedDoc) -> Vec<doclint.text.Range> {
@@ -94,14 +94,15 @@ priv fn path_text(p: doclint.RepoPath) -> str { p.as_str().to_owned() }
 
 /// Relative link from the directory of `from` to the file or directory `to`.
 priv fn relative_link(from: doclint.RepoPath, to: doclint.RepoPath) -> str {
-    let dirs: Vec<str> = match from.parent_str() { .Some(dir) => dir.split("/"), .None => [] }
-    let target = path_text(to).split("/")
+    let dirs = from.dirs()
+    let target = doclint.text.pieces(to.as_str(), '/')
     let shared: u64 = 0
     // The last segment of `to` is never a shared directory.
-    while shared < dirs.len() && shared + 1 < target.len() && dirs[shared] == target[shared] { shared += 1 }
-    let parts: Vec<str> = []
-    for _ in shared..dirs.len() { parts.push("..") }
-    for i in shared..target.len() { parts.push(target[i].clone()) }
-    std.text.join(parts, "/")
+    let same: u64 = 0
+    while shared < dirs.len() && shared + 1 < target.len() && dirs[shared] == target[shared] {
+        same += target[shared].len() + 1
+        shared += 1
+    }
+    "${"../".repeat(dirs.len() - shared)}${doclint.text.tail(to.as_str(), same)}"
 }
 

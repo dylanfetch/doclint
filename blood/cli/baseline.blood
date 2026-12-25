@@ -27,12 +27,12 @@ pub fn Baseline.parse(path: str, source: str) -> Baseline fails { CliError } {
     // As `str::lines`: a final newline ends the last record instead of starting one.
     if lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
     for i in 0..lines.len() {
-        let line = if doclint.text.strip_suffix(lines[i], "\r") is .Some(s) { s.clone() } else { lines[i].clone() }
+        let line = doclint.text.strip_suffix(lines[i], "\r") ?? lines[i]
         check_record(line) catch { e => {
             fail CliError { message: "malformed baseline `$path`, record ${i + 1}: ${e.message}; regenerate it with `--write-baseline`" }
         } }
         let seen = accepted.get_cloned(line) ?? 0
-        accepted.insert(line, seen + 1)
+        accepted.insert(line.to_owned(), seen + 1)
     }
     Baseline { accepted }
 }

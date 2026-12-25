@@ -87,7 +87,7 @@ priv fn candidate_words(rule: doclint.config.PathRefsRule, doc: doclint.workspac
     for span in doc.parsed.inline_code {
         let code = doclint.text.cut(doc.source, span.bytes.from, span.bytes.to)
         let inner = doclint.text.trim_end_matches(doclint.text.trim_start_matches(code, "`"), "`")
-        words.push(Word { at: span.bytes.from, shown: trimmed(inner) })
+        words.push(Word { at: span.bytes.from, shown: trimmed(inner).to_owned() })
     }
     if rule.fenced_flags.is_empty() { return words }
     for block in doc.parsed.code_blocks {
@@ -120,7 +120,7 @@ priv fn split_words(s: str, from: u64, to: u64) -> Vec<Word> {
             if doclint.text.is_space(d.c) { break }
             end += d.len
         }
-        out.push(Word { at, shown: doclint.text.cut(s, at, end) })
+        out.push(Word { at, shown: doclint.text.cut(s, at, end).to_owned() })
         at = doclint.text.skip_space(s, end, to)
     }
     out
@@ -167,7 +167,7 @@ priv fn shorthand(written: str, rule: doclint.config.PathRefsRule) -> Option<u64
 ///
 /// A prefix that does not end in `/` matches only at a path boundary, so `@app` covers `@app` and
 /// `@app/main.rs` but never `@app2/main.rs`.
-priv fn below_prefix(written: str, prefix: str) -> Option<str> {
+priv fn below_prefix(written: view str, prefix: str) -> Option<view str> {
     let .Some(rest) = doclint.text.strip_prefix(written, prefix) else { return .None }
     if prefix.ends_with("/") || rest.is_empty() { return .Some(rest) }
     doclint.text.strip_prefix(rest, "/")
@@ -219,7 +219,7 @@ priv fn without_location(word: str, rule: doclint.config.PathRefsRule) -> str {
     let (_, ext) = doclint.split_name(name)
     // As in `classify_path`, an explicit path may end in an extension without a letter.
     let explicit = short.is_some() || word.starts_with("./")
-    if !ext.is_empty() && (explicit || has_letter(ext)) { doclint.text.cut(word, 0, skip + end) } else { word.clone() }
+    if !ext.is_empty() && (explicit || has_letter(ext)) { doclint.text.cut(word, 0, skip + end).to_owned() } else { word.clone() }
 }
 
 /// Last component of `path` as Rust's `Path::file_name` reads it; `""` when it is none or `..`.
@@ -248,7 +248,7 @@ priv fn classify_path(written: str, file: doclint.RepoPath, rule: doclint.config
     let path = written.clone()
     if shorthand(written, rule) is .Some(i) {
         root = .Some(rule.prefix_roots[i].root.clone())
-        path = below_prefix(written, rule.prefix_roots[i].prefix) ?? ""
+        path = (below_prefix(written, rule.prefix_roots[i].prefix) ?? "").to_owned()
     }
     for c in path.chars() {
         let literal = c == '/' || c == '.' || c == '_' || c == '-' || c == '@' || c == '+' || c == '~'
