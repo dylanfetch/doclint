@@ -39,6 +39,9 @@ pub struct LinkFallbacks {
 pub struct Settings {
     pub include_set: GlobList
     pub ignore_set: GlobList
+    /// How many globs of `ignore_set` come from `ignore` or its defaults. The ones after them are
+    /// `extend_ignore`.
+    pub own_ignores: u64
     pub dir_prune_set: GlobList
     pub respect_gitignore: bool
     pub slugger: doclint.SluggerDialect
@@ -63,8 +66,16 @@ pub struct DocMatcher { pub files: Option<GlobList>, pub exclude: GlobList }
 /// Regex that must match a whole string.
 pub struct FullMatchRegex { pub source: str, pub regex: regex.Matcher }
 
-/// Rule codes a selector list resolved to.
-pub struct RuleSelection { pub select: Option<std.BTreeSet<str>>, pub ignore: std.BTreeSet<str> }
+/// One `ignore_rules` entry: the selector as written, and every rule code it names.
+pub struct IgnoreEntry { pub selector: str, pub rules: std.BTreeSet<str> }
+
+/// Rule codes a selector list resolved to. `ignore` keeps its entries in declaration order.
+pub struct RuleSelection { pub select: Option<std.BTreeSet<str>>, pub ignore: Vec<IgnoreEntry> }
+
+/// Place of an `ignore_rules` entry: the kind that lists it, `None` for `[settings]`, and its
+/// position in that list.
+@derive(Copy, Eq)
+pub struct PlacedIgnore { pub kind: Option<u64>, pub at: u64 }
 
 @derive(Copy, Eq)
 pub enum OffReason { IgnoredBySettings, IgnoredByKind, NotInSettingsSelect, NotInKindSelect, OptIn }

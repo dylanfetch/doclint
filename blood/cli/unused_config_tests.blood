@@ -1,0 +1,165 @@
+/// `--unused-config` on trees that exist only in memory.
+namespace doclint.cli
+
+/// Writes `files` below `/t` and reports what `config` holds in vain.
+priv fn unused_in(files: Vec<(str, str)>, config: str) -> UnusedConfig needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CliError, std.sys.IoError, std.NotFound } {
+    for f in files {
+        let at = "/t/${f.0}"
+        std.sys.Fs.make_dir_all(std.path.parent(at)?)?
+        std.sys.write_text(at, f.1)?
+    }
+    let policy = doclint.config.compile(config, "/t") catch { e => fail failed(e.message()) }
+    let selection = doclint.workspace.Selection.with_diff("/t", policy, [], .NotRequested) catch { e => fail failed(e.message()) }
+    provide { doclint.workspace.Sources.Disk("/t"), doclint.workspace.Paths.Disk("/t"), doclint.git.Ignores.Listed([]) } {
+        find_unused("/t", policy, mut selection)
+    }
+}
+
+/// The entries as `key name value: reason`, those nobody could judge behind a `?`.
+priv fn rows(u: UnusedConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in u.unused { out.push(row(e)) }
+    for e in u.unchecked { out.push("? ${row(e)}") }
+    out
+}
+
+priv fn row(e: Entry) -> str {
+    let out = e.key.clone()
+    if e.name is .Some(name) { out.push(" $name") }
+    if e.value is .Some(value) { out.push(" $value") }
+    "$out: ${Reason.message(e.why)}"
+}
+
+priv const NO_DOCUMENT: str = "matches no linted document"
+priv const NO_FINDING: str = "the rules it turns off would report nothing"
+priv const PATTERN: str = "[[rules.pattern]]\nid = 'p'\npattern = 'x'\n"
+priv const ARCHIVE: str = "[[kinds]]\nname = 'old'\nfiles = ['old/**']\nscope = 'archive'\n"
+
+/// Empty files.
+priv fn blank(names: Vec<str>) -> Vec<(str, str)> { [(name.clone(), "") for name in names] }
+
+test "each files glob and each kind is judged alone" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.tasks.PoolTasks } {
+        let files = blank(["docs/a.md", "docs/b.md", "src/a.rs"])
+        let docs = "[[kinds]]\nname = 'docs'\nfiles = ['docs/*.md']\n"
+        assert rows(unused_in(files, docs)?).is_empty()
+        // A file outside `include` is no document.
+        assert rows(unused_in(files, "[[kinds]]\nname = 'docs'\nfiles = ['docs/*.md', 'src/*.rs']\n")?) == ["kinds.files docs src/*.rs: $NO_DOCUMENT"]
+        let taken = "classifies no document: `exclude` or an earlier kind takes every one it matches"
+        assert rows(unused_in(files, "${docs}exclude = ['docs/**']\n")?) == ["kinds docs: $taken"]
+        assert rows(unused_in(files, "$docs[[kinds]]\nname = 'late'\nfiles = ['docs/a.md']\n")?) == ["kinds late: $taken"]
+    }
+}
+
+test "a rule that runs nowhere is unused unless it is off on purpose" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.tasks.PoolTasks } {
+        let files = blank(["docs/a.md", "old/a.md"])
+        let nowhere = "runs on no linted document once `exclude` and the kind of each document apply"
+        assert rows(unused_in(files, "$ARCHIVE${PATTERN}files = ['old/*.md']\n")?) == ["rules.pattern p: $nowhere"]
+        assert rows(unused_in(files, "${PATTERN}exclude = ['**']\n")?) == ["rules.pattern p: $nowhere"]
+        assert rows(unused_in(files, "$ARCHIVE$PATTERN")?).is_empty()
+        // Neither the rule nor its globs are reported when rule selection turns it off.
+        let typo = "${PATTERN}files = ['doc/*.md']\n"
+        let found = unused_in(files, typo)?
+        assert rows(found) == ["rules.pattern.files p doc/*.md: $NO_DOCUMENT"] && found.unused[0].why is .ListMatchesNoDocument
+        assert rows(unused_in(files, "[settings]\nselect = ['LNK']\n$typo")?).is_empty()
+        assert rows(unused_in(files, "[settings]\nignore_rules = ['p']\n$typo")?) == ["settings.ignore_rules p: $NO_FINDING"]
+    }
+}
+
+test "a registry rule is judged by its indexes" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.tasks.PoolTasks } {
+        let files = blank(["docs/index.md", "old/index.md"])
+        let cases: Vec<(str, bool)> = [
+            ("index = 'docs/index.md'", true), ("index_glob = 'docs/index.md'", true), ("index = 'docs/absent.md'", false),
+            ("index = 'old/index.md'", false), ("index_glob = 'pkg/*/index.md'", false),
+        ]
+        for (index, used) in cases {
+            let found = unused_in(files, "[[rules.registry]]\nid = 'r'\n$index\nsource_glob = 'docs/*.md'\n$ARCHIVE")?
+            assert found.unused.is_empty() == used
+            assert used || (found.unused.len() == 1 && found.unused[0].why is .HasNoIndex)
+        }
+    }
+}
+
+test "an ignored file counts when a check would read it" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.tasks.PoolTasks } {
+        let files = blank(["docs/index.md", "docs/draft.md", "wiki/a.md", "src/gen/a.rs", "target/a.md"])
+        let registry = "[[rules.registry]]\nid = 'r'\nindex = 'docs/index.md'\n"
+        let semantic = "[[rules.semantic]]\nid = 's'\ncriteria = { true = 'Bad.', false = 'Good.' }\nmode = "
+        let cases: Vec<(str, str, Option<Reason>)> = [
+            ("docs/draft.md", "", .None), ("target/**", "", .Some(.HidesNothing)), ("src", "", .Some(.HidesNothing)),
+            ("src/gen/**", "", .Some(.HidesUnreadFiles)),
+            ("src/gen/**", "${registry}source_glob = 'src/**/*.rs'\n", .None),
+            ("src/gen/**", "${registry}source_dir_glob = 'src/*'\n", .None),
+            ("src/gen/**", "${registry}source_glob = 'src/**/*.rs'\nexclude = ['src/gen/**']\n", .Some(.HidesUnreadFiles)),
+            ("src/gen/**", "[[rules.generated]]\nid = 'g'\nfiles = ['docs/index.md']\nstart_marker = 'a'\nend_marker = 'b'\nsource_glob = 'src/**/*.rs'\n", .None),
+            ("wiki/**", "[[rules.facts]]\nid = 'f'\nrequire_inbound_from = ['wiki/*.md']\n", .None),
+            ("wiki/**", "$semantic'linked_pair'\n", .None), ("wiki/**", "$semantic'doc'\n", .Some(.HidesUnreadFiles)),
+        ]
+        for (glob, rest, why) in cases {
+            let found = unused_in(files, "[settings]\ninclude = ['docs/**']\nextend_ignore = ['$glob']\n$rest")?
+            let ignores: Vec<Entry> = [e.clone() for e in found.unused if e.key == EXTEND_IGNORE]
+            match why {
+                .Some(expected) => { assert ignores.len() == 1 && ignores[0].why == expected && ignores[0].value == .Some(glob.clone()) }
+                .None => { assert ignores.is_empty() }
+            }
+        }
+        // A link may resolve to a file by an alias, an extension, or an index name.
+        for (setting, used) in [
+            ("link_extension_aliases = { '.html' = ['.md'] }", true), ("link_fallback_extensions = ['.md']", true),
+            ("link_index_files = ['a.md']", true), ("link_index_files = ['index.md']", false),
+        ] {
+            let found = unused_in(files, "[settings]\ninclude = ['docs/**']\nextend_ignore = ['wiki/**']\n$setting\n")?
+            assert found.unused.is_empty() == used
+        }
+    }
+}
+
+test "an ignored rule is needed only while it would find something" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("a.md", "[gone](gone.md)\n"), ("b/x.md", "Text.\n")]
+        let tone = "[[rules.semantic]]\nid = 'LNKtone'\nmode = 'doc'\ncriteria = { true = 'Bad.', false = 'Good.' }\n"
+        let cases: Vec<(str, Vec<str>)> = [
+            ("ignore_rules = ['LNK001']\n", []), ("ignore_rules = ['ALL']\n", []),
+            ("ignore_rules = ['LNK003', 'LNK001', 'STR']\n", ["LNK003: $NO_FINDING", "STR: $NO_FINDING"]),
+            // Each of two entries for one finding would look unneeded by itself.
+            ("ignore_rules = ['LNK001', 'LNK']\n", []),
+            ("select = ['STR']\nignore_rules = ['LNK001']\n", ["LNK001: $NO_FINDING"]),
+            ("ignore_rules = ['LNKtone', 'STR']\n$tone", ["STR: $NO_FINDING", "? LNKtone: it turns off `LNKtone`, which runs only with `--diff-base` or `--semantic`"]),
+        ]
+        for (config, expected) in cases {
+            let found: Vec<str> = [r.replace("settings.ignore_rules ", "") for r in rows(unused_in(files, "[settings]\n$config")?)]
+            assert found == expected
+        }
+        // An entry of a kind is judged by the documents of that kind.
+        let kinds = "[[kinds]]\nname = 'a'\nfiles = ['*.md']\nignore_rules = ['LNK001']\n[[kinds]]\nname = 'b'\nfiles = ['b/*']\nignore_rules = ['LNK001']\n"
+        assert rows(unused_in(files, kinds)?) == ["kinds.ignore_rules b LNK001: $NO_FINDING"]
+    }
+}
+
+test "ignored rules that depend on each other are judged together" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.tasks.PoolTasks } {
+        // `refs` leaves the missing link to `LNK001`, but only while that rule is on.
+        let missing: Vec<(str, str)> = [("a.md", "[`docs/gone.md`](docs/gone.md)\n")]
+        assert rows(unused_in(missing, "[settings]\nignore_rules = ['LNK001', 'refs']\n[[rules.path_refs]]\nid = 'refs'\n")?).is_empty()
+        // The exception is unused while `LNK003` is off.
+        let excused: Vec<(str, str)> = [("a.md", "<!-- doclint-disable-next-line LNK003 -- known -->\n[x](file:///srv/x.md)\n")]
+        assert rows(unused_in(excused, "[settings]\nignore_rules = ['EXC001', 'LNK003']\n")?) == [
+            "settings.ignore_rules EXC001: $NO_FINDING", "settings.ignore_rules LNK003: $NO_FINDING",
+        ]
+    }
+}
+
+test "the report reads the same in text and in JSON" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.tasks.PoolTasks } {
+        let refs = "[[rules.path_refs]]\nid = 'refs'\nprefix_roots = { 'in/' = 'docs', 'no/' = 'gone' }\n"
+        let found = unused_in([("docs/a.md", "Text.\n")], refs)?
+        assert found.verdict() == .Warn
+        assert found.to_text() == "rules.path_refs.prefix_roots (refs): `no/`: `gone` is not a directory\n  remedy: correct the directory, or remove the entry\nunused config: 1 entry (1 file)\n"
+        assert found.to_json().contains("\"key\": \"rules.path_refs.prefix_roots\",\n      \"name\": \"refs\",\n      \"value\": \"no/\",\n      \"reason\": \"`gone` is not a directory\"")
+        let clean = unused_in([("docs/a.md", "Text.\n")], "")?
+        assert clean.verdict() == .Pass && clean.to_text() == "unused config: 0 entries (1 file)\n"
+        assert !clean.to_json().contains("unchecked")
+    }
+}

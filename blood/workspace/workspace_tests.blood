@@ -26,7 +26,7 @@ priv fn test_policy() -> doclint.config.CompiledPolicy fails { doclint.config.Co
     doclint.config.CompiledPolicy {
         settings: doclint.config.Settings {
             include_set: test_globs(["**/*.md"])?, ignore_set: test_globs([".git/**", "node_modules/**"])?,
-            dir_prune_set: test_globs([".git", "node_modules"])?, respect_gitignore: false,
+            own_ignores: 2, dir_prune_set: test_globs([".git", "node_modules"])?, respect_gitignore: false,
             slugger: .Gfm, duplicate_heading_slugs: .Suffix,
             admonition_tab_files: test_globs([])?, jsx_component_files: test_globs([])?,
             external_schemes: schemes, reserved_heading_ids: std.BTreeSet.new(), root_link_base: .None,
@@ -34,7 +34,7 @@ priv fn test_policy() -> doclint.config.CompiledPolicy fails { doclint.config.Co
             link_fallbacks: doclint.config.LinkFallbacks { extensions: [], index_files: [], aliases: std.BTreeMap.new() },
             file_url_roots: [], ignore_unmounted_file_urls: [], baseline: .None,
         },
-        selection: doclint.config.RuleSelection { select: .None, ignore: std.BTreeSet.new() },
+        selection: doclint.config.RuleSelection { select: .None, ignore: [] },
         kinds: [], custom_rules: [],
     }
 }

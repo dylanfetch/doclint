@@ -4,15 +4,20 @@ namespace doclint.rules
 
 /// Every finding in `files`, which are sorted, under `config`.
 priv fn lint_texts(config: str, files: Vec<(str, str)>, ignored: Vec<str>) -> Vec<str> needs { std.tasks.Tasks } fails { RulesError } {
+    let checked = check_texts(config, files, ignored)?
+    checked.findings.sort()
+    ["${f.code.code()} ${doclint.format_location(f.file, f.position)}" for f in checked.findings]
+}
+
+priv fn check_texts(config: str, files: Vec<(str, str)>, ignored: Vec<str>) -> Checked needs { std.tasks.Tasks } fails { RulesError } {
     let policy = doclint.config.compile(config, ".") catch { e => fail .Config(e) }
     let names: Vec<str> = [f.0.clone() for f in files]
     let selection = doclint.workspace.Selection.from_inventory(policy, at_paths(names), [], .None, .NotRequested, [])
     provide {
         doclint.workspace.Sources.Listed(files.clone()), doclint.workspace.Paths.Listed(move names), doclint.git.Ignores.Listed(ignored.clone())
     } {
-        let linted = lint(policy, mut selection)?
-        linted.checked.findings.sort()
-        ["${f.code.code()} ${doclint.format_location(f.file, f.position)}" for f in linted.checked.findings]
+        let Linted { checked, .. } = lint(policy, mut selection)?
+        checked
     }
 }
 
@@ -25,6 +30,28 @@ test "a tree of texts is linted like a tree on disk" {
         ]
         let config = "[[rules.path_refs]]\nid = \"paths\"\n"
         assert lint_texts(config, files, ["out/gen.rs"])? == ["LNK001 a.md:3:1", "LNK001 a.md:3:17", "LNK002 a.md:3:49", "paths b.md:3:14"]
+    }
+}
+
+test "skipped file URLs count only where LNK003 would report them" {
+    provide { std.tasks.PoolTasks } {
+        let skipped = "[x](file://offline/x.md)\n"
+        let files: Vec<(str, str)> = [
+            ("docs/live.md", "[one](file://offline/a.md) [again](file://offline/a.md)\n\n[mounted](file:///repo/ref/extra.md#top) [reported](file://server/a.md)\n"),
+            ("docs/old.md", skipped.clone()), ("docs/quiet.md", skipped),
+            // Loaded for its anchors, but not a lint target.
+            ("ref/extra.md", "# Top\n\n[x](file://offline/x.md)\n"),
+        ]
+        let settings = "include = ['docs/**']\nignore_unmounted_file_urls = ['file://offline']\nfile_url_roots = { '/repo' = '.' }\n"
+        let kinds = "[[kinds]]\nname = 'quiet'\nfiles = ['docs/quiet.md']\nignore_rules = ['LNK003']\n[[kinds]]\nname = 'old'\nfiles = ['docs/old.md']\nscope = 'archive'\n"
+        let cases: Vec<(str, u64, u64)> = [
+            ("[settings]\n$settings$kinds", 2, 1), ("[settings]\n$settings", 4, 1),
+            ("[settings]\nignore_rules = ['LNK003']\n$settings$kinds", 0, 0),
+        ]
+        for (config, count, found) in cases {
+            let checked = check_texts(config, files, [])?
+            assert checked.skipped_links == count && checked.findings.len() == found
+        }
     }
 }
 

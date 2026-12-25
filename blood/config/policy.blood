@@ -24,6 +24,11 @@ pub fn DocMatcher.matches(m: DocMatcher, path: doclint.RepoPath) -> bool {
     !m.exclude.matches(path)
 }
 
+/// Globs of `files` that match none of `paths`; `exclude` plays no part.
+pub fn DocMatcher.unmatched_files(m: DocMatcher, paths: [doclint.RepoPath]) -> Vec<str> {
+    match m.files { .Some(files) => files.unmatched(paths), .None => [] }
+}
+
 priv fn DocMatcher.restriction(m: DocMatcher) -> Option<str> {
     let parts: Vec<str> = []
     if m.files is .Some(files) { parts.push("files: ${std.text.join(files.patterns, ", ")}") }
@@ -48,10 +53,62 @@ pub fn DocPolicy.custom_applies(d: DocPolicy, p: CompiledPolicy, rule: u64, path
     applies_to(p.custom_rules[rule], path) && activity(p, .Custom(rule), d.kind) is .Active
 }
 
+/// Whether custom rule number `rule` is on for some kind of document, whatever its path.
 pub fn CompiledPolicy.custom_can_run(p: CompiledPolicy, rule: u64) -> bool {
-    if activity(p, .Custom(rule), .None) is .Active { return true }
-    for i in 0..p.kinds.len() { if activity(p, .Custom(rule), .Some(i)) is .Active { return true } }
-    false
+    p.places().any { kind => activity(p, .Custom(rule), kind) is .Active }
+}
+
+/// Unclassified documents, then each kind.
+priv fn CompiledPolicy.places(p: CompiledPolicy) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = [.None]
+    for i in 0..p.kinds.len() { out.push(.Some(i)) }
+    out
+}
+
+/// Whether `select` or `ignore_rules` turns custom rule number `rule` off wherever it could run.
+pub fn CompiledPolicy.custom_is_deselected(p: CompiledPolicy, rule: u64) -> bool { deselected(p, .Custom(rule)).is_some() }
+
+/// Every `ignore_rules` entry: of `[settings]`, then of each kind.
+pub fn CompiledPolicy.ignore_entries(p: CompiledPolicy) -> Vec<PlacedIgnore> {
+    let out: Vec<PlacedIgnore> = []
+    for kind in p.places() { for at in 0..p.selection_of(kind).ignore.len() { out.push(PlacedIgnore { kind, at }) } }
+    out
+}
+
+pub fn CompiledPolicy.ignore_entry(p: CompiledPolicy, e: PlacedIgnore) -> view IgnoreEntry from { p } {
+    match e.kind { .Some(i) => p.kinds[i].selection.ignore[e.at], .None => p.selection.ignore[e.at] }
+}
+
+priv fn CompiledPolicy.selection_of(p: CompiledPolicy, kind: Option<u64>) -> view RuleSelection from { p } {
+    match kind { .Some(i) => p.kinds[i].selection, .None => p.selection }
+}
+
+/// This policy as if its config did not have the `ignore_rules` entries `left_out`.
+pub fn CompiledPolicy.without_ignores(p: CompiledPolicy, left_out: Vec<PlacedIgnore>) -> CompiledPolicy {
+    let out = p.clone()
+    for kind in p.places() {
+        let list = p.selection_of(kind).ignore
+        let kept: Vec<IgnoreEntry> = [list[at].clone() for at in 0..list.len() if !left_out.contains(PlacedIgnore { kind, at })]
+        match kind { .Some(i) => { out.kinds[i].selection.ignore = kept }, .None => { out.selection.ignore = kept } }
+    }
+    out
+}
+
+/// The first rule of `entry` that runs under this policy for a kind of document `kind` covers, and
+/// that `whole_tree_settles` does not hold for. `None` covers every document.
+pub fn CompiledPolicy.unsettled_rule_of(p: CompiledPolicy, entry: IgnoreEntry, kind: Option<u64>) -> Option<str> {
+    for code in entry.rules.to_vec_cloned() {
+        if p.whole_tree_settles(code) { continue }
+        let subject = p.subject_named(code) ?? continue
+        if p.places().any({ place => (kind.is_none() || kind == place) && activity(p, subject, place) is .Active }) { return .Some(code.clone()) }
+    }
+    .None
+}
+
+priv fn CompiledPolicy.subject_named(p: CompiledPolicy, code: str) -> Option<Subject> {
+    if doclint.BuiltinRule.from_code(code) is .Some(rule) { return .Some(.Builtin(rule)) }
+    for i in 0..p.custom_rules.len() { if p.custom_rules[i].header().id == code { return .Some(.Custom(i)) } }
+    .None
 }
 
 /// Whether a deterministic check of the whole tree finds everything the rule `code` could report. A
@@ -104,14 +161,16 @@ priv fn configured_for(p: CompiledPolicy, s: Subject, kind: Option<u64>) -> bool
     }
 }
 
+priv fn RuleSelection.ignores(s: RuleSelection, code: str) -> bool { s.ignore.any { entry => entry.rules.contains(code) } }
+
 priv fn activity(p: CompiledPolicy, s: Subject, kind: Option<u64>) -> Activity {
     let scope: doclint.DocScope = match kind { .Some(i) => p.kinds[i].scope, .None => .Live }
     if required_scope(s) != scope { return .OutOfScope }
     if !configured_for(p, s, kind) { return .Unconfigured }
     let code = subject_code(p, s)
-    if p.selection.ignore.contains(code) { return .Off(.IgnoredBySettings) }
+    if p.selection.ignores(code) { return .Off(.IgnoredBySettings) }
     if kind is .Some(i) {
-        if p.kinds[i].selection.ignore.contains(code) { return .Off(.IgnoredByKind) }
+        if p.kinds[i].selection.ignores(code) { return .Off(.IgnoredByKind) }
         if p.kinds[i].selection.select is .Some(set) {
             return if set.contains(code) { .Active } else { .Off(.NotInKindSelect) }
         }
@@ -133,6 +192,13 @@ pub fn SemanticContext.mode(c: SemanticContext) -> doclint.SemanticMode {
         .Doc => .Doc, .Diff => .Diff, .LinkedPair { .. } => .LinkedPair,
         .SharedEntityPair { .. } => .SharedEntityPair, .ClaimCitation { .. } => .ClaimCitation,
     }
+}
+
+/// Whether some link could resolve to a file named `name` only through an alternative.
+pub fn LinkFallbacks.may_resolve_to(f: LinkFallbacks, name: str) -> bool {
+    let found = f.index_files.contains(name) || f.extensions.any({ ext => name.ends_with(ext) })
+    f.aliases.for_each { _, sources => if sources.any({ ext => name.ends_with(ext) }) { found = true } }
+    found
 }
 
 // Registry anchoring.
@@ -288,56 +354,60 @@ priv fn fact_summary(c: FactCheck) -> str {
 /// Conditions beyond rule selection under which the rule runs.
 priv fn conditions_of(r: CustomRule) -> Vec<str> {
     let out: Vec<str> = []
-    let docs: Option<str> = match r {
-        .Pattern(x) => x.docs.restriction(), .Vocabulary(x) => x.docs.restriction(),
-        .PathRefs(x) => x.docs.restriction(), .Generated(x) => x.docs.restriction(),
-        .Facts(x) => x.docs.restriction(), .Semantic(x) => x.docs.restriction(), .Registry(_) => .None,
-    }
     if r is .Semantic(x) { out.push(if x.context.mode() == .Diff { "requires --semantic and --diff-base" } else { "requires --semantic" }) }
     if r is .Registry(x) {
         out.push(match x.index { .One(i) => "index: ${i.as_str()}", .Each(g) => "index_glob: ${std.text.join(g.patterns, ", ")}" })
         if !x.exclude.is_empty() { out.push("exclude: ${std.text.join(x.exclude.patterns, ", ")}") }
     }
-    if docs is .Some(d) { out.push(d.clone()) }
+    if r.docs() is .Some(docs) { if docs.restriction() is .Some(d) { out.push(d.clone()) } }
     out
 }
 
+/// The one document a rule can run on, when the config names it.
 priv fn single_index(p: CompiledPolicy, s: Subject) -> Option<doclint.RepoPath> {
     let .Custom(i) = s else { return .None }
     let .Registry(r) = p.custom_rules[i] else { return .None }
     match r.index { .One(index) => .Some(index.clone()), .Each(_) => .None }
 }
 
-priv fn summarize(p: CompiledPolicy, s: Subject, move conditions: Vec<str>) -> RuleState {
+/// Why rule selection turns `s` off, or `None` when some kind of document leaves it on, or when only
+/// a scope or missing kind configuration keeps it from running.
+priv fn deselected(p: CompiledPolicy, s: Subject) -> Option<OffReason> {
     // A registry with one index only runs there. Other kinds cannot enable it.
+    let places: Vec<Option<u64>> = match single_index(p, s) { .Some(index) => [p.for_doc(index).kind], .None => p.places() }
+    let first: Option<OffReason> = .None
+    for kind in places {
+        match activity(p, s, kind) {
+            .Active => { return .None }
+            .Off(reason) => if first.is_none() { first = .Some(reason) },
+            .OutOfScope | .Unconfigured => {}
+        }
+    }
+    first
+}
+
+priv fn summarize(p: CompiledPolicy, s: Subject, move conditions: Vec<str>) -> RuleState {
+    if deselected(p, s) is .Some(reason) { return .Off { reason: reason.message() } }
     if single_index(p, s) is .Some(index) {
         let doc = p.for_doc(index)
-        return match activity(p, s, doc.kind) {
-            .OutOfScope | .Unconfigured => .Off { reason: "registry index has scope `${doc.scope(p).name()}`" },
-            .Off(reason) => .Off { reason: reason.message() },
-            .Active => .Conditional { detail: std.text.join(conditions, "; ") },
-        }
+        if activity(p, s, doc.kind) is .Active { return .Conditional { detail: std.text.join(conditions, "; ") } }
+        return .Off { reason: "registry index has scope `${doc.scope(p).name()}`" }
     }
     let unclassified = false
     let active: Vec<str> = []
     let off: Vec<str> = []
-    let first: Option<OffReason> = .None
     let other_scope = false
     for k in 0..p.kinds.len() + 1 {
         let kind: Option<u64> = if k == 0 { .None } else { .Some(k - 1) }
         match activity(p, s, kind) {
             .Active => if k == 0 { unclassified = true } else { active.push(p.kinds[k - 1].name.clone()) },
-            .Off(reason) => {
-                if first.is_none() { first = .Some(reason) }
-                if k > 0 { off.push(p.kinds[k - 1].name.clone()) }
-            }
+            .Off(_) => if k > 0 { off.push(p.kinds[k - 1].name.clone()) },
             .OutOfScope => if configured_for(p, s, kind) { other_scope = true },
             .Unconfigured => {}
         }
     }
     let scope = required_scope(s).name()
     if !unclassified && active.is_empty() {
-        if first is .Some(reason) { return .Off { reason: reason.message() } }
         let unconfigured: Option<str> = match s { .Builtin(r) => r.spec().kind_requirement.off_reason(other_scope), .Custom(_) => .None }
         return .Off { reason: unconfigured ?? "no kind has scope `$scope`" }
     }

@@ -69,9 +69,25 @@ pub fn GlobList.compile_non_empty(patterns: Vec<str>, context: str) -> GlobList 
 pub fn GlobList.matches(g: GlobList, path: doclint.RepoPath) -> bool { g.matches_str(path.as_str()) }
 
 pub fn GlobList.matches_str(g: GlobList, path: str) -> bool {
-    for program in g.programs { if ends_in(path, program.tail) && runs_through(program.steps, path) { return true } }
-    false
+    g.programs.any { program => program.accepts(path) }
 }
+
+/// The first `count` patterns alone.
+pub fn GlobList.first(g: GlobList, count: u64) -> GlobList {
+    GlobList { patterns: [g.patterns[i].clone() for i in 0..count], programs: [g.programs[i].clone() for i in 0..count] }
+}
+
+/// Patterns that match none of `paths`, in declaration order.
+pub fn GlobList.unmatched(g: GlobList, paths: [doclint.RepoPath]) -> Vec<str> {
+    [g.patterns[i].clone() for i in 0..g.patterns.len() if !paths.any({ path => g.programs[i].accepts(path.as_str()) })]
+}
+
+/// Positions, from `first` on, of the patterns that match `path`.
+pub fn GlobList.matching_from(g: GlobList, first: u64, path: doclint.RepoPath) -> Vec<u64> {
+    [i for i in first..g.programs.len() if g.programs[i].accepts(path.as_str())]
+}
+
+priv fn GlobProgram.accepts(program: GlobProgram, path: str) -> bool { ends_in(path, program.tail) && runs_through(program.steps, path) }
 
 priv struct GlobBad { why: str }
 
@@ -370,6 +386,15 @@ test "globs follow globset with literal separators" {
     assert hit("${std.text.repeat("{a,b}", 40)}.md", "${std.text.repeat("ab", 20)}.md")?
     assert !hit("${std.text.repeat("*a", 40)}b", "${std.text.repeat("a", 200)}cb")?
     assert hit("\\*.md", "*.md")? && !hit("\\*.md", "a.md")?
+}
+
+test "every glob is matched on its own" {
+    let globs = GlobList.compile(["docs/*.md", "doc/*.md", "**/a.md"], "t")?
+    let paths: Vec<doclint.RepoPath> = [doclint.RepoPath.parse("docs/a.md")?]
+    // One path may match several globs.
+    assert globs.unmatched(paths) == ["doc/*.md"] && globs.unmatched([]).len() == 3
+    assert globs.matching_from(0, paths[0]) == [0, 2] && globs.matching_from(1, paths[0]) == [2]
+    assert globs.first(1).patterns == ["docs/*.md"] && !globs.first(1).matches_str("x/a.md")
 }
 
 test "malformed globs say why" {

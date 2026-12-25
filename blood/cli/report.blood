@@ -139,15 +139,12 @@ priv fn execution_of(p: doclint.config.CompiledPolicy, row: doclint.config.RuleI
 /// Files a rule runs on: targets it applies to, changed frozen paths for `FRZ001`, or the
 /// selected indexes of a registry rule.
 priv fn subjects(p: doclint.config.CompiledPolicy, s: doclint.workspace.Selection, row: doclint.config.RuleInfo) -> Vec<doclint.RepoPath> {
+    if row.custom is .Some(i) { return s.documents_of(p, i) }
     let out: Vec<doclint.RepoPath> = []
     if row.builtin is .Some(rule) {
         for path in if rule == .Frz001 { s.frozen_changed.clone() } else { s.targets.clone() } {
             if p.for_doc(path).builtin_applies(p, rule) { out.push(path.clone()) }
         }
-    }
-    if row.custom is .Some(i) {
-        if p.custom_rules[i] is .Registry(_) { return s.registries.get_cloned(row.id) ?? [] }
-        for path in s.targets { if p.for_doc(path).custom_applies(p, i, path) { out.push(path.clone()) } }
     }
     out
 }

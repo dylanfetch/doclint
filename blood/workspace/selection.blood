@@ -182,6 +182,21 @@ priv fn touched_dirs(evidence: Vec<doclint.RepoPath>, inventory: Vec<doclint.Rep
     out
 }
 
+/// Every file below `root`, and every link whose target cannot be examined, that is not ignored once
+/// `settings.extend_ignore` is left out, in order.
+pub fn files_without_extend_ignore(root: str, settings: doclint.config.Settings) -> Vec<doclint.RepoPath> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { WorkspaceError } {
+    let own = settings.without_extend_ignore()
+    let (files, unresolved) = Walker.new(root, own)?.walk(own)?
+    merge_paths(sort_unique(move files), sort_unique(move unresolved))
+}
+
+/// Selected files custom rule number `rule` runs on: the targets it applies to, or the indexes
+/// selected for a registry rule, which under a diff base need not be targets.
+pub fn Selection.documents_of(s: Selection, policy: doclint.config.CompiledPolicy, rule: u64) -> Vec<doclint.RepoPath> {
+    if policy.custom_rules[rule] is .Registry(x) { return s.registries.get_cloned(x.header.id) ?? [] }
+    [path.clone() for path in s.targets if policy.for_doc(path).custom_applies(policy, rule, path)]
+}
+
 /// Fails when no document was selected: for a run nothing narrowed, where a mistyped
 /// `settings.include` would otherwise pass without checking anything.
 pub fn Selection.require_targets(s: Selection, policy: doclint.config.CompiledPolicy) fails { WorkspaceError } {

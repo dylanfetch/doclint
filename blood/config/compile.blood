@@ -48,29 +48,34 @@ priv fn set_of(values: Vec<str>) -> std.BTreeSet<str> {
     out
 }
 
-/// Resolves selectors as `ALL`, then an exact rule ID, then an ID prefix.
-priv fn resolve_selectors(selectors: Vec<str>, universe: Vec<str>, context: str) -> std.BTreeSet<str> fails { ConfigError } {
-    let out: std.BTreeSet<str> = std.BTreeSet.new()
-    for sel in selectors {
-        if sel.is_empty() { fail invalid(context, "selector must not be empty") }
-        let exact = false
-        for id in universe { if id == sel { exact = true } }
-        let matched = false
-        for id in universe {
-            let hit = sel == doclint.RESERVED_ALL_SELECTOR || (if exact { id == sel } else { id.starts_with(sel) })
-            if hit { let _ = out.insert(id.clone()); matched = true }
-        }
-        if !matched {
-            fail invalid(context, "selector `$sel` matches no built-in or custom rule; use `ALL`, a rule ID, or an ID prefix (see `doclint rules`)")
-        }
+/// Resolves a selector as `ALL`, then an exact rule ID, then an ID prefix.
+priv fn resolve_selector(sel: str, universe: Vec<str>, context: str) -> std.BTreeSet<str> fails { ConfigError } {
+    if sel.is_empty() { fail invalid(context, "selector must not be empty") }
+    let exact = universe.contains(sel)
+    let named: Vec<str> = [
+        id.clone() for id in universe
+        if sel == doclint.RESERVED_ALL_SELECTOR || (if exact { id == sel } else { id.starts_with(sel) })
+    ]
+    if named.is_empty() {
+        fail invalid(context, "selector `$sel` matches no built-in or custom rule; use `ALL`, a rule ID, or an ID prefix (see `doclint rules`)")
     }
-    out
+    set_of(named)
 }
 
 priv fn compile_selection(raw: Node, universe: Vec<str>, context: str) -> RuleSelection fails { ConfigError } {
     let select: Option<std.BTreeSet<str>> = .None
-    if raw.texts("select") is .Some(list) { select = .Some(resolve_selectors(list, universe, "$context.select")?) }
-    RuleSelection { select, ignore: resolve_selectors(raw.list("ignore_rules"), universe, "$context.ignore_rules")? }
+    if raw.texts("select") is .Some(list) {
+        let codes: std.BTreeSet<str> = std.BTreeSet.new()
+        for sel in list { for id in resolve_selector(sel, universe, "$context.select")?.to_vec_cloned() { codes.insert(id.clone()) } }
+        select = .Some(codes)
+    }
+    RuleSelection {
+        select,
+        ignore: [
+            IgnoreEntry { selector: sel.clone(), rules: resolve_selector(sel, universe, "$context.ignore_rules")? }
+            for sel in raw.list("ignore_rules")
+        ],
+    }
 }
 
 priv fn compile_docs(raw: Node, context: str) -> DocMatcher fails { ConfigError } {
@@ -168,14 +173,24 @@ priv fn prunable_dir(pattern: view str) -> Option<view str> {
     if dir.is_empty() || dir == "**" { .None } else { .Some(dir) }
 }
 
+priv fn prune_globs(ignore_set: GlobList) -> Vec<str> { [dir.to_owned() for p in ignore_set.patterns if prunable_dir(p) is .Some(dir)] }
+
+/// These settings as if `extend_ignore` were empty.
+pub fn Settings.without_extend_ignore(s: Settings) -> Settings {
+    let out = s.clone()
+    out.ignore_set = s.ignore_set.first(s.own_ignores)
+    out.dir_prune_set = s.dir_prune_set.first(prune_globs(out.ignore_set).len())
+    out
+}
+
 priv fn compile_settings(raw: Node, lint_root: str) -> Settings fails { ConfigError } {
     let ignore = raw.texts("ignore") ?? default_ignore()
+    let own_ignores = ignore.len()
     ignore.append_move(raw.list("extend_ignore"))
     let ignore_set = GlobList.compile(ignore, "settings.ignore")?
-    let prunable: Vec<str> = [dir.to_owned() for p in ignore_set.patterns if prunable_dir(p) is .Some(dir)]
     let mounts = compile_mounts(raw, lint_root)?
     let include_set = GlobList.compile(raw.texts("include") ?? default_include(), "settings.include")?
-    let dir_prune_set = GlobList.compile(prunable, "settings.ignore")?
+    let dir_prune_set = GlobList.compile(prune_globs(ignore_set), "settings.ignore")?
     let admonition_tab_files = GlobList.compile(raw.list("admonition_tab_files"), "settings.admonition_tab_files")?
     let jsx_component_files = GlobList.compile(raw.list("jsx_component_files"), "settings.jsx_component_files")?
     let external_schemes = compile_schemes(raw)?
@@ -191,7 +206,7 @@ priv fn compile_settings(raw: Node, lint_root: str) -> Settings fails { ConfigEr
         baseline = .Some(repo_path(b, "settings.baseline")?)
     }
     Settings {
-        include_set, ignore_set, dir_prune_set, admonition_tab_files, jsx_component_files, external_schemes,
+        include_set, ignore_set, own_ignores, dir_prune_set, admonition_tab_files, jsx_component_files, external_schemes,
         root_link_base, generated_targets, link_fallbacks, baseline,
         respect_gitignore: raw.flag("respect_gitignore", false),
         slugger: doclint.SluggerDialect.from_name(raw.text("slugger") ?? "") ?? .Gfm,
@@ -373,4 +388,31 @@ priv fn compile_exemptions(raw: Node, mounts: Vec<FileUrlMount>) -> Vec<str> fai
     }
     out.sort_by { a, b => longest_first(a, b) }
     out
+}
+
+test "node_modules is ignored at any depth, and the other defaults at the lint root" {
+    let s = compile("", ".")?.settings
+    for dir in ["node_modules", "packages/a/node_modules"] {
+        // A file of that name is kept.
+        assert s.dir_prune_set.matches_str(dir) && s.ignore_set.matches_str("$dir/pkg/README.md") && !s.ignore_set.matches_str(dir)
+    }
+    assert !s.ignore_set.matches_str("docs/my_node_modules/a.md")
+    for dir in ["build", "dist", "target"] { assert s.ignore_set.matches_str("$dir/a.md") && !s.ignore_set.matches_str("docs/$dir/a.md") }
+}
+
+test "the settings know what extend_ignore adds" {
+    let s = compile("[settings]\nextend_ignore = ['vendor/**', 'docs/*.tmp.md']\n", ".")?.settings
+    let own = s.without_extend_ignore()
+    assert s.dir_prune_set.matches_str("vendor") && !own.dir_prune_set.matches_str("vendor") && own.dir_prune_set.matches_str("target")
+    assert own.ignore_set.patterns == default_ignore() && s.ignore_set.patterns.len() == own.ignore_set.patterns.len() + 2
+}
+
+test "each ignore_rules entry keeps its own rules" {
+    let p = compile("[settings]\nignore_rules = ['LNK003', 'STR']\n[[kinds]]\nname = 'k'\nfiles = ['*.md']\nignore_rules = ['ALL']\n", ".")?
+    let shown: Vec<str> = [p.ignore_entry(e).selector.clone() for e in p.ignore_entries()]
+    assert shown == ["LNK003", "STR", "ALL"]
+    let rules: view std.BTreeSet<str> = p.selection.ignore[1].rules
+    assert rules.contains("STR001") && !rules.contains("LNK003")
+    let left = p.without_ignores([PlacedIgnore { kind: .None, at: 0 }, PlacedIgnore { kind: .Some(0), at: 0 }])
+    assert left.selection.ignore.len() == 1 && left.kinds[0].selection.ignore.is_empty()
 }
