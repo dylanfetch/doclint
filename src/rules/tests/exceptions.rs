@@ -1,29 +1,14 @@
 //! Inline exceptions and `EXC001`.
 
-use super::{NONE, TempTree, try_lint};
-use crate::{CheckReport, MemoryCheckOptions, MemorySnapshot, check_memory};
+use super::{NONE, TempTree, memory_report, try_lint};
+use crate::{MemoryCheckOptions, MemorySnapshot, check_memory};
 
 const VOCAB: &str = "[[rules.vocabulary]]\nid = 'terms'\n\
                      terms = [{ prefer = 'lockfile', avoid = ['lock file'] }]\n";
 
-fn report(documents: &[(&str, &str)], config: &str) -> CheckReport {
-    let documents = documents.iter();
-    let tree = MemorySnapshot {
-        documents: documents
-            .map(|&(path, text)| (path.to_owned(), text.to_owned()))
-            .collect(),
-        assets: Vec::new(),
-    };
-    let options = MemoryCheckOptions {
-        config_toml: config.to_owned(),
-        baseline: None,
-    };
-    check_memory(tree, &options).expect("check")
-}
-
 /// Findings of `a.md` alone as `CODE location`, and the excused count.
 fn check(source: &str, config: &str) -> (Vec<String>, usize) {
-    let report = report(&[("a.md", source)], config);
+    let report = memory_report(&[("a.md", source)], config);
     let line = |finding: &crate::Finding| {
         let at = finding.location_display();
         let at = at.strip_prefix("a.md").unwrap_or(&at);
@@ -110,7 +95,7 @@ fn exceptions_are_no_document_content() {
     // Nor does a wikilink in one list a registry file.
     let config = "[[rules.registry]]\nid = 'index'\nindex = 'a.md'\nsource_glob = 'docs/*.md'\n";
     let source = "<!-- doclint-disable-next-line LNK001 -- see [[b]] -->\n[x](gone.md)\n";
-    let report = report(&[("a.md", source), ("docs/b.md", "B.\n")], config);
+    let report = memory_report(&[("a.md", source), ("docs/b.md", "B.\n")], config);
     let messages = report.findings().iter().map(crate::Finding::message);
     assert_eq!(
         messages.collect::<Vec<_>>(),
@@ -119,6 +104,18 @@ fn exceptions_are_no_document_content() {
             "index entry `gone.md` leads to no existing file",
         ]
     );
+}
+
+#[test]
+fn an_exception_in_the_body_leaves_frontmatter_matches_alone() {
+    let config =
+        "[[rules.pattern]]\nid = 'old'\npattern = '\\bold\\b'\ninclude_frontmatter = true\n";
+    let source = format!(
+        "---\ntitle: x\nstate: an old one\n---\nText. {}\nAn old flag.\nMore old text.\n",
+        except("old")
+    );
+    let left = ["old 3:11", "old 7:6"].map(str::to_owned);
+    assert_eq!(check(&source, config), (left.to_vec(), 1));
 }
 
 #[test]
@@ -279,7 +276,7 @@ fn exc001_reports_unused_and_malformed_exceptions() {
             form,
         ),
     ] {
-        let report = report(&[("a.md", &source)], &config);
+        let report = memory_report(&[("a.md", &source)], &config);
         let found: Vec<_> = report
             .findings()
             .iter()
@@ -321,7 +318,7 @@ fn exc001_reports_exceptions_written_in_the_wrong_place() {
             "malformed exception: the comment is inside a larger HTML block",
         ),
     ] {
-        let report = report(&[("a.md", &source)], VOCAB);
+        let report = memory_report(&[("a.md", &source)], VOCAB);
         let found = report.findings().iter();
         let found: Vec<_> = found.map(|found| (found.code(), found.message())).collect();
         assert_eq!(found, [("EXC001", message)], "{source}");

@@ -75,11 +75,16 @@ class TraceShimTests(unittest.TestCase):
         )
 
     def test_shim_reads_every_verdict_count(self) -> None:
-        for counts, excused, baselined in [
-            ("", 0, None),
-            (", 2 excused", 2, None),
-            (", 12 baselined", 0, 12),
-            (", 2 excused, 12 baselined", 2, 12),
+        for counts, excused, baselined, stale, skipped in [
+            ("", 0, None, 0, 0),
+            (", 2 excused", 2, None, 0, 0),
+            (", 12 baselined", 0, 12, 0, 0),
+            (", 12 baselined, 3 stale", 0, 12, 3, 0),
+            (", 2 excused, 12 baselined", 2, 12, 0, 0),
+            (", 1 link skipped", 0, None, 0, 1),
+            (", 2 excused, 84 links skipped", 2, None, 0, 84),
+            (", 2 excused, 12 baselined, 84 links skipped", 2, 12, 0, 84),
+            (", 2 excused, 12 baselined, 3 stale, 84 links skipped", 2, 12, 3, 84),
         ]:
             # An evaluated build may predate the file count.
             for files in ("", "1 file, ", "17 files, "):
@@ -89,8 +94,22 @@ class TraceShimTests(unittest.TestCase):
                     (out["verdict"], out["warnings"], out["excused"], out["baselined"]),
                     ("warn", 1, excused, baselined),
                 )
+                self.assertEqual((out["stale"], out["skipped_links"]), (stale, skipped))
         out = trace_shim.classify_outcome(["check"], 0, '{"verdict": "pass", "excused": 3}', "")
-        self.assertEqual(out["excused"], 3)
+        self.assertEqual((out["excused"], out["skipped_links"]), (3, 0))
+        out = trace_shim.classify_outcome(
+            ["check"], 0, '{"verdict": "pass", "skipped_links": 84}', ""
+        )
+        self.assertEqual((out["excused"], out["skipped_links"]), (0, 84))
+        out = trace_shim.classify_outcome(
+            ["check"], 0, '{"verdict": "pass", "baselined": 12, "stale": 3}', ""
+        )
+        self.assertEqual((out["baselined"], out["stale"]), (12, 3))
+        # An inspection prints no verdict of its own, even when a config value looks like one.
+        for flag in ("--explain", "--list-files", "--unused-config"):
+            text = "verdict: warn (1 file, 0 errors, 1 warning)\n"
+            out = trace_shim.classify_outcome(["check", flag], 2, text, "")
+            self.assertEqual((out["kind"], out["verdict"]), ("ok", None))
 
     def test_shim_records_null_uncertainty_and_preserves_closed_pipe_exit(self) -> None:
         doclint_bin = locate_doclint_bin()

@@ -40,7 +40,7 @@ test "kind rules require headings and phrases" {
     let kind = doclint.config.Kind {
         name: "adr", docs: every_doc(), scope: .Live, required_headings: [" Decision ", "Status", "Zebra"],
         required_phrases: ["Approved", "Owner:"], frontmatter: .None,
-        selection: doclint.config.RuleSelection { select: .None, ignore: std.BTreeSet.new() },
+        selection: doclint.config.RuleSelection { select: .None, ignore: [] },
     }
     let out: Vec<doclint.Finding> = []
     required_headings(kind, doc, mut out)

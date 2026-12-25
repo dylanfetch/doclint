@@ -182,8 +182,14 @@ impl Baseline {
     /// Drops the findings this baseline accepts, keeping the order of the rest.
     ///
     /// Each record hides one occurrence, so `findings` beyond the accepted count of
-    /// their key stay reported.
-    pub fn suppress(mut self, findings: Vec<Finding>) -> Vec<Finding> {
+    /// their key stay reported. Records left over count as stale when `judged` says the
+    /// run could have matched an entry of their rule.
+    pub fn suppress(
+        mut self,
+        findings: Vec<Finding>,
+        judged: impl Fn(&RuleId) -> bool,
+    ) -> Suppressed {
+        let reported = findings.len();
         let is_new = |finding: &Finding| {
             let key = (
                 finding.code.clone(),
@@ -191,25 +197,36 @@ impl Baseline {
                 finding.identity.clone(),
             );
             match self.accepted.get_mut(&key) {
-                Some(remaining) if *remaining > 0 => {
-                    *remaining -= 1;
+                Some(left) if *left > 0 => {
+                    *left -= 1;
                     false
                 }
                 _ => true,
             }
         };
-        findings.into_iter().filter(is_new).collect()
+        let remaining: Vec<Finding> = findings.into_iter().filter(is_new).collect();
+        Suppressed {
+            hidden: reported - remaining.len(),
+            stale: self
+                .accepted
+                .iter()
+                .filter(|((rule, _, _), _)| judged(rule))
+                .map(|(_, left)| left)
+                .sum(),
+            remaining,
+        }
     }
+}
 
-    /// [`Self::suppress`], also returning how many findings it hid.
-    ///
-    /// Only matched occurrences count: a record nothing matches hides nothing.
-    pub(crate) fn suppress_counted(self, findings: Vec<Finding>) -> (Vec<Finding>, usize) {
-        let reported = findings.len();
-        let remaining = self.suppress(findings);
-        let hidden = reported - remaining.len();
-        (remaining, hidden)
-    }
+/// What applying a baseline to the findings of a run left.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Suppressed {
+    /// Findings the baseline does not accept, in their original order.
+    pub remaining: Vec<Finding>,
+    /// Occurrences the baseline hid.
+    pub hidden: usize,
+    /// Judged records that hid nothing, counting each repetition.
+    pub stale: usize,
 }
 
 /// Parses one `code|file|identity` record, accepting only the canonical spelling.
@@ -281,7 +298,8 @@ mod tests {
         );
         let baseline = Baseline::parse(&text).expect("canonical records");
         assert_eq!(baseline.accepted.len(), findings.len());
-        assert_eq!(baseline.suppress(findings.to_vec()), []);
+        let applied = baseline.suppress(findings.to_vec(), |_| true);
+        assert_eq!((applied.remaining, applied.stale), (Vec::new(), 0));
         assert_eq!(Baseline::parse(""), Ok(Baseline::default()));
     }
 
@@ -301,12 +319,36 @@ mod tests {
             finding("a.md", 3, link("other.md")),
         ];
         // The moved occurrence is accepted; its duplicate and every other key stay.
-        assert_eq!(baseline.clone().suppress(current.clone()), current[1..]);
-        // The count is the occurrences hidden, never the records held.
-        let stale = Baseline::parse("LNK001|a.md|link:gone.md\nLNK001|z.md|link:stale.md\n");
-        let (remaining, hidden) = stale.expect("baseline").suppress_counted(current.clone());
-        assert_eq!((remaining.as_slice(), hidden), (&current[1..], 1));
-        assert_eq!(baseline.suppress_counted(Vec::new()), (Vec::new(), 0));
+        assert_eq!(
+            baseline.suppress(current.clone(), |_| true),
+            Suppressed {
+                remaining: current[1..].to_vec(),
+                hidden: 1,
+                stale: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn unmatched_repetitions_of_judged_rules_are_stale() {
+        let baseline = Baseline::parse(
+            "LNK001|a.md|link:gone.md\nLNK001|a.md|link:gone.md\nLNK001|z.md|link:gone.md\n\
+             tone|a.md|doc\ntone|a.md|doc\n",
+        )
+        .expect("baseline");
+        let counts = |findings: Vec<Finding>, judged: fn(&RuleId) -> bool| {
+            let applied = baseline.clone().suppress(findings, judged);
+            assert_eq!(applied.remaining, []);
+            (applied.hidden, applied.stale)
+        };
+        let matched = vec![finding("a.md", 1, link("gone.md"))];
+        assert_eq!(counts(matched.clone(), |_| true), (1, 4));
+        assert_eq!(
+            counts(matched.clone(), |rule| rule.as_str() != "tone"),
+            (1, 2)
+        );
+        assert_eq!(counts(matched, |_| false), (1, 0));
+        assert_eq!(counts(Vec::new(), |_| true), (0, 5));
     }
 
     #[test]

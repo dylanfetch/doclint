@@ -13,6 +13,7 @@ use std::fmt;
 
 use baseline::{Baseline, BaselineError};
 use config::{CompiledPolicy, ConfigError};
+use diagnostic::HiddenCounts;
 #[cfg(feature = "semantic")]
 use diagnostic::SemanticReport;
 #[cfg(feature = "semantic")]
@@ -42,6 +43,8 @@ pub(crate) mod workspace;
 mod native;
 #[cfg(all(feature = "native", not(feature = "semantic")))]
 mod unavailable;
+#[cfg(feature = "native")]
+mod unused_config;
 
 #[cfg(feature = "native")]
 pub use config::CONFIG_FILE_NAME;
@@ -93,6 +96,8 @@ struct Collected {
     findings: Vec<Finding>,
     /// How many more findings inline exceptions hid.
     excused: usize,
+    /// How many links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
+    skipped_links: usize,
     #[cfg(feature = "semantic")]
     semantic: Option<SemanticReport>,
 }
@@ -103,21 +108,35 @@ impl Collected {
         self
     }
 
-    fn into_report(self, accepted: Option<Baseline>) -> CheckReport {
-        let (remaining, baselined) = match accepted {
+    /// Applies the `accepted` baseline and builds the report.
+    ///
+    /// `whole_tree` is the policy of a run that checked every selected document. A run
+    /// limited to some of them passes `None` and counts no stale baseline entry.
+    fn into_report(
+        self,
+        accepted: Option<Baseline>,
+        whole_tree: Option<&CompiledPolicy>,
+    ) -> CheckReport {
+        let (remaining, baselined, stale) = match accepted {
             Some(accepted) => {
-                let (remaining, hidden) = accepted.suppress_counted(self.findings);
-                (remaining, Some(hidden))
+                let applied = accepted.suppress(self.findings, |rule| {
+                    whole_tree.is_some_and(|policy| policy.whole_tree_settles(rule))
+                });
+                (applied.remaining, Some(applied.hidden), applied.stale)
             }
-            None => (self.findings, None),
+            None => (self.findings, None, 0),
         };
         CheckReport::build(
             self.files,
             remaining,
             #[cfg(feature = "semantic")]
             self.semantic,
-            self.excused,
-            baselined,
+            HiddenCounts {
+                excused: self.excused,
+                baselined,
+                stale,
+                skipped_links: self.skipped_links,
+            },
         )
     }
 }
@@ -223,19 +242,37 @@ impl From<serde_json::Error> for CheckError {
     }
 }
 
+/// What the deterministic checks of one run produced.
+struct Deterministic {
+    /// The loaded documents, which the semantic rules read next.
+    #[cfg(feature = "semantic")]
+    docs: LoadedDocs,
+    /// Findings left after inline exceptions.
+    findings: Vec<Finding>,
+    /// How many more findings inline exceptions hid.
+    excused: usize,
+    /// How many links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
+    skipped_links: usize,
+}
+
 /// Load all required text and finish deterministic checks before any semantic request.
-/// Returns the findings left after inline exceptions beside how many those hid.
 fn deterministic(
     policy: &CompiledPolicy,
     selection: &Selection,
     index: &PathIndex,
-) -> Result<(LoadedDocs, Vec<Finding>, usize), CheckError> {
+) -> Result<Deterministic, CheckError> {
     let mut docs = LoadedDocs::load(selection, index, policy)?;
     let extras = docs.check_extras(&selection.registries, index, policy);
     docs.load_extras(extras, index, policy)?;
-    let mut findings = rules::check_builtins(policy, selection, index, &docs)?;
+    let (mut findings, skipped_links) = rules::check_builtins(policy, selection, index, &docs)?;
     findings.extend(rules::custom::check(policy, selection, index, &docs)?);
     let excused = rules::exceptions::apply(policy, &docs, &mut findings);
 
-    Ok((docs, findings, excused))
+    Ok(Deterministic {
+        #[cfg(feature = "semantic")]
+        docs,
+        findings,
+        excused,
+        skipped_links,
+    })
 }

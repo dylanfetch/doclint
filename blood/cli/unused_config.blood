@@ -1,0 +1,406 @@
+/// `doclint check --unused-config`: config entries that have no effect on the whole tree
+/// (`src/unused_config.rs`).
+///
+/// Globs, kinds, and rules are judged by the selection alone, and one counts as used whenever that
+/// leaves a doubt, since removing a working entry costs more than keeping a dead one. Only
+/// `ignore_rules` entries need the documents: the offline rules run without the entries, to see
+/// whether the rules they turn off find anything. No semantic rule ever runs.
+namespace doclint.cli
+
+priv const EXTEND_IGNORE: str = "settings.extend_ignore"
+
+/// Why an entry has no effect, or could not be judged.
+@derive(Eq)
+priv enum Reason {
+    /// A `files` glob matches no document, but another one of its list does.
+    MatchesNoDocument
+    /// A `files` glob matches no document, and neither does any other of its list.
+    ListMatchesNoDocument
+    /// Every document of a kind is excluded or claimed by an earlier kind.
+    ClassifiesNoDocument
+    /// A rule applies to no document although its globs match some.
+    RunsOnNoDocument
+    /// No index is selected for a registry rule.
+    HasNoIndex
+    /// An `extend_ignore` glob hides no file at all.
+    HidesNothing
+    /// An `extend_ignore` glob hides only files a check would leave alone.
+    HidesUnreadFiles
+    /// The rules of an `ignore_rules` entry find nothing.
+    HidesNoFinding
+    /// A `prefix_roots` entry expands to something that is no directory.
+    NoDirectory(doclint.RepoPath)
+    /// Not judged: the walk without `extend_ignore` failed with this message.
+    HiddenFilesUnknown(str)
+    /// Not judged: looking up the directory of a `prefix_roots` entry failed with this message.
+    DirectoryUnknown(str)
+    /// Not judged: an `ignore_rules` entry keeps off this rule, whose findings an offline check of
+    /// the whole tree does not show.
+    RuleNotEvaluated(str)
+    /// Not judged: the check without the `ignore_rules` entry failed with this message.
+    CheckFailed(str)
+}
+
+/// Whether the entry could not be judged.
+priv fn Reason.is_doubt(r: Reason) -> bool { r is .HiddenFilesUnknown(_) | .DirectoryUnknown(_) | .RuleNotEvaluated(_) | .CheckFailed(_) }
+
+pub fn Reason.message(r: Reason) -> str {
+    match r {
+        .MatchesNoDocument | .ListMatchesNoDocument => "matches no linted document",
+        .ClassifiesNoDocument => "classifies no document: `exclude` or an earlier kind takes every one it matches",
+        .RunsOnNoDocument => "runs on no linted document once `exclude` and the kind of each document apply",
+        .HasNoIndex => "has no index to check: an index must be a linted `live` document of a kind that runs the rule",
+        .HidesNothing => "matches no file that is not ignored already",
+        .HidesUnreadFiles => "hides only files that no rule reads",
+        .HidesNoFinding => "the rules it turns off would report nothing",
+        .NoDirectory(root) => "`${root.as_str()}` is not a directory",
+        .HiddenFilesUnknown(error) | .DirectoryUnknown(error) => error.clone(),
+        .RuleNotEvaluated(code) => "it turns off `$code`, which runs only with `--diff-base` or `--semantic`",
+        .CheckFailed(error) => "the check without it failed: $error",
+    }
+}
+
+priv fn Reason.remedy(r: Reason) -> str {
+    match r {
+        .MatchesNoDocument | .HidesNothing => "correct the glob, or remove it; `dir/**` covers a directory, `dir` does not",
+        // An empty `files` is an error, and a rule without the key checks every document.
+        .ListMatchesNoDocument => "correct the list, or remove the whole kind or rule; a rule without `files` runs on every document, and removing a kind turns off every rule that only its `select` enables",
+        .ClassifiesNoDocument => "move the kind above the earlier one, correct `exclude`, or remove the kind, which turns off every rule that only its `select` enables",
+        .RunsOnNoDocument => "see the kinds in `doclint check --explain --list-files`, then correct the rule or the kinds, or remove the rule",
+        .HasNoIndex => "correct the index, `settings.include`, or the kind of the index, or remove the rule",
+        .HidesUnreadFiles => "remove the glob, but keep it if a wikilink would then resolve to one of these files, if findings should not suggest them, or if it keeps the check out of a very large directory",
+        // Entries can depend on each other, so only removing all of them is judged.
+        .HidesNoFinding => "remove it together with every other `ignore_rules` entry listed as unused, so that the rules check new text, or keep it if they are off on purpose",
+        .NoDirectory(_) => "correct the directory, or remove the entry",
+        .HiddenFilesUnknown(_) => "keep a glob that is there because a check cannot read what it ignores; to judge the others, run where everything can be read",
+        .DirectoryUnknown(_) => "keep the entry, or run where its directory can be read to judge it",
+        .RuleNotEvaluated(_) => "keep the entry; to judge the other rules of a prefix or `ALL`, list their IDs instead",
+        .CheckFailed(_) => "keep the entry if a rule it turns off causes the error; otherwise correct the error to judge the entry",
+    }
+}
+
+/// One entry without effect, or one that could not be judged.
+priv struct Entry {
+    /// Dotted config key, such as `rules.pattern.files`; the table for a whole entry.
+    key: str
+    /// Kind name or rule ID.
+    name: Option<str>
+    /// The glob, prefix, or rule selector; `None` for a whole kind, rule, or setting.
+    value: Option<str>
+    why: Reason
+}
+
+priv fn Entry.to_text(e: Entry, prefix: str) -> str {
+    let out = e.key.clone()
+    if e.name is .Some(name) { out.push(" (${single_line(name)})") }
+    out.push(":")
+    if e.value is .Some(value) { out.push(" `${single_line(value)}`:") }
+    "$out $prefix${single_line(e.why.message())}\n  remedy: ${e.why.remedy()}\n"
+}
+
+priv fn Entry.to_json(e: Entry) -> doclint.json.Value {
+    let m: Vec<(str, doclint.json.Value)> = [("key", doclint.json.string(e.key))]
+    if e.name is .Some(name) { m.push(("name", doclint.json.string(name))) }
+    if e.value is .Some(value) { m.push(("value", doclint.json.string(value))) }
+    m.push(("reason", doclint.json.string(e.why.message())))
+    m.push(("remedy", doclint.json.string(e.why.remedy())))
+    .Object(m)
+}
+
+/// What `--unused-config` prints.
+pub struct UnusedConfig {
+    /// How many documents a check would lint.
+    pub targets: u64
+    /// In config order: settings, kinds, then rules.
+    priv unused: Vec<Entry>
+    /// Entries that could not be judged, in the same order.
+    priv unchecked: Vec<Entry>
+}
+
+/// Unused entries are warnings; an entry left unchecked is none.
+pub fn UnusedConfig.verdict(u: UnusedConfig) -> Verdict { if u.unused.is_empty() { .Pass } else { .Warn } }
+
+pub fn UnusedConfig.to_text(u: UnusedConfig) -> str {
+    let out = ""
+    for e in u.unused { out.push(e.to_text("")) }
+    for e in u.unchecked { out.push(e.to_text("not checked: ")) }
+    let entries = if u.unused.len() == 1 { "entry" } else { "entries" }
+    "${out}unused config: ${u.unused.len()} $entries (${counted(u.targets, "file")})\n"
+}
+
+pub fn UnusedConfig.to_json(u: UnusedConfig) -> str {
+    let unused: Vec<doclint.json.Value> = [e.to_json() for e in u.unused]
+    let m: Vec<(str, doclint.json.Value)> = [("targets", .Num(u.targets)), ("unused", .List(unused))]
+    if !u.unchecked.is_empty() {
+        let unchecked: Vec<doclint.json.Value> = [e.to_json() for e in u.unchecked]
+        m.push(("unchecked", .List(unchecked)))
+    }
+    "${doclint.json.Value.Object(m).render()}\n"
+}
+
+/// The policy beside the tree it is judged by.
+@derive(Copy)
+priv struct Tree {
+    policy: view doclint.config.CompiledPolicy
+    selection: view doclint.workspace.Selection
+    ix: view doclint.workspace.PathIndex
+}
+
+/// Files `e` under the unused entries, or under those nobody could judge.
+priv fn UnusedConfig.add(mut u: UnusedConfig, move e: Entry) { if e.why.is_doubt() { u.unchecked.push(e) } else { u.unused.push(e) } }
+
+/// Judges `policy` by `selection`, which must cover the whole tree below `root`.
+pub fn find_unused(root: str, policy: doclint.config.CompiledPolicy, mut selection: doclint.workspace.Selection) -> UnusedConfig needs { doclint.workspace.Sources, doclint.workspace.Paths, doclint.git.Ignores, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let ix = doclint.workspace.PathIndex.new(std.mem.take(mut selection.inventory), std.mem.take(mut selection.unresolved))
+    let t = Tree { policy, selection, ix }
+    let out = UnusedConfig { targets: selection.targets.len(), unused: [], unchecked: [] }
+    judge_ignored_files(t, root, mut out)
+    let kinds = judge_kinds(t)
+    // Without documents, the entries of a kind go with the kind.
+    let entries: Vec<doclint.config.PlacedIgnore> = [
+        e for e in policy.ignore_entries() if match e.kind { .Some(i) => !says_idle(kinds[i]), .None => true }
+    ]
+    let rules = judge_ignored_rules(root, policy, move entries)
+    report_ignored_rules(policy, rules, .None, mut out)
+    for i in 0..kinds.len() {
+        for e in kinds[i] { out.add(e.clone()) }
+        report_ignored_rules(policy, rules, .Some(i), mut out)
+    }
+    judge_rules(t, mut out)
+    out
+}
+
+// `ignore_rules`.
+
+/// Those of `entries` that hide nothing, and those nobody can judge.
+///
+/// Leaving out all of the first at once adds no finding of a rule they name. What a rule reports can
+/// depend on which others are on, so that holds only because the last check ran without exactly
+/// these entries: whenever one turns out to stay in the config, the rest are checked again beside
+/// it.
+priv fn judge_ignored_rules(root: str, policy: doclint.config.CompiledPolicy, move entries: Vec<doclint.config.PlacedIgnore>) -> Vec<(doclint.config.PlacedIgnore, Reason)> needs { doclint.workspace.Sources, doclint.workspace.Paths, doclint.git.Ignores, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let out: Vec<(doclint.config.PlacedIgnore, Reason)> = []
+    let left = move entries
+    while !left.is_empty() {
+        let count = left.len()
+        let trial = policy.without_ignores(left)
+        let findings = findings_of(root, trial) catch { e => {
+            for entry in left { out.push((entry, .CheckFailed(e.message.clone()))) }
+            return out
+        } }
+        left.retain { entry => !findings.any({ f => hides(policy, entry, f) }) }
+        if left.len() < count { continue }
+        for entry in std.mem.take(mut left) {
+            match trial.unsettled_rule_of(policy.ignore_entry(entry), entry.kind) {
+                .Some(code) => out.push((entry, .RuleNotEvaluated(code.clone()))),
+                .None => left.push(entry),
+            }
+        }
+        if left.len() == count { break }
+    }
+    for entry in left { out.push((entry, .HidesNoFinding)) }
+    out
+}
+
+/// Whether `entry` turns off the rule of `f` where `f` was found.
+priv fn hides(policy: doclint.config.CompiledPolicy, entry: doclint.config.PlacedIgnore, f: doclint.Finding) -> bool {
+    policy.ignore_entry(entry).rules.contains(f.code.code()) && (entry.kind.is_none() || entry.kind == policy.for_doc(f.file).kind)
+}
+
+/// Findings of an offline check of the whole tree below `root`. Inline exceptions apply, a baseline
+/// does not.
+priv fn findings_of(root: str, policy: doclint.config.CompiledPolicy) -> Vec<doclint.Finding> needs { doclint.workspace.Sources, doclint.workspace.Paths, doclint.git.Ignores, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CliError } {
+    // Selected again because the indexes of a registry rule depend on which rules are on.
+    let selection = doclint.workspace.Selection.with_diff(root, policy, [], .NotRequested) catch { e => fail failed(e.message()) }
+    let linted = doclint.rules.lint(policy, mut selection) catch { e => fail failed(e.message()) }
+    linted.checked.findings.clone()
+}
+
+/// Adds what `judged` says about the entries of `kind`, or of `[settings]`, to `out`.
+priv fn report_ignored_rules(policy: doclint.config.CompiledPolicy, judged: Vec<(doclint.config.PlacedIgnore, Reason)>, kind: Option<u64>, mut out: UnusedConfig) {
+    let (key, name): (str, Option<str>) = match kind {
+        .Some(i) => ("kinds.ignore_rules", .Some(policy.kinds[i].name.clone())),
+        .None => ("settings.ignore_rules", .None),
+    }
+    for (entry, why) in judged {
+        if entry.kind != kind { continue }
+        out.add(Entry { key: key.clone(), name: name.clone(), value: .Some(policy.ignore_entry(entry).selector.clone()), why: why.clone() })
+    }
+}
+
+// `extend_ignore`.
+
+/// Reports `extend_ignore` globs that hide nothing a check would use.
+///
+/// Hidden files are in no inventory, so the tree is walked again without these globs. That walk may
+/// enter a directory that is ignored because it cannot be read, which leaves the globs unjudged.
+priv fn judge_ignored_files(t: Tree, root: str, mut out: UnusedConfig) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let settings: view doclint.config.Settings = t.policy.settings
+    let globs: view doclint.config.GlobList = settings.ignore_set
+    if globs.patterns.len() == settings.own_ignores { return }
+    let files = doclint.workspace.files_without_extend_ignore(root, settings) catch { e => {
+        out.add(Entry { key: EXTEND_IGNORE, name: .None, value: .None, why: .HiddenFilesUnknown(e.message()) })
+        return
+    } }
+    let readers = readers_of(t, files)
+    // The walk followed the other globs, so only these can match a file it found.
+    let judged = std.tasks.par_map_dynamic(files, 256) { path =>
+        let globs = t.policy.settings.ignore_set.matching_from(t.policy.settings.own_ignores, path)
+        let read = !globs.is_empty() && is_read(t.policy, readers, path)
+        Hidden { globs, read }
+    }
+    let verdicts: Vec<Option<Reason>> = [.Some(.HidesNothing) for _ in 0..globs.patterns.len()]
+    for file in judged {
+        for glob in file.globs {
+            if file.read { verdicts[glob] = .None } else if verdicts[glob].is_some() { verdicts[glob] = .Some(.HidesUnreadFiles) }
+        }
+    }
+    for glob in settings.own_ignores..globs.patterns.len() {
+        let .Some(why) = verdicts[glob] else { continue }
+        out.add(Entry { key: EXTEND_IGNORE, name: .None, value: .Some(globs.patterns[glob].clone()), why: why.clone() })
+    }
+}
+
+/// The `extend_ignore` globs that match one file, and whether a check would read the file.
+priv struct Hidden { globs: Vec<u64>, read: bool }
+
+/// Number of a rule that may look up files outside `include`. `indexes` belongs to a registry rule:
+/// the sources of these indexes are what it reads.
+priv struct Reader { rule: u64, indexes: Vec<doclint.RepoPath> }
+
+/// The readers among the rules, by `files`: every file that is not ignored without `extend_ignore`.
+priv fn readers_of(t: Tree, files: Vec<doclint.RepoPath>) -> Vec<Reader> {
+    let out: Vec<Reader> = []
+    for i in 0..t.policy.custom_rules.len() {
+        let selected = t.selection.documents_of(t.policy, i)
+        let reads = match t.policy.custom_rules[i] {
+            .Registry(r) => match r.index {
+                .One(_) => !selected.is_empty(),
+                // The run fails when a glob of the rule matches nothing, which is judged by every
+                // index, selected or not.
+                .Each(_) => {
+                    selected = [path.clone() for path in files if r.is_index(path)]
+                    t.policy.custom_can_run(i)
+                }
+            },
+            .Generated(r) => r.sources.is_some() && !selected.is_empty(),
+            .Facts(_) => !selected.is_empty(),
+            // Counts even when it runs on nothing: calling a glob unused could expose a file to a
+            // paid request.
+            .Semantic(r) => !(r.context.mode() is .Doc | .Diff),
+            _ => false,
+        }
+        if reads { out.push(Reader { rule: i, indexes: selected }) }
+    }
+    out
+}
+
+/// Whether a check might use `file` if it were not ignored: as a lint target, as the source of a
+/// published link, or as something one of `readers` looks up.
+///
+/// The other lookups among files that are not ignored are wikilinks and the moves a finding
+/// suggests. They depend on the text of the documents, so the remedy of `HidesUnreadFiles` names
+/// them instead.
+priv fn is_read(policy: doclint.config.CompiledPolicy, readers: Vec<Reader>, file: doclint.RepoPath) -> bool {
+    let settings: view doclint.config.Settings = policy.settings
+    settings.include_set.matches(file) || settings.link_fallbacks.may_resolve_to(file.file_name()) || readers.any({ r => r.wants(policy, file) })
+}
+
+priv fn Reader.wants(r: Reader, policy: doclint.config.CompiledPolicy, file: doclint.RepoPath) -> bool {
+    match policy.custom_rules[r.rule] {
+        .Registry(rule) => {
+            if rule.is_index(file) { return true }
+            if rule.source is .File { .. } { return owes(rule, r.indexes, file) }
+            let next = file.parent()
+            while next is .Some(dir) {
+                if owes(rule, r.indexes, dir) { return true }
+                next = dir.parent()
+            }
+            false
+        }
+        .Generated(rule) => match rule.sources { .Some(sources) => sources.matches(file), .None => false },
+        .Facts(rule) => doclint.workspace.is_document(policy.settings, file)
+            && rule.checks.any({ c => c is .RequireInboundFrom { sources } && sources.matches(file) }),
+        _ => doclint.workspace.is_document(policy.settings, file),
+    }
+}
+
+/// Whether one of `indexes` must list `path`, or only the check that its glob matches something,
+/// which ignores `exclude`, would count it.
+priv fn owes(rule: doclint.config.RegistryRule, indexes: Vec<doclint.RepoPath>, path: doclint.RepoPath) -> bool {
+    let every = rule.index is .Each(_)
+    indexes.any { index => rule.is_source(index, path) || (every && rule.matches_source(index, path)) }
+}
+
+// Kinds and rules.
+
+/// Every document a `shared_entity_pair` rule may read, linted or not.
+priv fn indexed_documents(t: Tree) -> Vec<doclint.RepoPath> {
+    [path.clone() for path in t.ix.known() if doclint.workspace.is_document(t.policy.settings, path)]
+}
+
+/// `true` for a semantic rule that also reads documents outside `include`.
+priv fn pairs_entities(rule: doclint.config.CustomRule) -> bool { rule is .Semantic(r) && r.context.mode() is .SharedEntityPair }
+
+/// Whether the `unused` entries of a kind say that it has no document.
+priv fn says_idle(unused: Vec<Entry>) -> bool { unused.any { e => e.why is .ClassifiesNoDocument | .ListMatchesNoDocument } }
+
+/// What is unused in each kind, without its `ignore_rules`.
+priv fn judge_kinds(t: Tree) -> Vec<Vec<Entry>> {
+    // The kind of a document outside `include` still decides whether a `shared_entity_pair` rule
+    // reads it.
+    let documents = if t.policy.custom_rules.any({ r => pairs_entities(r) }) { indexed_documents(t) } else { t.selection.targets.clone() }
+    let has_document: Vec<bool> = [false for _ in 0..t.policy.kinds.len()]
+    for path in documents { if t.policy.for_doc(path).kind is .Some(i) { has_document[i] = true } }
+    let out: Vec<Vec<Entry>> = []
+    for i in 0..t.policy.kinds.len() {
+        let kind: view doclint.config.Kind = t.policy.kinds[i]
+        let unused = glob_entries("kinds", kind.name, kind.docs, kind.docs.unmatched_files(documents))
+        if unused.is_empty() && !has_document[i] {
+            unused.push(Entry { key: "kinds", name: .Some(kind.name.clone()), value: .None, why: .ClassifiesNoDocument })
+        }
+        out.push(unused)
+    }
+    out
+}
+
+/// Reports what is unused in each custom rule, except one that rule selection turns off: that is off
+/// on purpose.
+priv fn judge_rules(t: Tree, mut out: UnusedConfig) needs { doclint.workspace.Paths } {
+    for i in 0..t.policy.custom_rules.len() {
+        if t.policy.custom_is_deselected(i) { continue }
+        let rule: view doclint.config.CustomRule = t.policy.custom_rules[i]
+        let table = "rules.${rule.family()}"
+        let id = rule.header().id
+        let globs: Vec<Entry> = if rule.docs() is .Some(docs) {
+            let unmatched = if pairs_entities(rule) { docs.unmatched_files(indexed_documents(t)) } else { docs.unmatched_files(t.selection.targets) }
+            glob_entries(table, id, docs, unmatched)
+        } else { [] }
+        if globs.is_empty() && t.selection.documents_of(t.policy, i).is_empty() {
+            let why: Reason = if rule is .Registry(_) { .HasNoIndex } else { .RunsOnNoDocument }
+            out.add(Entry { key: table.clone(), name: .Some(id.clone()), value: .None, why })
+        }
+        for e in globs { out.add(e.clone()) }
+        let .PathRefs(refs) = rule else { continue }
+        for p in refs.prefix_roots {
+            let why: Reason = match try t.ix.kind(p.root) {
+                .Ok(.Directory) => continue,
+                .Ok(_) => .NoDirectory(p.root.clone()),
+                .Err(e) => .DirectoryUnknown(e.message()),
+            }
+            out.add(Entry { key: "$table.prefix_roots", name: .Some(id.clone()), value: .Some(p.prefix.clone()), why })
+        }
+    }
+}
+
+/// An entry for each of `globs`, the ones of `docs` that match no document.
+priv fn glob_entries(table: str, name: str, docs: doclint.config.DocMatcher, globs: Vec<str>) -> Vec<Entry> {
+    let listed = match docs.files { .Some(files) => files.patterns.len(), .None => 0 }
+    [
+        Entry {
+            key: "$table.files", name: .Some(name.clone()), value: .Some(glob.clone()),
+            why: if globs.len() == listed { .ListMatchesNoDocument } else { .MatchesNoDocument },
+        }
+        for glob in globs
+    ]
+}

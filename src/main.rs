@@ -120,7 +120,7 @@ struct ConfigArgs {
     config: Option<PathBuf>,
 }
 
-/// Flags that only shape a lint report, so they contradict `--list-files` and `--explain`.
+/// Flags that only shape a lint report, so they contradict the flags of [`InspectArgs`].
 const REPORT_FLAGS: [&str; 4] = ["summary", "deny_warnings", "baseline", "write_baseline"];
 
 #[derive(Debug, clap::Args)]
@@ -223,12 +223,22 @@ struct InspectArgs {
     /// Describe the selected files, their kinds, and what every rule runs on.
     #[arg(long, conflicts_with_all = REPORT_FLAGS)]
     explain: bool,
+    /// List the config entries that have no effect on this tree instead of its findings;
+    /// exits 2 when there are any.
+    #[arg(
+        long,
+        conflicts_with_all = REPORT_FLAGS,
+        conflicts_with_all = ["list_files", "explain"]
+    )]
+    unused_config: bool,
 }
 
 impl CheckArgs {
     fn into_options(self) -> CheckOptions {
         let (report, inspect) = (self.report, self.inspect);
-        let mode = if inspect.explain {
+        let mode = if inspect.unused_config {
+            CheckMode::UnusedConfig
+        } else if inspect.explain {
             CheckMode::Explain {
                 list_files: inspect.list_files,
             }

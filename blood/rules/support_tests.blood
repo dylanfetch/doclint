@@ -25,7 +25,7 @@ priv fn rule_header(id: str) -> doclint.config.RuleHeader {
 /// Settings of an empty config, as far as the tests read them.
 priv fn bare_settings() -> doclint.config.Settings {
     doclint.config.Settings {
-        include_set: doclint.config.GlobList.empty(), ignore_set: doclint.config.GlobList.empty(), dir_prune_set: doclint.config.GlobList.empty(),
+        include_set: doclint.config.GlobList.empty(), ignore_set: doclint.config.GlobList.empty(), own_ignores: 0, dir_prune_set: doclint.config.GlobList.empty(),
         respect_gitignore: true, slugger: .Gfm, duplicate_heading_slugs: .Suffix, admonition_tab_files: doclint.config.GlobList.empty(),
         jsx_component_files: doclint.config.GlobList.empty(), external_schemes: std.BTreeSet.new(), reserved_heading_ids: std.BTreeSet.new(),
         root_link_base: .None, generated_targets: doclint.config.GlobList.empty(),
@@ -42,7 +42,7 @@ priv fn test_names(stretches: [(u64, u64)], files: Vec<doclint.RepoPath>) -> Nam
 
 priv fn judged(doc: doclint.workspace.LoadedDoc, files: Vec<str>, rules: Vec<doclint.BuiltinRule>, judge: (Visit, mut Vec<doclint.Finding>) -> ()) -> Vec<str> {
     let policy = doclint.config.CompiledPolicy {
-        settings: bare_settings(), selection: doclint.config.RuleSelection { select: .None, ignore: std.BTreeSet.new() }, kinds: [], custom_rules: [],
+        settings: bare_settings(), selection: doclint.config.RuleSelection { select: .None, ignore: [] }, kinds: [], custom_rules: [],
     }
     let ix = doclint.workspace.PathIndex.new(at_paths(files), [])
     let docs = doclint.workspace.LoadedDocs { docs: [doc.clone()] }
@@ -57,7 +57,10 @@ priv fn judged(doc: doclint.workspace.LoadedDoc, files: Vec<str>, rules: Vec<doc
 /// What the link rules among `rules` report about `doc`.
 priv fn judged_links(doc: doclint.workspace.LoadedDoc, files: Vec<str>, rules: Vec<doclint.BuiltinRule>) -> Vec<str> needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {
     let failed: Option<doclint.workspace.WorkspaceError> = .None
-    let found = judged(doc, files, rules) { v, out => check_links(v, mut out) catch { e => { failed = .Some(e) } } }
+    let found = judged(doc, files, rules) { v, out =>
+        let checked = try check_links(v, mut out)
+        if checked is .Err(e) { failed = .Some(e.clone()) }
+    }
     if failed is .Some(e) { fail e.clone() }
     found
 }

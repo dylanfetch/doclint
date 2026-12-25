@@ -10,6 +10,24 @@ pub fn CustomRule.header(r: CustomRule) -> RuleHeader {
     }
 }
 
+/// Name of the family, as in the table `[[rules.<family>]]`.
+pub fn CustomRule.family(r: CustomRule) -> str {
+    match r {
+        .Pattern(_) => "pattern", .Vocabulary(_) => "vocabulary", .PathRefs(_) => "path_refs", .Registry(_) => "registry",
+        .Generated(_) => "generated", .Facts(_) => "facts", .Semantic(_) => "semantic",
+    }
+}
+
+/// Matcher of the documents the rule checks; `None` for a registry rule, which names its index
+/// instead.
+pub fn CustomRule.docs(r: CustomRule) -> Option<DocMatcher> {
+    match r {
+        .Pattern(x) => .Some(x.docs.clone()), .Vocabulary(x) => .Some(x.docs.clone()), .PathRefs(x) => .Some(x.docs.clone()),
+        .Generated(x) => .Some(x.docs.clone()), .Facts(x) => .Some(x.docs.clone()), .Semantic(x) => .Some(x.docs.clone()),
+        .Registry(_) => .None,
+    }
+}
+
 priv fn compile_header(raw: Node, context: str) -> RuleHeader fails { ConfigError } {
     let id = raw.text("id") ?? ""
     doclint.check_custom_id(id) catch { e => { fail invalid("$context.id", e.message()) } }
@@ -45,6 +63,7 @@ priv fn compile_rule(family: str, raw: Node, move header: RuleHeader, context: s
         let regex = compile_regex(source, "$context.pattern")?
         return .Pattern(PatternRule {
             header: move header, docs, source, regex, require: raw.flag("require", false),
+            include_frontmatter: raw.flag("include_frontmatter", false),
             exclude_code_blocks: raw.flag("exclude_code_blocks", true),
             exclude_inline_code: raw.flag("exclude_inline_code", true),
             exclude_urls: raw.flag("exclude_urls", true),

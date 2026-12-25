@@ -372,8 +372,8 @@ fn settings_section() -> Section {
             optional("link_index_files", Type::Texts, "[]", "Literal filenames to try in order for Markdown links to a directory or the root. Without an indexed match the link stays a directory link."),
             optional("link_extension_aliases", Type::TextListMap, "{}", "Replace a missing Markdown link's final published extension with each source extension in order, once. Use dotted alphanumeric extensions and nonempty lists without duplicates or self-aliases."),
             optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL prefix to a directory, relative to the lint root or absolute, so links below it are checked. A key is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL, which may name a host (`file://host/share`). Hosts and drive letters match in any case, the rest of the path exactly; the longest prefix wins. A relative, root-only, `.`/`..`, or `//host/share` key is rejected."),
-            optional("ignore_unmounted_file_urls", Type::Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
-            optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`. The file must exist: create it with `doclint check --write-baseline PATH`. It holds one `code|file|identity` line per accepted finding. `--baseline` with an empty file bypasses it for one run."),
+            optional("ignore_unmounted_file_urls", Type::Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`, and the verdict counts them where `LNK003` is on. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
+            optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`, and a check without `--file` and `--diff-base` counts entries that match nothing as `stale`, except those of `FRZ001` and of `[[rules.semantic]]` rules. The file must exist: create it with `doclint check --write-baseline PATH`. It holds one `code|file|identity` line per accepted finding. `--baseline` with an empty file bypasses it for one run."),
         ],
         example: r#"[settings]
 include = ["**/*.md", "**/*.mdx"]
@@ -537,10 +537,11 @@ terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
         Section {
             name: "rules.pattern",
             header: "[[rules.pattern]]",
-            summary: "Bans a regex in the document body, or requires it at least once per document. A match that overlaps skipped text is ignored.",
+            summary: "Bans a regex in the document body and, on request, the frontmatter, or requires it at least once per document. A match that overlaps skipped text is ignored.",
             fields: doc_rule_fields(vec![
-                required("pattern", Type::Regex, "Regex searched in the document body; frontmatter is not searched."),
+                required("pattern", Type::Regex, "Regex searched in the document body, and in the frontmatter with `include_frontmatter`."),
                 optional("require", Type::Bool, "false", "`true` demands at least one match per document instead of banning matches."),
+                optional("include_frontmatter", Type::Bool, "false", "Also search the raw YAML between the `---` lines, including keys and comments. It is searched apart from the body, so no match spans both. Backticks and indentation are plain text there. `exclude_urls` skips bare URLs and the wikilink targets the parser locates exactly; in YAML that does not parse, it skips nothing."),
                 optional("exclude_code_blocks", Type::Bool, "true", "Skip fenced and indented code blocks."),
                 optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans. Set `false` to catch names usually written in backticks, such as a retired flag or environment variable."),
                 optional("exclude_urls", Type::Bool, "true", "Skip link destinations, wikilink targets, and bare URLs. Link text is still searched."),

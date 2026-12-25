@@ -88,6 +88,8 @@ pub struct CheckArgs {
     pub list_files: bool,
     @cli.Command(conflicts: "summary deny_warnings baseline write_baseline", help: "Describe the selected files, their kinds, and what every rule runs on")
     pub explain: bool,
+    @cli.Command(conflicts: "summary deny_warnings baseline write_baseline list_files explain", help: "List the config entries that have no effect on this tree instead of its findings; exits 2 when there are any")
+    pub unused_config: bool,
     @cli.Command(help: "Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`")
     pub semantic: bool,
     pub execution: ExecutionArgs,
@@ -150,7 +152,7 @@ test "the command line reads into typed commands" {
     assert section == .Some("rules.pattern") && format == .Text
     // What a reader asked for goes to standard output, a refused line does not.
     for line in ["help check", "check --help", "--version"] { assert read(line) is .Err(u) && u.code == 0 }
-    for line in ["frob", "check --summary --explain", "check --baseline a --write-baseline b", "schema x --all", "check --format xml", "lint-rubric"] {
+    for line in ["frob", "check --summary --explain", "check --baseline a --write-baseline b", "check --unused-config --explain", "schema x --all", "check --format xml", "lint-rubric"] {
         assert read(line) is .Err(u) && u.code != 0
     }
 }

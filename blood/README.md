@@ -38,15 +38,16 @@ The commands, messages, and output are those of the Rust build. The inside is wr
 | `blood/workspace/` | `doclint.workspace` | The `Sources` and `Paths` services, the walk, the index, and link resolution | `src/workspace/` |
 | `blood/rules/` | `doclint.rules` | The rules and the linter that runs them | `src/rules/` |
 | `blood/semantic/` | `doclint.semantic` | Checks that ask a model | `src/semantic/` |
+| `blood/cli/` | `doclint.cli` | The commands, their reports, baselines, and `--unused-config` | `src/main.rs`, `src/native.rs`, `src/baseline.rs`, `src/unused_config.rs`, `src/init.rs` |
 
 ## Known differences
 
 - **Not ported:** the in-memory Rust library, its WebAssembly adapter, and builds with fewer features.
-- **Command line:** `std.cli` words help and usage errors its own way. It also takes the word after an option as its value even when that word starts with `-`.
+- **Command line:** `std.cli` words help and usage errors its own way. It also takes the word after an option as its value even when that word starts with `-`, and accepts an on/off flag that is given twice.
 - **`.gitignore`:** the `walk` package skips a line it cannot read, as Git does. The Rust build stops with an error.
 - **Requests need `sh`, `dd`, `curl`, and `/dev/fd`.** Semantic checks, `models`, and `auth login` stop before sending anything if one is missing. `curl` applies its own certificates and proxy settings.
 - **`--version`** prints the version without a commit.
-- **Malformed TOML, regexes, and YAML** can be worded differently. YAML that breaks the indentation rules in ways `saphyr` tolerates is an error here.
+- **Malformed TOML, regexes, and YAML** can be worded differently. YAML that breaks the indentation rules in ways `saphyr` tolerates is an error here. A few rare spellings of tagged and empty keys are judged differently ([#129](https://github.com/dylanfetch/doclint/issues/129)).
 - **A path that the disk refuses to examine** costs only itself its Git hint. The Rust build drops the hint for every missing link of the run.
 - **Two failures in one run**, such as Git and the disk, may be reported in another order: the first one ends the run.
 - **Names that are not UTF-8:** an empty directory with such a name is an error here, and so is such a ROOT or `--file`.

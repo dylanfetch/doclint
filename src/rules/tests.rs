@@ -5,10 +5,10 @@
 
 mod exceptions;
 
-use crate::CheckError;
 use crate::config::{CompiledPolicy, CustomRule, Severity};
 use crate::testutil::TempTree;
 use crate::workspace::{Selection, SelectionRequest, WorkspaceError};
+use crate::{CheckError, CheckReport, MemoryCheckOptions, MemorySnapshot, check_memory};
 
 mod registry_scopes;
 
@@ -54,6 +54,22 @@ fn custom_severity(policy: &CompiledPolicy, id: &str) -> Severity {
 
 fn lint(tree: &TempTree, config: &str) -> Vec<String> {
     try_lint(tree, config, None).expect("lint")
+}
+
+/// Report of an in-memory check of `documents`.
+fn memory_report(documents: &[(&str, &str)], config: &str) -> CheckReport {
+    let documents = documents.iter();
+    let tree = MemorySnapshot {
+        documents: documents
+            .map(|&(path, text)| (path.to_owned(), text.to_owned()))
+            .collect(),
+        assets: Vec::new(),
+    };
+    let options = MemoryCheckOptions {
+        config_toml: config.to_owned(),
+        baseline: None,
+    };
+    check_memory(tree, &options).expect("check")
 }
 
 const NONE: [&str; 0] = [];
@@ -861,6 +877,96 @@ fn pattern_rules_ban_and_require_text_outside_skipped_spans() {
     );
 }
 
+#[test]
+fn pattern_rules_search_the_frontmatter_on_request() {
+    let tree = TempTree::new("rules-pattern-frontmatter");
+    let found = |source: &str, pattern: &str, keys: &str| {
+        tree.write("a.md", source);
+        let config = format!(
+            "[settings]\nignore_rules = ['LNK', 'FMT']\n[[rules.pattern]]\nid = 'p'\n\
+             pattern = '{pattern}'\nremedy = '-'\n{keys}\n"
+        );
+        let place = |line: String| {
+            let place = line.strip_prefix("p a.md").unwrap_or(&line);
+            let place = place.split(" match:").next().unwrap_or_default();
+            place.trim_start_matches(':').to_owned()
+        };
+        let lines = lint(&tree, &config).into_iter();
+        lines.map(place).collect::<Vec<String>>()
+    };
+    let on = "include_frontmatter = true";
+
+    // Values, keys, comments, and text that looks like code are searched. Nothing is
+    // without the key.
+    let yaml = "---\ntitle: Ünï TODO\nTODO: 1 # TODO\ntext: |\n    `TODO`\n---\nA TODO.\n";
+    assert_eq!(found(yaml, "TODO", ""), ["7:3"]);
+    let all = ["2:12", "3:1", "3:11", "5:6", "7:3"];
+    assert_eq!(found(yaml, "TODO", on), all);
+    // Neither YAML that does not parse, a byte-order mark, nor CRLF changes that.
+    let broken = yaml.replace("text: |", "text: [");
+    let marked = format!("\u{feff}{yaml}");
+    for source in [&broken, &marked, &yaml.replace('\n', "\r\n")] {
+        assert_eq!(found(source, "TODO", on), all, "{source}");
+        assert_eq!(found(source, "TODO", ""), ["7:3"], "{source}");
+    }
+    // Without a closed block there is only the body, searched once.
+    assert_eq!(found("---\ntitle: TODO\n", "TODO", on), ["2:8"]);
+    assert_eq!(found("A TODO.\n", "TODO", on), ["1:3"]);
+    assert_eq!(found("---\n---\nA TODO.\n", "TODO", on), ["3:3"]);
+
+    // Each part has its own start and end, and the `---` lines belong to neither.
+    let plain = "---\ntitle: x\n---\nBody.\n";
+    for start in ["\\A.", "^."] {
+        assert_eq!(found(plain, start, on), ["2:1", "4:1"]);
+    }
+    assert_eq!(found(plain, "(?m)^.", on), ["2:1", "4:1"]);
+    assert_eq!(found(plain, "(?s)x.*Body", on), NONE);
+    assert_eq!(found(plain, "---", on), NONE);
+
+    // A requirement is met in either part, and reported once when it is met in neither.
+    let require = format!("{on}\nrequire = true");
+    assert_eq!(found(plain, "title", &require), NONE);
+    assert_eq!(found(plain, "title", "require = true"), [""]);
+    assert_eq!(found(plain, "Body", &require), NONE);
+    assert_eq!(found(plain, "absent", &require), [""]);
+
+    // Bare URLs and wikilink targets are skipped, but not the text around them.
+    let links = "---\nurl: https://example.com/TODO # TODO\nup: '[[TODO|a TODO]]'\n---\n\
+                 [TODO](TODO.md)\n";
+    assert_eq!(found(links, "TODO", on), ["2:33", "3:15", "5:2"]);
+    assert_eq!(
+        found(links, "TODO", &format!("{on}\nexclude_urls = false")),
+        ["2:26", "2:33", "3:8", "3:15", "5:2", "5:8"]
+    );
+    // A URL ends with its value: a comma separates two values only in an unquoted list or
+    // mapping. Only the last TODO of each line is outside a URL.
+    for value in [
+        "[https://x.io/TODO,TODO]",
+        "['https://x.io/?q=TODO,TODO','TODO']",
+        "{a: https://x.io/TODO,b: TODO}",
+        "\"Ünï https://x.io/?q=TODO,TODO TODO\"",
+        "https://x.io/?q=TODO,TODO TODO",
+        "|\n  https://x.io/?q=TODO,TODO TODO",
+        "x # https://x.io/?q=TODO,TODO TODO",
+    ] {
+        let yaml = format!("k: {value}");
+        let last = yaml.lines().last().expect("line");
+        let before = &last[..last.rfind("TODO").expect("value")];
+        let at = format!(
+            "{}:{}",
+            1 + yaml.lines().count(),
+            1 + before.chars().count()
+        );
+        let source = format!("---\n{yaml}\n---\n");
+        assert_eq!(found(&source, "TODO", on), [at], "{value}");
+    }
+    // Where values end is unknown in YAML that does not parse, so nothing is skipped.
+    let broken = "---\nk: [https://x.io/TODO,TODO\n---\n";
+    assert_eq!(found(broken, "TODO", on), ["2:18", "2:23"]);
+    let url = "---\nurl: https://example.com/TODO\n---\n";
+    assert_eq!(found(url, "TODO", &require), [""]);
+}
+
 const VOCABULARY_TERMS: &str = "\
 terms = [
   { prefer = 'GitHub', avoid = ['Github', 'git hub'] },
@@ -1650,6 +1756,41 @@ forbid_links_to = ["virtual/**"]
     assert_eq!(matching("add a link to `pages/topic.md`"), 2);
     assert_eq!(matching("require_links_to:pages/*.md"), 1);
     assert_eq!(matching("remove stray delimiters around the URL"), 1);
+}
+
+#[test]
+fn skipped_file_urls_are_counted_only_where_lnk003_would_report_them() {
+    let config = "[settings]\ninclude = ['docs/**']\n\
+                  ignore_unmounted_file_urls = ['file://offline']\n\
+                  [settings.file_url_roots]\n'/repo' = '.'\n\
+                  [[kinds]]\nname = 'quiet'\nfiles = ['docs/quiet.md']\nignore_rules = ['LNK003']\n\
+                  [[kinds]]\nname = 'old'\nfiles = ['docs/old.md']\nscope = 'archive'\n";
+    let skipped = "[x](file://offline/x.md)\n";
+    let live = "[one](file://offline/a.md) [again](file://offline/a.md)\n\n\
+                [mounted](file:///repo/ref/extra.md#top) [reported](file://server/a.md)\n";
+    let documents = [
+        ("docs/live.md", live),
+        ("docs/quiet.md", skipped),
+        ("docs/old.md", skipped),
+        // Loaded for its anchors, but not a lint target.
+        ("ref/extra.md", "# Top\n\n[x](file://offline/x.md)\n"),
+    ];
+    let count = |config: &str| {
+        let report = memory_report(&documents, config);
+        let codes = report
+            .findings()
+            .iter()
+            .map(|found| found.code().to_owned());
+        (codes.collect::<Vec<_>>(), report.skipped_links())
+    };
+    assert_eq!(count(config), (vec!["LNK003".to_owned()], 2));
+    // The other links are skipped too once their documents run `LNK003`.
+    let everywhere = config
+        .replace("ignore_rules = ['LNK003']\n", "")
+        .replace("scope = 'archive'\n", "");
+    assert_eq!(count(&everywhere), (vec!["LNK003".to_owned()], 4));
+    let off = config.replacen("[settings]\n", "[settings]\nignore_rules = ['LNK003']\n", 1);
+    assert_eq!(count(&off), (Vec::new(), 0));
 }
 
 #[test]

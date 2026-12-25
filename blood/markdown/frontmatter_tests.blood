@@ -27,7 +27,7 @@ priv fn shown_value(v: FrontmatterValue) -> str {
 priv fn state_rows(source: str) -> Vec<str> {
     match parsed(source).frontmatter {
         .Absent => ["absent"],
-        .Invalid { message, line, body_start } => ["invalid $line $body_start $message"],
+        .Invalid { message, line, body_start, .. } => ["invalid $line $body_start $message"],
         .Parsed { entries, .. } => {
             let out: Vec<str> = ["${e.line} ${e.key} ${shown_value(e.value)}" for e in entries]
             out
@@ -118,7 +118,7 @@ test "unclosed frontmatter recovers the body after the opening line" {
         ("---\ntitle: x\n\n# Heading\n", 4), ("---\r\ntitle: x\r\n", 5), ("\u{feff}---\ntitle: x\n", 7), ("---\n", 4),
     ]
     for (source, start) in cases {
-        let .Invalid { message, line, body_start } = parsed(source).frontmatter else {
+        let .Invalid { message, line, body_start, .. } = parsed(source).frontmatter else {
         assert false
         return
     }

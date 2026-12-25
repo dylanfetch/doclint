@@ -6,8 +6,8 @@ test "searches prefer the first alternative, not the longest" {
     assert find_first(m, "xab", 0) == .Some(doclint.text.range(1, 2))
     assert regex.find(m, "xab") is .Some(_)
     let t = body_text(plain_doc("a.md", "ab ab"))
-    assert cuts(t.body, search(t, m, std.u64.MAX)) == ["a", "a"]
-    assert cuts(t.body, search(t, compiled("ab|a")?, 1)) == ["ab"]
+    assert cuts(t.text, search(t, m, std.u64.MAX)) == ["a", "a"]
+    assert cuts(t.text, search(t, compiled("ab|a")?, 1)) == ["ab"]
     // Context before the start offset still counts for `\b` and `^`.
     assert find_first(compiled("\\bfoo")?, "afoo foo", 1) == .Some(doclint.text.range(5, 8))
     assert find_first(compiled("^foo")?, "foofoo", 3) == .None
@@ -33,11 +33,11 @@ test "an exception is no text and does not join its sides" {
     let doc = plain_doc("a.md", source)
     doc.exceptions = [exception_at(source, "        ", "LNK", .Some(5))]
     let t = body_text(doc)
-    assert t.body == "Text.\n\n\n\n[x](gone.md)\n"
+    assert t.text == "Text.\n\n\n\n[x](gone.md)\n"
     assert search(t, compiled("\\n{3,}")?, std.u64.MAX).is_empty()
     assert search(t, compiled("\\n{2,}")?, std.u64.MAX) == [doclint.text.range(5, 7), doclint.text.range(7, 9)]
     // Offsets map across the gap in both directions.
-    let link = doclint.text.find(t.body, "[x]") ?? 0
+    let link = doclint.text.find(t.text, "[x]") ?? 0
     assert written_offset(t, link) == (doclint.text.find(source, "[x]") ?? 0)
     assert searched_offset(t, written_offset(t, link)) == link
 
@@ -45,7 +45,7 @@ test "an exception is no text and does not join its sides" {
     let other = plain_doc("a.md", trailing)
     other.exceptions = [exception_at(trailing, "####", "LNK", .Some(2))]
     let u = body_text(other)
-    assert cuts(u.body, search(u, compiled("(?m)^.*flag.*$$")?, std.u64.MAX)) == ["A flag."]
+    assert cuts(u.text, search(u, compiled("(?m)^.*flag.*$$")?, std.u64.MAX)) == ["A flag."]
 }
 
 test "bare URLs start at their scheme and drop trailing punctuation" {
@@ -68,7 +68,7 @@ test "a required pattern must match outside skipped text" {
     let doc = plain_doc("a.md", "`Owner: me`\n")
     doc.parsed.inline_code = [span_of(doc.source, "`Owner: me`", 1)]
     let rule = doclint.config.PatternRule {
-        header: rule_header("owner"), docs: every_doc(), source: "Owner:", regex: compiled("Owner:")?, require: true,
+        header: rule_header("owner"), docs: every_doc(), source: "Owner:", regex: compiled("Owner:")?, require: true, include_frontmatter: false,
         exclude_code_blocks: true, exclude_inline_code: true, exclude_urls: false,
     }
     let out: Vec<doclint.Finding> = []
@@ -90,7 +90,7 @@ test "avoided spellings skip slugs, longer terms, and preferred text" {
     }
     let t = body_text(plain_doc("a.md", "A Lock File, my-file-x, file."))
     let hits = avoided_hits(rule, entries, [0, 1], t)
-    let left: Vec<str> = [doclint.text.cut(t.body, h.at.from, h.at.to).to_owned() for h in hits if !is_covered(h.at, preferred_ranges(entries, t.body), hits)]
+    let left: Vec<str> = [doclint.text.cut(t.text, h.at.from, h.at.to).to_owned() for h in hits if !is_covered(h.at, preferred_ranges(entries, t.text), hits)]
     assert left == ["Lock File", "file"]
     rule.skip.insert("lock file")
     assert avoided_hits(rule, entries, [0], t).is_empty()

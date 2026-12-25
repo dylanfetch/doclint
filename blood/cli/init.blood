@@ -17,8 +17,8 @@ include = ["**/*.md"]
 # to include above to lint MDX files directly.
 # admonition_tab_files = ["docs/**/*.md"]
 # jsx_component_files = ["**/*.mdx"]
-# Added to the default ignores (.git, .doclint, node_modules, target, .venv, dist, build,
-# .obsidian, .trash, ...).
+# Added to the default ignores (node_modules at any depth, and at the lint root .git,
+# .doclint, target, .venv, dist, build, .obsidian, .trash, ...).
 extend_ignore = []
 # Also skip files ignored by Git (.gitignore, .git/info/exclude, global Git excludes).
 # respect_gitignore = true

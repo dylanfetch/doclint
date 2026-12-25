@@ -23,8 +23,8 @@ mod semantic;
 mod settings;
 
 pub use custom::{
-    CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, RegistryIndex,
-    RegistryRule, RegistrySource, RuleHeader, VocabEntry, VocabSet, VocabularyRule,
+    CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, PatternScope,
+    RegistryIndex, RegistryRule, RegistrySource, RuleHeader, VocabEntry, VocabSet, VocabularyRule,
     VocabularySource,
 };
 pub use enums::{
@@ -33,9 +33,11 @@ pub use enums::{
 };
 pub use facts::{FactCheck, FactsRule};
 pub use kinds::{FieldSpec, FrontmatterSchema, Kind};
+#[cfg(feature = "native")]
+pub use matchers::DocMatcher;
 pub use matchers::GlobList;
 #[cfg(feature = "native")]
-pub use policy::{CONFIG_FILE_NAME, RuleInfo};
+pub use policy::{CONFIG_FILE_NAME, PlacedIgnore, RuleInfo};
 pub use policy::{CompiledPolicy, DocPolicy};
 #[cfg(feature = "native")]
 pub use semantic::SemanticRule;

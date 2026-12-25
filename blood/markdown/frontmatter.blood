@@ -11,6 +11,21 @@ pub fn FrontmatterState.find(f: FrontmatterState, key: str) -> Option<u64> {
     .None
 }
 
+/// The text between the delimiter lines of a closed block, whether or not it parses.
+pub fn FrontmatterState.yaml(f: FrontmatterState) -> Option<doclint.text.Range> {
+    match f { .Absent => .None, .Parsed { yaml, .. } => .Some(yaml), .Invalid { yaml, .. } => yaml }
+}
+
+/// `span` cut off where the key or value it starts in ends: `[https://a.io,b]` holds two values,
+/// while the comma in `"https://a.io?q=1,2"` belongs to one. A span in a comment stays whole.
+/// `None` unless the block parsed, because nobody knows its values then.
+pub fn FrontmatterState.within_scalar(f: FrontmatterState, span: doclint.text.Range) -> Option<doclint.text.Range> {
+    let .Parsed { scalars, .. } = f else { return .None }
+    let end = span.to
+    for s in scalars { if s.from <= span.from && span.from < s.to { end = std.num.min(end, s.to) } }
+    .Some(doclint.text.range(span.from, end))
+}
+
 /// `Number` accepts integers and floats, and `Date` a string that holds a real calendar date.
 /// `Null` satisfies no type.
 pub fn FrontmatterValue.matches_type(v: FrontmatterValue, expected: doclint.FrontmatterType) -> bool {
@@ -99,13 +114,18 @@ priv fn parse_frontmatter(source: str, index: LineIndex) -> FrontmatterState {
         if !block.closed {
             fail Defect { message: "frontmatter opened by `---` is never closed by a `---` line", offset: bom_length(source) }
         }
-        let links: Vec<FrontmatterWikilink> = []
-        let entries = read_yaml(source, index, block.yaml, mut links)?
-        .Parsed { entries, wikilinks: links, body_start }
+        let Reading { entries, links, scalars } = read_yaml(source, index, block.yaml)?
+        .Parsed { entries, wikilinks: links, yaml: block.yaml, scalars, body_start }
     } catch {
-        Defect { message, offset } => .Invalid { message, line: index.line(offset), body_start },
+        Defect { message, offset } => .Invalid {
+            message, line: index.line(offset), yaml: if block.closed { .Some(block.yaml) } else { .None }, body_start,
+        },
     }
 }
+
+/// What a block that parsed holds.
+@derive(Default)
+priv struct Reading { entries: Vec<FrontmatterEntry>, links: Vec<FrontmatterWikilink>, scalars: Vec<doclint.text.Range> }
 
 /// State of the conversion from the YAML tree to frontmatter values.
 priv struct Mapper {
@@ -115,24 +135,25 @@ priv struct Mapper {
     /// Nodes that aliases may still copy.
     alias_budget: u64
     links: Vec<FrontmatterWikilink>
+    /// Every key and scalar value read so far.
+    scalars: Vec<doclint.text.Range>
 }
 
-priv fn read_yaml(source: str, index: LineIndex, at: doclint.text.Range, mut links: Vec<FrontmatterWikilink>) -> Vec<FrontmatterEntry> fails { Defect } {
+priv fn read_yaml(source: str, index: LineIndex, at: doclint.text.Range) -> Reading fails { Defect } {
     let text: view str = source[at.from..at.to]
     let doc = yaml.parse_all_with(text, yaml_options(true)) catch { e => { fail yaml_defect(e, text, at.from) } }
-    if doc.doc_count() == 0 { return [] }
+    if doc.doc_count() == 0 { return Reading.default() }
     // Every syntax error outranks a duplicate key, so keys are checked in a second parse.
     let _ = yaml.parse_all_with(text, yaml_options(false)) catch { e => { fail yaml_defect(e, text, at.from) } }
     let (places, second) = locate_nodes(doc, text, at.from)
     if doc.doc_count() > 1 { fail Defect { message: "frontmatter must hold a single YAML document", offset: second } }
-    let .Some(root) = doc.doc_root(0) else { return [] }
-    let m = Mapper { doc: move doc, places: move places, alias_budget: 100_000, links: [] }
+    let .Some(root) = doc.doc_root(0) else { return Reading.default() }
+    let m = Mapper { doc: move doc, places: move places, alias_budget: 100_000, links: [], scalars: [] }
     if !(m.doc.kind(root) is .Map) {
         fail Defect { message: "frontmatter must be a YAML mapping of keys to values", offset: m.places[root.idx.to_u64()].from }
     }
     let entries = map_entries(mut m, source, index, root, .None, .None)?
-    links = std.mem.take(mut m.links)
-    entries
+    Reading { entries, links: move m.links, scalars: move m.scalars }
 }
 
 priv fn yaml_options(allow_duplicate_keys: bool) -> yaml.Options {
@@ -147,7 +168,9 @@ priv fn map_entries(
     let entries: Vec<FrontmatterEntry> = []
     let next = m.doc.first_child(id)
     while next is .Some(key_node) {
-        let start = m.places[key_node.idx.to_u64()].from
+        let place = m.places[key_node.idx.to_u64()]
+        let start = place.from
+        m.scalars.push(place)
         let .Some(name) = key_text(m, key_node) else { fail Defect { message: "frontmatter keys must be strings", offset: start } }
         let .Some(value_node) = m.doc.next_child(id, key_node) else { break }
         let value = node_value(mut m, source, index, value_node, if key.is_none() { .Some(name.clone()) } else { .None }, alias)?
@@ -201,6 +224,7 @@ priv fn node_value(
         },
         _ => {
             let .Some(value) = scalar_value(m.doc, target) else { fail unresolved(place.from) }
+            m.scalars.push(place)
             if value is .String(s) {
                 if scan is .Some(key) { collect_links(mut m.links, source, index, s, place, key, from_alias) }
             }

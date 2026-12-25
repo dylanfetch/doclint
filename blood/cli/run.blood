@@ -95,6 +95,9 @@ priv fn ExecutionArgs.given(x: ExecutionArgs) -> Option<str> {
 /// Decides what the Tier 3 flags mean, without any I/O. `Some` is a validated execution.
 priv fn tier3_setup(a: CheckArgs) -> Option<doclint.semantic.Setup> fails { CliError } {
     let given = a.execution.given()
+    if a.unused_config && (a.semantic || given.is_some()) {
+        fail failed("`${given ?? "--semantic"}` cannot be combined with `--unused-config`: it judges the semantic rules by the documents they would run on, and sends nothing")
+    }
     if a.list_files || a.explain {
         if given is .Some(flag) { fail failed("`$flag` cannot be combined with `--list-files` or `--explain`: inspection sends nothing and costs nothing") }
         if a.semantic && !a.explain { fail failed("`--semantic` cannot be combined with `--list-files` alone; add `--explain` to see what the semantic rules would run on") }
@@ -109,9 +112,19 @@ priv fn tier3_setup(a: CheckArgs) -> Option<doclint.semantic.Setup> fails { CliE
     .Some(setup)
 }
 
+/// Whether nothing narrows the run to some files.
+priv fn CheckArgs.is_whole_tree(a: CheckArgs) -> bool { a.files.is_empty() && a.diff_base.is_none() }
+
+/// Rejects a scope for the report that judges the whole tree.
+priv fn require_whole_tree(a: CheckArgs) fails { CliError } {
+    if !a.unused_config || a.is_whole_tree() { return }
+    let flag = if a.files.is_empty() { "--diff-base" } else { "--file" }
+    fail failed("`$flag` cannot be combined with `--unused-config`: an entry is unused only when it has no effect on the whole tree")
+}
+
 /// The baseline a plain lint run reads: `--baseline`, or the configured one.
 priv fn accepted_findings(a: CheckArgs, policy: doclint.config.CompiledPolicy) -> Option<Baseline> needs { std.sys.Fs } fails { CliError } {
-    if a.list_files || a.explain || a.write_baseline.is_some() { return .None }
+    if a.list_files || a.explain || a.unused_config || a.write_baseline.is_some() { return .None }
     if a.baseline is .Some(path) { return .Some(Baseline.read(path)?) }
     let .Some(path) = policy.settings.baseline else { return .None }
     .Some(Baseline.read(std.path.OsPath.from_str(a.root).join_str(path.as_str()))?)
@@ -123,6 +136,7 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
     let root = a.root.clone()
     let json = a.format == .Json
     let setup = tier3_setup(a)?
+    require_whole_tree(a)?
     require_directory(root, "`--file PATH`")?
     let policy = load_policy(root, a.config.config)?
     let accepted = accepted_findings(a, policy)?
@@ -137,10 +151,22 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
         return printed(out)
     }
     // A scoped run may have nothing to do; a run of the whole tree never should.
-    if a.files.is_empty() && a.diff_base.is_none() { selection.require_targets(policy) catch { e => { fail failed(e.message()) } } }
-    let (checked, semantic) = provide {
+    if a.is_whole_tree() { selection.require_targets(policy) catch { e => { fail failed(e.message()) } } }
+    provide {
         doclint.workspace.Sources.Disk(root.clone()), doclint.workspace.Paths.Disk(root.clone()), doclint.git.Ignores.Git(root.clone()),
-    } { judge(a, policy, mut selection, setup)? }
+    } {
+        if a.unused_config {
+            let unused = find_unused(root, policy, mut selection)
+            return Done { stdout: if json { unused.to_json() } else { unused.to_text() }, exit: unused.verdict().exit(false) }
+        }
+        reported(a, policy, mut selection, setup, accepted)?
+    }
+}
+
+/// What a plain lint run prints: the findings that no baseline accepts, or a new baseline.
+priv fn reported(a: CheckArgs, policy: doclint.config.CompiledPolicy, mut selection: doclint.workspace.Selection, setup: Option<doclint.semantic.Setup>, accepted: Option<Baseline>) -> Done needs { doclint.workspace.Sources, doclint.workspace.Paths, doclint.git.Ignores, std.sys.Host, std.tasks.Tasks } fails { CliError } {
+    let json = a.format == .Json
+    let (checked, semantic) = judge(a, policy, mut selection, setup)?
     let findings = checked.findings
     findings.sort()
     // An incomplete run never becomes a baseline: it reports what it has and exits 75.
@@ -149,12 +175,15 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
         if complete { return printed(baseline_written(path, findings, semantic, json)?) }
     }
     let baselined: Option<u64> = .None
+    let stale: u64 = 0
     if accepted is .Some(b) {
-        let (rest, hidden) = b.suppress(findings)
-        findings = rest
-        baselined = .Some(hidden)
+        // A run limited to some files knows nothing about the entries of the others.
+        let applied = b.suppress(findings) { rule => a.is_whole_tree() && policy.whole_tree_settles(rule) }
+        findings = applied.remaining
+        baselined = .Some(applied.hidden)
+        stale = applied.stale
     }
-    let report = CheckReport { files: selection.targets.len(), findings, excused: checked.excused, baselined, semantic }
+    let report = CheckReport { files: selection.targets.len(), findings, excused: checked.excused, baselined, stale, skipped_links: checked.skipped_links, semantic }
     Done {
         stdout: if json { report.to_json(a.summary) } else { report.to_text(a.summary) },
         exit: report.verdict().exit(a.deny_warnings),
