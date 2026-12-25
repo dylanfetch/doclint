@@ -4,7 +4,7 @@ A port of the Rust crate at the repository root to [Blood](https://blood-lang.or
 
 ## Build and test
 
-You need the Blood 0.0.20 toolchain and Clang 16 or newer.
+You need the Blood 0.0.22 toolchain and Clang 16 or newer.
 
 ```sh
 cd blood
