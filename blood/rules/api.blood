@@ -47,7 +47,13 @@ priv const DOC_BATCH: u64 = 4
 /// failure is a mapped external `file:` target whose existence cannot be determined; the first
 /// one in path order is raised.
 priv fn check_builtins(run: Run, s: doclint.workspace.Selection) -> Vec<doclint.Finding> needs { doclint.workspace.Paths, doclint.git.Ignores, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
-    let per_doc = std.tasks.par_map_dynamic(run.docs.targets().view_of(), DOC_BATCH) { at => try check_builtin_doc(visit(run, run.docs.docs[at])) }
+    let targets = run.docs.targets()
+    // Git hears about every missing link at once, instead of from one worker at a time.
+    let questions: Vec<doclint.git.IgnoreQuery> = []
+    let asked = std.tasks.par_map_dynamic(targets, DOC_BATCH) { at => generated_questions(run, run.docs.docs[at]) }
+    for some in move asked { questions.append_move(move some) }
+    doclint.git.Ignores.expect(questions)
+    let per_doc = std.tasks.par_map_dynamic(targets, DOC_BATCH) { at => try check_builtin_doc(visit(run, run.docs.docs[at])) }
     let out = frozen_changes(run.policy, s.frozen_changed)
     for found in move per_doc { out.append_move((move found)?) }
     out

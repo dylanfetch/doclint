@@ -136,6 +136,18 @@ priv fn candidate_kind(f: doclint.config.LinkFallbacks, link: doclint.workspace.
     (.MarkdownFriendly([]), f.extensions.clone())
 }
 
+/// What `is_generated` will ask about the missing targets of `doc`.
+priv fn generated_questions(run: Run, doc: doclint.workspace.LoadedDoc) -> Vec<doclint.git.IgnoreQuery> {
+    let out: Vec<doclint.git.IgnoreQuery> = []
+    for link in doc.links {
+        if repo_target(link.outcome) is .Some(.Missing(path)) {
+            out.push(doclint.git.IgnoreQuery { path: path.clone(), as_dir: false })
+            if trailing_slash(link.outcome) { out.push(doclint.git.IgnoreQuery { path: path.clone(), as_dir: true }) }
+        }
+    }
+    if out.is_empty() || runs(visit(run, doc), .Lnk001) { out } else { [] }
+}
+
 /// Git supplies context for a remedy, never permission to drop a finding, so a Git that cannot
 /// answer ignores nothing.
 priv fn is_generated(path: doclint.RepoPath, slash: bool) -> bool needs { doclint.git.Ignores } {

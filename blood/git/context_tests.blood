@@ -118,6 +118,12 @@ test "ignore queries answer in order and stay out of links and submodules" {
             ] { assert Ignores.ignored(repo_path(c.0)?, false)? == c.1 }
             assert Ignores.ignored(repo_path("build")?, true)?
 
+            // Announced questions have the answers they would have had.
+            Ignores.expect([IgnoreQuery { path: repo_path(p)?, as_dir: p == "build" } for p in ["build", "link/y.gen", "new.gen", "new.md", "sub/y.gen"]])
+            assert Ignores.ignored(repo_path("new.gen")?, false)? && !Ignores.ignored(repo_path("new.md")?, false)?
+            assert !Ignores.ignored(repo_path("link/y.gen")?, false)? && !Ignores.ignored(repo_path("sub/y.gen")?, false)?
+            assert Ignores.ignored(repo_path("build")?, true)? && !Ignores.ignored(repo_path("build")?, false)?
+
             // Workers share one conversation, and each gets the answer to its own question.
             let at: Vec<u64> = [i for i in 0..2000]
             let answers = std.tasks.par_map_dynamic(at.view_of(), 4) { i =>
