@@ -24,7 +24,7 @@ The commands, messages, and output are those of the Rust build. The inside is wr
 - **Enums hold the vocabulary.** A variant of `BuiltinRule` carries its tier, scope, and default severity as an attribute, and its comment is the summary users read. `blood/core/derive.blood` builds the rule registry, the config vocabularies, and the schema text from them.
 - **Text is lent.** The helpers in `blood/core/text.blood` and the parts of a `RepoPath` are views. Only what is kept is copied.
 - **The walk is shared out.** Workers list directories side by side and return their files already in path order (`blood/workspace/selection.blood`).
-- **Git is asked once.** The rules on links and path references announce their questions, and `Ignores.Git` puts them all to one `git check-ignore`. Another process answers the few that nobody could announce. A run without questions starts neither.
+- **Git is asked in batches.** The link rules announce their questions, and so do the rules on path references. `Ignores.Git` puts each batch to one `git check-ignore`. Another process answers the few questions that nobody could announce. A run without questions starts none, and no question is asked twice.
 
 ## Layout
 
