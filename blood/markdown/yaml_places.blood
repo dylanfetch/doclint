@@ -133,11 +133,7 @@ priv fn place_pairs(mut l: Locator, doc: yaml.Doc, text: str, id: yaml.NodeId, f
         i = skip_yaml_space(text, i)
         if braces && i < text.len() && text.byte(i) == ',' { i = skip_yaml_space(text, i + 1) }
         let mark = i
-        if i < text.len() && text.byte(i) == '?' && is_yaml_space(text, i + 1) {
-            i += 1
-            // An empty key stands where the text goes on.
-            mark = skip_yaml_space(text, i)
-        }
+        if i < text.len() && text.byte(i) == '?' && is_yaml_space(text, i + 1) { i += 1 }
         i = place_node(mut l, doc, text, key, i, mark, indent)
         let .Some(value) = doc.next_child(id, key) else { break }
         let colon = skip_yaml_space(text, i)

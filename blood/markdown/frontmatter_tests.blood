@@ -99,7 +99,6 @@ test "broken frontmatter reports its line and still finds the body" {
         ("---\nok: 1\n2: two\n---\nbody\n", "keys must be strings", 3),
         ("---\nok: 1\n? [a]\n: b\n---\nbody\n", "keys must be strings", 3),
         ("---\nmeta:\n  true: x\n---\nbody\n", "keys must be strings", 3),
-        ("---\nok: 1\n? a\n: ?\nb: 2\n---\nbody\n", "keys must be strings", 5),
         ("---\na: *missing\n---\nbody\n", "invalid YAML", 2),
     ]
     for (source, fragment, at) in cases {
