@@ -60,8 +60,7 @@ priv fn jaro(a: Vec<u32>, b: Vec<u32>) -> f64 {
     let half = (if a_len > b_len { a_len } else { b_len }) / 2
     let reach = if half > 0 { half - 1 } else { 0 }
     let a_flags: Vec<bool> = []
-    let b_flags: Vec<bool> = []
-    for _ in 0..b_len { b_flags.push(false) }
+    let b_flags: Vec<bool> = [false for _ in 0..b_len]
     let matches: u64 = 0
     for i in 0..a_len {
         let low = if i > reach { i - reach } else { 0 }
@@ -133,9 +132,7 @@ priv fn similar(wanted: str, candidates: Vec<str>) -> Vec<u64> {
         if score >= MIN_SIMILARITY { scored.push(Scored { score, at }) }
     }
     scored.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
-    let out: Vec<u64> = []
-    for s in scored { out.push(s.at) }
-    out
+    [s.at for s in scored]
 }
 
 /// The first `MAX_SUGGESTIONS` of `similar`, as text: what one remedy lists.

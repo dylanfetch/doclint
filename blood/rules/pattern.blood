@@ -43,7 +43,7 @@ priv fn body_text(doc: doclint.workspace.LoadedDoc) -> SearchText {
         while from > 0 && (written.byte(from - 1) == ' ' || written.byte(from - 1) == '\t') { from -= 1 }
         gaps.push(doclint.text.range(from, e.bytes.to - start))
     }
-    if gaps.is_empty() { return SearchText { body: written, start, gaps, skipped: [] } }
+    if gaps.is_empty() { return SearchText { body: written.to_owned(), start, gaps, skipped: [] } }
     let body = ""
     let at: u64 = 0
     for gap in gaps {
@@ -272,7 +272,7 @@ priv fn check_pattern(rule: doclint.config.PatternRule, doc: doclint.workspace.L
         let matched = doclint.text.cut(t.body, found.from, found.to)
         let shown = excerpt(matched)
         out.push(custom(rule.header, doc.path, Report {
-            position: search_position(t, doc, found.from), identity: .TextMatch(matched),
+            position: search_position(t, doc, found.from), identity: .TextMatch(matched.to_owned()),
             message: "`$shown` matches the forbidden pattern `$pattern`",
             remedy: "remove or rewrite `$shown`",
         }))

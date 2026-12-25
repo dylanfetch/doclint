@@ -65,9 +65,7 @@ pub fn KeyType.label(t: KeyType) -> str {
 }
 
 pub fn row_names(rows: Vec<doclint.VocabRow>) -> Vec<str> {
-    let out: Vec<str> = []
-    for r in rows { out.push(r.name.clone()) }
-    out
+    [r.name.clone() for r in rows]
 }
 
 priv fn keys_text(s: Section) -> str {

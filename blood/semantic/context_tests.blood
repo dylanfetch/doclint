@@ -3,7 +3,9 @@
 namespace doclint.semantic
 
 priv fn loaded(docs: Vec<doclint.workspace.LoadedDoc>, targets: Vec<bool>) -> doclint.workspace.LoadedDocs {
-    doclint.workspace.LoadedDocs { docs: docs.clone(), is_target: targets.clone() }
+    let all = doclint.workspace.LoadedDocs { docs: docs.clone() }
+    for i in 0..targets.len() { all.docs[i].role = if targets[i] { .Target } else { .Extra } }
+    all
 }
 
 priv fn finding_of(item: Item, context: doclint.config.SemanticContext, docs: Vec<doclint.workspace.LoadedDoc>) -> doclint.Finding {

@@ -8,8 +8,7 @@ pub fn compile(source: str, lint_root: str) -> CompiledPolicy fails { ConfigErro
     let root = parse_config(source)?
     let settings = root.get("settings") ?? empty
     let custom_rules = compile_rules(root.get("rules") ?? empty)?
-    let universe: Vec<str> = []
-    for r in doclint.BuiltinRule.all() { universe.push(r.code()) }
+    let universe: Vec<str> = [r.code() for r in doclint.BuiltinRule.values()]
     for r in custom_rules { universe.push(r.header().id.clone()) }
     let kinds: Vec<Kind> = []
     let raw_kinds = root.tables("kinds")
@@ -92,7 +91,7 @@ priv fn compile_kind(raw: Node, index: u64, universe: Vec<str>) -> Kind fails { 
     if raw.get("frontmatter") is .Some(f) { frontmatter = .Some(compile_frontmatter(f, "$context.frontmatter")?) }
     Kind {
         name, docs, selection, frontmatter,
-        scope: doclint.DocScope.parse_name(raw.text("scope") ?? "live") ?? .Live,
+        scope: doclint.DocScope.from_name(raw.text("scope") ?? "live") ?? .Live,
         required_headings: raw.list("required_headings"),
         required_phrases: raw.list("required_phrases"),
     }
@@ -150,7 +149,7 @@ priv fn compile_field(raw: Node, context: str) -> FieldSpec fails { ConfigError 
     let required = raw.flag("required", false)
     let deprecated = raw.flag("deprecated", false)
     let csv = raw.flag("csv", false)
-    let value_type = doclint.FrontmatterType.parse_name(raw.text("type") ?? "")
+    let value_type = doclint.FrontmatterType.from_name(raw.text("type") ?? "")
     if deprecated && required { fail invalid(context, "`deprecated` and `required` contradict each other; drop one") }
     if value_type is .Some(t) {
         if csv && t != .String { fail invalid(context, "`csv` needs a string value but `type` is `${t.name()}`") }
@@ -159,12 +158,12 @@ priv fn compile_field(raw: Node, context: str) -> FieldSpec fails { ConfigError 
     if allowed is .Some(list) { if list.is_empty() { fail invalid(context, "`enum` must list at least one allowed value") } }
     let pattern: Option<FullMatchRegex> = .None
     if raw.text("pattern") is .Some(p) { pattern = .Some(full_match(p, "$context.pattern")?) }
-    FieldSpec { required, value_type, allowed, aliases: raw.list("aliases"), csv, pattern, deprecated, severity: doclint.Severity.parse_name(raw.text("severity") ?? "") }
+    FieldSpec { required, value_type, allowed, aliases: raw.list("aliases"), csv, pattern, deprecated, severity: doclint.Severity.from_name(raw.text("severity") ?? "") }
 }
 
 // Settings.
 
-priv fn prunable_dir(pattern: str) -> Option<str> {
+priv fn prunable_dir(pattern: view str) -> Option<view str> {
     let .Some(dir) = doclint.text.strip_suffix(pattern, "/**") else { return .None }
     if dir.is_empty() || dir == "**" { .None } else { .Some(dir) }
 }
@@ -173,8 +172,7 @@ priv fn compile_settings(raw: Node, lint_root: str) -> Settings fails { ConfigEr
     let ignore = raw.texts("ignore") ?? default_ignore()
     ignore.append_move(raw.list("extend_ignore"))
     let ignore_set = GlobList.compile(ignore, "settings.ignore")?
-    let prunable: Vec<str> = []
-    for p in ignore_set.patterns { if prunable_dir(p) is .Some(dir) { prunable.push(dir) } }
+    let prunable: Vec<str> = [dir.to_owned() for p in ignore_set.patterns if prunable_dir(p) is .Some(dir)]
     let mounts = compile_mounts(raw, lint_root)?
     let include_set = GlobList.compile(raw.texts("include") ?? default_include(), "settings.include")?
     let dir_prune_set = GlobList.compile(prunable, "settings.ignore")?
@@ -196,8 +194,8 @@ priv fn compile_settings(raw: Node, lint_root: str) -> Settings fails { ConfigEr
         include_set, ignore_set, dir_prune_set, admonition_tab_files, jsx_component_files, external_schemes,
         root_link_base, generated_targets, link_fallbacks, baseline,
         respect_gitignore: raw.flag("respect_gitignore", false),
-        slugger: doclint.SluggerDialect.parse_name(raw.text("slugger") ?? "") ?? .Gfm,
-        duplicate_heading_slugs: doclint.DuplicateHeadingSlugs.parse_name(raw.text("duplicate_heading_slugs") ?? "") ?? .Suffix,
+        slugger: doclint.SluggerDialect.from_name(raw.text("slugger") ?? "") ?? .Gfm,
+        duplicate_heading_slugs: doclint.DuplicateHeadingSlugs.from_name(raw.text("duplicate_heading_slugs") ?? "") ?? .Suffix,
         reserved_heading_ids: set_of(reserved),
         file_url_roots: mounts,
         ignore_unmounted_file_urls: exemptions,
@@ -225,7 +223,7 @@ priv fn normalize_scheme(raw: str, setting: str) -> str fails { ConfigError } {
         if !(std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-') { ok = false }
     }
     if !ok { fail invalid(setting, "`$raw` is not a URL scheme such as `https`") }
-    s
+    s.to_owned()
 }
 
 priv fn compile_root_link_base(raw: Node) -> Option<doclint.RepoPath> fails { ConfigError } {
@@ -338,8 +336,7 @@ priv fn mount_target(raw: str, lint_root: str, context: str) -> MountTarget fail
 /// Joins `relative` onto `base`, resolving `.` and `..` without touching the filesystem.
 pub fn lexical_join(base: str, relative: str) -> str {
     let rooted = base.starts_with("/")
-    let parts: Vec<str> = []
-    for p in base.split("/") { if !p.is_empty() && p != "." { parts.push(p.clone()) } }
+    let parts: Vec<str> = [p.clone() for p in base.split("/") if !p.is_empty() && p != "."]
     for seg in relative.replace("\\", "/").split("/") {
         if seg.is_empty() || seg == "." { continue }
         if seg != ".." { parts.push(seg.clone()); continue }

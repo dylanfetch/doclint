@@ -2,8 +2,7 @@
 namespace doclint.rules
 
 priv fn refs_rule(check_dirs: bool, ignore: Vec<str>, roots: Vec<(str, str)>) -> doclint.config.PathRefsRule {
-    let prefix_roots: Vec<doclint.config.PrefixRoot> = []
-    for r in roots { prefix_roots.push(doclint.config.PrefixRoot { prefix: r.0.clone(), root: at_path(r.1) }) }
+    let prefix_roots: Vec<doclint.config.PrefixRoot> = [doclint.config.PrefixRoot { prefix: r.0.clone(), root: at_path(r.1) } for r in roots]
     doclint.config.PathRefsRule {
         header: rule_header("paths"), docs: every_doc(), prefix_roots, check_dirs, doc_relative: false,
         ignore_paths: glob_list(ignore), fenced_flags: std.BTreeSet.new(),
@@ -96,8 +95,7 @@ test "words come from code spans and flagged fences" {
     let rule = refs_rule(false, [], [])
     assert candidate_words(rule, doc).len() == 1
     rule.fenced_flags.insert("paths")
-    let found: Vec<str> = []
-    for w in candidate_words(rule, doc) { found.push("${w.at} ${w.shown}") }
+    let found: Vec<str> = ["${w.at} ${w.shown}" for w in candidate_words(rule, doc)]
     assert found == ["0 a/b.rs", "27 é", "30 src/a.rs", "39 b", "42 x"]
 }
 
@@ -112,63 +110,70 @@ test "a label naming its own link target is left to the link rule" {
     assert !label_owns(doc, true, 12, "docs/b.md", named, rule) && label_owns(doc, true, 12, "b.md", .Nothing, rule)
 }
 
-priv fn missing_ref(target: str, spelling: Spelling) -> PathRef {
-    PathRef { rule: 0, doc: 0, position: doclint.Position.at(1, 1), written: target.clone(), target: at_path(target), beside: .None, spelling }
+/// What `written` is reported as in `docs/a.md`, `ok` when it holds, among the indexed `files`.
+priv fn settled(written: str, rule: doclint.config.PathRefsRule, files: Vec<str>) -> str needs { doclint.workspace.Paths, doclint.git.Ignores } {
+    let source = "`$written`"
+    let doc = plain_doc("docs/a.md", source)
+    doc.parsed.inline_code = [span_of(source, source, 1)]
+    let failed = ""
+    let found = judged(doc, files, []) { v, out =>
+        check_path_refs(v.run, rule, v.doc, true, mut out) catch { e => { failed = "error: ${e.message()}" } }
+    }
+    if !failed.is_empty() { return failed }
+    if found.is_empty() { return "ok" }
+    // Without the rule, the position, and the identity.
+    (doclint.text.split_once(found[0], ": ") ?? ("", "")).1.to_owned()
 }
 
-priv fn survey_of(missing: Vec<str>, move moved: Vec<Moved>) -> Survey {
-    let s = Survey { kept: [], kinds: std.BTreeMap.new(), unknown: std.BTreeMap.new(), missing: at_paths(missing), moved }
-    for i in 0..missing.len() { s.kept.push(i); s.kinds.insert(at_path(missing[i]), .Missing) }
-    s
+test "a reference that holds never asks Git" {
+    let rule = refs_rule(true, [], [])
+    provide { doclint.workspace.Paths.Listed(["src/", "src/lib.rs", "bin/", "bin/tool"]), doclint.git.Ignores.Broken } {
+        for written in ["src/lib.rs", "src/", "./src", "bin/tool", "text/html", "origin/main"] { assert settled(written, rule, []) == "ok" }
+        assert settled("src/gone.rs", rule, []) == "error: asked about src/gone.rs"
+    }
 }
 
-test "ignored references are dropped and remedies wait for Git" {
-    let files = at_paths(["a/x.md", "b/x.md", "c/x.md", "d/x.md"])
-    let refs: Vec<PathRef> = [missing_ref("old/x.md", .File)]
-    let survey = survey_of(["old/x.md"], [Moved { same_name: [0, 1, 2, 3], similar_stem: .None }])
-    let flags = IgnoreFlags { known: std.BTreeMap.new() }
-    assert initial_queries(refs, survey, files).len() == 5
-    for q in initial_queries(refs, survey, files) { flags.known.insert(q.clone(), q.path == files[0]) }
-    assert overflow_queries(refs, survey, files, flags).is_empty()
-    let .Some(r) = settle_ref(refs[0], survey, files, flags, true)? else { assert false; return }
-    assert r.message == "path `old/x.md` does not exist"
-    assert r.remedy == "`x.md` exists at `b/x.md`, `c/x.md`, `d/x.md`; update the reference to point there"
-    flags.known.insert(ignore_query(refs[0].target, false), true)
-    assert settle_ref(refs[0], survey, files, flags, true)?.is_none()
+test "an ignored reference is dropped, and a remedy names no ignored file" {
+    let rule = refs_rule(false, [], [])
+    let files: Vec<str> = ["a/x.md", "b/x.md", "c/x.md", "d/x.md", "e/y1.md"]
+    provide { doclint.workspace.Paths.Listed([]), doclint.git.Ignores.Listed(["a/x.md", "out/x.md", "e/y.md"]) } {
+        assert settled("out/x.md", rule, files) == "ok"
+        assert settled("old/x.md", rule, files) == "path `old/x.md` does not exist => `x.md` exists at `b/x.md`, `c/x.md`, `d/x.md`; update the reference to point there"
+    }
+    provide { doclint.workspace.Paths.Listed([]), doclint.git.Ignores.Listed(["a/x.md", "b/x.md", "c/x.md", "d/x.md"]) } {
+        // Every file of that name is ignored, so the similar names get their turn.
+        assert settled("old/x.md", rule, ["a/x.md", "b/xy.md"]) == "path `old/x.md` does not exist => did you mean `b/xy.md`?"
+        assert settled("old/x.md", rule, ["a/x.md"]) == "path `old/x.md` does not exist => fix the reference path, or create `old/x.md`"
+    }
 }
 
-test "follow-up batches run until three candidates stand" {
-    let files: Vec<doclint.RepoPath> = []
-    let named: Vec<u64> = []
-    for i in 10..40 { files.push(at_path("d$i/x.md")); named.push(i - 10) }
-    let refs: Vec<PathRef> = [missing_ref("old/x.md", .File)]
-    let survey = survey_of(["old/x.md"], [Moved { same_name: named, similar_stem: .None }])
-    let flags = IgnoreFlags { known: std.BTreeMap.new() }
-    let queries = initial_queries(refs, survey, files)
-    assert queries.len() == 17
-    for q in queries { flags.known.insert(q.clone(), q.path != refs[0].target) }
-    let more = overflow_queries(refs, survey, files, flags)
-    assert more.len() == 14
-    for q in more { flags.known.insert(q.clone(), false) }
-    assert overflow_queries(refs, survey, files, flags).is_empty()
-    assert moved_remedy(survey, files, refs[0].target, flags, true) == "`x.md` exists at `d26/x.md`, `d27/x.md`, `d28/x.md`; update the reference to point there"
+test "a remedy looks past any number of ignored files" {
+    let names: Vec<str> = ["d$i/x.md" for i in 10..40]
+    provide { doclint.workspace.Paths.Listed([]), doclint.git.Ignores.Listed(["d$i/x.md" for i in 10..26]) } {
+        assert settled("old/x.md", refs_rule(false, [], []), names)
+            == "path `old/x.md` does not exist => `x.md` exists at `d26/x.md`, `d27/x.md`, `d28/x.md`; update the reference to point there"
+    }
 }
 
 test "directories, files spelled as directories, and unreadable places" {
-    let survey = survey_of(["gone"], [])
-    let flags = IgnoreFlags { known: std.BTreeMap.new() }
-    let dir = missing_ref("gone", .Directory)
-    dir.written = "@x/"
-    let .Some(r) = settle_ref(dir, survey, [], flags, false)? else { assert false; return }
-    assert r.message == "path `@x/` (`gone`) does not exist" && r.remedy == "fix the path, or create the directory `gone`"
-    survey.kinds.insert(at_path("a.md"), .File)
-    let file = missing_ref("a.md", .Directory)
-    file.written = "a.md/"
-    let .Some(f) = settle_ref(file, survey, [], flags, false)? else { assert false; return }
-    assert f.message == "path `a.md/` is a file, not a directory" && f.remedy == "drop the trailing `/`, or name the directory"
-    survey.unknown.insert(at_path("locked/x.md"), .Walk { message: "no" })
-    let locked = missing_ref("locked/x.md", .File)
-    assert (try settle_ref(locked, survey, [], flags, false)).is_err()
-    flags.known.insert(ignore_query(locked.target, false), true)
-    assert settle_ref(locked, survey, [], flags, true)?.is_none()
+    let rule = refs_rule(true, [], [("@x", "gone")])
+    let names: Vec<str> = ["a/", "a/b.md", "locked/", "locked/x.md!"]
+    provide { doclint.workspace.Paths.Listed(names.clone()), doclint.git.Ignores.Listed([]) } {
+        assert settled("@x/", rule, []) == "path `@x/` (`gone`) does not exist => fix the path, or create the directory `gone`"
+        assert settled("a/b.md/", rule, []) == "path `a/b.md/` is a file, not a directory => drop the trailing `/`, or name the directory"
+        assert settled("locked/x.md", rule, []) == "error: cannot read `locked/x.md`: locked"
+    }
+    // What Git ignores is never looked into.
+    provide { doclint.workspace.Paths.Listed(names), doclint.git.Ignores.Listed(["locked/x.md"]) } { assert settled("locked/x.md", rule, []) == "ok" }
+}
+
+test "a reference may name a place beside its document" {
+    let rule = refs_rule(true, [], [])
+    rule.doc_relative = true
+    provide { doclint.workspace.Paths.Listed(["docs/img/", "docs/img/x.png"]), doclint.git.Ignores.Listed([]) } {
+        assert settled("img/x.png", rule, []) == "ok"
+        assert settled("img/x.png/", rule, []) == "path `img/x.png/` (`docs/img/x.png`) is a file, not a directory => drop the trailing `/`, or name the directory"
+        assert settled("img/gone", rule, []) == "path `img/gone` does not exist => fix the reference path, or create `img/gone`"
+        assert settled("text/html", rule, []) == "ok"
+    }
 }

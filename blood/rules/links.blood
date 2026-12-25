@@ -2,109 +2,63 @@
 /// outcome of a link: nothing here splits, decodes, or resolves a destination again.
 namespace doclint.rules
 
-/// What Git answered about each path it was asked about; a path it was not asked about is absent.
-priv struct IgnoreFlags { known: std.BTreeMap<doclint.git.IgnoreQuery, bool> }
-
-priv fn ignore_query(path: doclint.RepoPath, as_dir: bool) -> doclint.git.IgnoreQuery {
-    doclint.git.IgnoreQuery { path: path.clone(), as_dir }
-}
-
-priv fn git_ignores(f: IgnoreFlags, path: doclint.RepoPath, as_dir: bool) -> bool {
-    f.known.get_cloned(ignore_query(path, as_dir)) ?? false
-}
-
-/// Every missing target of an active `LNK001`, with its directory spelling where the link has one.
-priv fn missing_queries(docs: doclint.workspace.LoadedDocs, targets: Vec<u64>, active: Vec<bool>) -> Vec<doclint.git.IgnoreQuery> {
-    let asked: std.BTreeSet<doclint.git.IgnoreQuery> = std.BTreeSet.new()
-    for k in 0..targets.len() {
-        if !active[k] { continue }
-        for link in docs.docs[targets[k]].links {
-            if repo_target(link.outcome) is .Some(target) {
-                if target is .Missing(path) {
-                    asked.insert(ignore_query(path, false))
-                    if trailing_slash(link.outcome) { asked.insert(ignore_query(path, true)) }
-                }
-            }
-        }
-    }
-    asked.to_vec_cloned()
-}
-
-/// Git supplies optional context for a remedy, never permission to drop a finding, so a failing
-/// Git leaves no flags instead of an error. Without a missing target Git is not started.
-priv fn gather_ignored(policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs, targets: Vec<u64>) -> IgnoreFlags needs { std.sys.Fs, std.sys.Process } {
-    let active: Vec<bool> = []
-    for at in targets { active.push(policy.for_doc(docs.docs[at].path).builtin_applies(policy, .Lnk001)) }
-    let flags = IgnoreFlags { known: std.BTreeMap.new() }
-    let queries = missing_queries(docs, targets, active)
-    if queries.is_empty() { return flags }
-    let answers: Vec<bool> = try {
-        match doclint.git.GitContext.discover(ix.root)? { .Some(git) => git.ignored(queries)?, .None => [] }
-    } catch { doclint.git.GitError { .. } => [] }
-    for i in 0..answers.len() { flags.known.insert(queries[i].clone(), answers[i]) }
-    flags
-}
-
 /// Runs the link rules that apply to the document over each of its link occurrences.
 ///
 /// Fails only when a mapped external `file:` target can be neither found nor ruled out.
-priv fn check_links(
-    settings: doclint.config.Settings, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs,
-    doc: doclint.workspace.LoadedDoc, g: Gate, ignored: IgnoreFlags, mut out: Vec<doclint.Finding>,
-) needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
-    for link in doc.links {
+priv fn check_links(v: Visit, mut out: Vec<doclint.Finding>) needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {
+    for link in v.doc.links {
         match link.outcome {
             .External { .. } => {}
-            .Repo { target, fragment, .. } => check_repo_target(settings, ix, docs, doc, g, ignored, link, target, fragment, mut out),
+            .Repo { target, fragment, .. } => check_repo_target(v, link, target, fragment, mut out),
             .FileUrl { url, fragment } => {
                 match url.location {
                     // Exempt by `settings.ignore_unmounted_file_urls`: nothing to check.
                     .Ignored { .. } => {}
-                    .Unmounted => unmounted(doc, g, link, "is an unmounted local path", url.path, mut out),
+                    .Unmounted => unmounted(v, link, "is an unmounted local path", url.path, mut out),
                     .RemoteHost(host) => {
                         let root = if url.path == "/" { "" } else { url.path.clone() }
-                        unmounted(doc, g, link, "names the unmounted host `$host`", "file://$host$root", mut out)
+                        unmounted(v, link, "names the unmounted host `$host`", "file://$host$root", mut out)
                     }
                     .Repo { target, .. } => {
-                        literal_space(doc, g, link, url.literal_space, mut out)
-                        check_repo_target(settings, ix, docs, doc, g, ignored, link, target, fragment, mut out)
+                        literal_space(v, link, url.literal_space, mut out)
+                        check_repo_target(v, link, target, fragment, mut out)
                     }
                     .External { mount, path } => {
-                        literal_space(doc, g, link, url.literal_space, mut out)
-                        external_target(doc, g, link, mount, path, mut out)?
+                        literal_space(v, link, url.literal_space, mut out)
+                        external_target(v, link, mount, path, mut out)?
                     }
                 }
             }
             .Wiki { candidates, fragment } => {
-                if fragment is .Some(part) { if !candidates.is_empty() { wiki_fragment(docs, doc, g, link, candidates[0], part, mut out) } }
+                if fragment is .Some(part) { if !candidates.is_empty() { wiki_fragment(v, link, candidates[0], part, mut out) } }
             }
-            .WikiUnresolved { target, .. } => unresolved_wiki(ix, doc, g, link, target, mut out),
-            _ => unusable_target(doc, g, link, mut out),
+            .WikiUnresolved { target, .. } => unresolved_wiki(v, link, target, mut out),
+            _ => unusable_target(v, link, mut out),
         }
     }
 }
 
 /// Destinations that name no place inside the lint root, whatever exists there.
-priv fn unusable_target(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, mut out: Vec<doclint.Finding>) {
+priv fn unusable_target(v: Visit, link: doclint.workspace.LinkOccurrence, mut out: Vec<doclint.Finding>) {
     let shown = link_label(link)
     // Rule that owns a target that cannot be resolved at all.
     let broken: doclint.BuiltinRule = if link.kind is .Wikilink | .Embed { .Lnk004 } else { .Lnk001 }
     match link.outcome {
-        .EscapesRoot { .. } => report_link(doc, g, link, broken, "$shown points outside the lint root", "link to a file inside the lint root", mut out),
-        .MalformedUrl => report_link(doc, g, link, .Lnk001, "$shown contains a malformed URL", "remove stray delimiters around the URL", mut out),
+        .EscapesRoot { .. } => report_link(v, link, broken, "$shown points outside the lint root", "link to a file inside the lint root", mut out),
+        .MalformedUrl => report_link(v, link, .Lnk001, "$shown contains a malformed URL", "remove stray delimiters around the URL", mut out),
         .Invalid(why) => {
             let decoded = match why { .NullByte => "a NUL byte", .InvalidUtf8 => "bytes that are not UTF-8" }
             report_link(
-                doc, g, link, broken, "$shown cannot name a file: its percent-escapes decode to $decoded",
+                v, link, broken, "$shown cannot name a file: its percent-escapes decode to $decoded",
                 "fix or remove the percent-escapes", mut out,
             )
         }
         .AbsoluteLocal { .. } => report_link(
-            doc, g, link, .Lnk003, "$shown is an absolute local path",
+            v, link, .Lnk003, "$shown is an absolute local path",
             "use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it", mut out,
         ),
         .UnknownScheme { scheme } => report_link(
-            doc, g, link, .Lnk001, "$shown uses the URL scheme `$scheme`, which is not an external scheme",
+            v, link, .Lnk001, "$shown uses the URL scheme `$scheme`, which is not an external scheme",
             "correct the scheme, or add `$scheme` to `settings.extend_external_schemes`", mut out,
         ),
         _ => {}
@@ -112,9 +66,9 @@ priv fn unusable_target(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint
 }
 
 /// Reports a finding of `rule` at `link` when the rule applies to the document.
-priv fn report_link(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, rule: doclint.BuiltinRule, move message: str, move remedy: str, mut out: Vec<doclint.Finding>) {
-    if !runs(g, rule) { return }
-    out.push(builtin(rule, doc.path, link.span.position(), .LinkTarget(written(link)), move message, move remedy))
+priv fn report_link(v: Visit, link: doclint.workspace.LinkOccurrence, rule: doclint.BuiltinRule, move message: str, move remedy: str, mut out: Vec<doclint.Finding>) {
+    if !runs(v, rule) { return }
+    out.push(builtin(rule, v.doc.path, link.span.position(), .LinkTarget(written(link)), move message, move remedy))
 }
 
 /// A link's destination as written, which for a Markdown link includes its fragment. A wikilink
@@ -149,27 +103,23 @@ priv fn link_label(link: doclint.workspace.LinkOccurrence) -> str {
 }
 
 /// `LNK001` for a missing path, `LNK002` for a fragment of an existing document.
-priv fn check_repo_target(
-    settings: doclint.config.Settings, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs,
-    doc: doclint.workspace.LoadedDoc, g: Gate, ignored: IgnoreFlags, link: doclint.workspace.LinkOccurrence,
-    target: doclint.workspace.RepoTarget, fragment: Option<str>, mut out: Vec<doclint.Finding>,
-) {
+priv fn check_repo_target(v: Visit, link: doclint.workspace.LinkOccurrence, target: doclint.workspace.RepoTarget, fragment: Option<str>, mut out: Vec<doclint.Finding>) needs { doclint.git.Ignores } {
     match target {
         .Missing(path) => {
-            if !runs(g, .Lnk001) { return }
+            if !runs(v, .Lnk001) { return }
             let slash = trailing_slash(link.outcome)
-            let remedy = if git_ignores(ignored, path, false) || (slash && git_ignores(ignored, path, true)) {
+            let remedy = if is_generated(path, slash) {
                 "Git ignores this path. It may be generated at build time. Verify the build output before adding it to `settings.generated_targets`."
             } else {
-                missing_remedy(settings.link_fallbacks, ix, link, path, slash)
+                missing_remedy(v.run, link, path, slash)
             }
-            report_link(doc, g, link, .Lnk001, "${link_label(link)} points at `${path.as_str()}`, which does not exist", remedy, mut out)
+            report_link(v, link, .Lnk001, "${link_label(link)} points at `${path.as_str()}`, which does not exist", remedy, mut out)
         }
         .File(path) => {
             if fragment is .Some(name) {
-                if !runs(g, .Lnk002) { return }
+                if !runs(v, .Lnk002) { return }
                 // Assets and other non-documents are never loaded and declare no anchors.
-                if docs.find(path) is .Some(at) { check_anchor(docs.docs[at], doc, g, link, name, mut out) }
+                if v.run.docs.find(path) is .Some(at) { check_anchor(v, v.run.docs.docs[at], link, name, mut out) }
             }
         }
         _ => {}
@@ -186,38 +136,56 @@ priv fn candidate_kind(f: doclint.config.LinkFallbacks, link: doclint.workspace.
     (.MarkdownFriendly([]), f.extensions.clone())
 }
 
-priv fn missing_remedy(f: doclint.config.LinkFallbacks, ix: doclint.workspace.PathIndex, link: doclint.workspace.LinkOccurrence, path: doclint.RepoPath, slash: bool) -> str {
-    let (kind, appended) = candidate_kind(f, link, path, slash)
-    let found = all_candidates(ix, path, kind, appended)
-    suggestion(ix.files, found, path, "", { _ => true }) ?? "fix the link path, or create `${path.as_str()}`"
+/// What `is_generated` will ask about the missing targets of `doc`.
+priv fn generated_questions(run: Run, doc: doclint.workspace.LoadedDoc) -> Vec<doclint.git.IgnoreQuery> {
+    let out: Vec<doclint.git.IgnoreQuery> = []
+    for link in doc.links {
+        if repo_target(link.outcome) is .Some(.Missing(path)) {
+            out.push(doclint.git.IgnoreQuery { path: path.clone(), as_dir: false })
+            if trailing_slash(link.outcome) { out.push(doclint.git.IgnoreQuery { path: path.clone(), as_dir: true }) }
+        }
+    }
+    if out.is_empty() || runs(visit(run, doc), .Lnk001) { out } else { [] }
+}
+
+/// Git supplies context for a remedy, never permission to drop a finding, so a Git that cannot
+/// answer ignores nothing.
+priv fn is_generated(path: doclint.RepoPath, slash: bool) -> bool needs { doclint.git.Ignores } {
+    (doclint.git.Ignores.ignored(path, false) ?? false) || (slash && (doclint.git.Ignores.ignored(path, true) ?? false))
+}
+
+priv fn missing_remedy(run: Run, link: doclint.workspace.LinkOccurrence, path: doclint.RepoPath, slash: bool) -> str {
+    let (kind, appended) = candidate_kind(run.policy.settings.link_fallbacks, link, path, slash)
+    let names = match all_candidates(run, path, kind, appended) { .SameName(found) | .Similar(found) => first_names(run.ix.files, found) }
+    if names.is_empty() { "fix the link path, or create `${path.as_str()}`" } else { did_you_mean(names) }
 }
 
 /// `LNK002`: `fragment` must be an anchor of `target`.
-priv fn check_anchor(target: doclint.workspace.LoadedDoc, doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, fragment: str, mut out: Vec<doclint.Finding>) {
+priv fn check_anchor(v: Visit, target: doclint.workspace.LoadedDoc, link: doclint.workspace.LinkOccurrence, fragment: str, mut out: Vec<doclint.Finding>) {
     let ids: Vec<str> = []
     for a in target.parsed.anchors {
         if a.id == fragment { return }
         ids.push(a.id.clone())
     }
-    let at = place(target.path, doc.path)
+    let at = place(target.path, v.doc.path)
     let remedy = fragment_remedy(fragment, "anchor", "#", ids, target, at)
-    report_link(doc, g, link, .Lnk002, "anchor `#$fragment` does not exist in $at", remedy, mut out)
+    report_link(v, link, .Lnk002, "anchor `#$fragment` does not exist in $at", remedy, mut out)
 }
 
 /// `LNK004`: the heading path or block ID must exist in the first candidate file.
-priv fn wiki_fragment(docs: doclint.workspace.LoadedDocs, doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, path: doclint.RepoPath, fragment: doclint.markdown.WikilinkFragment, mut out: Vec<doclint.Finding>) {
-    if !runs(g, .Lnk004) { return }
-    if docs.find(path) is .Some(at) { check_wiki_fragment(docs.docs[at], doc, g, link, fragment, mut out) }
+priv fn wiki_fragment(v: Visit, link: doclint.workspace.LinkOccurrence, path: doclint.RepoPath, fragment: doclint.markdown.WikilinkFragment, mut out: Vec<doclint.Finding>) {
+    if !runs(v, .Lnk004) { return }
+    if v.run.docs.find(path) is .Some(at) { check_wiki_fragment(v, v.run.docs.docs[at], link, fragment, mut out) }
 }
 
-priv fn check_wiki_fragment(target: doclint.workspace.LoadedDoc, doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, fragment: doclint.markdown.WikilinkFragment, mut out: Vec<doclint.Finding>) {
-    let at = place(target.path, doc.path)
+priv fn check_wiki_fragment(v: Visit, target: doclint.workspace.LoadedDoc, link: doclint.workspace.LinkOccurrence, fragment: doclint.markdown.WikilinkFragment, mut out: Vec<doclint.Finding>) {
+    let at = place(target.path, v.doc.path)
     let known: Vec<str> = []
     let (missing, remedy) = match fragment {
         .Heading(path) => {
             if heading_path_exists(target.parsed.headings, path) { return }
             for h in target.parsed.headings { if !h.is_ghost { known.push(h.text.clone()) } }
-            let leaf = match doclint.text.rfind(path, "#") { .Some(i) => doclint.text.tail(path, i + 1), .None => path.clone() }
+            let leaf: view str = match doclint.text.rfind(path, "#") { .Some(i) => doclint.text.tail(path, i + 1), .None => path }
             ("heading `$path`", fragment_remedy(trimmed(leaf), "heading", "#", known, target, at))
         }
         .Block(id) => {
@@ -228,25 +196,27 @@ priv fn check_wiki_fragment(target: doclint.workspace.LoadedDoc, doc: doclint.wo
             ("block `^$id`", fragment_remedy(id, "block ID", "#^", known, target, at))
         }
     }
-    report_link(doc, g, link, .Lnk004, "${link_label(link)}: $missing does not exist in $at", remedy, mut out)
+    report_link(v, link, .Lnk004, "${link_label(link)}: $missing does not exist in $at", remedy, mut out)
 }
 
 /// `LNK004`: no file matches the wikilink target.
-priv fn unresolved_wiki(ix: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, target: Option<doclint.RepoPath>, mut out: Vec<doclint.Finding>) {
-    if !runs(g, .Lnk004) { return }
+priv fn unresolved_wiki(v: Visit, link: doclint.workspace.LinkOccurrence, target: Option<doclint.RepoPath>, mut out: Vec<doclint.Finding>) {
+    if !runs(v, .Lnk004) { return }
     let remedy = "fix the target name, or create the note"
     if target is .Some(path) {
         let reference = if link.kind is .Embed { "embed" } else { "wikilink" }
-        let found = all_candidates(ix, path, .MarkdownFriendly([]), [])
-        if suggestion(ix.files, found, path, reference, { _ => true }) is .Some(better) { remedy = better.clone() }
+        match all_candidates(v.run, path, .MarkdownFriendly([]), []) {
+            .SameName(found) => { remedy = exists_elsewhere(path, first_names(v.run.ix.files, found), reference) }
+            .Similar(found) => { if !found.is_empty() { remedy = did_you_mean(first_names(v.run.ix.files, found)) } }
+        }
     }
-    report_link(doc, g, link, .Lnk004, "${link_label(link)} matches no file", remedy, mut out)
+    report_link(v, link, .Lnk004, "${link_label(link)} matches no file", remedy, mut out)
 }
 
 /// `LNK003`: no mount covers the `file:` URL at `address`, and nothing exempts it.
-priv fn unmounted(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, what: str, address: str, mut out: Vec<doclint.Finding>) {
+priv fn unmounted(v: Visit, link: doclint.workspace.LinkOccurrence, what: str, address: str, mut out: Vec<doclint.Finding>) {
     report_link(
-        doc, g, link, .Lnk003,
+        v, link, .Lnk003,
         "${link_label(link)} $what: no `settings.file_url_roots` prefix covers `$address`",
         "map a directory prefix of `$address` in `settings.file_url_roots` so the link is checked, or list a prefix that is not mounted on this machine in `settings.ignore_unmounted_file_urls` so it is skipped",
         mut out,
@@ -254,10 +224,10 @@ priv fn unmounted(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.works
 }
 
 /// `LNK001`: a mapped `file:` URL can resolve and still be spelled with a raw space.
-priv fn literal_space(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, has_space: bool, mut out: Vec<doclint.Finding>) {
+priv fn literal_space(v: Visit, link: doclint.workspace.LinkOccurrence, has_space: bool, mut out: Vec<doclint.Finding>) {
     if !has_space { return }
     report_link(
-        doc, g, link, .Lnk001, "${link_label(link)} contains a literal space",
+        v, link, .Lnk001, "${link_label(link)} contains a literal space",
         "encode each space as `%20`: `${link.raw.replace(" ", "%20")}`", mut out,
     )
 }
@@ -266,15 +236,11 @@ priv fn literal_space(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.w
 ///
 /// Only an active `LNK001` touches the disk outside the lint root. A path that can be neither
 /// found nor ruled out is an error, never a pass.
-priv fn external_target(doc: doclint.workspace.LoadedDoc, g: Gate, link: doclint.workspace.LinkOccurrence, mount: str, path: str, mut out: Vec<doclint.Finding>) needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
-    if !runs(g, .Lnk001) { return }
-    let kind = try {
-        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-        return
-    } catch { std.sys.IoError { kind, .. } => kind }
-    if !(kind is .NotFound | .NotDir) { fail .Io { path: path.clone(), source: io_text(kind) } }
+priv fn external_target(v: Visit, link: doclint.workspace.LinkOccurrence, mount: str, path: str, mut out: Vec<doclint.Finding>) needs { doclint.workspace.Paths } fails { doclint.workspace.WorkspaceError } {
+    if !runs(v, .Lnk001) { return }
+    if !(doclint.workspace.Paths.kind_outside(path)? is .Missing) { return }
     report_link(
-        doc, g, link, .Lnk001, "${link_label(link)} points at `$path`, which does not exist",
+        v, link, .Lnk001, "${link_label(link)} points at `$path`, which does not exist",
         "fix the URL path, or the `$mount` mount in `settings.file_url_roots`", mut out,
     )
 }
@@ -297,8 +263,7 @@ priv fn fragment_remedy(wanted: str, noun: str, sigil: str, candidates: Vec<str>
 
 priv fn fragment_hint(wanted: str, noun: str, sigil: str, candidates: Vec<str>, at: str) -> str {
     let seen: Set<str> = Set.new()
-    let known: Vec<str> = []
-    for name in candidates { if seen.insert(name.clone()) { known.push(name.clone()) } }
+    let known: Vec<str> = [name.clone() for name in candidates if seen.insert(name.clone())]
     let close = nearest(wanted, known)
     if !close.is_empty() { return "did you mean ${code_list(with_sigil(sigil, close))}?" }
     if known.is_empty() { return "$at declares no ${noun}s; link to the file itself, or add the $noun" }
@@ -308,9 +273,7 @@ priv fn fragment_hint(wanted: str, noun: str, sigil: str, candidates: Vec<str>, 
 }
 
 priv fn with_sigil(sigil: str, names: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for name in names { out.push("$sigil$name") }
-    out
+    ["$sigil$name" for name in names]
 }
 
 priv struct Ancestor { level: u8, key: str }

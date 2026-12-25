@@ -2,46 +2,46 @@
 /// unclosed code fences (`src/rules/structure.rs`).
 namespace doclint.rules
 
-priv fn check_structure(settings: doclint.config.Settings, doc: doclint.workspace.LoadedDoc, g: Gate, mut out: Vec<doclint.Finding>) {
-    let parsed: view doclint.markdown.ParsedDoc = doc.parsed
-    if runs(g, .Str001) { heading_ids(settings, doc, mut out) }
-    if runs(g, .Str002) {
+priv fn check_structure(v: Visit, mut out: Vec<doclint.Finding>) {
+    let parsed: view doclint.markdown.ParsedDoc = v.doc.parsed
+    if runs(v, .Str001) { heading_ids(v.run.policy.settings, v.doc, mut out) }
+    if runs(v, .Str002) {
         for h in parsed.headings {
             if !h.is_ghost { continue }
             let marker = std.text.repeat("#", h.level.to_u64())
             out.push(builtin(
-                .Str002, doc.path, h.span.position(), .Heading(marker.clone()),
+                .Str002, v.doc.path, h.span.position(), .Heading(marker.clone()),
                 "empty `$marker` heading renders no text",
                 "add the heading text, or delete the empty heading line",
             ))
         }
     }
-    if runs(g, .Str003) {
+    if runs(v, .Str003) {
         for span in parsed.raw_html {
-            let tag = opening_tag(doclint.text.cut(doc.source, span.bytes.from, span.bytes.to))
+            let tag = opening_tag(doclint.text.cut(v.doc.source, span.bytes.from, span.bytes.to))
             out.push(builtin(
-                .Str003, doc.path, span.position(), .TextMatch(tag.clone()),
+                .Str003, v.doc.path, span.position(), .TextMatch(tag.to_owned()),
                 "raw HTML `$tag` in the Markdown body",
                 "write it as Markdown, or remove the HTML",
             ))
         }
     }
-    if runs(g, .Str004) {
+    if runs(v, .Str004) {
         for h in parsed.headings {
             if h.level != 1 { continue }
             out.push(builtin(
-                .Str004, doc.path, h.span.position(), .Heading(h.text.clone()),
+                .Str004, v.doc.path, h.span.position(), .Heading(h.text.clone()),
                 "level-1 heading `${h.text}` in the body",
                 "demote it to `## ${h.text}`",
             ))
         }
     }
-    if runs(g, .Str005) {
-        if parsed.unclosed_fence_at_eof(doc.source) is .Some(at) {
+    if runs(v, .Str005) {
+        if parsed.unclosed_fence_at_eof(v.doc.source) is .Some(at) {
             let span = parsed.code_blocks[at].span
-            let fence = opening_fence(doclint.text.cut(doc.source, span.bytes.from, span.bytes.to))
+            let fence = opening_fence(doclint.text.cut(v.doc.source, span.bytes.from, span.bytes.to))
             out.push(builtin(
-                .Str005, doc.path, span.position(), .Document,
+                .Str005, v.doc.path, span.position(), .Document,
                 "code fence is never closed, so everything after it is parsed as code",
                 "add a closing $fence line where the code ends",
             ))
@@ -88,9 +88,9 @@ priv fn heading_ids(settings: doclint.config.Settings, doc: doclint.workspace.Lo
 }
 
 /// First tag or comment of a raw HTML span: its first line, cut after the first `>`.
-priv fn opening_tag(html: str) -> str {
+priv fn opening_tag(html: view str) -> view str {
     let line = first_line(html)
-    match doclint.text.find(line, ">") { .Some(end) => doclint.text.cut(line, 0, end + 1), .None => line.clone() }
+    match doclint.text.find(line, ">") { .Some(end) => doclint.text.cut(line, 0, end + 1), .None => line }
 }
 
 /// The run of fence characters that opens `block`.

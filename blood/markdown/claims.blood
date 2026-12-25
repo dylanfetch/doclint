@@ -2,6 +2,7 @@
 /// unit: an item covers its own paragraphs, and nested items form units of their own.
 namespace doclint.markdown
 
+@derive(Copy)
 priv struct ItemClaim {
     start: u64
     /// Start of the first nested list, where the item's own text ends.
@@ -55,14 +56,7 @@ priv fn start_item_claim(mut c: ClaimTracker, start: u64) {
 priv fn text_claim(mut c: ClaimTracker, text: str) {
     let covered = item_covers(c)
     if c.paragraph.is_none() && !covered { return }
-    let found = false
-    for ch in text.chars() {
-        if std.text.is_alphanumeric(std.text.Char(ch)) {
-            found = true
-            break
-        }
-    }
-    if !found { return }
+    for ch in text.chars() { if std.text.is_alphanumeric(std.text.Char(ch)) { break } } else { return }
     if c.paragraph.is_some() { c.paragraph_has_prose = true } else { c.items[c.items.len() - 1].has_prose = true }
 }
 

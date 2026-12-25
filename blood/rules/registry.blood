@@ -14,8 +14,7 @@ priv fn require_matches(rule: doclint.config.RegistryRule, ix: doclint.workspace
     let .Each(globs) = rule.index else { return }
     let context = "rules.registry (`${rule.header.id}`)"
     let files: [doclint.RepoPath] = ix.known()
-    let indexes: Vec<u64> = []
-    for i in 0..files.len() { if rule.is_index(files[i]) { indexes.push(i) } }
+    let indexes: Vec<u64> = [i for i in 0..files.len() if rule.is_index(files[i])]
     if indexes.is_empty() {
         fail doclint.config.invalid("$context.index_glob", "no file that is not ignored matches `${std.text.join(globs.patterns, ", ")}`")
     }
@@ -61,12 +60,12 @@ priv fn directories_of(files: [doclint.RepoPath]) -> Vec<doclint.RepoPath> {
 /// not counting the ones an inline exception excuses.
 ///
 /// Fails when a link the answer depends on cannot be examined.
-priv fn check_registry(rule: doclint.config.RegistryRule, settings: doclint.config.Settings, ix: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
-    let listed = registry_entries(rule, settings, doc, mut out)
+priv fn check_registry(run: Run, rule: doclint.config.RegistryRule, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) needs { doclint.workspace.Paths } fails { doclint.workspace.WorkspaceError } {
+    let listed = registry_entries(rule, run.policy.settings, doc, mut out)
     let sources = if rule.source is .Directory {
-        ix.directories_matching({ dir => rule.is_source(doc.path, dir) })?
+        run.ix.directories_matching({ dir => rule.is_source(doc.path, dir) })?
     } else {
-        ix.files_matching({ file => file != doc.path && rule.is_source(doc.path, file) })?
+        run.ix.files_matching({ file => file != doc.path && rule.is_source(doc.path, file) })?
     }
     let globs = rule.sources_from_root(doc.path)
     for source in sources {
@@ -82,7 +81,7 @@ priv fn check_registry(rule: doclint.config.RegistryRule, settings: doclint.conf
 
 /// How entries and sources are compared: by path, or by file stem.
 priv fn registry_key(s: doclint.config.RegistrySource, path: doclint.RepoPath) -> str {
-    if s is .File { match_by_stem: true } { path.file_stem() } else { path_text(path) }
+    if s is .File { match_by_stem: true } { path.file_stem().to_owned() } else { path_text(path) }
 }
 
 /// Keys of everything the body links of `doc` list, reporting the entries that lead nowhere.

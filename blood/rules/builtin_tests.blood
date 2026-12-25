@@ -25,17 +25,12 @@ test "structure rules report ghosts, raw HTML, and body H1s only where they run"
     let doc = plain_doc("a.md", "# Top\n\n<br>x\n")
     doc.parsed.headings = [heading(1, "Top", .Some("top"), .None, 1), heading(3, "", .None, .None, 2)]
     doc.parsed.raw_html = [span_of(doc.source, "<br>x", 3)]
-    let out: Vec<doclint.Finding> = []
-    let settings = bare_settings()
-    check_structure(settings, doc, Gate { rules: [.Str002, .Str003, .Str004], kind: .None }, mut out)
-    assert shown(out) == [
+    assert judged(doc, [], [.Str002, .Str003, .Str004], { v, out => check_structure(v, mut out) }) == [
         "STR002 2:1 heading:###: empty `###` heading renders no text => add the heading text, or delete the empty heading line",
         "STR003 3:1 match:<br>: raw HTML `<br>` in the Markdown body => write it as Markdown, or remove the HTML",
         "STR004 1:1 heading:Top: level-1 heading `Top` in the body => demote it to `## Top`",
     ]
-    out.clear()
-    check_structure(settings, doc, Gate { rules: [], kind: .None }, mut out)
-    assert out.is_empty()
+    assert judged(doc, [], [], { v, out => check_structure(v, mut out) }).is_empty()
     assert opening_fence("  ~~~sh\nx\n") == "~~~" && opening_tag("<details>\nx") == "<details>" && opening_tag("<!-- a\nb -->") == "<!-- a"
 }
 
@@ -73,8 +68,7 @@ test "scalars and names print like Rust" {
 
 test "unusable destinations name their rule" {
     let doc = plain_doc("a.md", "x")
-    let out: Vec<doclint.Finding> = []
-    let links = [
+    doc.links = [
         body_link("../../x.md", .Link, .EscapesRoot { decoded: "../../x.md" }),
         body_link("../../x", .Embed, .EscapesRoot { decoded: "../../x" }),
         body_link("<http://x", .Link, .MalformedUrl),
@@ -82,8 +76,8 @@ test "unusable destinations name their rule" {
         body_link("C:\\x", .Link, .AbsoluteLocal { decoded: "C:\\x" }),
         body_link("foo://x", .Link, .UnknownScheme { scheme: "foo" }),
     ]
-    for link in links { unusable_target(doc, all_rules(), link, mut out) }
-    assert shown(out) == [
+    let every = doclint.BuiltinRule.values()
+    assert judged(doc, [], every, { v, out => for link in v.doc.links { unusable_target(v, link, mut out) } }) == [
         "LNK001 3:5 link:../../x.md: link `../../x.md` points outside the lint root => link to a file inside the lint root",
         "LNK004 3:5 link:../../x: embed `![[../../x]]` points outside the lint root => link to a file inside the lint root",
         "LNK001 3:5 link:<http%3A//x: link `<http://x` contains a malformed URL => remove stray delimiters around the URL",
@@ -91,11 +85,12 @@ test "unusable destinations name their rule" {
         "LNK003 3:5 link:C%3A\\x: link `C:\\x` is an absolute local path => use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it",
         "LNK001 3:5 link:foo%3A//x: link `foo://x` uses the URL scheme `foo`, which is not an external scheme => correct the scheme, or add `foo` to `settings.extend_external_schemes`",
     ]
-    out.clear()
-    unmounted(doc, all_rules(), links[0], "names the unmounted host `h`", "file://h/x", mut out)
-    literal_space(doc, all_rules(), body_link("file:///a b", .Link, .MalformedUrl), true, mut out)
-    assert out[0].message == "link `../../x.md` names the unmounted host `h`: no `settings.file_url_roots` prefix covers `file://h/x`"
-    assert out[1].remedy == "encode each space as `%20`: `file:///a%20b`"
+    let found = judged(doc, [], every) { v, out =>
+        unmounted(v, v.doc.links[0], "names the unmounted host `h`", "file://h/x", mut out)
+        literal_space(v, body_link("file:///a b", .Link, .MalformedUrl), true, mut out)
+    }
+    assert found[0].contains("link `../../x.md` names the unmounted host `h`: no `settings.file_url_roots` prefix covers `file://h/x`")
+    assert found[1].ends_with("encode each space as `%20`: `file:///a%20b`")
 }
 
 test "wikilinks are written back with their fragment" {
@@ -126,31 +121,31 @@ test "fragment hints suggest, sample, or say there is nothing" {
     assert fragment_hint("zzz", "block ID", "#^", [], "this document") == "this document declares no block IDs; link to the file itself, or add the block ID"
 }
 
-test "missing files rank by shared path, then by stem" {
-    let files = at_paths(["a/guide.md", "b/docs/guide.md", "b/guides.md", "docs/Guide.md", "img/guide.png", "notes/v1.2.md", "x/guide"])
-    let pool: Vec<u64> = [0, 1, 2, 3, 4, 5, 6]
-    let missing = at_path("old/docs/guide.md")
-    let named: Vec<u64> = [0, 1]
-    sort_by_tail(files, mut named, missing, false)
-    assert named == [1, 0]
-    // Exact stems first, ranked by directory; then the similar one. No other file type.
-    assert similar_stems(files, pool, missing, .ExactType) == [1, 3, 0, 2]
-    assert similar_stems(files, pool, at_path("docs/guide"), .ExactType) == [6]
-    assert similar_stems(files, pool, at_path("docs/guide"), .MarkdownFriendly([])) == [3, 1, 0, 6, 2]
-    assert similar_dotted(files, pool, at_path("v1.2"), [".md"]) == [5]
-    assert allows(.MarkdownFriendly([".mdx"]), ".html", ".mdx") && !allows(.ExactType, ".html", ".mdx") && allows(.ExactType, ".MD", ".md")
+test "a full memo changes no suggestion" {
+    let files = at_paths(["guide-a.md", "guide-b.md", "guide-c.md", "other.md"])
+    let names = Names.over([new_stem_pool(files, 0, files.len())], 2 * (3 + ENTRY_ROOM))
+    defer Names.close(move names)
+    for round in 0..2 {
+        for wanted in ["guide-x", "guide-y", "guide-z"] {
+            assert [s.at for s in Names.files_like(names, wanted, { _, _ => true })] == [0, 1, 2]
+        }
+        assert names.memo.with({ mut m => (m.close.len(), m.room) }) == (2, 0)
+    }
 }
 
-test "suggestions fill up from eligible candidates" {
-    let files = at_paths(["a/x.md", "b/x.md", "c/x.md", "d/x.md"])
-    let m = Moved { same_name: [0, 1, 2, 3], similar_stem: .None }
-    let missing = at_path("x.md")
-    assert suggestion(files, m, missing, "", { _ => true }) == .Some("did you mean `a/x.md`, `b/x.md`, `c/x.md`?")
-    assert suggestion(files, m, missing, "reference", { p => p != files[1] })
-        == .Some("`x.md` exists at `a/x.md`, `c/x.md`, `d/x.md`; update the reference to point there")
-    let close = Moved { same_name: [0], similar_stem: .Some([2]) }
-    assert suggestion(files, close, missing, "reference", { p => p != files[0] }) == .Some("did you mean `c/x.md`?")
-    assert suggestion(files, close, missing, "reference", { _ => false }) == .None
+test "missing files rank by shared path, then by stem" {
+    let files = at_paths(["a/guide.md", "b/docs/guide.md", "b/guides.md", "docs/Guide.md", "img/guide.png", "notes/v1.2.md", "x/guide"])
+    let names = test_names([(0, 3), (3, files.len())], files)
+    defer Names.close(move names)
+    let missing = at_path("old/docs/guide.md")
+    assert best_first([0, 1], { at => shared_tail(files[at], missing, false) }) == [1, 0]
+    assert best_first([4, 2, 6], { _ => 7 }) == [4, 2, 6]
+    // Exact stems first, ranked by directory; then the similar one. No other file type.
+    assert similar_stems(files, names, missing, .ExactType) == [1, 3, 0, 2]
+    assert similar_stems(files, names, at_path("docs/guide"), .ExactType) == [6]
+    assert similar_stems(files, names, at_path("docs/guide"), .MarkdownFriendly([])) == [3, 1, 0, 6, 2]
+    assert similar_dotted(names, at_path("v1.2"), [".md"]) == [5]
+    assert allows(.MarkdownFriendly([".mdx"]), ".html", ".mdx") && !allows(.ExactType, ".html", ".mdx") && allows(.ExactType, ".MD", ".md")
 }
 
 test "clean URLs choose their candidate kind" {
@@ -165,17 +160,39 @@ test "clean URLs choose their candidate kind" {
     assert slashed.is_empty()
 }
 
-test "Git is asked only about missing targets of an active rule" {
+test "a missing link suggests a file, unless Git ignores the path" {
     let doc = plain_doc("a.md", "x")
-    doc.links = [
-        repo_link("gone/", .Missing(at_path("gone"))), repo_link("b.md", .Missing(at_path("b.md"))),
-        repo_link("c.md", .File(at_path("c.md"))), body_link("https://x", .Link, .External { scheme: "https" }),
-    ]
-    let docs = doclint.workspace.LoadedDocs { docs: [doc], is_target: [true] }
-    let asked: Vec<str> = []
-    for q in missing_queries(docs, [0], [true]) { asked.push("${q.path.as_str()}${if q.as_dir { "/" } else { "" }}") }
-    assert asked == ["b.md", "gone", "gone/"]
-    assert missing_queries(docs, [0], [false]).is_empty()
+    doc.links = [repo_link("gone.md", .Missing(at_path("gone.md"))), repo_link("out/", .Missing(at_path("out"))), repo_link("c.md", .File(at_path("c.md")))]
+    let files: Vec<str> = ["old/gone.md", "c.md"]
+    provide { doclint.workspace.Paths.Listed([]), doclint.git.Ignores.Listed(["out/"]) } {
+        assert judged_links(doc, files, [.Lnk001])? == [
+            "LNK001 3:5 link:gone.md: link `gone.md` points at `gone.md`, which does not exist => did you mean `old/gone.md`?",
+            "LNK001 3:5 link:out/: link `out/` points at `out`, which does not exist => Git ignores this path. It may be generated at build time. Verify the build output before adding it to `settings.generated_targets`.",
+        ]
+    }
+}
+
+test "a Git that cannot answer never hides a missing link" {
+    let doc = plain_doc("a.md", "x")
+    doc.links = [repo_link("gone.md", .Missing(at_path("gone.md")))]
+    provide { doclint.workspace.Paths.Listed([]), doclint.git.Ignores.Broken } {
+        assert judged_links(doc, [], [.Lnk001])? == [
+            "LNK001 3:5 link:gone.md: link `gone.md` points at `gone.md`, which does not exist => fix the link path, or create `gone.md`",
+        ]
+    }
+}
+
+test "a path below an external mount is looked up only for an active rule" {
+    let mounted = body_link("file:///m/x", .Link, .FileUrl {
+        url: doclint.workspace.FileUrl { path: "/m/x", literal_space: false, trailing_slash: false, location: .External { mount: "/m", path: "/disk/x" } }, fragment: .None,
+    })
+    let doc = plain_doc("a.md", "x")
+    doc.links = [mounted]
+    provide { doclint.workspace.Paths.Listed(["/disk/x!"]), doclint.git.Ignores.Broken } {
+        assert judged_links(doc, [], [.Lnk003])?.is_empty()
+        assert (try judged_links(doc, [], [.Lnk001])).is_err()
+    }
+    provide { doclint.workspace.Paths.Listed(["/disk/x"]), doclint.git.Ignores.Broken } { assert judged_links(doc, [], [.Lnk001])?.is_empty() }
 }
 
 test "exceptions excuse one rule on one line" {
@@ -187,16 +204,4 @@ test "exceptions excuse one rule on one line" {
     assert exception_problem(doc.exceptions[0]) == ("exception for `terms` excuses nothing on line 2", "delete it, or move it to the line above the finding")
     let last = exception_at(source, "<!-- e -->", "terms", .None)
     assert exception_problem(last).0 == "exception for `terms` excuses nothing: no text follows it"
-}
-
-/// Settings of an empty config, as far as the tests read them.
-priv fn bare_settings() -> doclint.config.Settings {
-    doclint.config.Settings {
-        include_set: doclint.config.GlobList.empty(), ignore_set: doclint.config.GlobList.empty(), dir_prune_set: doclint.config.GlobList.empty(),
-        respect_gitignore: true, slugger: .Gfm, duplicate_heading_slugs: .Suffix, admonition_tab_files: doclint.config.GlobList.empty(),
-        jsx_component_files: doclint.config.GlobList.empty(), external_schemes: std.BTreeSet.new(), reserved_heading_ids: std.BTreeSet.new(),
-        root_link_base: .None, generated_targets: doclint.config.GlobList.empty(),
-        link_fallbacks: doclint.config.LinkFallbacks { extensions: [], index_files: [], aliases: std.BTreeMap.new() },
-        file_url_roots: [], ignore_unmounted_file_urls: [], baseline: .None,
-    }
 }

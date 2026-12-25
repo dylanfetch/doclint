@@ -52,11 +52,11 @@ priv fn decimal(text: str) -> Option<(uint.U128, bool)> {
         exponent = v
     }
     let whole = doclint.text.cut(text, 0, e)
-    let fraction = ""
+    let fraction: view str = ""
     if doclint.text.split_once(whole, ".") is .Some(parts) {
         if parts.1.is_empty() { return .None }
-        fraction = parts.1.clone()
-        whole = parts.0.clone()
+        fraction = parts.1
+        whole = parts.0
     }
     if whole.is_empty() { return .None }
     let digits = "$whole$fraction"

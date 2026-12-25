@@ -79,7 +79,7 @@ pub fn excerpt(text: str) -> str {
 }
 
 /// The range header of a hunk, without the section text Git appends to it.
-priv fn hunk_header(patch: str) -> str {
+priv fn hunk_header(patch: view str) -> view str {
     let line = doclint.text.cut(patch, 0, doclint.text.find(patch, "\n") ?? patch.len())
     let .Some(first) = doclint.text.find(line, "@@") else { return line }
     let .Some(second) = doclint.text.find_from(line, "@@", first + 2) else { return line }
@@ -112,14 +112,14 @@ pub fn Item.finding(item: Item, rule: doclint.config.SemanticRule, docs: Vec<doc
 /// Every item of the semantic rules numbered `rules`, in that order. Loads the peers they read
 /// beside the targets and, when a `diff` rule applies to some target, asks Git once for the
 /// hunks since `diff_base`. A `diff` rule without a diff base assembles nothing.
-pub fn assemble(root: str, policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, mut docs: doclint.workspace.LoadedDocs, rules: Vec<u64>, diff_base: Option<str>) -> Vec<Item> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
+pub fn assemble(root: str, policy: doclint.config.CompiledPolicy, ix: doclint.workspace.PathIndex, mut docs: doclint.workspace.LoadedDocs, rules: Vec<u64>, diff_base: Option<str>) -> Vec<Item> needs { doclint.workspace.Sources, doclint.workspace.Paths, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { doclint.workspace.WorkspaceError } {
     let extras = docs.rubric_extras(ix, policy, rules)
     docs.load_extras(extras, ix, policy)?
     let hunks: std.BTreeMap<doclint.RepoPath, Vec<doclint.git.Hunk>> = std.BTreeMap.new()
     if diff_base is .Some(base) {
         let changed: Vec<doclint.RepoPath> = []
         for i in 0..docs.docs.len() {
-            if !docs.is_target[i] { continue }
+            if !(docs.docs[i].role is .Target) { continue }
             let doc = policy.for_doc(docs.docs[i].path)
             for r in rules {
                 let .Semantic(rule) = policy.custom_rules[r] else { continue }
@@ -151,7 +151,7 @@ pub fn assemble(root: str, policy: doclint.config.CompiledPolicy, ix: doclint.wo
             continue
         }
         for i in 0..docs.docs.len() {
-            if !docs.is_target[i] || !policy.for_doc(docs.docs[i].path).custom_applies(policy, r, docs.docs[i].path) { continue }
+            if !(docs.docs[i].role is .Target) || !policy.for_doc(docs.docs[i].path).custom_applies(policy, r, docs.docs[i].path) { continue }
             match rule.context {
                 .Doc => items.push(Item { rule: r, mode, file: i, also: .None, position: .Document, subject: "document", input: .Doc { doc: i } }),
                 .Diff => {
@@ -175,7 +175,7 @@ pub fn diff_items(rule: u64, doc: u64, hunks: Vec<doclint.git.Hunk>) -> Vec<Item
     let items: Vec<Item> = []
     for h in hunks {
         let comparison = h.comparison.name()
-        let body = match doclint.text.split_once(h.patch, "\n") { .Some(parts) => parts.1.clone(), .None => "" }
+        let body = match doclint.text.split_once(h.patch, "\n") { .Some(parts) => parts.1.to_owned(), .None => "" }
         items.push(Item {
             rule, mode: .Diff, file: doc, also: .None, position: .Document, subject: digest([comparison.clone(), body]),
             input: .Diff { doc, comparison, patch: h.patch.clone() },
@@ -202,7 +202,7 @@ pub fn peer_item(docs: Vec<doclint.workspace.LoadedDoc>, rule: u64, mode: doclin
         let span = docs[doc].parsed.claim_units[u].span
         let claim = doclint.text.cut(docs[doc].source, span.bytes.from, span.bytes.to)
         return Item {
-            rule, mode, file: doc, also: .None, position: span.position(), subject: digest([claim, path.to_owned()]),
+            rule, mode, file: doc, also: .None, position: span.position(), subject: digest([claim.to_owned(), path.to_owned()]),
             input: .ClaimCitation { doc, claim: span.bytes, cited: linked },
         }
     }
@@ -239,13 +239,14 @@ pub fn entity_pairs(docs: doclint.workspace.LoadedDocs, rule: u64, entity_field:
             if members[a].1 != members[b].1 { continue }
             let left = members[a].0
             let right = members[b].0
-            if !docs.is_target[left] && !docs.is_target[right] { continue }
-            let first = docs.is_target[left]
+            let first = docs.docs[left].role is .Target
+            let second = docs.docs[right].role is .Target
+            if !first && !second { continue }
             let file = if first { left } else { right }
             let other = if first { right } else { left }
             pairs.push(Item {
                 rule, mode: .SharedEntityPair, file, position: .Document,
-                also: if first && docs.is_target[right] { .Some(right) } else { .None },
+                also: if first && second { .Some(right) } else { .None },
                 subject: docs.docs[other].path.as_str().to_owned(),
                 input: .SharedEntityPair { entity_field: entity_field.clone(), left, right },
             })

@@ -7,7 +7,7 @@ namespace doclint
 pub enum InvalidTarget { NullByte, InvalidUtf8 }
 
 /// Lowercase scheme and the text after its `:`. One letter is a Windows drive, not a scheme.
-pub fn scheme_of(destination: str) -> Option<(str, str)> {
+pub fn scheme_of(destination: view str) -> Option<(str, view str)> {
     let .Some(at) = text.find(destination, ":") else { return .None }
     if at < 2 || !std.text.is_ascii_alpha(destination.byte(0)) { return .None }
     for i in 1..at {
@@ -97,8 +97,8 @@ pub fn PrefixError.message(e: PrefixError) -> str {
     }
 }
 
-priv fn split_authority(rest: str) -> (str, str) {
-    if !rest.starts_with("//") { return ("", rest.clone()) }
+priv fn split_authority(rest: view str) -> (view str, view str) {
+    if !rest.starts_with("//") { return (text.cut(rest, 0, 0), rest) }
     let at = text.find_from(rest, "/", 2) ?? rest.len()
     (text.cut(rest, 2, at), text.tail(rest, at))
 }
@@ -181,7 +181,7 @@ pub fn FileAddress.from_link(location: str) -> (FileAddress, bool) fails { Inval
 
 /// Reads one `file_url_roots` key or `ignore_unmounted_file_urls` entry.
 pub fn FileAddress.from_config(raw: str) -> FileAddress fails { PrefixError } {
-    let key = text.trim(raw)
+    let key = text.trim(raw).to_owned()
     if key.is_empty() { fail .Blank }
     reject_controls(key)?
     if scheme_of(key) is .Some(pair) {
@@ -198,7 +198,7 @@ priv fn from_config_url(rest: str) -> FileAddress fails { PrefixError } {
     if rest.contains("?") || rest.contains("#") { fail .QueryOrFragment }
     if !rest.starts_with("/") { fail .Relative }
     let (authority, path) = split_authority(rest)
-    if !is_local(authority) && !is_drive(authority) && !is_host_name(authority) { fail .Authority(authority) }
+    if !is_local(authority) && !is_drive(authority) && !is_host_name(authority) { fail .Authority(authority.to_owned()) }
     if is_local(authority) && two_separators(path) { fail .AmbiguousUnc }
     for i in 0..path.len() {
         if path.byte(i) == '%' && escape_at(path, i).is_none() { fail .Escape }
@@ -219,7 +219,7 @@ pub fn FileAddress.key(a: FileAddress) -> str {
 }
 
 /// The rest of `key` below `prefix`, when `key` is `prefix` or a `/`-delimited descendant.
-pub fn below(key: str, prefix: str) -> Option<str> {
+pub fn below(key: view str, prefix: str) -> Option<view str> {
     let .Some(rest) = text.strip_prefix(key, prefix) else { return .None }
     if rest.is_empty() { return .Some(rest) }
     text.strip_prefix(rest, "/")

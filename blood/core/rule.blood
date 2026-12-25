@@ -3,11 +3,8 @@ namespace doclint
 
 pub const RESERVED_ALL_SELECTOR: str = "ALL"
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, std.Name)
 pub enum RuleTier { Tier1, Tier2, Tier3 }
-pub fn RuleTier.name(t: RuleTier) -> str {
-    match t { .Tier1 => "tier1", .Tier2 => "tier2", .Tier3 => "tier3" }
-}
 
 /// Kind-level configuration a built-in rule needs before it can produce a finding.
 @derive(Copy, Eq)
@@ -32,13 +29,8 @@ pub fn KindRequirement.off_reason(r: KindRequirement, only_non_live: bool) -> Op
     .Some("no $kind $clause")
 }
 
-/// Built-in rules in registry order, which is also their sort order.
-@derive(Copy, Eq, Ord, Hash)
-pub enum BuiltinRule { Str001, Str002, Str003, Str004, Str005, Lnk001, Lnk002, Lnk003, Lnk004, Fmt001, Fmt002, Fmt003, Fmt004, Fmt005, Knd001, Knd002, Frz001, Exc001 }
-
+/// The registry entry of a built-in rule, which `BuiltinTable` reads off its variant.
 pub struct BuiltinRuleSpec {
-    pub rule: BuiltinRule
-    pub code: str
     pub tier: RuleTier
     pub required_scope: DocScope
     pub kind_requirement: KindRequirement
@@ -47,109 +39,50 @@ pub struct BuiltinRuleSpec {
     pub summary: str
 }
 
-pub fn BuiltinRule.all() -> Vec<BuiltinRule> { [.Str001, .Str002, .Str003, .Str004, .Str005, .Lnk001, .Lnk002, .Lnk003, .Lnk004, .Fmt001, .Fmt002, .Fmt003, .Fmt004, .Fmt005, .Knd001, .Knd002, .Frz001, .Exc001] }
-
-pub fn BuiltinRule.spec(r: BuiltinRule) -> BuiltinRuleSpec {
-    match r {
-        .Str001 => BuiltinRuleSpec {
-            rule: .Str001, code: "STR001", tier: .Tier1, required_scope: .Live, kind_requirement: .None,
-            default_enabled: true, default_severity: .Error,
-            summary: "Duplicate heading ID or reserved layout ID collision",
-        },
-        .Str002 => BuiltinRuleSpec {
-            rule: .Str002, code: "STR002", tier: .Tier1, required_scope: .Live, kind_requirement: .None,
-            default_enabled: true, default_severity: .Warning,
-            summary: "Empty ghost heading with no visible text",
-        },
-        .Str003 => BuiltinRuleSpec {
-            rule: .Str003, code: "STR003", tier: .Tier1, required_scope: .Live, kind_requirement: .None,
-            default_enabled: false, default_severity: .Warning,
-            summary: "Raw HTML in Markdown body",
-        },
-        .Str004 => BuiltinRuleSpec {
-            rule: .Str004, code: "STR004", tier: .Tier1, required_scope: .Live, kind_requirement: .None,
-            default_enabled: false, default_severity: .Warning,
-            summary: "Level-1 heading inside document body",
-        },
-        .Str005 => BuiltinRuleSpec {
-            rule: .Str005, code: "STR005", tier: .Tier1, required_scope: .Live, kind_requirement: .None,
-            default_enabled: true, default_severity: .Error,
-            summary: "Unclosed fenced code block reaching end of file",
-        },
-        .Lnk001 => BuiltinRuleSpec {
-            rule: .Lnk001, code: "LNK001", tier: .Tier2, required_scope: .Live, kind_requirement: .None,
-            default_enabled: true, default_severity: .Error,
-            summary: "Missing link or mapped file:// target after fallbacks and generated_targets, malformed URL, or scheme:// link outside settings.external_schemes",
-        },
-        .Lnk002 => BuiltinRuleSpec {
-            rule: .Lnk002, code: "LNK002", tier: .Tier2, required_scope: .Live, kind_requirement: .None,
-            default_enabled: true, default_severity: .Error,
-            summary: "Broken #anchor fragment target",
-        },
-        .Lnk003 => BuiltinRuleSpec {
-            rule: .Lnk003, code: "LNK003", tier: .Tier2, required_scope: .Live, kind_requirement: .None,
-            default_enabled: true, default_severity: .Error,
-            summary: "Absolute local path, or file:// link below no settings.file_url_roots mount and no settings.ignore_unmounted_file_urls prefix",
-        },
-        .Lnk004 => BuiltinRuleSpec {
-            rule: .Lnk004, code: "LNK004", tier: .Tier2, required_scope: .Live, kind_requirement: .None,
-            default_enabled: true, default_severity: .Error,
-            summary: "Broken Obsidian wikilink, embed, heading, or block-id reference",
-        },
-        .Fmt001 => BuiltinRuleSpec {
-            rule: .Fmt001, code: "FMT001", tier: .Tier1, required_scope: .Live, kind_requirement: .None,
-            default_enabled: true, default_severity: .Error,
-            summary: "Missing required frontmatter block or invalid YAML frontmatter",
-        },
-        .Fmt002 => BuiltinRuleSpec {
-            rule: .Fmt002, code: "FMT002", tier: .Tier1, required_scope: .Live, kind_requirement: .FrontmatterConstraints,
-            default_enabled: true, default_severity: .Error,
-            summary: "Missing required frontmatter field or schema validation mismatch; a field's own severity applies when set",
-        },
-        .Fmt003 => BuiltinRuleSpec {
-            rule: .Fmt003, code: "FMT003", tier: .Tier1, required_scope: .Live, kind_requirement: .ClosedFrontmatter,
-            default_enabled: true, default_severity: .Warning,
-            summary: "Unknown frontmatter key under closed-world allow_unknown = false",
-        },
-        .Fmt004 => BuiltinRuleSpec {
-            rule: .Fmt004, code: "FMT004", tier: .Tier1, required_scope: .Live, kind_requirement: .RenamedFrontmatterKeys,
-            default_enabled: true, default_severity: .Warning,
-            summary: "Deprecated or alias frontmatter field name used; a field's own severity applies when set",
-        },
-        .Fmt005 => BuiltinRuleSpec {
-            rule: .Fmt005, code: "FMT005", tier: .Tier1, required_scope: .Live, kind_requirement: .FilenameOrDateChecks,
-            default_enabled: true, default_severity: .Error,
-            summary: "Directory or file name date prefix mismatch, or filename pattern mismatch; a date field's own severity applies when set",
-        },
-        .Knd001 => BuiltinRuleSpec {
-            rule: .Knd001, code: "KND001", tier: .Tier1, required_scope: .Live, kind_requirement: .RequiredHeadings,
-            default_enabled: true, default_severity: .Error,
-            summary: "Missing required heading declared on document kind",
-        },
-        .Knd002 => BuiltinRuleSpec {
-            rule: .Knd002, code: "KND002", tier: .Tier1, required_scope: .Live, kind_requirement: .RequiredPhrases,
-            default_enabled: true, default_severity: .Error,
-            summary: "Missing required phrase declared on document kind",
-        },
-        .Frz001 => BuiltinRuleSpec {
-            rule: .Frz001, code: "FRZ001", tier: .Tier2, required_scope: .Frozen, kind_requirement: .None,
-            default_enabled: true, default_severity: .Error,
-            summary: "Modified, deleted, or renamed document inside a frozen scope",
-        },
-        .Exc001 => BuiltinRuleSpec {
-            rule: .Exc001, code: "EXC001", tier: .Tier1, required_scope: .Live, kind_requirement: .None,
-            default_enabled: true, default_severity: .Warning,
-            summary: "Malformed or unused inline exception; the form is <!-- doclint-disable-next-line RULE-ID -- reason -->",
-        },
-    }
-}
-
-pub fn BuiltinRule.code(r: BuiltinRule) -> str {
-    match r { .Str001 => "STR001", .Str002 => "STR002", .Str003 => "STR003", .Str004 => "STR004", .Str005 => "STR005", .Lnk001 => "LNK001", .Lnk002 => "LNK002", .Lnk003 => "LNK003", .Lnk004 => "LNK004", .Fmt001 => "FMT001", .Fmt002 => "FMT002", .Fmt003 => "FMT003", .Fmt004 => "FMT004", .Fmt005 => "FMT005", .Knd001 => "KND001", .Knd002 => "KND002", .Frz001 => "FRZ001", .Exc001 => "EXC001" }
+/// Built-in rules in registry order, which is also their sort order. The comment of a variant is
+/// the summary `doclint rules` prints.
+@derive(Copy, Eq, Ord, Hash, std.Variants, BuiltinTable)
+pub enum BuiltinRule {
+    /// Duplicate heading ID or reserved layout ID collision
+    Str001
+    /// Empty ghost heading with no visible text
+    @BuiltinTable(severity: .Warning) Str002
+    /// Raw HTML in Markdown body
+    @BuiltinTable(severity: .Warning, opt_in: true) Str003
+    /// Level-1 heading inside document body
+    @BuiltinTable(severity: .Warning, opt_in: true) Str004
+    /// Unclosed fenced code block reaching end of file
+    Str005
+    /// Missing link or mapped file:// target after fallbacks and generated_targets, malformed URL, or scheme:// link outside settings.external_schemes
+    @BuiltinTable(tier: .Tier2) Lnk001
+    /// Broken #anchor fragment target
+    @BuiltinTable(tier: .Tier2) Lnk002
+    /// Absolute local path, or file:// link below no settings.file_url_roots mount and no settings.ignore_unmounted_file_urls prefix
+    @BuiltinTable(tier: .Tier2) Lnk003
+    /// Broken Obsidian wikilink, embed, heading, or block-id reference
+    @BuiltinTable(tier: .Tier2) Lnk004
+    /// Missing required frontmatter block or invalid YAML frontmatter
+    Fmt001
+    /// Missing required frontmatter field or schema validation mismatch; a field's own severity applies when set
+    @BuiltinTable(needs: .FrontmatterConstraints) Fmt002
+    /// Unknown frontmatter key under closed-world allow_unknown = false
+    @BuiltinTable(needs: .ClosedFrontmatter, severity: .Warning) Fmt003
+    /// Deprecated or alias frontmatter field name used; a field's own severity applies when set
+    @BuiltinTable(needs: .RenamedFrontmatterKeys, severity: .Warning) Fmt004
+    /// Directory or file name date prefix mismatch, or filename pattern mismatch; a date field's own severity applies when set
+    @BuiltinTable(needs: .FilenameOrDateChecks) Fmt005
+    /// Missing required heading declared on document kind
+    @BuiltinTable(needs: .RequiredHeadings) Knd001
+    /// Missing required phrase declared on document kind
+    @BuiltinTable(needs: .RequiredPhrases) Knd002
+    /// Modified, deleted, or renamed document inside a frozen scope
+    @BuiltinTable(tier: .Tier2, scope: .Frozen) Frz001
+    /// Malformed or unused inline exception; the form is <!-- doclint-disable-next-line RULE-ID -- reason -->
+    @BuiltinTable(severity: .Warning) Exc001
 }
 
 pub fn BuiltinRule.from_code(code: str) -> Option<BuiltinRule> {
-    for r in BuiltinRule.all() { if r.code() == code { return .Some(r) } }
+    for r in BuiltinRule.values() { if r.code() == code { return .Some(r) } }
     .None
 }
 
@@ -195,12 +128,18 @@ impl std.Ord for RuleId {
 }
 
 test "codes round trip and custom IDs are checked" {
-    for r in BuiltinRule.all() {
-        assert BuiltinRule.from_code(r.code()) == .Some(r)
-        assert r.spec().code == r.code()
-    }
+    for r in BuiltinRule.values() { assert BuiltinRule.from_code(r.code()) == .Some(r) }
     assert (try check_custom_id("ALL")) is .Err(.ReservedSelector)
     assert (try check_custom_id("-x")).err() == .Some(.InvalidFormat("-x"))
     assert (try check_custom_id("LNK001")).is_err()
     assert (try check_custom_id("no-todo.v2")).is_ok()
+}
+
+test "a rule says on its variant only where it differs" {
+    let plain = BuiltinRule.Str001.spec()
+    assert BuiltinRule.Str001.code() == "STR001" && plain.tier == .Tier1 && plain.default_enabled && plain.default_severity == .Error
+    let opt_in = BuiltinRule.Str003.spec()
+    assert !opt_in.default_enabled && opt_in.default_severity == .Warning && opt_in.summary == "Raw HTML in Markdown body"
+    let frozen = BuiltinRule.Frz001.spec()
+    assert frozen.tier == .Tier2 && frozen.required_scope == .Frozen
 }

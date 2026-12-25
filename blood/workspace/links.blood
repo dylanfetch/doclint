@@ -33,7 +33,7 @@ pub fn LinkOutcome.has_fragment(o: LinkOutcome) -> bool {
 ///
 /// Each parsed link yields exactly one occurrence, so repeated uses of one destination stay
 /// separate. The only failure is a target whose existence cannot be determined.
-pub fn resolve_links(source: doclint.RepoPath, doc: doclint.markdown.ParsedDoc, ix: PathIndex, settings: doclint.config.Settings) -> Vec<LinkOccurrence> needs { std.sys.Fs } fails { WorkspaceError } {
+pub fn resolve_links(source: doclint.RepoPath, doc: doclint.markdown.ParsedDoc, ix: PathIndex, settings: doclint.config.Settings) -> Vec<LinkOccurrence> needs { Paths } fails { WorkspaceError } {
     let out: Vec<LinkOccurrence> = []
     if doc.frontmatter is .Parsed { wikilinks, .. } {
         for entry in wikilinks {
@@ -55,7 +55,7 @@ pub fn resolve_links(source: doclint.RepoPath, doc: doclint.markdown.ParsedDoc, 
     out
 }
 
-priv fn resolve_wikilink(source: doclint.RepoPath, ix: PathIndex, link: doclint.markdown.Wikilink, move origin: LinkOrigin) -> LinkOccurrence needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn resolve_wikilink(source: doclint.RepoPath, ix: PathIndex, link: doclint.markdown.Wikilink, move origin: LinkOrigin) -> LinkOccurrence needs { Paths } fails { WorkspaceError } {
     let is_body = origin is .BodyWikilink
     let fragment: Option<doclint.markdown.WikilinkFragment> = match link.fragment {
         .Some(.Heading(text)) => .Some(.Heading(decode_fragment(text, is_body))),
@@ -68,7 +68,7 @@ priv fn resolve_wikilink(source: doclint.RepoPath, ix: PathIndex, link: doclint.
     LinkOccurrence { origin, kind: if link.embed { .Embed } else { .Wikilink }, raw: link.target.clone(), span: link.span, outcome }
 }
 
-priv fn wiki_outcome(source: doclint.RepoPath, ix: PathIndex, target: str, move fragment: Option<doclint.markdown.WikilinkFragment>) -> LinkOutcome needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn wiki_outcome(source: doclint.RepoPath, ix: PathIndex, target: str, move fragment: Option<doclint.markdown.WikilinkFragment>) -> LinkOutcome needs { Paths } fails { WorkspaceError } {
     let decoded = doclint.percent_decode(target) catch { invalid => { return .Invalid(invalid) } }
     match ix.resolve_wikilink(source, decoded)? {
         .Candidates(candidates) => .Wiki { candidates: candidates.clone(), fragment },
@@ -83,7 +83,7 @@ priv fn unescape(raw: str, is_body: bool) -> str { if is_body { decode_html_enti
 /// Decodes a wikilink fragment once; one with an invalid escape stays as written.
 priv fn decode_fragment(raw: str, is_body: bool) -> str {
     let text = unescape(raw, is_body)
-    doclint.percent_decode(text) catch { _ => text.clone() }
+    doclint.percent_decode(text) ?? text.clone()
 }
 
 /// Whether `text` names a scheme and starts with `//` after it.
@@ -91,7 +91,7 @@ priv fn is_url(text: str) -> bool {
     match doclint.scheme_of(text) { .Some(parts) => parts.1.starts_with("//"), .None => false }
 }
 
-priv fn resolve_link(source: doclint.RepoPath, ix: PathIndex, settings: doclint.config.Settings, link: doclint.markdown.Link) -> LinkOutcome needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn resolve_link(source: doclint.RepoPath, ix: PathIndex, settings: doclint.config.Settings, link: doclint.markdown.Link) -> LinkOutcome needs { Paths } fails { WorkspaceError } {
     let destination: view str = link.destination
     let (scheme, rest) = doclint.scheme_of(destination) ?? ("", "")
     // `file:` comes first so that `<file:///…>` is resolved, not skipped as an autolink.
@@ -145,7 +145,7 @@ priv fn ends_in_separator(s: str) -> bool { s.ends_with("/") || s.ends_with("\\"
 priv enum Place { At(RepoTarget), Nowhere(LinkOutcome) }
 
 /// `fallbacks` allows `settings.link_fallbacks` alternatives, which ordinary links alone have.
-priv fn locate(source: doclint.RepoPath, ix: PathIndex, settings: doclint.config.Settings, resolved: Result<doclint.RepoPath, doclint.RepoPathError>, decoded: str, fallbacks: bool) -> Place needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn locate(source: doclint.RepoPath, ix: PathIndex, settings: doclint.config.Settings, resolved: Result<doclint.RepoPath, doclint.RepoPathError>, decoded: str, fallbacks: bool) -> Place needs { Paths } fails { WorkspaceError } {
     match resolved {
         .Ok(path) => .At(match ix.kind(path)? {
             .File => .File(path.clone()),
@@ -163,7 +163,7 @@ priv fn locate(source: doclint.RepoPath, ix: PathIndex, settings: doclint.config
 }
 
 /// `dir`, or the lint root when absent, unless an index file below it stands for it.
-priv fn directory_target(ix: PathIndex, settings: doclint.config.Settings, dir: Option<doclint.RepoPath>, fallbacks: bool) -> RepoTarget needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn directory_target(ix: PathIndex, settings: doclint.config.Settings, dir: Option<doclint.RepoPath>, fallbacks: bool) -> RepoTarget needs { Paths } fails { WorkspaceError } {
     if fallbacks {
         let candidates: Vec<doclint.RepoPath> = []
         for name in settings.link_fallbacks.index_files {
@@ -176,7 +176,7 @@ priv fn directory_target(ix: PathIndex, settings: doclint.config.Settings, dir: 
 }
 
 /// The source file an absent published `path` is built from, or how it is missing.
-priv fn missing_target(ix: PathIndex, settings: doclint.config.Settings, path: doclint.RepoPath, fallbacks: bool) -> RepoTarget needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn missing_target(ix: PathIndex, settings: doclint.config.Settings, path: doclint.RepoPath, fallbacks: bool) -> RepoTarget needs { Paths } fails { WorkspaceError } {
     if fallbacks {
         let name = path.file_name()
         let (stem, suffix) = doclint.split_name(name)
@@ -195,7 +195,7 @@ priv fn missing_target(ix: PathIndex, settings: doclint.config.Settings, path: d
 ///
 /// A mount is tried first, so a mapped URL is always checked. Only a URL below no mount can
 /// be exempt, and an exemption never becomes a filesystem path.
-priv fn resolve_file_url(source: doclint.RepoPath, ix: PathIndex, settings: doclint.config.Settings, rest: str) -> LinkOutcome needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn resolve_file_url(source: doclint.RepoPath, ix: PathIndex, settings: doclint.config.Settings, rest: str) -> LinkOutcome needs { Paths } fails { WorkspaceError } {
     let (written, fragment) = split_destination(rest)
     let read = doclint.FileAddress.from_link(written) catch { invalid => { return .Invalid(invalid) } }
     let key = read.0.key()
@@ -244,11 +244,11 @@ priv fn join_below(dir: str, suffix: str) -> str {
 ///
 /// The fragment is cut first and a `?query` is dropped from the path, both before any percent
 /// decoding, so an encoded `%23` or `%3F` stays part of the file name.
-priv fn split_destination(destination: str) -> (str, Option<str>) {
+priv fn split_destination(destination: view str) -> (view str, Option<str>) {
     let hash = doclint.text.find_byte(destination, '#', 0) ?? destination.len()
     let query = doclint.text.find_byte(destination, '?', 0) ?? hash
     let path = doclint.text.cut(destination, 0, if query < hash { query } else { hash })
     if hash + 1 >= destination.len() { return (path, .None) }
     let raw = doclint.text.tail(destination, hash + 1)
-    (path, .Some(doclint.percent_decode(raw) catch { _ => raw.clone() }))
+    (path, .Some(doclint.percent_decode(raw) ?? raw.to_owned()))
 }

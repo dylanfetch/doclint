@@ -56,7 +56,7 @@ pub fn GlobList.compile(patterns: Vec<str>, context: str) -> GlobList fails { Co
         // `**` alone matches everything.
         if parsed.toks.len() == 1 && parsed.toks[0] is .PrefixDirs { push_any_bytes(mut program) } else { push_steps(mut program, parsed.toks) }
         out.programs.push(GlobProgram { steps: program, tail: literal_tail(parsed.toks) })
-        out.patterns.push(pattern)
+        out.patterns.push(pattern.to_owned())
     }
     out
 }
@@ -305,8 +305,7 @@ priv fn runs_through(program: Vec<GlobStep>, path: str) -> bool {
         if from >= path.len() || path.byte(from) != want { return false }
         from += 1
     }
-    let seen: Vec<u64> = []
-    for _ in 0..program.len() + 1 { seen.push(0) }
+    let seen: Vec<u64> = [0 for _ in 0..program.len() + 1]
     let now: Vec<u64> = []
     reach(program, from, 1, mut seen, mut now)
     let turn: u64 = 1

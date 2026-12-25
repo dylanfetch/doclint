@@ -85,7 +85,7 @@ pub fn FindingIdentity.parse_canonical(raw: str) -> FindingIdentity fails { Iden
     }
     if tag == "semantic" {
         if n != 2 { fail .WrongArity }
-        let .Some(mode) = SemanticMode.parse_name(p[1]) else { fail .UnknownSemanticMode(p[1].clone()) }
+        let .Some(mode) = SemanticMode.from_name(p[1]) else { fail .UnknownSemanticMode(p[1].clone()) }
         return .SemanticItem { mode, subject: decode_component(p[2])? }
     }
     if n != 1 { fail .WrongArity }

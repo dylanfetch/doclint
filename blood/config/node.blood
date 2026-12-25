@@ -28,8 +28,7 @@ pub fn parse_config(source: str) -> Node fails { ConfigError } {
     let root: Vec<Member> = []
     for s in cst.sections {
         let list = s.kind is .ArrayTable
-        let path: Vec<(str, doclint.text.Range)> = []
-        for k in s.header_keys { path.push((k.name.clone(), doclint.text.range(k.span.start, k.span.end))) }
+        let path: Vec<(str, doclint.text.Range)> = [(k.name.clone(), doclint.text.range(k.span.start, k.span.end)) for k in s.header_keys]
         let body: Vec<Member> = []
         for item in s.items {
             if item is .Entry(e) { insert(mut body, key_path(e.keys), 0, value_node(source, e.value)) }
@@ -82,9 +81,7 @@ priv fn framed(source: str, bad: Bad) -> ConfigError {
 }
 
 priv fn key_path(keys: Vec<toml.KeySegment>) -> Vec<(str, doclint.text.Range)> {
-    let out: Vec<(str, doclint.text.Range)> = []
-    for k in keys { out.push((k.name.clone(), doclint.text.range(k.span.start, k.span.end))) }
-    out
+    [(k.name.clone(), doclint.text.range(k.span.start, k.span.end)) for k in keys]
 }
 
 priv fn member_index(t: Vec<Member>, key: str) -> Option<u64> {
@@ -160,8 +157,7 @@ priv fn value_node(source: str, v: toml.CstValue) -> Node {
             Node { span: r, val: scalar(doclint.text.cut(source, r.from, r.to)) }
         }
         .Array(arr) => {
-            let items: Vec<Node> = []
-            for it in arr.items { items.push(value_node(source, it.value)) }
+            let items: Vec<Node> = [value_node(source, it.value) for it in arr.items]
             Node { span: doclint.text.range(arr.span.start, arr.span.end), val: .List(items) }
         }
         .InlineTable(table) => {
@@ -174,8 +170,8 @@ priv fn value_node(source: str, v: toml.CstValue) -> Node {
 
 /// The scalar was validated by the document parse, so parsing it alone cannot fail.
 priv fn scalar(raw: str) -> NodeVal {
-    let doc = toml.parse("v = $raw") catch { _ => { return .Date } }
-    let .Table(entries) = doc else { return .Date }
+    let doc = (try toml.parse("v = $raw")).ok()
+    let .Some(.Table(entries)) = doc else { return .Date }
     match entries[0].value {
         .Str(v) => .Str(v.clone()),
         .Int(v) => .Int(v),
@@ -269,8 +265,7 @@ priv fn check_table(n: Node, all: Vec<Section>, name: str) fails { Bad } {
 
 /// Member positions in key order.
 pub fn sorted_members(members: Vec<Member>) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for i in 0..members.len() { out.push(i) }
+    let out: Vec<u64> = [i for i in 0..members.len()]
     out.sort_by { a, b => std.text.cmp(members[a].key, members[b].key) }
     out
 }
@@ -283,7 +278,7 @@ priv fn check_value(n: Node, all: Vec<Section>, ty: KeyType) fails { Bad } {
         .Enum(rows) => {
             let names = row_names(rows)
             let .Str(s) = n.val else { fail wrong(n, "one of: ${std.text.join(names, ", ")}") }
-            if doclint.vocab_index(rows, s).is_none() {
+            if !rows.any({ r => r.name == s }) {
                 fail Bad { span: n.span, msg: "unknown variant `$s`, expected ${one_of(names)}" }
             }
         }
@@ -326,9 +321,7 @@ pub fn Node.items(n: Node) -> Vec<Node> { match n.val { .List(items) => items.cl
 /// Members in key order, as a `BTreeMap` iterates.
 pub fn Node.members(n: Node) -> Vec<Member> {
     let .Table(members) = n.val else { return [] }
-    let out: Vec<Member> = []
-    for i in sorted_members(members) { out.push(members[i].clone()) }
-    out
+    [members[i].clone() for i in sorted_members(members)]
 }
 
 pub fn Node.as_text(n: Node) -> str { match n.val { .Str(s) => s.clone(), _ => "" } }

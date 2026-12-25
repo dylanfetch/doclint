@@ -1,0 +1,45 @@
+/// The document tree a lint runs on, as the two questions the linter asks of it.
+///
+/// Loading, link resolution, and the rules hold no file system: they need `Sources` and `Paths`,
+/// so a call that writes a file or looks elsewhere on the machine does not compile there. The
+/// caller decides what stands behind the two, a disk or a tree that exists only in a test.
+namespace doclint.workspace
+
+/// Text of the documents.
+pub shareable service Sources {
+    fn read(path: doclint.RepoPath) -> str fails { WorkspaceError }
+}
+
+/// Where paths lead once symbolic links are followed. Only a path that is truly absent is
+/// `Missing`; one that cannot be examined is an error, never a guess.
+pub shareable service Paths {
+    /// What `path` names below the lint root.
+    fn kind(path: doclint.RepoPath) -> PathKind fails { WorkspaceError }
+    /// What `path` names on this machine: the target of a `file:` URL below an external mount.
+    fn kind_outside(path: str) -> PathKind fails { WorkspaceError }
+}
+
+/// Documents in the directory `root`.
+pub layer Sources.Disk(move root: str): Sources needs { std.sys.Fs } {
+    fn read(path: doclint.RepoPath) -> str fails { WorkspaceError } {
+        let at = doclint.git.on_disk(root, path.as_str().to_owned())
+        std.sys.Fs.read_text(at) catch {
+            std.Malformed { .. } => fail .Io { path: at, source: "stream did not contain valid UTF-8" },
+            std.sys.IoError { kind, path: named } => fail .Io { path: at, source: doclint.git.io_text(std.sys.io(kind, named)) },
+        }
+    }
+}
+
+/// Paths below the directory `root`.
+pub layer Paths.Disk(move root: str): Paths needs { std.sys.Fs } {
+    fn kind(path: doclint.RepoPath) -> PathKind fails { WorkspaceError } { kind_on_disk(doclint.git.on_disk(root, path.as_str().to_owned()))? }
+    fn kind_outside(path: str) -> PathKind fails { WorkspaceError } { kind_on_disk(path)? }
+}
+
+priv fn kind_on_disk(at: str) -> PathKind needs { std.sys.Fs } fails { WorkspaceError } {
+    let kind = doclint.git.follow_kind(at) catch { e => {
+        if doclint.git.is_absent(e) { return .Missing }
+        fail .Io { path: at.clone(), source: doclint.git.io_text(e) }
+    } }
+    if kind is .Dir { .Directory } else { .File }
+}

@@ -49,8 +49,7 @@ test "body wikilinks have exact spans and skip frontmatter and code" {
     let fence = find_in(source, "```")
     let skipped: Vec<doclint.text.Range> = [range(code, code + 10), range(fence, find_in(source, "\n![[Two]]"))]
     let found = body_wikilinks(source, LineIndex.new(source), range(find_in(source, "É"), source.len()), skipped)
-    let seen: Vec<str> = []
-    for l in found { seen.push(placed(source, l.span)) }
+    let seen: Vec<str> = [placed(source, l.span) for l in found]
     assert lines(seen) == lines(["4:3 [[One]]", "8:1 ![[Two]]"])
     assert found[1].embed
 }

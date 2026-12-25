@@ -234,7 +234,7 @@ priv fn scan_label(mut t: Tree, s: str, from: u64, breaks: LineBreaks) -> Option
     let last = text.len()
     while first < last && is_label_edge(text.byte(first)) { first += 1 }
     while last > first && is_label_edge(text.byte(last - 1)) { last -= 1 }
-    .Some(Label { end: ix + 1, text: doclint.text.cut(text, first, last) })
+    .Some(Label { end: ix + 1, text: doclint.text.cut(text, first, last).to_owned() })
 }
 
 priv fn is_label_edge(c: u8) -> bool { c == ' ' || c == '\r' || c == '\n' || c == '\t' }

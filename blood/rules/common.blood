@@ -1,19 +1,9 @@
-/// What every checker shares: rule applicability, finding construction, and views of link
-/// outcomes (`DocContext` in `src/rules/mod.rs`, `Report` in `src/rules/custom/mod.rs`).
+/// What every checker shares: finding construction and views of link outcomes (`DocContext` in
+/// `src/rules/mod.rs`, `Report` in `src/rules/custom/mod.rs`).
 namespace doclint.rules
 
-/// Built-in rules that run on one document, and the index of its kind.
-priv struct Gate { rules: Vec<doclint.BuiltinRule>, kind: Option<u64> }
-
-priv fn gate_of(policy: doclint.config.CompiledPolicy, path: doclint.RepoPath) -> Gate {
-    let place = policy.for_doc(path)
-    let rules: Vec<doclint.BuiltinRule> = []
-    for r in doclint.BuiltinRule.all() { if place.builtin_applies(policy, r) { rules.push(r) } }
-    Gate { rules, kind: place.kind }
-}
-
 /// The single applicability gate of every built-in checker.
-priv fn runs(g: Gate, rule: doclint.BuiltinRule) -> bool { g.rules.contains(rule) }
+priv fn runs(v: Visit, rule: doclint.BuiltinRule) -> bool { v.rules.contains(rule) }
 
 /// A finding of a built-in rule with its registry severity.
 priv fn builtin(
@@ -29,11 +19,11 @@ priv struct Report { position: doclint.Position, identity: doclint.FindingIdenti
 /// A finding of the custom rule `header`, whose `message` and `remedy` each replace the
 /// family's wording when set.
 priv fn custom(header: doclint.config.RuleHeader, file: doclint.RepoPath, move r: Report) -> doclint.Finding {
-    let message = match header.message { .Some(own) => own.clone(), .None => r.message.clone() }
-    let remedy = match header.remedy { .Some(own) => own.clone(), .None => r.remedy.clone() }
+    let Report { position, identity, message, remedy } = move r
     doclint.Finding {
-        code: .Custom(header.id.clone()), severity: header.severity, file: file.clone(),
-        position: r.position, message, remedy, identity: r.identity.clone(),
+        code: .Custom(header.id.clone()), severity: header.severity, file: file.clone(), position, identity,
+        message: match header.message { .Some(own) => own.clone(), .None => message },
+        remedy: match header.remedy { .Some(own) => own.clone(), .None => remedy },
     }
 }
 
@@ -59,8 +49,8 @@ priv fn trailing_slash(o: doclint.workspace.LinkOutcome) -> bool {
 priv fn at_line(line: u64) -> doclint.Position { doclint.Position.at(line, 1) }
 
 /// First line of `s` as Rust's `str::lines` cuts it.
-priv fn first_line(s: str) -> str {
-    let .Some(end) = doclint.text.find_byte(s, '\n', 0) else { return s.clone() }
+priv fn first_line(s: view str) -> view str {
+    let .Some(end) = doclint.text.find_byte(s, '\n', 0) else { return s }
     let stop = if end > 0 && s.byte(end - 1) == '\r' { end - 1 } else { end }
     doclint.text.cut(s, 0, stop)
 }
@@ -78,7 +68,7 @@ priv fn excerpt(s: str) -> str {
     shown
 }
 
-priv fn trimmed(s: str) -> str { doclint.text.trim(s) }
+priv fn trimmed(s: view str) -> view str { doclint.text.trim(s) }
 
 /// Body lines of `doc` outside code blocks, line break included.
 priv fn prose_lines(doc: doclint.workspace.LoadedDoc) -> Vec<doclint.text.Range> {
@@ -104,22 +94,15 @@ priv fn path_text(p: doclint.RepoPath) -> str { p.as_str().to_owned() }
 
 /// Relative link from the directory of `from` to the file or directory `to`.
 priv fn relative_link(from: doclint.RepoPath, to: doclint.RepoPath) -> str {
-    let dirs: Vec<str> = match from.parent_str() { .Some(dir) => dir.split("/"), .None => [] }
-    let target = path_text(to).split("/")
+    let dirs = from.dirs()
+    let target = doclint.text.pieces(to.as_str(), '/')
     let shared: u64 = 0
     // The last segment of `to` is never a shared directory.
-    while shared < dirs.len() && shared + 1 < target.len() && dirs[shared] == target[shared] { shared += 1 }
-    let parts: Vec<str> = []
-    for _ in shared..dirs.len() { parts.push("..") }
-    for i in shared..target.len() { parts.push(target[i].clone()) }
-    std.text.join(parts, "/")
+    let same: u64 = 0
+    while shared < dirs.len() && shared + 1 < target.len() && dirs[shared] == target[shared] {
+        same += target[shared].len() + 1
+        shared += 1
+    }
+    "${"../".repeat(dirs.len() - shared)}${doclint.text.tail(to.as_str(), same)}"
 }
 
-/// `source: ...` text of a failed host call as Rust prints an `io::Error`.
-priv fn io_text(kind: std.sys.IoKind) -> str {
-    match kind {
-        .Denied => "${kind.message()} (os error 13)",
-        .Other { code } => "${kind.message()} (os error $code)",
-        _ => kind.message(),
-    }
-}

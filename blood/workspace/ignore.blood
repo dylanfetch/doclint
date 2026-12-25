@@ -50,9 +50,9 @@ pub fn GitRules.ignores(r: GitRules, rel: [u8], is_dir: bool) -> bool {
 
 /// First line of the file at `path`.
 priv fn first_line(path: str) -> Option<str> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { _ => { return .None } }
+    let text = std.sys.Fs.read_text(path) ?? ""
     if text.is_empty() { return .None }
-    .Some(doclint.text.trim_end_matches(text.split("\n")[0], "\r"))
+    .Some(doclint.text.trim_end_matches(text.split("\n")[0], "\r").to_owned())
 }
 
 /// Directory holding `info/exclude`: `.git` itself, or what the `commondir` of a linked

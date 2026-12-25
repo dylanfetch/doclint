@@ -1,16 +1,12 @@
 /// `[[rules.path_refs]]`: backticked repository paths must exist
 /// (`src/rules/custom/path_refs.rs`).
 ///
-/// `collect_refs` gathers the references of one document; `settle_refs` (in `path_survey.blood`)
-/// then answers all of them with one existence check per distinct path and batched Git ignore
-/// queries only when a referenced path is missing, mismatched, or unreadable.
+/// This half finds the references a document writes; `settle` (in `path_settle.blood`) decides
+/// about each.
 namespace doclint.rules
 
-/// One written path reference waiting for its existence check.
+/// One path reference as a document writes it.
 priv struct PathRef {
-    /// Number of the rule in `policy.custom_rules`, and of the document in `docs`.
-    rule: u64
-    doc: u64
     position: doclint.Position
     /// The reference as written in the document, apart from a line number or an anchor.
     written: str
@@ -56,26 +52,38 @@ priv enum Reference {
 /// Text at a byte offset of the document.
 priv struct Word { at: u64, shown: str }
 
-/// Gathers the path references of one document: its inline code spans, plus the words of fenced
-/// blocks whose info string carries one of the rule's `fenced_flags`.
-///
-/// A reference that climbs out of its root is reported here, before any Git or disk query; every
-/// other reference becomes a `PathRef`. `reported` tells whether `LNK001` runs on the document.
-priv fn collect_refs(rule: doclint.config.PathRefsRule, number: u64, doc: doclint.workspace.LoadedDoc, at: u64, reported: bool, mut refs: Vec<PathRef>, mut out: Vec<doclint.Finding>) {
+/// Checks the path references of one document: its inline code spans, plus the words of fenced
+/// blocks whose info string carries one of the rule's `fenced_flags`. `reported` tells whether
+/// `LNK001` runs on the document.
+priv fn check_path_refs(run: Run, rule: doclint.config.PathRefsRule, doc: doclint.workspace.LoadedDoc, reported: bool, mut out: Vec<doclint.Finding>) needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {
+    for found in move written_refs(rule, doc, reported) {
+        let problem: Option<Report> = match move found { .Place(r) => settle(run, doc, r)?, .Outside(report) => .Some(move report) }
+        match move problem { .Some(report) => out.push(custom(rule.header, doc.path, move report)), .None => {} }
+    }
+}
+
+/// A reference that a document writes.
+priv enum Written {
+    Place(PathRef)
+    /// It climbs out, which needs no look at the disk.
+    Outside(Report)
+}
+
+/// The references of `doc` in their order, without those that a link settles.
+priv fn written_refs(rule: doclint.config.PathRefsRule, doc: doclint.workspace.LoadedDoc, reported: bool) -> Vec<Written> {
+    let out: Vec<Written> = []
     for word in candidate_words(rule, doc) {
         let written = without_location(word.shown, rule)
         let found = classify_path(written, doc.path, rule)
-        if found is .Nothing { continue }
-        if label_owns(doc, reported, word.at, written, found, rule) { continue }
+        if found is .Nothing || label_owns(doc, reported, word.at, written, found, rule) { continue }
         let position = doc.parsed.line_index.position(doc.source, word.at)
-        match found {
-            .Path { target, beside, spelling } => refs.push(PathRef {
-                rule: number, doc: at, position, written, target: target.clone(), beside: beside.clone(), spelling,
-            }),
-            .Escapes(root) => out.push(custom(rule.header, doc.path, escape_report(written, root, position))),
+        match move found {
+            .Path { target, beside, spelling } => out.push(.Place(PathRef { position, written, target, beside, spelling })),
+            .Escapes(root) => out.push(.Outside(escape_report(written, root, position))),
             .Nothing => {}
         }
     }
+    out
 }
 
 priv fn escape_report(written: str, root: Option<doclint.RepoPath>, position: doclint.Position) -> Report {
@@ -95,7 +103,7 @@ priv fn candidate_words(rule: doclint.config.PathRefsRule, doc: doclint.workspac
     for span in doc.parsed.inline_code {
         let code = doclint.text.cut(doc.source, span.bytes.from, span.bytes.to)
         let inner = doclint.text.trim_end_matches(doclint.text.trim_start_matches(code, "`"), "`")
-        words.push(Word { at: span.bytes.from, shown: trimmed(inner) })
+        words.push(Word { at: span.bytes.from, shown: trimmed(inner).to_owned() })
     }
     if rule.fenced_flags.is_empty() { return words }
     for block in doc.parsed.code_blocks {
@@ -128,7 +136,7 @@ priv fn split_words(s: str, from: u64, to: u64) -> Vec<Word> {
             if doclint.text.is_space(d.c) { break }
             end += d.len
         }
-        out.push(Word { at, shown: doclint.text.cut(s, at, end) })
+        out.push(Word { at, shown: doclint.text.cut(s, at, end).to_owned() })
         at = doclint.text.skip_space(s, end, to)
     }
     out
@@ -175,7 +183,7 @@ priv fn shorthand(written: str, rule: doclint.config.PathRefsRule) -> Option<u64
 ///
 /// A prefix that does not end in `/` matches only at a path boundary, so `@app` covers `@app` and
 /// `@app/main.rs` but never `@app2/main.rs`.
-priv fn below_prefix(written: str, prefix: str) -> Option<str> {
+priv fn below_prefix(written: view str, prefix: str) -> Option<view str> {
     let .Some(rest) = doclint.text.strip_prefix(written, prefix) else { return .None }
     if prefix.ends_with("/") || rest.is_empty() { return .Some(rest) }
     doclint.text.strip_prefix(rest, "/")
@@ -227,7 +235,7 @@ priv fn without_location(word: str, rule: doclint.config.PathRefsRule) -> str {
     let (_, ext) = doclint.split_name(name)
     // As in `classify_path`, an explicit path may end in an extension without a letter.
     let explicit = short.is_some() || word.starts_with("./")
-    if !ext.is_empty() && (explicit || has_letter(ext)) { doclint.text.cut(word, 0, skip + end) } else { word.clone() }
+    if !ext.is_empty() && (explicit || has_letter(ext)) { doclint.text.cut(word, 0, skip + end).to_owned() } else { word.clone() }
 }
 
 /// Last component of `path` as Rust's `Path::file_name` reads it; `""` when it is none or `..`.
@@ -248,7 +256,7 @@ priv fn last_name(path: str) -> str {
 /// The first matching `prefix_roots` shorthand wins. Otherwise the text must be spelled as a path
 /// from the lint root. Placeholders, globs, URLs, and commands are never references. A path
 /// without a file extension may be a directory, so it is checked only under `check_dirs`, and
-/// unless it ends in `/`, starts with `./`, or uses a shorthand, only once `settle_refs` finds its
+/// unless it ends in `/`, starts with `./`, or uses a shorthand, only once `settle` finds its
 /// first directory.
 priv fn classify_path(written: str, file: doclint.RepoPath, rule: doclint.config.PathRefsRule) -> Reference {
     if rule.ignore_paths.matches_str(doclint.text.strip_prefix(written, "./") ?? written.clone()) { return .Nothing }
@@ -256,7 +264,7 @@ priv fn classify_path(written: str, file: doclint.RepoPath, rule: doclint.config
     let path = written.clone()
     if shorthand(written, rule) is .Some(i) {
         root = .Some(rule.prefix_roots[i].root.clone())
-        path = below_prefix(written, rule.prefix_roots[i].prefix) ?? ""
+        path = (below_prefix(written, rule.prefix_roots[i].prefix) ?? "").to_owned()
     }
     for c in path.chars() {
         let literal = c == '/' || c == '.' || c == '_' || c == '-' || c == '@' || c == '+' || c == '~'

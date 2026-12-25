@@ -1,0 +1,107 @@
+/// Second half of `[[rules.path_refs]]`: whether a written reference names something.
+namespace doclint.rules
+
+/// What to report about one reference, if anything.
+///
+/// A reference is fine when a place it may name holds what it spells, or when Git ignores one of
+/// those places. Git is asked only once nothing fits, so a run where every reference holds starts
+/// none. Only a confirmed absence is a finding; a question that Git or the disk cannot answer is
+/// an error.
+priv fn settle(run: Run, doc: doclint.workspace.LoadedDoc, r: PathRef) -> Option<Report> needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {
+    if r.spelling == .Unanchored && !is_anchored(run.ix, doc.path, r)? { return .None }
+    let at_target = try run.ix.kind(r.target)
+    if at_target is .Ok(kind) && accepts(r.spelling, kind) { return .None }
+    let near = beside(run.ix, r)
+    if near is .Ok(kind) && accepts(r.spelling, kind) { return .None }
+    if is_ignored(r) catch { e => fail .Git(e) } { return .None }
+
+    // A file beside the document, spelled as a directory, is what the text means.
+    let (target, kind) = match (at_target?, near?, r.beside) {
+        (.Missing, .File, .Some(place)) => (place.clone(), doclint.workspace.PathKind.File),
+        (kind, _, _) => (r.target.clone(), kind),
+    }
+    if kind is .File && r.spelling != .Directory { return .None }
+    let shown: view str = target.as_str()
+    let (problem, remedy) = if kind is .File {
+        ("is a file, not a directory", "drop the trailing `/`, or name the directory")
+    } else if r.spelling == .Directory {
+        ("does not exist", "fix the path, or create the directory `$shown`")
+    } else {
+        ("does not exist", moved_remedy(run, target) catch { e => fail .Git(e) })
+    }
+    // A shorthand or an unnormalized spelling is shown with the path it names.
+    let named = if doclint.text.trim_end_matches(r.written, "/") == shown { "" } else { " (`$shown`)" }
+    .Some(Report { position: r.position, identity: .PathRef(r.written.clone()), message: "path `${r.written}`$named $problem", remedy })
+}
+
+/// What the place beside the document holds; `Missing` when the reference names none.
+priv fn beside(ix: doclint.workspace.PathIndex, r: PathRef) -> Result<doclint.workspace.PathKind, doclint.workspace.WorkspaceError> needs { doclint.workspace.Paths } {
+    match r.beside { .Some(place) => try ix.kind(place), .None => .Ok(.Missing) }
+}
+
+/// Whether an unanchored reference starts at an existing directory. One confirmed directory is
+/// enough, whatever the other lookup says.
+priv fn is_anchored(ix: doclint.workspace.PathIndex, file: doclint.RepoPath, r: PathRef) -> bool needs { doclint.workspace.Paths } fails { doclint.workspace.WorkspaceError } {
+    let whole: view str = r.target.as_str()
+    let first = doclint.text.cut(whole, 0, doclint.text.find(whole, "/") ?? whole.len())
+    let from_doc: Option<doclint.RepoPath> = if r.beside is .Some(_) { (try file.resolve_relative(first)).ok() } else { .None }
+    let unsure: Option<doclint.workspace.WorkspaceError> = .None
+    for start in [(try doclint.RepoPath.parse(first)).ok(), from_doc] {
+        let .Some(dir) = start else { continue }
+        let kind = ix.kind(dir) catch { e => {
+            if unsure.is_none() { unsure = .Some(e) }
+            .Missing
+        } }
+        if kind is .Directory { return true }
+    }
+    if unsure is .Some(e) { fail e.clone() }
+    false
+}
+
+/// What the references of `doc` that name nothing on disk will ask Git. One that the disk refuses
+/// to look at is left to `settle`, which reports it.
+priv fn path_questions(run: Run, rule: doclint.config.PathRefsRule, doc: doclint.workspace.LoadedDoc, reported: bool, mut out: Vec<doclint.git.IgnoreQuery>) needs { doclint.workspace.Paths } {
+    for found in written_refs(rule, doc, reported) {
+        let .Place(r) = found else { continue }
+        if r.spelling == .Unanchored && !((try is_anchored(run.ix, doc.path, r)).ok() ?? false) { continue }
+        if (try run.ix.kind(r.target)) is .Ok(kind) && accepts(r.spelling, kind) { continue }
+        if beside(run.ix, r) is .Ok(kind) && accepts(r.spelling, kind) { continue }
+        out.append_move(questions(r))
+    }
+}
+
+/// Every place `r` may name, as a file or, where it may be one, as a directory.
+priv fn questions(r: PathRef) -> Vec<doclint.git.IgnoreQuery> {
+    let out: Vec<doclint.git.IgnoreQuery> = []
+    let places: Vec<doclint.RepoPath> = [r.target.clone()]
+    if r.beside is .Some(place) { places.push(place.clone()) }
+    for path in places {
+        out.push(doclint.git.IgnoreQuery { path: path.clone(), as_dir: false })
+        if r.spelling != .File { out.push(doclint.git.IgnoreQuery { path: path.clone(), as_dir: true }) }
+    }
+    out
+}
+
+/// Whether Git ignores a place `r` may name.
+priv fn is_ignored(r: PathRef) -> bool needs { doclint.git.Ignores } fails { doclint.git.GitError } {
+    for q in questions(r) { if doclint.git.Ignores.ignored(q.path, q.as_dir)? { return true } }
+    false
+}
+
+/// Where a missing file may have gone. A file that Git ignores is no place to point at.
+priv fn moved_remedy(run: Run, target: doclint.RepoPath) -> str needs { doclint.git.Ignores } fails { doclint.git.GitError } {
+    let named = first_tracked(run.ix.files, same_name(run.ix, target))?
+    if !named.is_empty() { return exists_elsewhere(target, named, "reference") }
+    let close = first_tracked(run.ix.files, similar_stems(run.ix.files, run.names, target, .ExactType))?
+    if close.is_empty() { "fix the reference path, or create `${target.as_str()}`" } else { did_you_mean(close) }
+}
+
+/// The first `MAX_SUGGESTIONS` of the files `ranked` that Git does not ignore.
+priv fn first_tracked(files: Vec<doclint.RepoPath>, ranked: Vec<u64>) -> Vec<str> needs { doclint.git.Ignores } fails { doclint.git.GitError } {
+    let out: Vec<str> = []
+    for at in ranked {
+        if out.len() == MAX_SUGGESTIONS { break }
+        if !doclint.git.Ignores.ignored(files[at], false)? { out.push(path_text(files[at])) }
+    }
+    out
+}

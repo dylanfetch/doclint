@@ -1,0 +1,95 @@
+/// Compile-time derives that keep a vocabulary's text on its variants, so that a spelling, its
+/// parser, and what `doclint schema` prints cannot drift apart.
+namespace doclint
+
+/// The `///` comment of each variant, for text that a user reads.
+@deriver(derive_described)
+pub trait Described {
+    fn about(v: Self) -> str from {}
+}
+
+@budget(max_steps: 1000000)
+pub fn derive_described(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in fieldless(s, "Described")? {
+        let doc = described(v)?
+        let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: [] })
+        arms.push(std.meta.arm(mut b, pat, quote { $doc }))
+    }
+    let v = std.meta.param(mut b, 0)
+    std.meta.emit_one(b, "about", .Default, quote { match $v { ..$arms } })
+}
+
+/// A variant without a comment would leave a hole in the printed schema, so it does not compile.
+priv fn described(v: std.meta.Variant) -> str fails { std.meta.Refused } {
+    let doc = v.doc.trim()
+    if doc.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "`${v.name}` needs a `///` comment: users read it" } }
+    doc
+}
+
+priv fn fieldless(s: std.meta.Schema, wanted_by: str) -> Vec<std.meta.Variant> fails { std.meta.Refused } {
+    let .Enum { linear: false, variants } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "`$wanted_by` describes an enum without fields" }
+    }
+    for v in variants {
+        if !v.fields.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "`$wanted_by` describes an enum without fields" } }
+    }
+    variants.clone()
+}
+
+/// What sets one built-in rule apart, written on its variant. The defaults are what most rules have.
+pub struct BuiltinRuleAttrs {
+    pub tier: RuleTier = .Tier1
+    pub scope: DocScope = .Live
+    pub needs: KindRequirement = .None
+    pub severity: Severity = .Error
+    /// Runs only when a config selects it.
+    pub opt_in: bool = false
+}
+
+/// The registry entry of a built-in rule: its code is the name of its variant in capitals, and its
+/// summary the comment above it.
+@deriver(derive_builtin_table, attrs: BuiltinRuleAttrs, uses: [BuiltinRuleSpec, RuleTier, DocScope, KindRequirement, Severity])
+pub trait BuiltinTable {
+    fn code(r: Self) -> str from {}
+    fn spec(r: Self) -> BuiltinRuleSpec from {}
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_builtin_table(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let spec = std.meta.declared_use(s, "doclint.BuiltinRuleSpec")?
+    let codes: Vec<std.meta.MatchArm> = []
+    let specs: Vec<std.meta.MatchArm> = []
+    for v in fieldless(s, "BuiltinTable")? {
+        let summary = described(v)?
+        let code = std.text.ascii_upper_str(v.name)
+        let tier = chosen(mut b, s, v, "tier", "doclint.RuleTier", "Tier1")?
+        let scope = chosen(mut b, s, v, "scope", "doclint.DocScope", "Live")?
+        let needs = chosen(mut b, s, v, "needs", "doclint.KindRequirement", "None")?
+        let severity = chosen(mut b, s, v, "severity", "doclint.Severity", "Error")?
+        let is_default = std.meta.bool_lit(mut b, !std.meta.attr_bool(v.attrs, "opt_in")?)
+        let for_code = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: [] })
+        codes.push(std.meta.arm(mut b, for_code, quote { $code }))
+        let for_spec = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: [] })
+        specs.push(std.meta.arm(mut b, for_spec, quote {
+            $spec {
+                tier: $tier, required_scope: $scope, kind_requirement: $needs,
+                default_enabled: $is_default, default_severity: $severity, summary: $summary,
+            }
+        }))
+    }
+    let coded = std.meta.param(mut b, 0)
+    let specified = std.meta.param(mut b, 0)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "code", overflow: .Default, body: quote { match $coded { ..$codes } } },
+        std.meta.ImplFn { name: "spec", overflow: .Default, body: quote { match $specified { ..$specs } } },
+    ])
+}
+
+/// The variant of `owner` that the attribute `key` of `v` names, or `default`.
+priv fn chosen(mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.Variant, key: str, owner: str, default: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let variant = std.meta.attr_variant(v.attrs, key)? ?? default.clone()
+    std.meta.enum_unit(mut b, std.meta.declared_use(s, owner)?, variant)
+}

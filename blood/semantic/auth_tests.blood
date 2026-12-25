@@ -149,9 +149,9 @@ priv fn call_back(url: Shared<Mutex<str>>) -> str needs { std.sys.Net, std.sys.C
     }
     let query = decode_query(shown) ?? ""
     let after_port = doclint.text.split_once(query, "callback_url=http://127.0.0.1:") ?? ("", "")
-    let port = std.num.parse_u64(after_port.1.split("/")[0]) ?? 0
+    let port = std.num.parse_u64(doclint.text.pieces(after_port.1, '/')[0]) ?? 0
     let after_state = doclint.text.split_once(query, "&state=") ?? ("", "")
-    visit(port.to_u16(), "GET /callback?code=$CODE&state=${after_state.1.split("&")[0]} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    visit(port.to_u16(), "GET /callback?code=$CODE&state=${doclint.text.pieces(after_state.1, '&')[0]} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
 }
 
 /// Runs a whole login against a scripted exchange. Returns what was printed, how it failed, and

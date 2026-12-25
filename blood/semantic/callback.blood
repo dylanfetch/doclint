@@ -97,7 +97,7 @@ pub fn PendingCallback.respond(move p: PendingCallback, ok: bool) needs { std.sy
 priv fn read_request(fd: std.os.Fd, deadline: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let bytes = std.bytes.Bytes.new()
     loop {
-        let got = recv_some(fd, mut bytes, deadline) catch { _ => .None }
+        let got = recv_some(fd, mut bytes, deadline) ?? .None
         if bytes.len() > MAX_CALLBACK_REQUEST_BYTES {
             answer(fd, "431 Request Header Fields Too Large", "", TEXT, "Request headers too large.\n")
             return .None
@@ -117,9 +117,9 @@ priv fn read_request(fd: std.os.Fd, deadline: u64) -> Option<str> needs { std.sy
 /// Method and target of a request, `None` when its first line is malformed.
 priv fn request_line(text: str) -> Option<(str, str)> {
     let line = doclint.text.cut(text, 0, doclint.text.find(text, "\n") ?? text.len())
-    let words = (doclint.text.strip_suffix(line, "\r") ?? line.clone()).split(" ")
+    let words = doclint.text.pieces(doclint.text.strip_suffix(line, "\r") ?? line, ' ')
     if words.len() != 3 || !words[2].starts_with("HTTP/") || line.contains("\u{fffd}") { return .None }
-    .Some((words[0].clone(), words[1].clone()))
+    .Some((words[0].to_owned(), words[1].to_owned()))
 }
 
 /// Code of a valid callback; `None` for browser noise, which is answered and ignored.

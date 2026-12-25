@@ -31,8 +31,7 @@ priv fn apply_exceptions(policy: doclint.config.CompiledPolicy, docs: doclint.wo
     }
     for at in 0..docs.docs.len() {
         let doc: view doclint.workspace.LoadedDoc = docs.docs[at]
-        if !docs.is_target[at] || doc.exceptions.is_empty() { continue }
-        if !runs(gate_of(policy, doc.path), .Exc001) { continue }
+        if !(doc.role is .Target) || doc.exceptions.is_empty() || !policy.for_doc(doc.path).builtin_applies(policy, .Exc001) { continue }
         for e in doc.exceptions {
             let is_used = match e.excuse {
                 .Valid { rule, line: .Some(line) } => used.contains(use_key(at, rule.code(), line)),

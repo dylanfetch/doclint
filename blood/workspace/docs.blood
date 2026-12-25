@@ -5,12 +5,8 @@ namespace doclint.workspace
 priv const LOAD_CHUNK: u64 = 4
 
 /// Reads and parses one document and resolves its links.
-priv fn load_doc(path: doclint.RepoPath, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> LoadedDoc needs { std.sys.Fs } fails { WorkspaceError } {
-    let at = doclint.git.on_disk(ix.root, path.as_str().to_owned())
-    let source = std.sys.Fs.read_text(at) catch {
-        std.Malformed { .. } => { fail .Io { path: at, source: "stream did not contain valid UTF-8" } }
-        std.sys.IoError { kind, path: named } => { fail .Io { path: at, source: doclint.git.io_text(std.sys.io(kind, named)) } }
-    }
+priv fn load_doc(path: doclint.RepoPath, role: DocRole, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> LoadedDoc needs { Sources, Paths } fails { WorkspaceError } {
+    let source = Sources.read(path)?
     let settings = policy.settings
     let parsed = doclint.markdown.parse(source, doclint.markdown.Options {
         dialect: settings.slugger,
@@ -20,22 +16,20 @@ priv fn load_doc(path: doclint.RepoPath, ix: PathIndex, policy: doclint.config.C
     })
     let exceptions = extract_exceptions(mut source, mut parsed, policy)
     let links = resolve_links(path, parsed, ix, policy.settings)?
-    LoadedDoc { path: path.clone(), source, parsed, links, exceptions }
+    LoadedDoc { role, path: path.clone(), source, parsed, links, exceptions }
 }
 
 /// Loads `paths` in parallel; the first failure in path order wins.
-priv fn load_all(paths: Vec<doclint.RepoPath>, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> Vec<LoadedDoc> needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } {
-    let loaded = std.tasks.par_map_dynamic(paths, LOAD_CHUNK) { path => try load_doc(path, ix, policy) }
+priv fn load_all(paths: Vec<doclint.RepoPath>, role: DocRole, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> Vec<LoadedDoc> needs { Sources, Paths, std.tasks.Tasks } fails { WorkspaceError } {
+    let loaded = std.tasks.par_map_dynamic(paths, LOAD_CHUNK) { path => try load_doc(path, role, ix, policy) }
     let out: Vec<LoadedDoc> = Vec.with_capacity(paths.len())
     for one in move loaded { out.push((move one)?) }
     out
 }
 
 /// Reads, parses, and resolves every target; parallel, errors in path order.
-pub fn LoadedDocs.load(s: Selection, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> LoadedDocs needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } {
-    let docs = load_all(s.targets, ix, policy)?
-    let is_target = [true for _d in docs]
-    LoadedDocs { docs, is_target }
+pub fn LoadedDocs.load(s: Selection, ix: PathIndex, policy: doclint.config.CompiledPolicy) -> LoadedDocs needs { Sources, Paths, std.tasks.Tasks } fails { WorkspaceError } {
+    LoadedDocs { docs: load_all(s.targets, .Target, ix, policy)? }
 }
 
 /// Loads `paths` that are not loaded yet; they never become lint targets.
@@ -43,30 +37,16 @@ pub fn LoadedDocs.load(s: Selection, ix: PathIndex, policy: doclint.config.Compi
 /// The links of an extra document are resolved but not followed. Any read failure is an
 /// error, so a configured index or glossary that is missing fails the run instead of silently
 /// checking nothing.
-pub fn LoadedDocs.load_extras(mut d: LoadedDocs, paths: Vec<doclint.RepoPath>, ix: PathIndex, policy: doclint.config.CompiledPolicy) needs { std.sys.Fs, std.tasks.Tasks } fails { WorkspaceError } {
-    let extras = load_all(missing_docs(d, sort_unique(paths.clone())), ix, policy)?
+pub fn LoadedDocs.load_extras(mut d: LoadedDocs, paths: Vec<doclint.RepoPath>, ix: PathIndex, policy: doclint.config.CompiledPolicy) needs { Sources, Paths, std.tasks.Tasks } fails { WorkspaceError } {
+    let extras = load_all(missing_docs(d, sort_unique(paths.clone())), .Extra, ix, policy)?
     if extras.is_empty() { return }
-    // Both lists are sorted; popping from their ends merges them without copying a document.
-    let docs: Vec<LoadedDoc> = Vec.with_capacity(d.docs.len() + extras.len())
-    let flags: Vec<bool> = Vec.with_capacity(d.docs.len() + extras.len())
-    while !d.docs.is_empty() || !extras.is_empty() {
-        let is_extra = d.docs.is_empty()
-            || (!extras.is_empty() && extras[extras.len() - 1].path > d.docs[d.docs.len() - 1].path)
-        let next = if is_extra { (try extras.pop()).ok() } else { (try d.docs.pop()).ok() }
-        flags.push(!is_extra && d.is_target[d.docs.len()])
-        match move next { .Some(doc) => docs.push(doc), .None => {} }
-    }
-    docs.reverse()
-    flags.reverse()
-    d.docs = move docs
-    d.is_target = move flags
+    d.docs.append_move(move extras)
+    d.docs.sort_by { a, b => a.path.cmp(b.path) }
 }
 
 /// Those of `paths` that are not loaded.
 priv fn missing_docs(d: LoadedDocs, paths: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> {
-    let out: Vec<doclint.RepoPath> = []
-    for path in paths { if d.find(path).is_none() { out.push(path.clone()) } }
-    out
+    [path.clone() for path in paths if d.find(path).is_none()]
 }
 
 /// Position of `path` in `docs`, by binary search.
@@ -88,7 +68,7 @@ pub fn LoadedDocs.find(d: LoadedDocs, path: doclint.RepoPath) -> Option<u64> {
 /// carrying a fragment lead to.
 priv fn add_builtin_extras(d: LoadedDocs, policy: doclint.config.CompiledPolicy, mut out: Vec<doclint.RepoPath>) {
     for i in 0..d.docs.len() {
-        if !d.is_target[i] { continue }
+        if !(d.docs[i].role is .Target) { continue }
         let kind = policy.for_doc(d.docs[i].path)
         let anchors = kind.builtin_applies(policy, .Lnk002)
         let wiki_anchors = kind.builtin_applies(policy, .Lnk004)
@@ -140,11 +120,7 @@ pub fn LoadedDocs.check_extras(d: LoadedDocs, s: Selection, ix: PathIndex, polic
 
 /// Positions of the lint targets custom rule number `rule` applies to.
 priv fn targets_of(d: LoadedDocs, policy: doclint.config.CompiledPolicy, rule: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for i in 0..d.docs.len() {
-        if d.is_target[i] && policy.for_doc(d.docs[i].path).custom_applies(policy, rule, d.docs[i].path) { out.push(i) }
-    }
-    out
+    [i for i in d.targets() if policy.for_doc(d.docs[i].path).custom_applies(policy, rule, d.docs[i].path)]
 }
 
 /// Documents one fact check reads beyond the `targets` it runs on. The checks left out read

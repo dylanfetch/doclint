@@ -94,7 +94,7 @@ pub fn VocabEntry.compile(prefer: str, avoid: Vec<str>, context: str) -> VocabEn
     for t in avoid {
         require_non_blank(t, "$context.avoid")?
         if t == prefer { fail invalid(context, "`$t` is both preferred and avoided") }
-        terms.push(doclint.text.trim(t))
+        terms.push(doclint.text.trim(t).to_owned())
     }
     terms.sort_by { a, b => longest_first(a, b) }
     let all_start = true

@@ -3,17 +3,8 @@
 namespace doclint.semantic
 
 /// Typed cause of an incomplete run.
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name)
 pub enum IncompleteReason { BudgetExhausted, TransportError, UpstreamError, PreconditionFailed }
-
-pub fn IncompleteReason.name(r: IncompleteReason) -> str {
-    match r {
-        .BudgetExhausted => "budget_exhausted",
-        .TransportError => "transport_error",
-        .UpstreamError => "upstream_error",
-        .PreconditionFailed => "precondition_failed",
-    }
-}
 
 /// Redacted item where execution stopped: never document text, prompts, headers, response
 /// bodies, or credentials.
@@ -149,12 +140,8 @@ pub fn Report.to_json(r: Report) -> str { pretty(report_json(r)) }
 
 /// What a rule should decide about a case, and what a run decided about it. `Unfinished` means
 /// that the run stopped before the case was settled, which is not a pass.
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name)
 pub enum RubricVerdict { Pass, Fail, Unfinished }
-
-pub fn RubricVerdict.name(v: RubricVerdict) -> str {
-    match v { .Pass => "pass", .Fail => "fail", .Unfinished => "unfinished" }
-}
 
 /// One labeled case. `items` counts what the rule assembles from it, `defects` the finished
 /// items judged defective, and `scores` holds the finished items in order.
@@ -231,8 +218,7 @@ pub fn RubricReport.to_json(r: RubricReport) -> str {
     for c in r.cases {
         let row = "{\"path\":${doclint.json.quote(c.path.as_str())},\"expected\":\"${c.expected.name()}\",\"observed\":\"${c.observed.name()}\",\"items\":${c.items},\"defects\":${c.defects}"
         if score_range(c) is .Some(range) {
-            let scores: Vec<str> = []
-            for s in c.scores { scores.push(json_f64(s.get())) }
+            let scores: Vec<str> = [json_f64(s.get()) for s in c.scores]
             row.push(",\"max_score\":${json_f64(range.1.get())},\"min_score\":${json_f64(range.0.get())},\"scores\":[${std.text.join(scores, ",")}]")
         }
         row.push("}")

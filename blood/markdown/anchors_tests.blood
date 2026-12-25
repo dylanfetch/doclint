@@ -8,9 +8,7 @@ priv fn split(text: str, literal: str) -> str {
 /// `id tag` for every anchor in `html`.
 priv fn html_ids(html: str) -> Vec<str> {
     let raw = RawText { element: "" }
-    let out: Vec<str> = []
-    for a in scan_html_anchors(html, mut raw) { out.push("${a.id} ${text_at(html, a.tag)}") }
-    out
+    ["${a.id} ${text_at(html, a.tag)}" for a in scan_html_anchors(html, mut raw)]
 }
 
 test "a custom id is split from trailing literal text" {

@@ -3,8 +3,7 @@ namespace doclint.semantic
 
 test "labels are one per file" {
     let cases = labels(["b.md", "./a.md"], ["c.md"])?
-    let shown: Vec<str> = []
-    for e in cases.entries_cloned() { shown.push("${e.0.as_str()}=${e.1.name()}") }
+    let shown: Vec<str> = ["${e.0.as_str()}=${e.1.name()}" for e in cases.entries_cloned()]
     assert std.text.join(shown, " ") == "a.md=pass b.md=pass c.md=fail"
     assert (try labels(["a.md"], [])) is .Err(.MissingLabel)
     let twice = try labels(["a.md"], ["docs/../a.md"])
@@ -29,12 +28,11 @@ test "a defect settles a case and a stopped run leaves the rest unfinished" {
     let docs: Vec<doclint.workspace.LoadedDoc> = [doc_of("a.md", "A"), doc_of("b.md", "B"), doc_of("c.md", "C"), doc_of("d.md", "D")]
     // Pairs count for both members: (a, b) is defective, and (c, d) never finished.
     let members: Vec<(u64, Entity)> = [(0, .Int(1)), (1, .Int(1)), (2, .Int(2)), (3, .Int(2))]
-    let all = doclint.workspace.LoadedDocs { docs: docs.clone(), is_target: [true, true, true, true] }
+    let all = doclint.workspace.LoadedDocs { docs: docs.clone() }
     let items = entity_pairs(all, 0, "team", members)
     let cases = labels(["c.md", "d.md"], ["a.md", "b.md"])?
     check_items(cases, .SharedEntityPair, docs, items)?
-    let shown: Vec<str> = []
-    for c in compare(cases, docs, items, [score_of(0.9)]) { shown.push("${c.path.as_str()}=${c.observed.name()}/${c.items}/${c.defects}") }
+    let shown: Vec<str> = ["${c.path.as_str()}=${c.observed.name()}/${c.items}/${c.defects}" for c in compare(cases, docs, items, [score_of(0.9)])]
     assert std.text.join(shown, " ") == "a.md=fail/1/1 b.md=fail/1/1 c.md=unfinished/1/0 d.md=unfinished/1/0"
     let done = compare(cases, docs, items, [score_of(0.9), score_of(0.1)])
     assert done[2].observed == .Pass && done[2].scores == [score_of(0.1)]

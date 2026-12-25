@@ -20,12 +20,8 @@ pub struct GitContext { pub root: str }
 pub struct ChangedPaths { pub paths: Vec<doclint.RepoPath>, pub submodules: Vec<doclint.RepoPath> }
 
 /// Which two states a hunk compares.
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name)
 pub enum Comparison { Committed, Staged, Unstaged, Untracked }
-
-pub fn Comparison.name(c: Comparison) -> str {
-    match c { .Committed => "committed", .Staged => "staged", .Unstaged => "unstaged", .Untracked => "untracked" }
-}
 
 /// Line extent of one side of a hunk: 1-based first line, `0` for an empty side.
 @derive(Copy, Eq)

@@ -122,8 +122,13 @@ pub struct InlineException {
     pub bytes: doclint.text.Range
 }
 
+/// Why a document was loaded: to be checked, or only because a rule reads it.
+@derive(Copy, Eq)
+pub enum DocRole { Target, Extra }
+
 /// One document parsed once, links resolved once. Valid exceptions are spaces in `source`.
 pub struct LoadedDoc {
+    pub role: DocRole
     pub path: doclint.RepoPath
     pub source: str
     pub parsed: doclint.markdown.ParsedDoc
@@ -131,8 +136,11 @@ pub struct LoadedDoc {
     pub exceptions: Vec<InlineException>
 }
 
-/// Targets and extras in path order. `is_target[i]` belongs to `docs[i]`.
-pub struct LoadedDocs { pub docs: Vec<LoadedDoc>, pub is_target: Vec<bool> }
+/// Every loaded document, in path order.
+pub struct LoadedDocs { pub docs: Vec<LoadedDoc> }
+
+/// Positions of the lint targets, in path order.
+pub fn LoadedDocs.targets(d: LoadedDocs) -> Vec<u64> { [i for i in 0..d.docs.len() if d.docs[i].role is .Target] }
 
 pub enum DiffScope { NotRequested, Changed(doclint.git.ChangedPaths) }
 

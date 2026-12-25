@@ -9,7 +9,7 @@ priv fn write_file(root: str, path: str, text: str) needs { std.sys.Fs } fails {
 }
 
 /// Runs a fixture command with a fixed identity.
-priv fn fixture_git(root: str, args: Vec<str>) needs { std.sys.Process } fails { GitError } {
+priv fn fixture_git(root: str, args: Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let all: Vec<str> = [
         "-c", "user.name=doclint", "-c", "user.email=doclint@example.com", "-c", "commit.gpgsign=false",
         "-c", "core.hooksPath=.no-hooks", "-c", "init.defaultBranch=main",
@@ -103,7 +103,7 @@ test "ignore queries answer in order and stay out of links and submodules" {
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
         fixture_git(root, ["init", "--quiet"])?
-        write_file(root, ".gitignore", "*.gen\nbuild/\n")?
+        write_file(root, ".gitignore", "*.gen\nbuild/\n!kept.gen\n")?
         write_file(root, "real/x.md", "")?
         std.sys.Fs.symlink("real", "$root/link")?
         write_file(root, "sub/s.md", "")?
@@ -111,19 +111,50 @@ test "ignore queries answer in order and stay out of links and submodules" {
         fixture_git("$root/sub", ["add", "."])?
         fixture_git("$root/sub", ["commit", "--quiet", "-m", "s"])?
         fixture_git(root, ["-c", "advice.addEmbeddedRepo=false", "add", "sub"])?
-        let git = GitContext.require(root)?
-        let queries: Vec<IgnoreQuery> = []
-        for raw in ["a.gen", "a.md", "a.gen", "link/x.gen", "sub/x.gen", "build", ":(top)z.gen", "real/\u{e9}.gen"] {
-            queries.push(IgnoreQuery { path: repo_path(raw)?, as_dir: false })
-        }
-        queries.push(IgnoreQuery { path: repo_path("build")?, as_dir: true })
-        assert git.ignored(queries)? == [true, false, true, false, false, false, true, true, true]
-        assert git.ignored([])?.is_empty()
+        provide { Ignores.Git(root.clone()), std.tasks.PoolTasks } {
+            for c in [
+                ("a.gen", true), ("a.md", false), ("a.gen", true), ("link/x.gen", false), ("sub/x.gen", false), ("build", false),
+                (":(top)z.gen", true), ("real/\u{e9}.gen", true), ("kept.gen", false), ("!odd.gen", true),
+            ] { assert Ignores.ignored(repo_path(c.0)?, false)? == c.1 }
+            assert Ignores.ignored(repo_path("build")?, true)?
 
-        // Several times a 64 KiB pipe buffer each way.
-        let many: Vec<IgnoreQuery> = []
-        for i in 0..5000 { many.push(IgnoreQuery { path: repo_path("generated/output/directory/with/a/long/name/$i.gen")?, as_dir: false }) }
-        assert !git.ignored(many)?.contains(false)
+            // Announced questions have the answers they would have had.
+            Ignores.expect([IgnoreQuery { path: repo_path(p)?, as_dir: p == "build" } for p in ["build", "link/y.gen", "new.gen", "new.md", "sub/y.gen"]])
+            assert Ignores.ignored(repo_path("new.gen")?, false)? && !Ignores.ignored(repo_path("new.md")?, false)?
+            assert !Ignores.ignored(repo_path("link/y.gen")?, false)? && !Ignores.ignored(repo_path("sub/y.gen")?, false)?
+            assert Ignores.ignored(repo_path("build")?, true)? && !Ignores.ignored(repo_path("build")?, false)?
+
+            // Workers share one conversation, and each gets the answer to its own question.
+            let at: Vec<u64> = [i for i in 0..2000]
+            let answers = std.tasks.par_map_dynamic(at.view_of(), 4) { i =>
+                let path = repo_path("deep/$i.${if i % 3 == 0 { "gen" } else { "md" }}") catch { _ => { return false } }
+                Ignores.ignored(path, false) ?? false
+            }
+            for i in at { assert answers[i] == (i % 3 == 0) }
+        }
+    }
+}
+
+test "only an answer about the path that was sent counts" {
+    let sent = b"./a\0"
+    assert read_answer(b".gitignore\x001\0*.gen\0./a\0", sent)? && !read_answer(b".gitignore\x002\0!a\0./a\0", sent)?
+    assert !read_answer(b"\0\0\0./a\0", sent)?
+    // A blank line that ends in CRLF is a rule without text, and it matches directories.
+    assert read_answer(b".gitignore\x001\0\0./a\0", sent)?
+    assert (try read_answer(b"\0\0\0./b\0", sent)).is_err() && (try read_answer(b"./a\0", sent)).is_err()
+}
+
+test "outside a work tree Git ignores nothing, and a broken one says why every time" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("git-ignored-none")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        provide { Ignores.Git(root.clone()) } { assert !Ignores.ignored(repo_path("a")?, false)? }
+        write_file(root, ".git", "not a gitfile\n")?
+        provide { Ignores.Git(root.clone()) } {
+            let first = try Ignores.ignored(repo_path("a")?, false)
+            assert first.is_err() && first == (try Ignores.ignored(repo_path("b")?, false))
+        }
     }
 }
 

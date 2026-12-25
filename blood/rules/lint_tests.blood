@@ -1,0 +1,50 @@
+/// The whole offline linter on trees that exist only here: no file, no Git, no temporary
+/// directory. What `lint` needs is all it can touch, so nothing else has to be faked.
+namespace doclint.rules
+
+/// Every finding in `files`, which are sorted, under `config`.
+priv fn lint_texts(config: str, files: Vec<(str, str)>, ignored: Vec<str>) -> Vec<str> needs { std.tasks.Tasks } fails { RulesError } {
+    let policy = doclint.config.compile(config, ".") catch { e => fail .Config(e) }
+    let names: Vec<str> = [f.0.clone() for f in files]
+    let selection = doclint.workspace.Selection.from_inventory(policy, at_paths(names), [], .None, .NotRequested, [])
+    provide {
+        doclint.workspace.Sources.Listed(files.clone()), doclint.workspace.Paths.Listed(move names), doclint.git.Ignores.Listed(ignored.clone())
+    } {
+        let linted = lint(policy, mut selection)?
+        linted.checked.findings.sort()
+        ["${f.code.code()} ${doclint.format_location(f.file, f.position)}" for f in linted.checked.findings]
+    }
+}
+
+test "a tree of texts is linted like a tree on disk" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("a.md", "# A\n\n[gone](gone.md) [built](out/x.md) [b](b.md#top) [b](b.md#nope)\n"),
+            ("b.md", "# Top\n\n`src/lib.rs` `src/gone.rs` `out/gen.rs`\n\n<!-- doclint-disable-next-line LNK001 -- moved soon -->\n[later](later.md)\n"),
+            ("src/lib.rs", "TODO"),
+        ]
+        let config = "[[rules.path_refs]]\nid = \"paths\"\n"
+        assert lint_texts(config, files, ["out/gen.rs"])? == ["LNK001 a.md:3:1", "LNK001 a.md:3:17", "LNK002 a.md:3:49", "paths b.md:3:14"]
+    }
+}
+
+test "a registry rule reads its index and a glossary its terms, and nothing else is opened" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("adr/README.md", "# ADRs\n\n- [one](0001.md)\n"), ("adr/0001.md", "# One\n"), ("adr/0002.md", "# Two\n\nThe git hub page.\n"),
+            ("terms.md", "- **GitHub**: the site. _Avoid_: git hub\n"),
+        ]
+        let config = "[settings]\ninclude = [\"adr/*.md\"]\n[[rules.registry]]\nid = \"index\"\nindex = \"adr/README.md\"\nsource_glob = \"adr/*.md\"\n[[rules.vocabulary]]\nid = \"terms\"\nfrom_markdown = \"terms.md\"\n"
+        let sorted: Vec<(str, str)> = [files[1].clone(), files[2].clone(), files[0].clone(), files[3].clone()]
+        assert lint_texts(config, sorted, [])? == ["terms adr/0002.md:3:5", "index adr/README.md"]
+    }
+}
+
+test "findings do not depend on how workers share the documents" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("d$i.md", "# D\n\n[x](d${i + 1}.md) [y](none$i.md)\n") for i in 100..180]
+        let once = lint_texts("", files, [])?
+        assert once.len() == 81
+        for _ in 0..5 { assert lint_texts("", files, [])? == once }
+    }
+}

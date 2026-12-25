@@ -130,7 +130,7 @@ priv fn parse_patch(patch: str, comparison: Comparison, mut out: std.BTreeMap<do
             }
             open = OpenHunk {
                 active: true, old_left: ranges.0.count, new_left: ranges.1.count,
-                hunk: Hunk { comparison, old: ranges.0, new: ranges.1, patch: line },
+                hunk: Hunk { comparison, old: ranges.0, new: ranges.1, patch: line.to_owned() },
             }
         } else if open.active {
             // `diff.suppressBlankEmpty` writes an empty context line with no leading space.
@@ -154,7 +154,7 @@ priv fn header_path(header: str) -> Option<str> {
         let .Some(new) = unquote(second) else { return .None }
         let .Some(path) = doclint.text.strip_prefix(old.0, "a/") else { return .None }
         if !new.1.is_empty() || new.0 != "b/$path" { return .None }
-        return .Some(path.clone())
+        return .Some(path.to_owned())
     }
     let .Some(sides) = doclint.text.strip_prefix(header, "a/") else { return .None }
     if sides.len() < 3 { return .None }
@@ -162,11 +162,11 @@ priv fn header_path(header: str) -> Option<str> {
     if !sides.is_char_boundary(len) { return .None }
     let path = doclint.text.cut(sides, 0, len)
     if doclint.text.tail(sides, len) != " b/$path" { return .None }
-    .Some(path)
+    .Some(path.to_owned())
 }
 
 /// Decodes one leading C-quoted string, returning it with the text after its closing quote.
-priv fn unquote(quoted: str) -> Option<(str, str)> {
+priv fn unquote(quoted: view str) -> Option<(str, view str)> {
     let bytes = std.bytes.Bytes.new()
     let i: u64 = 1
     while i < quoted.len() {
@@ -213,7 +213,7 @@ priv fn hunk_ranges(header: str) -> Option<(LineRange, LineRange)> {
 
 priv fn line_range(text: str) -> Option<LineRange> {
     let (first, second) = doclint.text.split_once(text, ",") ?? (text.clone(), "1")
-    let start = std.num.parse_u64(first) catch { _ => { return .None } }
-    let count = std.num.parse_u64(second) catch { _ => { return .None } }
+    let .Some(start) = (try std.num.parse_u64(first)).ok() else { return .None }
+    let .Some(count) = (try std.num.parse_u64(second)).ok() else { return .None }
     .Some(LineRange { start, count })
 }

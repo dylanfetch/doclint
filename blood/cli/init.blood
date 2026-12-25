@@ -45,7 +45,7 @@ pub fn write_starter(at: std.path.OsPath) needs { std.sys.Fs } fails { CliError 
         fail CliError { message: "cannot write `$path`: ${doclint.git.io_text(e)}" }
     } }
     let written = try std.sys.Fs.write_all(fd, STARTER_CONFIG)
-    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+    std.sys.close_quiet(move fd)
     if written is .Err(e) { fail CliError { message: "cannot write `$path`: ${doclint.git.io_text(e)}" } }
 }
 

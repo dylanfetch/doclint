@@ -90,8 +90,7 @@ test "avoided spellings skip slugs, longer terms, and preferred text" {
     }
     let t = body_text(plain_doc("a.md", "A Lock File, my-file-x, file."))
     let hits = avoided_hits(rule, entries, [0, 1], t)
-    let left: Vec<str> = []
-    for h in hits { if !is_covered(h.at, preferred_ranges(entries, t.body), hits) { left.push(doclint.text.cut(t.body, h.at.from, h.at.to)) } }
+    let left: Vec<str> = [doclint.text.cut(t.body, h.at.from, h.at.to).to_owned() for h in hits if !is_covered(h.at, preferred_ranges(entries, t.body), hits)]
     assert left == ["Lock File", "file"]
     rule.skip.insert("lock file")
     assert avoided_hits(rule, entries, [0], t).is_empty()
@@ -101,8 +100,7 @@ test "avoided spellings skip slugs, longer terms, and preferred text" {
 
 test "glossaries list terms with their avoided spellings" {
     let doc = plain_doc("g.md", "- **Lockfile**: pinned. _Avoid_: lock file, lock-file\n\n**Hub** : a site.\n*Avoid*: portal\nplain\n** **: x _Avoid_: y\n")
-    let found: Vec<str> = []
-    for i in glossary_items(doc) { found.push("${i.offset} ${i.prefer}: ${std.text.join(i.avoid, "|")}") }
+    let found: Vec<str> = ["${i.offset} ${i.prefer}: ${std.text.join(i.avoid, "|")}" for i in glossary_items(doc)]
     assert found == ["0 Lockfile: lock file|lock-file", "73 Hub: portal", "95 Hub: y"]
 }
 
@@ -132,8 +130,7 @@ test "registries compare paths or stems and know dead entries" {
     assert leads_nowhere(.Repo { target: .Missing(at_path("x")), trailing_slash: false, fragment: .None })
     assert leads_nowhere(.Repo { target: .Generated(at_path("x")), trailing_slash: false, fragment: .None })
     assert !leads_nowhere(.External { scheme: "https" }) && leads_nowhere(.MalformedUrl)
-    let dirs: Vec<str> = []
-    for d in directories_of(at_paths(["a/b/c.md", "a/d.md", "top.md"])) { dirs.push(path_text(d)) }
+    let dirs: Vec<str> = [path_text(d) for d in directories_of(at_paths(["a/b/c.md", "a/d.md", "top.md"]))]
     assert dirs == ["a", "a/b"]
 }
 
@@ -149,8 +146,7 @@ test "facts about links are reported where the link is written" {
     forbid_links_to(doc, linked, adr, mut out)
     allow_links_to(doc, linked, adr, mut out)
     out.push(missing_inbound(doc.path, adr))
-    let lines: Vec<str> = []
-    for r in out { lines.push("${r.identity.canonical()}: ${r.message} => ${r.remedy}") }
+    let lines: Vec<str> = ["${r.identity.canonical()}: ${r.message} => ${r.remedy}" for r in out]
     assert lines == [
         "fact:require_links_to:x/**, y/**: links to no document matching `x/**`, `y/**` => add a link to a document matching `x/**`, `y/**`",
         "fact:forbid_links_to:adr/b.md: links to `adr/b.md`, which matches the forbidden `adr/**` => remove the link, or link to a document outside `adr/**`",

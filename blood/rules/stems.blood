@@ -1,0 +1,158 @@
+/// Every file name a remedy may suggest, prepared once, so that thousands of broken links do not
+/// each prepare every name again.
+namespace doclint.rules
+
+/// Letters are counted in this many buckets.
+priv const BUCKETS: u64 = 32
+
+/// How many first letters `jaro_winkler` gives a bonus for.
+priv const HEAD: u64 = 4
+
+/// What a name looks like from afar: enough to tell that two names are far apart. Outlines lie side
+/// by side, so a search reads the letters of the few names that may be close, not of a million.
+@derive(Copy)
+priv struct Outline {
+    counts: [u8; 32]
+    head: [u32; 4]
+    /// `0` for a name whose counts would not fit; it may be close to any.
+    len: u8
+}
+
+priv fn outline_of(letters: Vec<u32>) -> Outline {
+    let out = Outline { counts: [0; 32], head: [0; 4], len: 0 }
+    if letters.len() > 255 { return out }
+    out.len = letters.len().to_u8()
+    for i in 0..letters.len() {
+        out.counts[letters[i].to_u64() % BUCKETS] += 1
+        if i < HEAD { out.head[i] = letters[i] }
+    }
+    out
+}
+
+/// Whether `jaro_winkler` of the two may reach `MIN_SIMILARITY`. Letters that both names have
+/// bound the matches from above, so a `false` is certain.
+priv fn may_match(a: Outline, b: Outline) -> bool {
+    if a.len == 0 || b.len == 0 { return true }
+    let common = std.simd.u8x32.reduce_add(std.simd.u8x32.min(std.simd.u8x32.from_array(a.counts), std.simd.u8x32.from_array(b.counts))).to_f64()
+    let shared: u64 = 0
+    // Past the end of a name stands a 0, so the end of both looks shared and raises the bound.
+    while shared < HEAD && a.head[shared] == b.head[shared] { shared += 1 }
+    let bonus = 0.1 * shared.to_f64()
+    let needed = (MIN_SIMILARITY - bonus) / (1.0 - bonus)
+    (common / a.len.to_f64() + common / b.len.to_f64() + 1.0) / 3.0 >= needed - 0.000001
+}
+
+@derive(Copy)
+priv struct Member { file: u64, ext: u64 }
+
+/// The files that share one lowercased stem.
+priv struct Stem { letters: Vec<u32>, has_dot: bool, members: Vec<Member> }
+
+/// `outlines` holds one for each of `stems`.
+priv struct StemPool { stems: Vec<Stem>, outlines: Vec<Outline>, exts: Vec<str> }
+
+/// Position of `value` in `known`, where it is added when missing.
+priv fn intern(mut known: Map<str, u64>, value: view str) -> (u64, bool) {
+    if known.get_cloned(value) is .Some(at) { return (at, false) }
+    let at = known.len()
+    known.insert(value.to_owned(), at)
+    (at, true)
+}
+
+/// A stem that is close to a wanted one.
+@derive(Copy)
+priv struct Close { score: f64, pool: u64, stem: u64 }
+
+/// What is close to the names searched for so far. `room` is how many more stems it may hold:
+/// thousands of missing names that are each close to thousands of files must not fill the memory.
+priv struct Memo { close: Map<str, Vec<Close>>, room: u64 }
+
+/// A few megabytes.
+priv const MEMO_ROOM: u64 = 200_000
+
+/// What the name of an entry takes, in stems.
+priv const ENTRY_ROOM: u64 = 4
+
+priv fn Memo.keep(mut m: Memo, name: str, found: Vec<Close>) {
+    let size = found.len() + ENTRY_ROOM
+    if size > m.room || m.close.contains(name) { return }
+    m.room -= size
+    m.close.insert(name.clone(), found.clone())
+}
+
+/// The names a remedy may suggest. Many documents tend to miss the same few files, so what is
+/// close to a name is remembered while there is room, and worked out again otherwise.
+priv linear struct Names { pools: Vec<StemPool>, memo: std.sync.Mutex<Memo> }
+
+/// Files that one pool covers.
+priv const POOL_FILES: u64 = 16384
+
+/// The suggestable names of `files`, prepared in parallel.
+pub fn Names.new(files: [doclint.RepoPath]) -> Names needs { std.tasks.Tasks } {
+    let parts = [i for i in 0..(files.len() + POOL_FILES - 1) / POOL_FILES]
+    let pools = std.tasks.par_map(parts) { part => new_stem_pool(files, part * POOL_FILES, std.num.min((part + 1) * POOL_FILES, files.len())) }
+    Names.over(move pools, MEMO_ROOM)
+}
+
+pub fn Names.over(move pools: Vec<StemPool>, room: u64) -> Names {
+    Names { pools, memo: std.sync.Mutex.new(Memo { close: Map.new(), room }) }
+}
+
+pub fn Names.close(move n: Names) {
+    let Names { memo, .. } = move n
+    let _ = std.sync.Mutex.into_inner(move memo)
+}
+
+/// Every stem close to `wanted`, whatever files have it.
+priv fn Names.close_to(n: Names, wanted: str) -> Vec<Close> {
+    let lower = lowercase(wanted)
+    if n.memo.with({ mut m => m.close.get_cloned(lower) }) is .Some(found) { return found }
+    let want = scalars(lower)
+    let shape = outline_of(want)
+    let out: Vec<Close> = []
+    for pool in 0..n.pools.len() {
+        let outlines: view Vec<Outline> = n.pools[pool].outlines
+        for stem in 0..outlines.len() {
+            if !may_match(shape, outlines[stem]) { continue }
+            let score = jaro_winkler(want, n.pools[pool].stems[stem].letters)
+            if score >= MIN_SIMILARITY { out.push(Close { score, pool, stem }) }
+        }
+    }
+    n.memo.with { mut m => m.keep(lower, out) }
+    out
+}
+
+/// Prepares the suggestable names among `files[from..to]`.
+priv fn new_stem_pool(files: [doclint.RepoPath], from: u64, to: u64) -> StemPool {
+    let out = StemPool { stems: [], outlines: [], exts: [] }
+    let stem_at: Map<str, u64> = Map.new()
+    let ext_at: Map<str, u64> = Map.new()
+    for file in from..to {
+        if !doclint.workspace.is_suggestable(files[file]) { continue }
+        let (stem, suffix) = doclint.split_name(files[file].file_name())
+        let (ext, is_new_ext) = intern(mut ext_at, suffix)
+        if is_new_ext { out.exts.push(suffix.to_owned()) }
+        let lower = lowercase(stem)
+        let (at, is_new) = intern(mut stem_at, lower)
+        if is_new {
+            let letters = scalars(lower)
+            out.outlines.push(outline_of(letters))
+            out.stems.push(Stem { letters, has_dot: lower.contains("."), members: [] })
+        }
+        out.stems[at].members.push(Member { file, ext })
+    }
+    out
+}
+
+/// The files whose stem is close to `wanted` and which `accepts` lets through, closest first and
+/// then in path order: what `similar` gives for the stems of those files.
+pub fn Names.files_like(n: Names, wanted: str, accepts: (str, bool) -> bool) -> Vec<Scored> {
+    let out: Vec<Scored> = []
+    for c in n.close_to(wanted) {
+        let pool: view StemPool = n.pools[c.pool]
+        let stem: view Stem = pool.stems[c.stem]
+        for m in stem.members { if accepts(pool.exts[m.ext], stem.has_dot) { out.push(Scored { score: c.score, at: m.file }) } }
+    }
+    out.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.at.cmp(b.at) } }
+    out
+}

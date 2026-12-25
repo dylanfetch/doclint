@@ -321,7 +321,5 @@ priv fn collect_links(
 }
 
 priv fn brackets(s: str) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for i in 0..s.len() { if s.byte(i) == '[' { out.push(i) } }
-    out
+    [i for i in 0..s.len() if s.byte(i) == '[']
 }
