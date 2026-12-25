@@ -102,8 +102,7 @@ pub fn PathIndex.files_matching(ix: PathIndex, wanted: doclint.RepoPath -> bool)
 /// that may hold nothing but unresolved links has them examined again, and the lookup fails
 /// when that is still impossible.
 pub fn PathIndex.directories_matching(ix: PathIndex, wanted: doclint.RepoPath -> bool) -> Vec<doclint.RepoPath> needs { Paths } fails { WorkspaceError } {
-    let dirs: Vec<doclint.RepoPath> = []
-    for dir in directories_of(ix.files).to_vec_cloned() { if wanted(dir) { dirs.push(dir.clone()) } }
+    let dirs: Vec<doclint.RepoPath> = [dir.clone() for dir in directories_of(ix.files).to_vec_cloned() if wanted(dir)]
     for link in ix.unresolved {
         let uncertain: Vec<doclint.RepoPath> = []
         for dir in directories_of([link.clone()]).to_vec_cloned() {
@@ -169,8 +168,7 @@ pub fn PathIndex.resolve_wikilink(ix: PathIndex, source: doclint.RepoPath, targe
     let spellings: Vec<doclint.RepoPath> = [named.clone()]
     if (try doclint.RepoPath.parse("${named.as_str()}.md")) is .Ok(p) { spellings.push(p.clone()) }
 
-    let candidates: Vec<doclint.RepoPath> = []
-    for s in spellings { if is_known(ix, s) { candidates.push(s.clone()) } }
+    let candidates: Vec<doclint.RepoPath> = [s.clone() for s in spellings if is_known(ix, s)]
     if !exact_only {
         for i in suffix_matches(ix, source, named.file_name(), spellings) { candidates.push(ix.known()[i].clone()) }
     }

@@ -74,6 +74,7 @@ pub fn json_f64(x: f64) -> str {
 }
 
 /// A JSON number as `serde_json` holds it: an integer that fits 64 bits, or a float.
+@derive(Copy)
 pub enum JsonNumber { Unsigned(u64), Negative(i64), Float(f64) }
 
 /// 10^n for `n <= 308`, correctly rounded.

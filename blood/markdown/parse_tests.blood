@@ -30,15 +30,11 @@ priv fn heading_rows(d: ParsedDoc) -> Vec<str> {
 }
 
 priv fn anchor_ids(d: ParsedDoc) -> Vec<str> {
-    let out: Vec<str> = []
-    for a in d.anchors { out.push(a.id.clone()) }
-    out
+    [a.id.clone() for a in d.anchors]
 }
 
 priv fn span_rows(source: str, spans: Vec<SourceSpan>) -> Vec<str> {
-    let out: Vec<str> = []
-    for s in spans { out.push(extent(source, s)) }
-    out
+    [extent(source, s) for s in spans]
 }
 
 priv fn link_rows(source: str, d: ParsedDoc) -> Vec<str> {
@@ -51,15 +47,11 @@ priv fn link_rows(source: str, d: ParsedDoc) -> Vec<str> {
 }
 
 priv fn destination_rows(source: str, d: ParsedDoc) -> Vec<str> {
-    let out: Vec<str> = []
-    for r in d.link_destinations { out.push(text_at(source, r).to_owned()) }
-    out
+    [text_at(source, r).to_owned() for r in d.link_destinations]
 }
 
 priv fn claim_rows(source: str, d: ParsedDoc) -> Vec<str> {
-    let out: Vec<str> = []
-    for c in d.claim_units { out.push("${if c.kind is .ListItem { "item" } else { "para" }} ${extent(source, c.span)}") }
-    out
+    ["${if c.kind is .ListItem { "item" } else { "para" }} ${extent(source, c.span)}" for c in d.claim_units]
 }
 
 test "headings expose visible text, slugs, and custom ids" {
@@ -212,8 +204,7 @@ test "wikilinks and block ids skip code and keep exact spans" {
         "```", "[[fenced]] ^fenced-id", "```", "", "| [[Cell\\|Shown]] |", "|---|",
     ])
     let d = parsed(source)
-    let seen: Vec<str> = []
-    for w in d.wikilinks { seen.push("${placed(source, w.span)} -> ${w.target}${if w.embed { " embed" } else { "" }}") }
+    let seen: Vec<str> = ["${placed(source, w.span)} -> ${w.target}${if w.embed { " embed" } else { "" }}" for w in d.wikilinks]
     assert lines(seen) == lines([
         "1:5 [[Note#Section|alias]] -> Note", "1:32 ![[image.png]] -> image.png embed",
         "3:24 [[After]] -> After", "9:3 [[Cell\\|Shown]] -> Cell",

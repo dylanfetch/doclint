@@ -58,8 +58,7 @@ priv fn state_of(c: Catalog, id: str) -> str {
 
 test "the catalog keeps guarded decision models and isolates unquotable prices" {
     let .Some(c) = Catalog.decode(CATALOG) else { assert false; return }
-    let ids: Vec<str> = []
-    for m in c.models { ids.push(m.id.as_str().to_owned()) }
+    let ids: Vec<str> = [m.id.as_str().to_owned() for m in c.models]
     assert std.text.join(ids, " ") == "acme/huge acme/null-request acme/partial acme/pricey-cache acme/sentinel acme/twin acme/twin acme/unpriced nace-ai/drex-max respan/span-01 typesafe/jev-1.13"
     assert state_of(c, "typesafe/jev-1.13") == "0.000000042/0.000000002/0.0001"
     assert state_of(c, "respan/span-01") == "0.000000042/0/0"

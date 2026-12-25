@@ -46,9 +46,7 @@ pub fn LoadedDocs.load_extras(mut d: LoadedDocs, paths: Vec<doclint.RepoPath>, i
 
 /// Those of `paths` that are not loaded.
 priv fn missing_docs(d: LoadedDocs, paths: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> {
-    let out: Vec<doclint.RepoPath> = []
-    for path in paths { if d.find(path).is_none() { out.push(path.clone()) } }
-    out
+    [path.clone() for path in paths if d.find(path).is_none()]
 }
 
 /// Position of `path` in `docs`, by binary search.

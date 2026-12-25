@@ -8,8 +8,7 @@ pub fn compile(source: str, lint_root: str) -> CompiledPolicy fails { ConfigErro
     let root = parse_config(source)?
     let settings = root.get("settings") ?? empty
     let custom_rules = compile_rules(root.get("rules") ?? empty)?
-    let universe: Vec<str> = []
-    for r in doclint.BuiltinRule.values() { universe.push(r.code()) }
+    let universe: Vec<str> = [r.code() for r in doclint.BuiltinRule.values()]
     for r in custom_rules { universe.push(r.header().id.clone()) }
     let kinds: Vec<Kind> = []
     let raw_kinds = root.tables("kinds")
@@ -173,8 +172,7 @@ priv fn compile_settings(raw: Node, lint_root: str) -> Settings fails { ConfigEr
     let ignore = raw.texts("ignore") ?? default_ignore()
     ignore.append_move(raw.list("extend_ignore"))
     let ignore_set = GlobList.compile(ignore, "settings.ignore")?
-    let prunable: Vec<str> = []
-    for p in ignore_set.patterns { if prunable_dir(p) is .Some(dir) { prunable.push(dir.to_owned()) } }
+    let prunable: Vec<str> = [dir.to_owned() for p in ignore_set.patterns if prunable_dir(p) is .Some(dir)]
     let mounts = compile_mounts(raw, lint_root)?
     let include_set = GlobList.compile(raw.texts("include") ?? default_include(), "settings.include")?
     let dir_prune_set = GlobList.compile(prunable, "settings.ignore")?
@@ -338,8 +336,7 @@ priv fn mount_target(raw: str, lint_root: str, context: str) -> MountTarget fail
 /// Joins `relative` onto `base`, resolving `.` and `..` without touching the filesystem.
 pub fn lexical_join(base: str, relative: str) -> str {
     let rooted = base.starts_with("/")
-    let parts: Vec<str> = []
-    for p in base.split("/") { if !p.is_empty() && p != "." { parts.push(p.clone()) } }
+    let parts: Vec<str> = [p.clone() for p in base.split("/") if !p.is_empty() && p != "."]
     for seg in relative.replace("\\", "/").split("/") {
         if seg.is_empty() || seg == "." { continue }
         if seg != ".." { parts.push(seg.clone()); continue }

@@ -99,8 +99,7 @@ pub fn parse(source: str) -> Parsed {
         if kind is .Start(_) { tree_push(mut p.tree) } else { p.tree.cur = node.next }
         events.push(Event { kind, from: node.start, to: node.end })
     }
-    let definitions: Vec<doclint.text.Range> = []
-    for d in p.definitions { definitions.push(d.span) }
+    let definitions: Vec<doclint.text.Range> = [d.span for d in p.definitions]
     Parsed { events, links: std.mem.take(mut p.links), strings: std.mem.take(mut p.strings), definitions }
 }
 

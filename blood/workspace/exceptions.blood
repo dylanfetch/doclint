@@ -46,9 +46,7 @@ pub fn LoadedDoc.excuses(d: LoadedDoc, rule: str, position: doclint.Position) ->
 pub fn LoadedDoc.blanked(d: LoadedDoc) -> Vec<doclint.text.Range> { valid_bytes(d.exceptions) }
 
 priv fn valid_bytes(exceptions: Vec<InlineException>) -> Vec<doclint.text.Range> {
-    let out: Vec<doclint.text.Range> = []
-    for e in exceptions { if e.excuse is .Valid { .. } { out.push(e.bytes) } }
-    out
+    [e.bytes for e in exceptions if e.excuse is .Valid { .. }]
 }
 
 /// Finds the exceptions of a parsed document and blanks the valid ones in `source` and

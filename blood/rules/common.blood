@@ -19,11 +19,11 @@ priv struct Report { position: doclint.Position, identity: doclint.FindingIdenti
 /// A finding of the custom rule `header`, whose `message` and `remedy` each replace the
 /// family's wording when set.
 priv fn custom(header: doclint.config.RuleHeader, file: doclint.RepoPath, move r: Report) -> doclint.Finding {
-    let message = match header.message { .Some(own) => own.clone(), .None => r.message.clone() }
-    let remedy = match header.remedy { .Some(own) => own.clone(), .None => r.remedy.clone() }
+    let Report { position, identity, message, remedy } = move r
     doclint.Finding {
-        code: .Custom(header.id.clone()), severity: header.severity, file: file.clone(),
-        position: r.position, message, remedy, identity: r.identity.clone(),
+        code: .Custom(header.id.clone()), severity: header.severity, file: file.clone(), position, identity,
+        message: match header.message { .Some(own) => own.clone(), .None => message },
+        remedy: match header.remedy { .Some(own) => own.clone(), .None => remedy },
     }
 }
 

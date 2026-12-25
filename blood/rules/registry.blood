@@ -14,8 +14,7 @@ priv fn require_matches(rule: doclint.config.RegistryRule, ix: doclint.workspace
     let .Each(globs) = rule.index else { return }
     let context = "rules.registry (`${rule.header.id}`)"
     let files: [doclint.RepoPath] = ix.known()
-    let indexes: Vec<u64> = []
-    for i in 0..files.len() { if rule.is_index(files[i]) { indexes.push(i) } }
+    let indexes: Vec<u64> = [i for i in 0..files.len() if rule.is_index(files[i])]
     if indexes.is_empty() {
         fail doclint.config.invalid("$context.index_glob", "no file that is not ignored matches `${std.text.join(globs.patterns, ", ")}`")
     }

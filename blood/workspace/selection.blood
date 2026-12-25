@@ -26,8 +26,7 @@ priv fn merge_paths(a: Vec<doclint.RepoPath>, b: Vec<doclint.RepoPath>) -> Vec<d
 priv fn sort_unique(move paths: Vec<doclint.RepoPath>) -> Vec<doclint.RepoPath> {
     let all = move paths
     // A walk already lists its files in order.
-    let in_order = true
-    for i in 1..all.len() { if all[i - 1].cmp(all[i]) != .Less { in_order = false; break } }
+    let in_order = for i in 1..all.len() { if all[i - 1].cmp(all[i]) != .Less { break false } } else { true }
     if !in_order {
         all.sort()
         all.dedup()
@@ -48,7 +47,7 @@ priv fn directories_of(files: [doclint.RepoPath]) -> std.BTreeSet<doclint.RepoPa
     dirs
 }
 
-priv fn walk_failure(message: str) -> WorkspaceError { .Walk { message: message.clone() } }
+priv fn walk_failure(move message: str) -> WorkspaceError { .Walk { message } }
 
 /// Walks `root`, scoped by `files` (`--file` values) and by what changed since `diff_base`.
 ///
@@ -177,8 +176,7 @@ priv fn touched_dirs(evidence: Vec<doclint.RepoPath>, inventory: Vec<doclint.Rep
     let out: Vec<doclint.RepoPath> = []
     if evidence.is_empty() { return out }
     let .Changed(c) = diff else { return out }
-    let kept: Vec<doclint.RepoPath> = []
-    for file in inventory { if !has_path(c.paths, file) { kept.push(file.clone()) } }
+    let kept: Vec<doclint.RepoPath> = [file.clone() for file in inventory if !has_path(c.paths, file)]
     let settled = directories_of(kept)
     for dir in directories_of(evidence).to_vec_cloned() { if !settled.contains(dir) { out.push(dir.clone()) } }
     out
@@ -297,8 +295,7 @@ priv fn Walker.ignores(w: Walker, rel: [u8], is_dir: bool) -> bool { w.git && w.
 /// The Rust walk reports a lint root that is itself a symbolic link as an entry without a name,
 /// unless Git rules made it canonical. A trailing `/` names the directory and passes.
 priv fn reject_linked_root(root: str) needs { std.sys.Fs } fails { WorkspaceError } {
-    let linked = try { std.sys.Fs.lstat(root)?.kind is .Symlink } catch { _ => false }
-    if linked { fail .UnsupportedPath { path: root.clone(), source: .Empty } }
+    if (try std.sys.Fs.lstat(root)) is .Ok(found) && found.kind is .Symlink { fail .UnsupportedPath { path: root.clone(), source: .Empty } }
 }
 
 priv fn list_failure(dir: str, e: std.sys.IoError) -> WorkspaceError {
@@ -372,12 +369,11 @@ priv fn in_path_order(move entries: Vec<std.sys.DirEntry>) -> Vec<std.sys.DirEnt
     let out = move entries
     // They come sorted by name. That differs only where a name goes on after the one of a directory
     // with a byte below `/`.
-    let differs = false
-    for i in 1..out.len() {
+    let differs = for i in 1..out.len() {
         let dir: view std.sys.DirEntry = out[i - 1]
         let next: view str = out[i].name
-        if dir.kind is .Dir && next.starts_with(dir.name) && next.byte(dir.name.len()) < '/' { differs = true; break }
-    }
+        if dir.kind is .Dir && next.starts_with(dir.name) && next.byte(dir.name.len()) < '/' { break true }
+    } else { false }
     if !differs { return out }
     out.sort_by { a, b =>
         let x: [u8] = a.name

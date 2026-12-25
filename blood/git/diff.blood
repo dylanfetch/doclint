@@ -213,7 +213,7 @@ priv fn hunk_ranges(header: str) -> Option<(LineRange, LineRange)> {
 
 priv fn line_range(text: str) -> Option<LineRange> {
     let (first, second) = doclint.text.split_once(text, ",") ?? (text.clone(), "1")
-    let start = std.num.parse_u64(first) catch { _ => { return .None } }
-    let count = std.num.parse_u64(second) catch { _ => { return .None } }
+    let .Some(start) = (try std.num.parse_u64(first)).ok() else { return .None }
+    let .Some(count) = (try std.num.parse_u64(second)).ok() else { return .None }
     .Some(LineRange { start, count })
 }

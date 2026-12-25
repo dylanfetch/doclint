@@ -251,8 +251,7 @@ priv fn fragment_remedy(wanted: str, noun: str, sigil: str, candidates: Vec<str>
 
 priv fn fragment_hint(wanted: str, noun: str, sigil: str, candidates: Vec<str>, at: str) -> str {
     let seen: Set<str> = Set.new()
-    let known: Vec<str> = []
-    for name in candidates { if seen.insert(name.clone()) { known.push(name.clone()) } }
+    let known: Vec<str> = [name.clone() for name in candidates if seen.insert(name.clone())]
     let close = nearest(wanted, known)
     if !close.is_empty() { return "did you mean ${code_list(with_sigil(sigil, close))}?" }
     if known.is_empty() { return "$at declares no ${noun}s; link to the file itself, or add the $noun" }
@@ -262,9 +261,7 @@ priv fn fragment_hint(wanted: str, noun: str, sigil: str, candidates: Vec<str>, 
 }
 
 priv fn with_sigil(sigil: str, names: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for name in names { out.push("$sigil$name") }
-    out
+    ["$sigil$name" for name in names]
 }
 
 priv struct Ancestor { level: u8, key: str }

@@ -83,7 +83,7 @@ priv fn unescape(raw: str, is_body: bool) -> str { if is_body { decode_html_enti
 /// Decodes a wikilink fragment once; one with an invalid escape stays as written.
 priv fn decode_fragment(raw: str, is_body: bool) -> str {
     let text = unescape(raw, is_body)
-    doclint.percent_decode(text) catch { _ => text.clone() }
+    doclint.percent_decode(text) ?? text.clone()
 }
 
 /// Whether `text` names a scheme and starts with `//` after it.
@@ -250,5 +250,5 @@ priv fn split_destination(destination: view str) -> (view str, Option<str>) {
     let path = doclint.text.cut(destination, 0, if query < hash { query } else { hash })
     if hash + 1 >= destination.len() { return (path, .None) }
     let raw = doclint.text.tail(destination, hash + 1)
-    (path, .Some(doclint.percent_decode(raw) catch { _ => raw.to_owned() }))
+    (path, .Some(doclint.percent_decode(raw) ?? raw.to_owned()))
 }

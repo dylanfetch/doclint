@@ -163,7 +163,5 @@ priv fn parse_path(args: Vec<str>, record: [u8]) -> doclint.RepoPath fails { Git
 /// Parses `-z` path output into normalized root-relative paths.
 priv fn parse_paths(args: Vec<str>, stdout: std.bytes.Bytes) -> Vec<doclint.RepoPath> fails { GitError } {
     let bytes: [u8] = stdout.view_of()
-    let out: Vec<doclint.RepoPath> = []
-    for r in nul_records(bytes) { out.push(parse_path(args, bytes[r.from..r.to])?) }
-    out
+    [parse_path(args, bytes[r.from..r.to])? for r in nul_records(bytes)]
 }

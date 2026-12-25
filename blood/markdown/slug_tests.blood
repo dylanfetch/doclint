@@ -2,9 +2,7 @@ namespace doclint.markdown
 
 priv fn slugs(dialect: doclint.SluggerDialect, headings: Vec<str>) -> Vec<str> {
     let s = Slugger { dialect, duplicates: .Suffix, issued: Map.new() }
-    let out: Vec<str> = []
-    for h in headings { out.push(next_slug(mut s, h)) }
-    out
+    [next_slug(mut s, h) for h in headings]
 }
 
 test "GFM keeps every separator and TOC collapses them" {

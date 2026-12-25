@@ -133,15 +133,13 @@ priv fn word(text: str) -> std.bytes.Bytes {
 /// `doclint help check` reads as `doclint check --help`, and no words at all as a call for help.
 pub fn parse_words(words: Vec<std.bytes.Bytes>) -> Command fails { cli.Usage } {
     let asks = words.is_empty() || (words[0].to_str() ?? "") == "help"
-    let given: Vec<std.bytes.Bytes> = []
-    for i in 0..words.len() { if i > 0 || !asks { given.push(words[i].clone()) } }
+    let given: Vec<std.bytes.Bytes> = [words[i].clone() for i in 0..words.len() if i > 0 || !asks]
     if asks { given.push(word("--help")) }
     cli.parse_versioned_bytes<Command>("doclint", "doclint ${doclint.VERSION}", given.view_of())?
 }
 
 priv fn read(line: str) -> Result<Command, cli.Usage> {
-    let words: Vec<std.bytes.Bytes> = []
-    for w in line.split(" ") { words.push(word(w)) }
+    let words: Vec<std.bytes.Bytes> = [word(w) for w in line.split(" ")]
     try parse_words(words)
 }
 

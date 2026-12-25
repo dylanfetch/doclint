@@ -218,8 +218,7 @@ pub fn RubricReport.to_json(r: RubricReport) -> str {
     for c in r.cases {
         let row = "{\"path\":${doclint.json.quote(c.path.as_str())},\"expected\":\"${c.expected.name()}\",\"observed\":\"${c.observed.name()}\",\"items\":${c.items},\"defects\":${c.defects}"
         if score_range(c) is .Some(range) {
-            let scores: Vec<str> = []
-            for s in c.scores { scores.push(json_f64(s.get())) }
+            let scores: Vec<str> = [json_f64(s.get()) for s in c.scores]
             row.push(",\"max_score\":${json_f64(range.1.get())},\"min_score\":${json_f64(range.0.get())},\"scores\":[${std.text.join(scores, ",")}]")
         }
         row.push("}")

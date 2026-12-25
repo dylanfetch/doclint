@@ -2,8 +2,7 @@
 namespace doclint.rules
 
 priv fn refs_rule(check_dirs: bool, ignore: Vec<str>, roots: Vec<(str, str)>) -> doclint.config.PathRefsRule {
-    let prefix_roots: Vec<doclint.config.PrefixRoot> = []
-    for r in roots { prefix_roots.push(doclint.config.PrefixRoot { prefix: r.0.clone(), root: at_path(r.1) }) }
+    let prefix_roots: Vec<doclint.config.PrefixRoot> = [doclint.config.PrefixRoot { prefix: r.0.clone(), root: at_path(r.1) } for r in roots]
     doclint.config.PathRefsRule {
         header: rule_header("paths"), docs: every_doc(), prefix_roots, check_dirs, doc_relative: false,
         ignore_paths: glob_list(ignore), fenced_flags: std.BTreeSet.new(),
@@ -96,8 +95,7 @@ test "words come from code spans and flagged fences" {
     let rule = refs_rule(false, [], [])
     assert candidate_words(rule, doc).len() == 1
     rule.fenced_flags.insert("paths")
-    let found: Vec<str> = []
-    for w in candidate_words(rule, doc) { found.push("${w.at} ${w.shown}") }
+    let found: Vec<str> = ["${w.at} ${w.shown}" for w in candidate_words(rule, doc)]
     assert found == ["0 a/b.rs", "27 é", "30 src/a.rs", "39 b", "42 x"]
 }
 

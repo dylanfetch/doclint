@@ -5,9 +5,7 @@ namespace doclint.workspace
 priv fn test_path(raw: str) -> doclint.RepoPath fails { doclint.RepoPathError } { doclint.RepoPath.parse(raw)? }
 
 priv fn test_paths(raw: Vec<str>) -> Vec<doclint.RepoPath> fails { doclint.RepoPathError } {
-    let out: Vec<doclint.RepoPath> = []
-    for r in raw { out.push(test_path(r)?) }
-    out
+    [test_path(r)? for r in raw]
 }
 
 priv fn shown(paths: Vec<doclint.RepoPath>) -> str { std.text.join([p.as_str().to_owned() for p in paths], " ") }
@@ -376,8 +374,7 @@ test "a registry directory counts as touched when nothing unchanged is left" {
 
 test "loading fails with the first error in path order" {
     provide { Sources.Listed([]), Paths.Listed([]), std.tasks.PoolTasks } {
-        let targets: Vec<doclint.RepoPath> = []
-        for i in 10..90 { targets.push(test_path("d$i.md")?) }
+        let targets: Vec<doclint.RepoPath> = [test_path("d$i.md")? for i in 10..90]
         let ix = PathIndex.new([], [])
         let s = Selection { inventory: [], unresolved: [], targets, diff: .NotRequested, frozen_changed: [], registries: std.BTreeMap.new() }
         let why = (try LoadedDocs.load(s, ix, test_policy()?)).err()

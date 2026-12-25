@@ -24,7 +24,7 @@ pub fn write_error(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
 
-priv fn failed(message: str) -> CliError { CliError { message: message.clone() } }
+priv fn failed(move message: str) -> CliError { CliError { message } }
 
 pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks } fails { CliError } {
     match command {
@@ -60,7 +60,7 @@ pub fn run(command: Command) -> Done needs { std.sys.Host, std.tasks.Tasks } fai
     }
 }
 
-priv fn printed(stdout: str) -> Done { Done { stdout: stdout.clone(), exit: 0 } }
+priv fn printed(move stdout: str) -> Done { Done { stdout, exit: 0 } }
 
 priv fn require_directory(root: str, flags: str) needs { std.sys.Fs } fails { CliError } {
     let stat = try std.sys.Fs.stat(root)

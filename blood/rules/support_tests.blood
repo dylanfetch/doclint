@@ -7,9 +7,7 @@ priv fn at_path(raw: str) -> doclint.RepoPath {
 }
 
 priv fn at_paths(raw: Vec<str>) -> Vec<doclint.RepoPath> {
-    let out: Vec<doclint.RepoPath> = []
-    for r in raw { out.push(at_path(r)) }
-    out
+    [at_path(r) for r in raw]
 }
 
 priv fn glob_list(patterns: Vec<str>) -> doclint.config.GlobList {
@@ -121,9 +119,7 @@ priv fn shown(found: Vec<doclint.Finding>) -> Vec<str> {
 }
 
 priv fn cuts(s: str, ranges: Vec<doclint.text.Range>) -> Vec<str> {
-    let out: Vec<str> = []
-    for r in ranges { out.push(doclint.text.cut(s, r.from, r.to).to_owned()) }
-    out
+    [doclint.text.cut(s, r.from, r.to).to_owned() for r in ranges]
 }
 
 priv fn compiled(pattern: str) -> regex.Matcher fails { regex.Refused } {

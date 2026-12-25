@@ -305,8 +305,7 @@ priv fn runs_through(program: Vec<GlobStep>, path: str) -> bool {
         if from >= path.len() || path.byte(from) != want { return false }
         from += 1
     }
-    let seen: Vec<u64> = []
-    for _ in 0..program.len() + 1 { seen.push(0) }
+    let seen: Vec<u64> = [0 for _ in 0..program.len() + 1]
     let now: Vec<u64> = []
     reach(program, from, 1, mut seen, mut now)
     let turn: u64 = 1

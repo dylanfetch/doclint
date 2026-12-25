@@ -52,8 +52,7 @@ pub fn CheckReport.to_json(r: CheckReport, summary: bool) -> str {
     if r.baselined is .Some(n) { m.push(("baselined", .Num(n))) }
     if r.semantic is .Some(s) { m.push(("semantic", .Raw(s.to_json()))) }
     if !summary {
-        let items: Vec<doclint.json.Value> = []
-        for f in r.findings { items.push(finding_json(f)) }
+        let items: Vec<doclint.json.Value> = [finding_json(f) for f in r.findings]
         m.push(("findings", .List(items)))
     }
     "${doclint.json.Value.Object(m).render()}\n"
@@ -87,8 +86,7 @@ priv fn info_json(row: doclint.config.RuleInfo) -> Vec<(str, doclint.json.Value)
 }
 
 pub fn rules_json(p: doclint.config.CompiledPolicy) -> str {
-    let items: Vec<doclint.json.Value> = []
-    for row in p.rule_summaries() { items.push(.Object(info_json(row))) }
+    let items: Vec<doclint.json.Value> = [.Object(info_json(row)) for row in p.rule_summaries()]
     "${doclint.json.Value.List(items).render()}\n"
 }
 
@@ -148,8 +146,7 @@ priv fn subjects(p: doclint.config.CompiledPolicy, s: doclint.workspace.Selectio
 }
 
 priv fn paths_json(paths: Vec<doclint.RepoPath>) -> doclint.json.Value {
-    let out: Vec<doclint.json.Value> = []
-    for p in paths { out.push(doclint.json.string(p.as_str().to_owned())) }
+    let out: Vec<doclint.json.Value> = [doclint.json.string(p.as_str().to_owned()) for p in paths]
     .List(out)
 }
 
@@ -157,8 +154,7 @@ pub fn targets_json(paths: Vec<doclint.RepoPath>) -> str { "${paths_json(paths).
 
 /// Paths of each kind row: declared kinds in order, then unclassified documents.
 priv fn kind_paths(p: doclint.config.CompiledPolicy, s: doclint.workspace.Selection) -> Vec<Vec<doclint.RepoPath>> {
-    let out: Vec<Vec<doclint.RepoPath>> = []
-    for _ in 0..p.kinds.len() + 1 { out.push([]) }
+    let out: Vec<Vec<doclint.RepoPath>> = [[] for _ in 0..p.kinds.len() + 1]
     for path in s.targets { out[p.for_doc(path).kind ?? p.kinds.len()].push(path.clone()) }
     out
 }

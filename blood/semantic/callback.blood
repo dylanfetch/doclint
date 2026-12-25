@@ -97,7 +97,7 @@ pub fn PendingCallback.respond(move p: PendingCallback, ok: bool) needs { std.sy
 priv fn read_request(fd: std.os.Fd, deadline: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let bytes = std.bytes.Bytes.new()
     loop {
-        let got = recv_some(fd, mut bytes, deadline) catch { _ => .None }
+        let got = recv_some(fd, mut bytes, deadline) ?? .None
         if bytes.len() > MAX_CALLBACK_REQUEST_BYTES {
             answer(fd, "431 Request Header Fields Too Large", "", TEXT, "Request headers too large.\n")
             return .None

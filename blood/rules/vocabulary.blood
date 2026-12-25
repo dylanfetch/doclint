@@ -134,8 +134,7 @@ priv fn glossary_items(doc: doclint.workspace.LoadedDoc) -> Vec<GlossaryItem> {
         let cut = doclint.text.split_once(rest, "_Avoid_:")
         if cut.is_none() { cut = doclint.text.split_once(rest, "*Avoid*:") }
         let .Some(parts) = cut else { continue }
-        let avoid: Vec<str> = []
-        for spelling in doclint.text.pieces(parts.1, ',') { avoid.push(trimmed(spelling).to_owned()) }
+        let avoid: Vec<str> = [trimmed(spelling).to_owned() for spelling in doclint.text.pieces(parts.1, ',')]
         out.push(GlossaryItem { offset: r.from, prefer: term.clone(), avoid })
     }
     out

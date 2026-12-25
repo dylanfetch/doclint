@@ -29,8 +29,7 @@ priv fn state_rows(source: str) -> Vec<str> {
         .Absent => ["absent"],
         .Invalid { message, line, body_start } => ["invalid $line $body_start $message"],
         .Parsed { entries, .. } => {
-            let out: Vec<str> = []
-            for e in entries { out.push("${e.line} ${e.key} ${shown_value(e.value)}") }
+            let out: Vec<str> = ["${e.line} ${e.key} ${shown_value(e.value)}" for e in entries]
             out
         },
     }
@@ -39,9 +38,7 @@ priv fn state_rows(source: str) -> Vec<str> {
 /// `key line:column covered text`, with `~` before a link known only by its value.
 priv fn front_links(source: str) -> Vec<str> {
     let .Parsed { wikilinks, .. } = parsed(source).frontmatter else { return ["not parsed"] }
-    let out: Vec<str> = []
-    for w in wikilinks { out.push("${w.key} ${if w.provenance is .Exact { "" } else { "~" }}${placed(source, w.link.span)}") }
-    out
+    ["${w.key} ${if w.provenance is .Exact { "" } else { "~" }}${placed(source, w.link.span)}" for w in wikilinks]
 }
 
 test "documents without a leading delimiter line have no frontmatter" {
@@ -185,8 +182,7 @@ test "links seen only after decoding fall back to their value" {
         assert false
         return
     }
-    let targets: Vec<str> = []
-    for w in wikilinks { targets.push(w.link.target.clone()) }
+    let targets: Vec<str> = [w.link.target.clone() for w in wikilinks]
     assert lines(targets) == lines(["Shared", "Shared", "Item", "Item", "Café", "Split Target", "AB", "Literal"])
 }
 

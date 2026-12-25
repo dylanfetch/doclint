@@ -158,8 +158,8 @@ pub fn debug_quote(s: str) -> str {
 priv fn hex_scalar(c: u32) -> str {
     let digits = "0123456789abcdef"
     let out = ""
-    if c >= 16 { out.push_byte(digits.byte((c >> 4).to_u64())) }
-    out.push_byte(digits.byte((c & 15).to_u64()))
+    if c >= 16 { out.push(cut(digits, (c >> 4).to_u64(), (c >> 4).to_u64() + 1)) }
+    out.push(cut(digits, (c & 15).to_u64(), (c & 15).to_u64() + 1))
     out
 }
 

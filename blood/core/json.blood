@@ -16,8 +16,7 @@ pub enum Value {
 
 pub fn string(s: str) -> Value { .Str(s.clone()) }
 pub fn strings(items: Vec<str>) -> Value {
-    let out: Vec<Value> = []
-    for s in items { out.push(.Str(s.clone())) }
+    let out: Vec<Value> = [.Str(s.clone()) for s in items]
     .List(out)
 }
 
@@ -41,13 +40,11 @@ pub fn Value.compact(v: Value) -> str {
         .Str(s) => quote(s),
         .Raw(s) => s.clone(),
         .List(items) => {
-            let parts: Vec<str> = []
-            for i in items { parts.push(i.compact()) }
+            let parts: Vec<str> = [i.compact() for i in items]
             "[${std.text.join(parts, ",")}]"
         }
         .Object(members) => {
-            let parts: Vec<str> = []
-            for m in members { parts.push("${quote(m.0)}:${m.1.compact()}") }
+            let parts: Vec<str> = ["${quote(m.0)}:${m.1.compact()}" for m in members]
             "{${std.text.join(parts, ",")}}"
         }
     }

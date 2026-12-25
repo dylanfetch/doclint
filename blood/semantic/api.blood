@@ -42,8 +42,7 @@ priv fn calibrate(options: RubricOptions, policy: doclint.config.CompiledPolicy,
     let mode = rule.context.mode()
     let cases = labels(options.pass, options.fail_docs)?
     check_diff_base(mode, options.diff_base)?
-    let files: Vec<str> = []
-    for path in cases.keys_cloned() { files.push(path.as_str().to_owned()) }
+    let files: Vec<str> = [path.as_str().to_owned() for path in cases.keys_cloned()]
     let selection = doclint.workspace.Selection.select(root, policy, files, options.diff_base) catch {
         // `Selection` owns file scoping; only its `--file` wording is replaced here.
         doclint.workspace.WorkspaceError.MissingFile { path } => { fail .NotATarget(path) },

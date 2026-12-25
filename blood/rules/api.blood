@@ -12,6 +12,7 @@ pub enum RulesError { Workspace(doclint.workspace.WorkspaceError), Config(doclin
 pub struct Checked { pub findings: Vec<doclint.Finding>, pub excused: u64 }
 
 /// What every rule of one run reads.
+@derive(Copy)
 priv struct Run {
     policy: view doclint.config.CompiledPolicy
     ix: view doclint.workspace.PathIndex
