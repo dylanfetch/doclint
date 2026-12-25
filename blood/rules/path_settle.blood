@@ -70,7 +70,7 @@ priv fn is_ignored(r: PathRef) -> bool needs { doclint.git.Ignores } fails { doc
 priv fn moved_remedy(run: Run, target: doclint.RepoPath) -> str needs { doclint.git.Ignores } fails { doclint.git.GitError } {
     let named = first_tracked(run.ix.files, same_name(run.ix, target))?
     if !named.is_empty() { return exists_elsewhere(target, named, "reference") }
-    let close = first_tracked(run.ix.files, similar_stems(run.ix.files, run.stems, target, .ExactType))?
+    let close = first_tracked(run.ix.files, similar_stems(run.ix.files, run.names, target, .ExactType))?
     if close.is_empty() { "fix the reference path, or create `${target.as_str()}`" } else { did_you_mean(close) }
 }
 

@@ -30,10 +30,16 @@ priv fn has_drive(p: str) -> bool {
 }
 
 pub fn RepoPath.is_normalized(raw: str) -> bool {
-    if raw.is_empty() || raw.starts_with("/") || raw.ends_with("/") || raw.contains("\0")
-        || raw.contains("\\") || has_drive(raw) { return false }
-    !doclint.text.pieces(raw, '/').any({ seg => seg.is_empty() || seg == "." || seg == ".." })
+    if raw.contains("\0") || raw.contains("\\") || has_drive(raw) { return false }
+    let from: u64 = 0
+    while text.find_byte(raw, '/', from) is .Some(at) {
+        if !is_plain_name(raw[from..at]) { return false }
+        from = at + 1
+    }
+    is_plain_name(raw[from..])
 }
+
+priv fn is_plain_name(name: str) -> bool { !name.is_empty() && name != "." && name != ".." }
 
 pub fn RepoPath.parse(raw: view str) -> RepoPath fails { RepoPathError } {
     if RepoPath.is_normalized(raw) { return RepoPath { raw: raw.to_owned() } }

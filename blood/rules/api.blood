@@ -16,7 +16,7 @@ priv struct Run {
     policy: view doclint.config.CompiledPolicy
     ix: view doclint.workspace.PathIndex
     docs: view doclint.workspace.LoadedDocs
-    stems: Vec<StemPool>
+    names: view Names
 }
 
 /// One document under the built-in rules that apply to it.
@@ -29,7 +29,9 @@ priv struct Visit {
 
 /// Every built-in and deterministic custom rule, then inline exceptions. Unsorted.
 pub fn check(policy: doclint.config.CompiledPolicy, s: doclint.workspace.Selection, ix: doclint.workspace.PathIndex, docs: doclint.workspace.LoadedDocs) -> Checked needs { doclint.workspace.Paths, doclint.git.Ignores, std.tasks.Tasks } fails { RulesError } {
-    let run = Run { policy, ix, docs, stems: suggestable_stems(policy, ix, docs) }
+    let names = suggestable_names(policy, ix, docs)
+    defer Names.close(move names)
+    let run = Run { policy, ix, docs, names }
     let findings = check_builtins(run, s) catch { e => { fail .Workspace(e) } }
     findings.append_move(check_custom(run, s)?)
     apply_exceptions(policy, docs, move findings)

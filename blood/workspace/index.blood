@@ -129,7 +129,9 @@ pub fn PathIndex.remedy_files_named(ix: PathIndex, name: str) -> Vec<u64> {
     for i in ix.by_name.positions(name) {
         let path: view doclint.RepoPath = ix.known()[i]
         if path.file_name() != name || !is_suggestable(path) { continue }
-        if find_path(ix.files, path) is .Some(at) { out.push(at) }
+        // An unresolved link is no file, and every one before `path` shifts its place among `files`.
+        let links = ix.unresolved.view_of().partition_point({ link => link.cmp(path) is .Less })
+        if links == ix.unresolved.len() || ix.unresolved[links] != path { out.push(i - links) }
     }
     out
 }

@@ -37,13 +37,20 @@ priv fn bare_settings() -> doclint.config.Settings {
 }
 
 /// What `judge` reports about `doc` among `files` when only the built-in rules `rules` run.
+/// Names whose pools cover the given stretches of `files`.
+priv fn test_names(stretches: [(u64, u64)], files: Vec<doclint.RepoPath>) -> Names {
+    Names { pools: [new_stem_pool(files, s.0, s.1) for s in stretches], close: std.sync.Mutex.new(Map.new()) }
+}
+
 priv fn judged(doc: doclint.workspace.LoadedDoc, files: Vec<str>, rules: Vec<doclint.BuiltinRule>, judge: (Visit, mut Vec<doclint.Finding>) -> ()) -> Vec<str> {
     let policy = doclint.config.CompiledPolicy {
         settings: bare_settings(), selection: doclint.config.RuleSelection { select: .None, ignore: std.BTreeSet.new() }, kinds: [], custom_rules: [],
     }
     let ix = doclint.workspace.PathIndex.new(at_paths(files), [])
     let docs = doclint.workspace.LoadedDocs { docs: [doc.clone()] }
-    let run = Run { policy, ix, docs, stems: [new_stem_pool(ix.files, 0, ix.files.len())] }
+    let names = test_names([(0, ix.files.len())], ix.files)
+    defer Names.close(move names)
+    let run = Run { policy, ix, docs, names }
     let out: Vec<doclint.Finding> = []
     judge(Visit { run, doc: run.docs.docs[0], rules: rules.clone(), kind: .None }, mut out)
     shown(out)

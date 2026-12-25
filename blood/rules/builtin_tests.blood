@@ -123,16 +123,16 @@ test "fragment hints suggest, sample, or say there is nothing" {
 
 test "missing files rank by shared path, then by stem" {
     let files = at_paths(["a/guide.md", "b/docs/guide.md", "b/guides.md", "docs/Guide.md", "img/guide.png", "notes/v1.2.md", "x/guide"])
-    let pool: Vec<StemPool> = [new_stem_pool(files, 0, 3), new_stem_pool(files, 3, files.len())]
+    let names = test_names([(0, 3), (3, files.len())], files)
+    defer Names.close(move names)
     let missing = at_path("old/docs/guide.md")
-    let named: Vec<u64> = [0, 1]
-    sort_by_tail(files, mut named, missing, false)
-    assert named == [1, 0]
+    assert best_first([0, 1], { at => shared_tail(files[at], missing, false) }) == [1, 0]
+    assert best_first([4, 2, 6], { _ => 7 }) == [4, 2, 6]
     // Exact stems first, ranked by directory; then the similar one. No other file type.
-    assert similar_stems(files, pool, missing, .ExactType) == [1, 3, 0, 2]
-    assert similar_stems(files, pool, at_path("docs/guide"), .ExactType) == [6]
-    assert similar_stems(files, pool, at_path("docs/guide"), .MarkdownFriendly([])) == [3, 1, 0, 6, 2]
-    assert similar_dotted(pool, at_path("v1.2"), [".md"]) == [5]
+    assert similar_stems(files, names, missing, .ExactType) == [1, 3, 0, 2]
+    assert similar_stems(files, names, at_path("docs/guide"), .ExactType) == [6]
+    assert similar_stems(files, names, at_path("docs/guide"), .MarkdownFriendly([])) == [3, 1, 0, 6, 2]
+    assert similar_dotted(names, at_path("v1.2"), [".md"]) == [5]
     assert allows(.MarkdownFriendly([".mdx"]), ".html", ".mdx") && !allows(.ExactType, ".html", ".mdx") && allows(.ExactType, ".MD", ".md")
 }
 

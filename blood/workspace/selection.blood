@@ -370,6 +370,15 @@ priv fn holds_rules(entries: Vec<std.sys.DirEntry>) -> bool {
 /// `entries` as the paths below them sort: a directory `a` stands for `a/`, so it comes after `a.md`.
 priv fn in_path_order(move entries: Vec<std.sys.DirEntry>) -> Vec<std.sys.DirEntry> {
     let out = move entries
+    // They come sorted by name. That differs only where a name goes on after the one of a directory
+    // with a byte below `/`.
+    let differs = false
+    for i in 1..out.len() {
+        let dir: view std.sys.DirEntry = out[i - 1]
+        let next: view str = out[i].name
+        if dir.kind is .Dir && next.starts_with(dir.name) && next.byte(dir.name.len()) < '/' { differs = true; break }
+    }
+    if !differs { return out }
     out.sort_by { a, b =>
         let x: [u8] = a.name
         let y: [u8] = b.name
