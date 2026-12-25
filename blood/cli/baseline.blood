@@ -43,8 +43,18 @@ pub fn Baseline.read(at: std.path.OsPath) -> Baseline needs { std.sys.Fs } fails
     Baseline.parse(path, source)?
 }
 
-/// Drops accepted findings, keeping order, and returns the rest with how many were hidden.
-pub fn Baseline.suppress(b: Baseline, findings: Vec<doclint.Finding>) -> (Vec<doclint.Finding>, u64) {
+/// What a baseline did to the findings of a run.
+pub struct Suppressed {
+    /// Findings it does not accept, in their order.
+    pub remaining: Vec<doclint.Finding>
+    pub hidden: u64
+    /// Judged records that hid nothing, counting each repetition.
+    pub stale: u64
+}
+
+/// Drops accepted findings. Records left over count as stale when `judged` says that the run could
+/// have matched an entry of their rule.
+pub fn Baseline.suppress(b: Baseline, findings: Vec<doclint.Finding>, judged: str -> bool) -> Suppressed {
     let left = b.accepted.clone()
     let out: Vec<doclint.Finding> = []
     let hidden: u64 = 0
@@ -53,7 +63,9 @@ pub fn Baseline.suppress(b: Baseline, findings: Vec<doclint.Finding>) -> (Vec<do
         let n = left.get_cloned(key) ?? 0
         if n > 0 { left.insert(key, n - 1); hidden += 1 } else { out.push(f.clone()) }
     }
-    (out, hidden)
+    let stale: u64 = 0
+    left.for_each { key, n => if n > 0 && judged(doclint.text.pieces(key, '|')[0].to_owned()) { stale += n } }
+    Suppressed { remaining: out, hidden, stale }
 }
 
 /// Replaces the baseline at `path` in one step, so a failed write keeps the old one.
@@ -65,14 +77,27 @@ pub fn write_baseline(path: std.path.OsPath, findings: Vec<doclint.Finding>) nee
     } }
 }
 
+test "unmatched repetitions of judged rules are stale" {
+    let f = doclint.Finding {
+        code: .Builtin(.Lnk001), severity: .Error, file: doclint.RepoPath.parse("a.md")?,
+        message: "m", remedy: "r", identity: .LinkTarget("gone.md"),
+    }
+    let b = Baseline.parse("b", "LNK001|a.md|link:gone.md\nLNK001|a.md|link:gone.md\nLNK001|z.md|link:gone.md\ntone|a.md|doc\ntone|a.md|doc\n")?
+    let all = b.suppress([f.clone()], { _ => true })
+    assert all.remaining.is_empty() && all.hidden == 1 && all.stale == 4
+    assert b.suppress([f.clone()], { rule => rule != "tone" }).stale == 2
+    assert b.suppress([f], { _ => false }).stale == 0
+    assert b.suppress([], { _ => true }).stale == 5
+}
+
 test "each record hides one occurrence" {
     let f = doclint.Finding {
         code: .Builtin(.Lnk001), severity: .Error, file: doclint.RepoPath.parse("a.md")?,
         message: "m", remedy: "r", identity: .LinkTarget("gone.md"),
     }
     let b = Baseline.parse("b", "LNK001|a.md|link:gone.md\n")?
-    let (rest, hidden) = b.suppress([f.clone(), f.clone()])
-    assert rest.len() == 1 && hidden == 1
+    let found = b.suppress([f.clone(), f.clone()], { _ => true })
+    assert found.remaining.len() == 1 && found.hidden == 1 && found.stale == 0
     assert (try Baseline.parse("b", "LNK001|a.md\n")).is_err()
     assert (try Baseline.parse("b", "LNK001|./a.md|doc")).is_err()
 }

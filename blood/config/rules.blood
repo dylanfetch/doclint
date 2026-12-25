@@ -45,6 +45,7 @@ priv fn compile_rule(family: str, raw: Node, move header: RuleHeader, context: s
         let regex = compile_regex(source, "$context.pattern")?
         return .Pattern(PatternRule {
             header: move header, docs, source, regex, require: raw.flag("require", false),
+            include_frontmatter: raw.flag("include_frontmatter", false),
             exclude_code_blocks: raw.flag("exclude_code_blocks", true),
             exclude_inline_code: raw.flag("exclude_inline_code", true),
             exclude_urls: raw.flag("exclude_urls", true),

@@ -14,6 +14,9 @@ pub struct CheckReport {
     pub findings: Vec<doclint.Finding>
     pub excused: u64
     pub baselined: Option<u64>
+    /// Baseline entries that hid nothing although the run could have matched them.
+    pub stale: u64
+    pub skipped_links: u64
     pub semantic: Option<doclint.semantic.Report>
 }
 
@@ -38,6 +41,8 @@ pub fn CheckReport.to_text(r: CheckReport, summary: bool) -> str {
     out.push_str("verdict: ${r.verdict().name()} (${counted(r.files, "file")}, ${counted(errors, "error")}, ${counted(r.findings.len() - errors, "warning")}")
     if r.excused > 0 { out.push_str(", ${r.excused} excused") }
     if r.baselined is .Some(n) { out.push_str(", $n baselined") }
+    if r.stale > 0 { out.push_str(", ${r.stale} stale") }
+    if r.skipped_links > 0 { out.push_str(", ${counted(r.skipped_links, "link")} skipped") }
     out.push_str(")\n")
     out.to_str() catch { std.Malformed { .. } => "" }
 }
@@ -50,6 +55,8 @@ pub fn CheckReport.to_json(r: CheckReport, summary: bool) -> str {
     ]
     if r.excused > 0 { m.push(("excused", .Num(r.excused))) }
     if r.baselined is .Some(n) { m.push(("baselined", .Num(n))) }
+    if r.stale > 0 { m.push(("stale", .Num(r.stale))) }
+    if r.skipped_links > 0 { m.push(("skipped_links", .Num(r.skipped_links))) }
     if r.semantic is .Some(s) { m.push(("semantic", .Raw(s.to_json()))) }
     if !summary {
         let items: Vec<doclint.json.Value> = [finding_json(f) for f in r.findings]

@@ -54,6 +54,16 @@ pub fn CompiledPolicy.custom_can_run(p: CompiledPolicy, rule: u64) -> bool {
     false
 }
 
+/// Whether a deterministic check of the whole tree finds everything the rule `code` could report. A
+/// baseline entry it does not match is then stale, and an `ignore_rules` entry that hides nothing
+/// from it is unneeded.
+///
+/// `FRZ001` reports only under `--diff-base`, and a semantic rule runs only under `--semantic` and
+/// may stop early. A rule that is off or no longer configured reports nothing, which settles it.
+pub fn CompiledPolicy.whole_tree_settles(p: CompiledPolicy, code: str) -> bool {
+    code != doclint.BuiltinRule.Frz001.code() && !p.custom_rules.any({ r => r is .Semantic(x) && x.header.id == code })
+}
+
 priv fn applies_to(r: CustomRule, path: doclint.RepoPath) -> bool {
     match r {
         .Registry(x) => x.is_index(path),

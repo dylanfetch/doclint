@@ -3,17 +3,19 @@
 namespace doclint.rules
 
 /// Runs the link rules that apply to the document over each of its link occurrences.
+/// Returns how many of them `settings.ignore_unmounted_file_urls` kept from `LNK003`.
 ///
 /// Fails only when a mapped external `file:` target can be neither found nor ruled out.
-priv fn check_links(v: Visit, mut out: Vec<doclint.Finding>) needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {
+priv fn check_links(v: Visit, mut out: Vec<doclint.Finding>) -> u64 needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {
+    let skipped: u64 = 0
     for link in v.doc.links {
         match link.outcome {
             .External { .. } => {}
             .Repo { target, fragment, .. } => check_repo_target(v, link, target, fragment, mut out),
             .FileUrl { url, fragment } => {
                 match url.location {
-                    // Exempt by `settings.ignore_unmounted_file_urls`: nothing to check.
-                    .Ignored { .. } => {}
+                    // Nothing to check. With the rule off, the setting skipped nothing.
+                    .Ignored { .. } => if runs(v, .Lnk003) { skipped += 1 },
                     .Unmounted => unmounted(v, link, "is an unmounted local path", url.path, mut out),
                     .RemoteHost(host) => {
                         let root = if url.path == "/" { "" } else { url.path.clone() }
@@ -36,6 +38,7 @@ priv fn check_links(v: Visit, mut out: Vec<doclint.Finding>) needs { doclint.wor
             _ => unusable_target(v, link, mut out),
         }
     }
+    skipped
 }
 
 /// Destinations that name no place inside the lint root, whatever exists there.

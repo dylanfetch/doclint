@@ -10,10 +10,10 @@ priv const EXCEPTION_FORM: str = "`<!-- doclint-disable-next-line RULE-ID -- rea
 ///
 /// `findings` must hold every deterministic finding of the run: an exception that matches none of
 /// them is reported as unused. A document that is no target gets its exceptions applied only.
-priv fn apply_exceptions(policy: doclint.config.CompiledPolicy, docs: doclint.workspace.LoadedDocs, move findings: Vec<doclint.Finding>) -> Checked {
+priv fn apply_exceptions(policy: doclint.config.CompiledPolicy, docs: doclint.workspace.LoadedDocs, move findings: Vec<doclint.Finding>) -> (Vec<doclint.Finding>, u64) {
     let any = false
     for doc in docs.docs { if !doc.exceptions.is_empty() { any = true } }
-    if !any { return Checked { findings: move findings, excused: 0 } }
+    if !any { return (findings, 0) }
 
     let left: Vec<doclint.Finding> = []
     let excused: u64 = 0
@@ -42,7 +42,7 @@ priv fn apply_exceptions(policy: doclint.config.CompiledPolicy, docs: doclint.wo
             left.push(builtin(.Exc001, doc.path, e.position, .TextMatch(e.text.clone()), message, remedy))
         }
     }
-    Checked { findings: move left, excused }
+    (left, excused)
 }
 
 priv fn use_key(doc: u64, code: str, line: u64) -> str { "$doc:$line:$code" }

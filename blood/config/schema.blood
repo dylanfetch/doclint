@@ -6,8 +6,10 @@ namespace doclint.config
 pub const SCHEMA_ROOT: str = "doclint.toml"
 
 pub fn default_include() -> Vec<str> { ["**/*.md"] }
+/// Only `node_modules` is ignored at any depth, since every package of a monorepo can have its own.
+/// The other names cover the lint root alone: a nested `docs/build/` can hold real documents.
 pub fn default_ignore() -> Vec<str> {
-    [".git/**", ".doclint/**", "node_modules/**", "target/**", ".venv/**", ".venv-ci/**", "dist/**", "build/**", "__pycache__/**", ".obsidian/**", ".trash/**"]
+    [".git/**", ".doclint/**", "**/node_modules/**", "target/**", ".venv/**", ".venv-ci/**", "dist/**", "build/**", "__pycache__/**", ".obsidian/**", ".trash/**"]
 }
 pub fn default_schemes() -> Vec<str> { ["ftp", "http", "https", "mailto", "tel"] }
 
@@ -119,8 +121,8 @@ Section {
                 opt("link_index_files", .Texts, "[]", "Literal filenames to try in order for Markdown links to a directory or the root. Without an indexed match the link stays a directory link."),
                 opt("link_extension_aliases", .TextListMap, "{}", "Replace a missing Markdown link's final published extension with each source extension in order, once. Use dotted alphanumeric extensions and nonempty lists without duplicates or self-aliases."),
                 opt("file_url_roots", .TextMap, "{}", "Maps a `file:` URL prefix to a directory, relative to the lint root or absolute, so links below it are checked. A key is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL, which may name a host (`file://host/share`). Hosts and drive letters match in any case, the rest of the path exactly; the longest prefix wins. A relative, root-only, `.`/`..`, or `//host/share` key is rejected."),
-                opt("ignore_unmounted_file_urls", .Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
-                opt("baseline", .RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`. The file must exist: create it with `doclint check --write-baseline PATH`. It holds one `code|file|identity` line per accepted finding. `--baseline` with an empty file bypasses it for one run."),
+                opt("ignore_unmounted_file_urls", .Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`, and the verdict counts them where `LNK003` is on. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
+                opt("baseline", .RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`, and a check without `--file` and `--diff-base` counts entries that match nothing as `stale`, except those of `FRZ001` and of `[[rules.semantic]]` rules. The file must exist: create it with `doclint check --write-baseline PATH`. It holds one `code|file|identity` line per accepted finding. `--baseline` with an empty file bypasses it for one run."),
             ],
             example: r#"[settings]
 include = ["**/*.md", "**/*.mdx"]
@@ -310,10 +312,11 @@ priv fn text_rule_sections() -> Vec<Section> {
         },
         Section {
             name: "rules.pattern", header: "[[rules.pattern]]",
-            summary: "Bans a regex in the document body, or requires it at least once per document. A match that overlaps skipped text is ignored.",
+            summary: "Bans a regex in the document body and, on request, the frontmatter, or requires it at least once per document. A match that overlaps skipped text is ignored.",
             keys: doc_rule_fields([
-                req("pattern", .Regex, "Regex searched in the document body; frontmatter is not searched."),
+                req("pattern", .Regex, "Regex searched in the document body, and in the frontmatter with `include_frontmatter`."),
                 opt("require", .Bool, "false", "`true` demands at least one match per document instead of banning matches."),
+                opt("include_frontmatter", .Bool, "false", "Also search the raw YAML between the `---` lines, including keys and comments. It is searched apart from the body, so no match spans both. Backticks and indentation are plain text there. `exclude_urls` skips bare URLs and the wikilink targets the parser locates exactly; in YAML that does not parse, it skips nothing."),
                 opt("exclude_code_blocks", .Bool, "true", "Skip fenced and indented code blocks."),
                 opt("exclude_inline_code", .Bool, "true", "Skip inline code spans. Set `false` to catch names usually written in backticks, such as a retired flag or environment variable."),
                 opt("exclude_urls", .Bool, "true", "Skip link destinations, wikilink targets, and bare URLs. Link text is still searched."),

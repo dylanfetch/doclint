@@ -100,8 +100,14 @@ pub struct FrontmatterWikilink { pub key: str, pub link: Wikilink, pub provenanc
 /// Mirrors `FrontmatterState`; `body_start` is the offset after the closing delimiter line.
 pub enum FrontmatterState {
     Absent
-    Invalid { message: str, line: u64, body_start: u64 }
-    Parsed { entries: Vec<FrontmatterEntry>, wikilinks: Vec<FrontmatterWikilink>, body_start: u64 }
+    /// `yaml` is missing when the block is never closed: all text after its first line is body.
+    Invalid { message: str, line: u64, yaml: Option<doclint.text.Range>, body_start: u64 }
+    /// `yaml` is the text between the delimiter lines, and `scalars` holds every key and scalar
+    /// value in it as written.
+    Parsed {
+        entries: Vec<FrontmatterEntry>, wikilinks: Vec<FrontmatterWikilink>, yaml: doclint.text.Range,
+        scalars: Vec<doclint.text.Range>, body_start: u64,
+    }
 }
 
 pub struct ParsedDoc {

@@ -119,6 +119,8 @@ pub struct PatternRule {
     pub regex: regex.Matcher
     /// `true` demands a match per document; `false` bans every match.
     pub require: bool
+    /// Also search the YAML text of the frontmatter, apart from the body.
+    pub include_frontmatter: bool
     pub exclude_code_blocks: bool
     pub exclude_inline_code: bool
     pub exclude_urls: bool

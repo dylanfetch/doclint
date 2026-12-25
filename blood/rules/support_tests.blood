@@ -57,7 +57,10 @@ priv fn judged(doc: doclint.workspace.LoadedDoc, files: Vec<str>, rules: Vec<doc
 /// What the link rules among `rules` report about `doc`.
 priv fn judged_links(doc: doclint.workspace.LoadedDoc, files: Vec<str>, rules: Vec<doclint.BuiltinRule>) -> Vec<str> needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {
     let failed: Option<doclint.workspace.WorkspaceError> = .None
-    let found = judged(doc, files, rules) { v, out => check_links(v, mut out) catch { e => { failed = .Some(e) } } }
+    let found = judged(doc, files, rules) { v, out =>
+        let checked = try check_links(v, mut out)
+        if checked is .Err(e) { failed = .Some(e.clone()) }
+    }
     if failed is .Some(e) { fail e.clone() }
     found
 }

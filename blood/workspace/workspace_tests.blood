@@ -306,7 +306,7 @@ test "wikilinks, frontmatter links, and links share one list in source order" {
         let doc = empty_doc()
         doc.links = [doclint.markdown.Link { span: test_span(20), ..test_link("docs/other.md") }, doclint.markdown.Link { span: test_span(5), ..test_link("docs/sub") }]
         doc.wikilinks = [wiki.clone(), doclint.markdown.Wikilink { target: "", span: test_span(7), ..wiki.clone() }]
-        doc.frontmatter = .Parsed { entries: [], wikilinks: [.{ key: "up", link: .{ span: test_span(1), ..wiki }, provenance: .Exact }], body_start: 0 }
+        doc.frontmatter = .Parsed { entries: [], wikilinks: [.{ key: "up", link: .{ span: test_span(1), ..wiki }, provenance: .Exact }], yaml: doclint.text.range(0, 0), scalars: [], body_start: 0 }
         let links = resolve_links(test_path("README.md")?, doc, ix, settings)?
         // YAML spells no HTML references, so the frontmatter target stays undecoded.
         assert std.text.join([show_outcome(l.outcome) for l in links], "; ") == "unresolved; dir docs/sub; wiki README.md; wiki docs/a b.md; file docs/other.md"

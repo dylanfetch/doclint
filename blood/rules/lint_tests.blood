@@ -40,6 +40,61 @@ test "a registry rule reads its index and a glossary its terms, and nothing else
     }
 }
 
+/// Where `pattern` matches in the one document `source`; `keys` are further keys of the rule.
+priv fn matched_at(source: str, pattern: str, keys: str) -> Vec<str> needs { std.tasks.Tasks } fails { RulesError } {
+    let config = "[settings]\nignore_rules = ['LNK', 'FMT']\n[[rules.pattern]]\nid = 'p'\npattern = '$pattern'\n$keys\n"
+    [doclint.text.tail(line, "p a.md".len()).to_owned() for line in lint_texts(config, [("a.md", source.clone())], [])?]
+}
+
+test "pattern rules search the frontmatter on request" {
+    provide { std.tasks.PoolTasks } {
+        let on = "include_frontmatter = true"
+        // Values, keys, comments, and text that looks like code are searched.
+        let yaml = "---\ntitle: Ünï TODO\nTODO: 1 # TODO\ntext: |\n    `TODO`\n---\nA TODO.\n"
+        let all: Vec<str> = [":2:12", ":3:1", ":3:11", ":5:6", ":7:3"]
+        for source in [yaml.clone(), yaml.replace("text: |", "text: ["), "\u{feff}$yaml", yaml.replace("\n", "\r\n")] {
+            assert matched_at(source, "TODO", on)? == all
+            assert matched_at(source, "TODO", "")? == [":7:3"]
+        }
+        // Without a closed block there is only the body, searched once.
+        assert matched_at("---\ntitle: TODO\n", "TODO", on)? == [":2:8"]
+        assert matched_at("---\n---\nA TODO.\n", "TODO", on)? == [":3:3"]
+        // Each part has its own start and end, and the `---` lines belong to neither.
+        let plain = "---\ntitle: x\n---\nBody.\n"
+        for start in ["\\A.", "^.", "(?m)^."] { assert matched_at(plain, start, on)? == [":2:1", ":4:1"] }
+        for none in ["(?s)x.*Body", "---"] { assert matched_at(plain, none, on)?.is_empty() }
+        // A requirement is met in either part, and reported once when it is met in neither.
+        let require = "$on\nrequire = true"
+        for met in ["title", "Body"] { assert matched_at(plain, met, require)?.is_empty() }
+        assert matched_at(plain, "title", "require = true")? == [""] && matched_at(plain, "absent", require)? == [""]
+    }
+}
+
+test "a URL in the frontmatter ends with its value" {
+    provide { std.tasks.PoolTasks } {
+        let on = "include_frontmatter = true"
+        let links = "---\nurl: https://example.com/TODO # TODO\nup: '[[TODO|a TODO]]'\n---\n[TODO](TODO.md)\n"
+        assert matched_at(links, "TODO", on)? == [":2:33", ":3:15", ":5:2"]
+        assert matched_at(links, "TODO", "$on\nexclude_urls = false")? == [":2:26", ":2:33", ":3:8", ":3:15", ":5:2", ":5:8"]
+        // Only the last TODO of each value is outside a URL.
+        let values: Vec<(str, str)> = [
+            ("[https://x.io/TODO,TODO]", ":2:23"), ("['https://x.io/?q=TODO,TODO','TODO']", ":2:34"),
+            ("{a: https://x.io/TODO,b: TODO}", ":2:29"), ("https://x.io/?q=TODO,TODO TODO", ":2:30"),
+            ("|\n  https://x.io/?q=TODO,TODO TODO", ":3:29"), ("x # https://x.io/?q=TODO,TODO TODO", ":2:34"),
+        ]
+        for v in values { assert matched_at("---\nk: ${v.0}\n---\n", "TODO", on)? == [v.1.clone()] }
+        // Nobody knows where the values end in YAML that does not parse, so nothing is skipped.
+        assert matched_at("---\nk: [https://x.io/TODO,TODO\n---\n", "TODO", on)? == [":2:18", ":2:23"]
+    }
+}
+
+test "an exception in the body leaves frontmatter matches alone" {
+    provide { std.tasks.PoolTasks } {
+        let source = "---\ntitle: x\nstate: an old one\n---\nText. <!-- doclint-disable-next-line p -- known -->\nAn old flag.\nMore old text.\n"
+        assert matched_at(source, "\\bold\\b", "include_frontmatter = true")? == [":3:11", ":7:6"]
+    }
+}
+
 test "findings do not depend on how workers share the documents" {
     provide { std.tasks.PoolTasks } {
         let files: Vec<(str, str)> = [("d$i.md", "# D\n\n[x](d${i + 1}.md) [y](none$i.md)\n") for i in 100..180]

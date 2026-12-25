@@ -25,10 +25,10 @@ priv fn check_vocabulary(rule: doclint.config.VocabularyRule, entries: Vec<docli
     })
     let hits = avoided_hits(rule, entries, active, t)
     if hits.is_empty() { return }
-    let preferred = preferred_ranges(entries, t.body)
+    let preferred = preferred_ranges(entries, t.text)
     for hit in hits {
         if is_covered(hit.at, preferred, hits) { continue }
-        let written = doclint.text.cut(t.body, hit.at.from, hit.at.to)
+        let written = doclint.text.cut(t.text, hit.at.from, hit.at.to)
         let prefer: view str = entries[hit.entry].prefer
         out.push(custom(rule.header, doc.path, Report {
             position: search_position(t, doc, hit.at.from), identity: .TextMatch(written.to_owned()),
@@ -50,7 +50,7 @@ priv fn avoided_hits(rule: doclint.config.VocabularyRule, entries: Vec<doclint.c
     let hits: Vec<Hit> = []
     for entry in active {
         for at in search(t, entries[entry].matcher, std.u64.MAX) {
-            if is_skipped(rule, doclint.text.cut(t.body, at.from, at.to)) || is_slug_part(t.body, at) { continue }
+            if is_skipped(rule, doclint.text.cut(t.text, at.from, at.to)) || is_slug_part(t.text, at) { continue }
             hits.push(Hit { at, entry })
         }
     }

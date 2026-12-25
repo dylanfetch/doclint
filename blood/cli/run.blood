@@ -137,7 +137,8 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
         return printed(out)
     }
     // A scoped run may have nothing to do; a run of the whole tree never should.
-    if a.files.is_empty() && a.diff_base.is_none() { selection.require_targets(policy) catch { e => { fail failed(e.message()) } } }
+    let whole_tree = a.files.is_empty() && a.diff_base.is_none()
+    if whole_tree { selection.require_targets(policy) catch { e => { fail failed(e.message()) } } }
     let (checked, semantic) = provide {
         doclint.workspace.Sources.Disk(root.clone()), doclint.workspace.Paths.Disk(root.clone()), doclint.git.Ignores.Git(root.clone()),
     } { judge(a, policy, mut selection, setup)? }
@@ -149,12 +150,15 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
         if complete { return printed(baseline_written(path, findings, semantic, json)?) }
     }
     let baselined: Option<u64> = .None
+    let stale: u64 = 0
     if accepted is .Some(b) {
-        let (rest, hidden) = b.suppress(findings)
-        findings = rest
-        baselined = .Some(hidden)
+        // A run limited to some files knows nothing about the entries of the others.
+        let applied = b.suppress(findings) { rule => whole_tree && policy.whole_tree_settles(rule) }
+        findings = applied.remaining
+        baselined = .Some(applied.hidden)
+        stale = applied.stale
     }
-    let report = CheckReport { files: selection.targets.len(), findings, excused: checked.excused, baselined, semantic }
+    let report = CheckReport { files: selection.targets.len(), findings, excused: checked.excused, baselined, stale, skipped_links: checked.skipped_links, semantic }
     Done {
         stdout: if json { report.to_json(a.summary) } else { report.to_text(a.summary) },
         exit: report.verdict().exit(a.deny_warnings),
