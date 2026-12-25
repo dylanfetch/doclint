@@ -58,12 +58,34 @@ priv fn is_anchored(ix: doclint.workspace.PathIndex, file: doclint.RepoPath, r: 
     false
 }
 
-/// Whether Git ignores a place `r` may name, as a file or, where it may be one, as a directory.
+/// What the references of `doc` that name nothing on disk will ask Git. One that the disk refuses
+/// to look at is left to `settle`, which reports it.
+priv fn path_questions(run: Run, rule: doclint.config.PathRefsRule, doc: doclint.workspace.LoadedDoc, reported: bool, mut out: Vec<doclint.git.IgnoreQuery>) needs { doclint.workspace.Paths } {
+    for found in written_refs(rule, doc, reported) {
+        let .Place(r) = found else { continue }
+        if r.spelling == .Unanchored && !((try is_anchored(run.ix, doc.path, r)).ok() ?? false) { continue }
+        if (try run.ix.kind(r.target)) is .Ok(kind) && accepts(r.spelling, kind) { continue }
+        if beside(run.ix, r) is .Ok(kind) && accepts(r.spelling, kind) { continue }
+        out.append_move(questions(r))
+    }
+}
+
+/// Every place `r` may name, as a file or, where it may be one, as a directory.
+priv fn questions(r: PathRef) -> Vec<doclint.git.IgnoreQuery> {
+    let out: Vec<doclint.git.IgnoreQuery> = []
+    let places: Vec<doclint.RepoPath> = [r.target.clone()]
+    if r.beside is .Some(place) { places.push(place.clone()) }
+    for path in places {
+        out.push(doclint.git.IgnoreQuery { path: path.clone(), as_dir: false })
+        if r.spelling != .File { out.push(doclint.git.IgnoreQuery { path: path.clone(), as_dir: true }) }
+    }
+    out
+}
+
+/// Whether Git ignores a place `r` may name.
 priv fn is_ignored(r: PathRef) -> bool needs { doclint.git.Ignores } fails { doclint.git.GitError } {
-    let may_be_directory = r.spelling != .File
-    if doclint.git.Ignores.ignored(r.target, false)? || (may_be_directory && doclint.git.Ignores.ignored(r.target, true)?) { return true }
-    let .Some(place) = r.beside else { return false }
-    doclint.git.Ignores.ignored(place, false)? || (may_be_directory && doclint.git.Ignores.ignored(place, true)?)
+    for q in questions(r) { if doclint.git.Ignores.ignored(q.path, q.as_dir)? { return true } }
+    false
 }
 
 /// Where a missing file may have gone. A file that Git ignores is no place to point at.

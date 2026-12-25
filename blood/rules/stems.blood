@@ -63,9 +63,26 @@ priv fn intern(mut known: Map<str, u64>, value: view str) -> (u64, bool) {
 @derive(Copy)
 priv struct Close { score: f64, pool: u64, stem: u64 }
 
+/// What is close to the names searched for so far. `room` is how many more stems it may hold:
+/// thousands of missing names that are each close to thousands of files must not fill the memory.
+priv struct Memo { close: Map<str, Vec<Close>>, room: u64 }
+
+/// A few megabytes.
+priv const MEMO_ROOM: u64 = 200_000
+
+/// What the name of an entry takes, in stems.
+priv const ENTRY_ROOM: u64 = 4
+
+priv fn Memo.keep(mut m: Memo, name: str, found: Vec<Close>) {
+    let size = found.len() + ENTRY_ROOM
+    if size > m.room || m.close.contains(name) { return }
+    m.room -= size
+    m.close.insert(name.clone(), found.clone())
+}
+
 /// The names a remedy may suggest. Many documents tend to miss the same few files, so what is
-/// close to a name is worked out once.
-priv linear struct Names { pools: Vec<StemPool>, close: std.sync.Mutex<Map<str, Vec<Close>>> }
+/// close to a name is remembered while there is room, and worked out again otherwise.
+priv linear struct Names { pools: Vec<StemPool>, memo: std.sync.Mutex<Memo> }
 
 /// Files that one pool covers.
 priv const POOL_FILES: u64 = 16384
@@ -74,18 +91,22 @@ priv const POOL_FILES: u64 = 16384
 pub fn Names.new(files: [doclint.RepoPath]) -> Names needs { std.tasks.Tasks } {
     let parts = [i for i in 0..(files.len() + POOL_FILES - 1) / POOL_FILES]
     let pools = std.tasks.par_map(parts) { part => new_stem_pool(files, part * POOL_FILES, std.num.min((part + 1) * POOL_FILES, files.len())) }
-    Names { pools, close: std.sync.Mutex.new(Map.new()) }
+    Names.over(move pools, MEMO_ROOM)
+}
+
+pub fn Names.over(move pools: Vec<StemPool>, room: u64) -> Names {
+    Names { pools, memo: std.sync.Mutex.new(Memo { close: Map.new(), room }) }
 }
 
 pub fn Names.close(move n: Names) {
-    let Names { close, .. } = move n
-    let _ = std.sync.Mutex.into_inner(move close)
+    let Names { memo, .. } = move n
+    let _ = std.sync.Mutex.into_inner(move memo)
 }
 
 /// Every stem close to `wanted`, whatever files have it.
 priv fn Names.close_to(n: Names, wanted: str) -> Vec<Close> {
     let lower = lowercase(wanted)
-    if n.close.with({ mut known => known.get_cloned(lower) }) is .Some(found) { return found }
+    if n.memo.with({ mut m => m.close.get_cloned(lower) }) is .Some(found) { return found }
     let want = scalars(lower)
     let shape = outline_of(want)
     let out: Vec<Close> = []
@@ -97,7 +118,7 @@ priv fn Names.close_to(n: Names, wanted: str) -> Vec<Close> {
             if score >= MIN_SIMILARITY { out.push(Close { score, pool, stem }) }
         }
     }
-    n.close.with { mut known => { let _ = known.insert(lower, out.clone()) } }
+    n.memo.with { mut m => m.keep(lower, out) }
     out
 }
 

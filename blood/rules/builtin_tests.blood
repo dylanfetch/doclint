@@ -121,6 +121,18 @@ test "fragment hints suggest, sample, or say there is nothing" {
     assert fragment_hint("zzz", "block ID", "#^", [], "this document") == "this document declares no block IDs; link to the file itself, or add the block ID"
 }
 
+test "a full memo changes no suggestion" {
+    let files = at_paths(["guide-a.md", "guide-b.md", "guide-c.md", "other.md"])
+    let names = Names.over([new_stem_pool(files, 0, files.len())], 2 * (3 + ENTRY_ROOM))
+    defer Names.close(move names)
+    for round in 0..2 {
+        for wanted in ["guide-x", "guide-y", "guide-z"] {
+            assert [s.at for s in Names.files_like(names, wanted, { _, _ => true })] == [0, 1, 2]
+        }
+        assert names.memo.with({ mut m => (m.close.len(), m.room) }) == (2, 0)
+    }
+}
+
 test "missing files rank by shared path, then by stem" {
     let files = at_paths(["a/guide.md", "b/docs/guide.md", "b/guides.md", "docs/Guide.md", "img/guide.png", "notes/v1.2.md", "x/guide"])
     let names = test_names([(0, 3), (3, files.len())], files)

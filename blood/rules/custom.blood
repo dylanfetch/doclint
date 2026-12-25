@@ -23,7 +23,14 @@ priv fn check_custom(run: Run, s: doclint.workspace.Selection) -> Vec<doclint.Fi
     let rules: view Vec<doclint.config.CustomRule> = run.policy.custom_rules
     if rules.is_empty() { return [] }
     let shared = prepare_shared(run)?
-    let per_doc = std.tasks.par_map_dynamic(run.docs.targets().view_of(), DOC_BATCH) { at => try check_custom_doc(run, run.docs.docs[at], shared) }
+    let targets = run.docs.targets()
+    if rules.any({ r => r is .PathRefs(_) }) {
+        let questions: Vec<doclint.git.IgnoreQuery> = []
+        let asked = std.tasks.par_map_dynamic(targets, DOC_BATCH) { at => custom_questions(run, run.docs.docs[at]) }
+        for some in move asked { questions.append_move(move some) }
+        doclint.git.Ignores.expect(questions)
+    }
+    let per_doc = std.tasks.par_map_dynamic(targets, DOC_BATCH) { at => try check_custom_doc(run, run.docs.docs[at], shared) }
     let out: Vec<doclint.Finding> = []
     for found in move per_doc { match move found { .Ok(list) => out.append_move(list), .Err(e) => fail .Workspace(e) } }
 
@@ -70,6 +77,18 @@ priv fn prepare_shared(run: Run) -> Shared fails { RulesError } {
 priv fn reads_inbound(rule: doclint.config.FactsRule) -> bool {
     for c in rule.checks { if c is .RequireInboundFrom(_) { return true } }
     false
+}
+
+/// What the rules on path references will ask Git about `doc`.
+priv fn custom_questions(run: Run, doc: doclint.workspace.LoadedDoc) -> Vec<doclint.git.IgnoreQuery> needs { doclint.workspace.Paths } {
+    let policy: view doclint.config.CompiledPolicy = run.policy
+    let place = policy.for_doc(doc.path)
+    let out: Vec<doclint.git.IgnoreQuery> = []
+    for number in 0..policy.custom_rules.len() {
+        let .PathRefs(rule) = policy.custom_rules[number] else { continue }
+        if place.custom_applies(policy, number, doc.path) { path_questions(run, rule, doc, place.builtin_applies(policy, .Lnk001), mut out) }
+    }
+    out
 }
 
 priv fn check_custom_doc(run: Run, doc: doclint.workspace.LoadedDoc, shared: Shared) -> Vec<doclint.Finding> needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {

@@ -56,18 +56,34 @@ priv struct Word { at: u64, shown: str }
 /// blocks whose info string carries one of the rule's `fenced_flags`. `reported` tells whether
 /// `LNK001` runs on the document.
 priv fn check_path_refs(run: Run, rule: doclint.config.PathRefsRule, doc: doclint.workspace.LoadedDoc, reported: bool, mut out: Vec<doclint.Finding>) needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {
+    for found in move written_refs(rule, doc, reported) {
+        let problem: Option<Report> = match move found { .Place(r) => settle(run, doc, r)?, .Outside(report) => .Some(move report) }
+        match move problem { .Some(report) => out.push(custom(rule.header, doc.path, move report)), .None => {} }
+    }
+}
+
+/// A reference that a document writes.
+priv enum Written {
+    Place(PathRef)
+    /// It climbs out, which needs no look at the disk.
+    Outside(Report)
+}
+
+/// The references of `doc` in their order, without those that a link settles.
+priv fn written_refs(rule: doclint.config.PathRefsRule, doc: doclint.workspace.LoadedDoc, reported: bool) -> Vec<Written> {
+    let out: Vec<Written> = []
     for word in candidate_words(rule, doc) {
         let written = without_location(word.shown, rule)
         let found = classify_path(written, doc.path, rule)
         if found is .Nothing || label_owns(doc, reported, word.at, written, found, rule) { continue }
         let position = doc.parsed.line_index.position(doc.source, word.at)
-        let problem: Option<Report> = match move found {
-            .Path { target, beside, spelling } => settle(run, doc, PathRef { position, written, target, beside, spelling })?,
-            .Escapes(root) => .Some(escape_report(written, root, position)),
-            .Nothing => .None,
+        match move found {
+            .Path { target, beside, spelling } => out.push(.Place(PathRef { position, written, target, beside, spelling })),
+            .Escapes(root) => out.push(.Outside(escape_report(written, root, position))),
+            .Nothing => {}
         }
-        match move problem { .Some(report) => out.push(custom(rule.header, doc.path, move report)), .None => {} }
     }
+    out
 }
 
 priv fn escape_report(written: str, root: Option<doclint.RepoPath>, position: doclint.Position) -> Report {
