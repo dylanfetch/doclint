@@ -1,0 +1,84 @@
+/// Every file name a remedy may suggest, prepared once, so that thousands of broken links do not
+/// each prepare every name again.
+namespace doclint.rules
+
+/// How often each letter occurs, in 32 buckets.
+priv const BUCKETS: u64 = 32
+
+/// Longest name whose letter counts fit a byte. File names stop at 255 bytes on common systems.
+priv const MAX_COUNTED: u64 = 255
+
+@derive(Copy)
+priv struct Member { file: u64, ext: u64 }
+
+/// The files that share one lowercased stem.
+priv struct Stem { letters: Vec<u32>, counts: [u8; 32], has_dot: bool, members: Vec<Member> }
+
+priv struct StemPool { stems: Vec<Stem>, exts: Vec<str> }
+
+priv fn letter_counts(letters: Vec<u32>) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    if letters.len() > MAX_COUNTED { return out }
+    for c in letters { out[c.to_u64() % BUCKETS] += 1 }
+    out
+}
+
+/// Position of `value` in `known`, where it is added when missing.
+priv fn intern(mut known: Map<str, u64>, value: str) -> (u64, bool) {
+    if known.get_cloned(value) is .Some(at) { return (at, false) }
+    let at = known.len()
+    known.insert(value.clone(), at)
+    (at, true)
+}
+
+/// Prepares the names of `pool`, which holds positions in `files`.
+priv fn new_stem_pool(files: Vec<doclint.RepoPath>, pool: Vec<u64>) -> StemPool {
+    let out = StemPool { stems: [], exts: [] }
+    let stem_at: Map<str, u64> = Map.new()
+    let ext_at: Map<str, u64> = Map.new()
+    for file in pool {
+        let (stem, suffix) = doclint.split_name(files[file].file_name())
+        let (ext, is_new_ext) = intern(mut ext_at, suffix)
+        if is_new_ext { out.exts.push(suffix) }
+        let lower = lowercase(stem)
+        let (at, is_new) = intern(mut stem_at, lower)
+        if is_new {
+            let letters = scalars(lower)
+            let counts = letter_counts(letters)
+            out.stems.push(Stem { letters, counts, has_dot: lower.contains("."), members: [] })
+        }
+        out.stems[at].members.push(Member { file, ext })
+    }
+    out
+}
+
+/// Whether `jaro_winkler` of the two may reach `MIN_SIMILARITY`. Letters that both names have
+/// bound the matches from above, so a `false` is certain.
+priv fn may_match(a: Vec<u32>, a_counts: [u8; 32], s: Stem) -> bool {
+    let b: view Vec<u32> = s.letters
+    if a.is_empty() || b.is_empty() || a.len() > MAX_COUNTED || b.len() > MAX_COUNTED { return true }
+    let shared: u64 = 0
+    while shared < 4 && shared < a.len() && shared < b.len() && a[shared] == b[shared] { shared += 1 }
+    let common = std.simd.u8x32.reduce_add(std.simd.u8x32.min(std.simd.u8x32.from_array(a_counts), std.simd.u8x32.from_array(s.counts))).to_f64()
+    let bonus = 0.1 * shared.to_f64()
+    let needed = (MIN_SIMILARITY - bonus) / (1.0 - bonus)
+    (common / a.len().to_f64() + common / b.len().to_f64() + 1.0) / 3.0 >= needed - 0.000001
+}
+
+/// The files whose stem is close to `wanted` and which `accepts` lets through, closest first and
+/// then in path order: what `similar` gives for the stems of those files.
+priv fn similar_in(p: StemPool, wanted: str, accepts: (str, bool) -> bool) -> Vec<Scored> {
+    let want = scalars(lowercase(wanted))
+    let counts = letter_counts(want)
+    let ok_plain = [accepts(e, false) for e in p.exts]
+    let ok_dotted = [accepts(e, true) for e in p.exts]
+    let out: Vec<Scored> = []
+    for s in p.stems {
+        if !may_match(want, counts, s) { continue }
+        let score = jaro_winkler(want, s.letters)
+        if !(score >= MIN_SIMILARITY) { continue }
+        for m in s.members { if (if s.has_dot { ok_dotted[m.ext] } else { ok_plain[m.ext] }) { out.push(Scored { score, at: m.file }) } }
+    }
+    out.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.at.cmp(b.at) } }
+    out
+}

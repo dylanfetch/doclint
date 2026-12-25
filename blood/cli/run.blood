@@ -138,22 +138,10 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
     }
     // A scoped run may have nothing to do; a run of the whole tree never should.
     if a.files.is_empty() && a.diff_base.is_none() { selection.require_targets(policy) catch { e => { fail failed(e.message()) } } }
-    let index = doclint.workspace.PathIndex.new(root, std.mem.replace(mut selection.inventory, []), std.mem.replace(mut selection.unresolved, []))
-    let docs = doclint.workspace.LoadedDocs.load(selection, index, policy) catch { e => { fail failed(e.message()) } }
-    let extras = docs.check_extras(selection, index, policy)
-    docs.load_extras(extras, index, policy) catch { e => { fail failed(e.message()) } }
-    let checked = doclint.rules.check(policy, selection, index, docs) catch { e => { fail failed(match e { .Workspace(w) => w.message(), .Config(c) => c.message() }) } }
-    let findings = checked.findings.clone()
-    let semantic: Option<doclint.semantic.Report> = .None
-    if setup is .Some(ready) {
-        let rules: Vec<u64> = []
-        for i in 0..policy.custom_rules.len() {
-            if policy.custom_rules[i] is .Semantic(rule) { if semantic_runs(rule, a.diff_base.is_some()) { rules.push(i) } }
-        }
-        let run = doclint.semantic.check(root, policy, index, mut docs, rules, ready, a.diff_base) catch { e => { fail failed(e.message) } }
-        for f in run.findings { findings.push(f.clone()) }
-        semantic = .Some(run.report.clone())
-    }
+    let (checked, semantic) = provide {
+        doclint.workspace.Sources.Disk(root.clone()), doclint.workspace.Paths.Disk(root.clone()), doclint.git.Ignores.Git(root.clone()),
+    } { judge(a, policy, mut selection, setup)? }
+    let findings = checked.findings
     findings.sort()
     // An incomplete run never becomes a baseline: it reports what it has and exits 75.
     let complete = match semantic { .Some(s) => s.is_complete(), .None => true }
@@ -171,6 +159,20 @@ priv fn run_check(a: CheckArgs) -> Done needs { std.sys.Host, std.tasks.Tasks } 
         stdout: if json { report.to_json(a.summary) } else { report.to_text(a.summary) },
         exit: report.verdict().exit(a.deny_warnings),
     }
+}
+
+/// The offline rules, then the semantic ones when `setup` asks for them.
+priv fn judge(a: CheckArgs, policy: doclint.config.CompiledPolicy, mut selection: doclint.workspace.Selection, setup: Option<doclint.semantic.Setup>) -> (doclint.rules.Checked, Option<doclint.semantic.Report>) needs { doclint.workspace.Sources, doclint.workspace.Paths, doclint.git.Ignores, std.sys.Host, std.tasks.Tasks } fails { CliError } {
+    let linted = doclint.rules.lint(policy, mut selection) catch { e => fail failed(e.message()) }
+    let checked = linted.checked
+    let .Some(ready) = setup else { return (checked, .None) }
+    let rules: Vec<u64> = []
+    for i in 0..policy.custom_rules.len() {
+        if policy.custom_rules[i] is .Semantic(rule) { if semantic_runs(rule, a.diff_base.is_some()) { rules.push(i) } }
+    }
+    let run = doclint.semantic.check(a.root, policy, linted.ix, mut linted.docs, rules, ready, a.diff_base) catch { e => fail failed(e.message) }
+    checked.findings.append_move(run.findings)
+    (checked, .Some(run.report))
 }
 
 priv fn baseline_written(at: std.path.OsPath, findings: Vec<doclint.Finding>, semantic: Option<doclint.semantic.Report>, json: bool) -> str needs { std.sys.Fs } fails { CliError } {

@@ -10,7 +10,7 @@ priv const SUBMODULE: str = "160000"
 /// `None` means Git confirmed that `root` is outside any repository. Every other failure
 /// (`git` missing, a corrupt or bare repository) is an error, because it leaves the question
 /// unanswered.
-pub fn GitContext.discover(root: str) -> Option<GitContext> needs { std.sys.Process } fails { GitError } {
+pub fn GitContext.discover(root: str) -> Option<GitContext> needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let args: Vec<str> = ["rev-parse", "--is-inside-work-tree"]
     let ran = collect(root, args, .None)?
     if ran.status is .Code { code: 0 } {
@@ -28,7 +28,7 @@ pub fn GitContext.discover(root: str) -> Option<GitContext> needs { std.sys.Proc
 }
 
 /// Like `discover`, for a query that cannot be answered without a repository.
-pub fn GitContext.require(root: str) -> GitContext needs { std.sys.Process } fails { GitError } {
+pub fn GitContext.require(root: str) -> GitContext needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let .Some(git) = GitContext.discover(root)? else { fail not_a_work_tree(root) }
     git.clone()
 }
@@ -48,7 +48,7 @@ priv fn is_object_id(id: str) -> bool {
 }
 
 /// `<commit>...HEAD` for a validated `base`, so later commands never see caller-controlled text.
-priv fn range_since(root: str, base: str) -> str needs { std.sys.Process } fails { GitError } {
+priv fn range_since(root: str, base: str) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let invalid = "`$base` does not name a commit"
     // A leading `-` would be parsed as an option, and a NUL cannot be passed at all.
     if base.is_empty() || base.starts_with("-") || base.contains("\0") { fail GitError { message: invalid } }
@@ -84,7 +84,7 @@ priv fn comparison_args(c: Comparison, range: str, leading: Vec<str>, pathspecs:
 }
 
 /// Untracked, non-ignored files below the lint root.
-priv fn untracked(root: str) -> Vec<doclint.RepoPath> needs { std.sys.Process } fails { GitError } {
+priv fn untracked(root: str) -> Vec<doclint.RepoPath> needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z"]
     parse_paths(args, run(root, args, .None, [0])?)?
 }
@@ -95,7 +95,7 @@ priv fn untracked(root: str) -> Vec<doclint.RepoPath> needs { std.sys.Process } 
 /// files. Renames are a deletion plus an addition, so both endpoints and plain deletions are
 /// listed. A file staged with an edit and then restored on disk stays listed, because the
 /// index still differs.
-pub fn GitContext.changed_files_since(g: GitContext, base: str) -> ChangedPaths needs { std.sys.Process } fails { GitError } {
+pub fn GitContext.changed_files_since(g: GitContext, base: str) -> ChangedPaths needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let options: Vec<str> = ["diff", "--relative", "--raw", "--no-renames", "-z"]
     let range = range_since(g.root, base)?
     let changed: std.BTreeSet<doclint.RepoPath> = std.BTreeSet.new()
@@ -128,7 +128,7 @@ priv fn add_changes(args: Vec<str>, stdout: std.bytes.Bytes, mut changed: std.BT
 }
 
 /// Submodule directories recorded in the index, below the lint root.
-priv fn gitlinks(root: str) -> std.BTreeSet<doclint.RepoPath> needs { std.sys.Process } fails { GitError } {
+priv fn gitlinks(root: str) -> std.BTreeSet<doclint.RepoPath> needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let args: Vec<str> = ["ls-files", "--stage", "-z"]
     let stdout = run(root, args, .None, [0])?
     let bytes: [u8] = stdout.view_of()
@@ -179,42 +179,6 @@ priv fn is_symlink(at: str) -> bool needs { std.sys.Fs } fails { GitError } {
     st.kind is .Symlink
 }
 
-/// One flag per query, in order: `true` when an ignore rule matches (`check-ignore --stdin
-/// -z`). A path below a symbolic link or inside a submodule is never reported ignored,
-/// because the work tree's rules do not reach it.
-pub fn GitContext.ignored(g: GitContext, queries: Vec<IgnoreQuery>) -> Vec<bool> needs { std.sys.Process, std.sys.Fs } fails { GitError } {
-    if queries.is_empty() { return [] }
-    let links = gitlinks(g.root)?
-    let known: std.Map<str, bool> = Map.new()
-    let sent: std.BTreeSet<IgnoreQuery> = std.BTreeSet.new()
-    let batch = std.bytes.Bytes.new()
-    for q in queries {
-        if sent.contains(q) || in_submodule(q.path, links) || is_beyond_symlink(g.root, q.path, q.as_dir, mut known)? { continue }
-        // `./` keeps a leading `:` from being read as pathspec magic.
-        batch.push_str("./")
-        batch.push_str(q.path.as_str())
-        if q.as_dir { batch.push_byte('/') }
-        batch.push_byte(0)
-        sent.insert(q.clone())
-    }
-    if batch.is_empty() { return [false for _q in queries] }
-    // Exit 1 means "nothing ignored". `--literal-pathspecs` is unsupported here.
-    let args: Vec<str> = ["check-ignore", "--stdin", "-z"]
-    let stdout = run(g.root, args, .Some(batch), [0, 1])?
-    let bytes: [u8] = stdout.view_of()
-    let ignored: std.BTreeSet<IgnoreQuery> = std.BTreeSet.new()
-    for r in nul_records(bytes) {
-        let echoed = std.text.from_utf8_lossy(bytes[r.from..r.to])
-        let answer = echoed_query(echoed)
-        if answer is .Some(q) && sent.contains(q) {
-            ignored.insert(q.clone())
-        } else {
-            fail malformed(args, "`$echoed` was not in the batch")
-        }
-    }
-    [ignored.contains(q) for q in queries]
-}
-
 priv fn in_submodule(path: doclint.RepoPath, links: std.BTreeSet<doclint.RepoPath>) -> bool {
     if links.is_empty() { return false }
     let dir = path.parent()
@@ -223,12 +187,4 @@ priv fn in_submodule(path: doclint.RepoPath, links: std.BTreeSet<doclint.RepoPat
         dir = d.parent()
     }
     false
-}
-
-priv fn echoed_query(echoed: str) -> Option<IgnoreQuery> {
-    let .Some(rest) = doclint.text.strip_prefix(echoed, "./") else { return .None }
-    let as_dir = rest.ends_with("/")
-    let raw = if as_dir { doclint.text.cut(rest, 0, rest.len() - 1) } else { rest.clone() }
-    let path = doclint.RepoPath.parse(raw) catch { _ => { return .None } }
-    .Some(IgnoreQuery { path, as_dir })
 }

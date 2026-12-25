@@ -39,7 +39,7 @@ priv fn locate_section(doc: doclint.workspace.LoadedDoc, start: str, end: str) -
 /// document is not parsed again and a reference definition may sit anywhere.
 ///
 /// Fails when a link `source_glob` matches cannot be examined.
-priv fn check_generated(rule: doclint.config.GeneratedRule, ix: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
+priv fn check_generated(rule: doclint.config.GeneratedRule, ix: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) needs { doclint.workspace.Paths } fails { doclint.workspace.WorkspaceError } {
     let start = trimmed(rule.start_marker)
     let end = trimmed(rule.end_marker)
     let section = locate_section(doc, start, end)

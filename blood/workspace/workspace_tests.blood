@@ -117,10 +117,10 @@ test "respect_gitignore applies nested rules, the exclude file, and the nearest 
 }
 
 test "wikilinks resolve deterministically to markdown first" {
-    provide { std.sys.Host } {
+    provide { Paths.Listed([]) } {
         let files = test_paths(["LICENSE", "archive/2024/guide.md", "archive/guide.md", "assets/arch.png", "assets/guide.png",
             "notes/guide.md", "notes/index.md", "src/guide.rs", "v1.2 notes.md"])?
-        let ix = PathIndex.new("/nonexistent", move files, [])
+        let ix = PathIndex.new(move files, [])
         let all = "notes/guide.md archive/guide.md archive/2024/guide.md"
         let cases = [
             ("notes/index.md", "guide", all.clone()), ("notes/index.md", "guide.md", all),
@@ -153,7 +153,7 @@ test "wikilinks resolve deterministically to markdown first" {
 test "remedies leave out Git and dependency directories at any depth" {
     let files = test_paths([".git/config.json", "config.json", "docs/node_modules", "node_modules/pkg/config.json",
         "packages/x/config.json", "packages/x/node_modules/dep/config.json"])?
-    let ix = PathIndex.new(".", move files, [])
+    let ix = PathIndex.new(move files, [])
     assert ix.remedy_files() == [1, 2, 4]
     assert ix.remedy_files_named("config.json") == [1, 4] && ix.remedy_files_named("node_modules") == [2]
     assert ix.remedy_files_named("absent").is_empty()
@@ -168,18 +168,20 @@ test "the index reports disk state beyond the inventory" {
         write_test_file(root, "vendor/x.md", "")?
         std.sys.Fs.make_dir_all("$root/loops")?
         std.sys.Fs.symlink("self.md", "$root/loops/self.md")?
-        let ix = PathIndex.new(root, test_paths(["docs/guide.md"])?, test_paths(["loops/self.md"])?)
-        assert ix.kind(test_path("vendor/x.md")?)? == .File && ix.kind(test_path("vendor")?)? == .Directory
-        assert ix.kind(test_path("gone.md")?)? == .Missing && ix.kind(test_path("docs/guide.md/below")?)? == .Missing
-        assert (try ix.kind(test_path("loops/self.md")?)).is_err()
-        assert ix.known().len() == 2 && ix.known()[0].as_str() == "docs/guide.md" && ix.known()[1].as_str() == "loops/self.md"
-        // Only a lookup that depends on the unresolved link fails.
-        assert shown(ix.files_matching({ p => p.as_str() == "docs/guide.md" })?) == "docs/guide.md"
-        assert (try ix.files_matching({ _p => true })).is_err()
-        assert shown(ix.directories_matching({ p => p.as_str() == "docs" })?) == "docs"
-        assert (try ix.directories_matching({ _p => true })).is_err()
-        assert ix.resolve_wikilink(test_path("a.md")?, "guide")? is .Candidates(_)
-        assert (try ix.resolve_wikilink(test_path("a.md")?, "self")).is_err()
+        provide { Paths.Disk(root.clone()) } {
+            let ix = PathIndex.new(test_paths(["docs/guide.md"])?, test_paths(["loops/self.md"])?)
+            assert ix.kind(test_path("vendor/x.md")?)? == .File && ix.kind(test_path("vendor")?)? == .Directory
+            assert ix.kind(test_path("gone.md")?)? == .Missing && ix.kind(test_path("docs/guide.md/below")?)? == .Missing
+            assert (try ix.kind(test_path("loops/self.md")?)).is_err()
+            assert ix.known().len() == 2 && ix.known()[0].as_str() == "docs/guide.md" && ix.known()[1].as_str() == "loops/self.md"
+            // Only a lookup that depends on the unresolved link fails.
+            assert shown(ix.files_matching({ p => p.as_str() == "docs/guide.md" })?) == "docs/guide.md"
+            assert (try ix.files_matching({ _p => true })).is_err()
+            assert shown(ix.directories_matching({ p => p.as_str() == "docs" })?) == "docs"
+            assert (try ix.directories_matching({ _p => true })).is_err()
+            assert ix.resolve_wikilink(test_path("a.md")?, "guide")? is .Candidates(_)
+            assert (try ix.resolve_wikilink(test_path("a.md")?, "self")).is_err()
+        }
     }
 }
 
@@ -222,18 +224,16 @@ priv fn test_link(destination: str) -> doclint.markdown.Link {
     .{ destination: destination.clone(), kind: .Link, syntax: .Standard, span: test_span(0) }
 }
 
-/// The files the links below point at, outside the inventory so that each is looked up.
-priv fn link_tree(root: str) -> PathIndex needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, doclint.RepoPathError } {
-    let files = ["README.md", "assets/logo.png", "docs/a b.md", "docs/file%20name.md", "docs/guide.md", "docs/index.md", "docs/other.md", "docs/sub/deep.md"]
-    for f in files { write_test_file(root, f, "")? }
-    PathIndex.new(root, test_paths([f.clone() for f in files])?, [])
+/// The files and directories the links below point at.
+priv fn link_tree() -> PathIndex fails { doclint.RepoPathError } {
+    PathIndex.new(test_paths(["README.md", "assets/logo.png", "docs/a b.md", "docs/file%20name.md", "docs/guide.md", "docs/index.md", "docs/other.md", "docs/sub/deep.md"])?, [])
 }
 
+priv const LINK_DIRS: [str; 3] = ["assets/", "docs/", "docs/sub/"]
+
 test "links resolve once into typed outcomes" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("ws-links")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let ix = link_tree(t.path())?
+    provide { Paths.Listed(LINK_DIRS.to_vec()) } {
+        let ix = link_tree()?
         let settings = test_policy()?.settings
         let source = test_path("docs/guide.md")?
         let cases = [
@@ -267,10 +267,8 @@ test "links resolve once into typed outcomes" {
 }
 
 test "file URLs resolve through mounts at path boundaries" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("ws-mounts")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let ix = link_tree(t.path())?
+    provide { Paths.Listed(LINK_DIRS.to_vec()) } {
+        let ix = link_tree()?
         let settings = test_policy()?.settings
         settings.file_url_roots = [
             .{ prefix: "file://wsl.localhost/me", target: .LintRoot }, .{ prefix: "/mnt/vault/notes", target: .Repo(test_path("docs")?) },
@@ -303,10 +301,8 @@ priv fn empty_doc() -> doclint.markdown.ParsedDoc {
 }
 
 test "wikilinks, frontmatter links, and links share one list in source order" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("ws-order")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let ix = link_tree(t.path())?
+    provide { Paths.Listed(LINK_DIRS.to_vec()) } {
+        let ix = link_tree()?
         let settings = test_policy()?.settings
         let wiki = doclint.markdown.Wikilink { target: "a&#32;b", fragment: .Some(.Heading("x&amp;y%20z")), alias: .None, embed: true, span: test_span(9) }
         let doc = empty_doc()
@@ -322,7 +318,7 @@ test "wikilinks, frontmatter links, and links share one list in source order" {
 
         // Peers are other indexed documents, once each, or once per claim unit that holds the link.
         doc.claim_units = [.{ kind: .Paragraph, span: .{ bytes: doclint.text.range(15, 30), line: 1, col: 1, end_line: 1 } }]
-        let loaded = LoadedDoc { path: test_path("README.md")?, source: "", parsed: doc, links, exceptions: [] }
+        let loaded = LoadedDoc { role: .Target, path: test_path("README.md")?, source: "", parsed: doc, links, exceptions: [] }
         let policy = test_policy()?
         assert links_elsewhere(loaded) == [3, 4]
         assert semantic_peers(ix, policy, loaded, .LinkedPair { targets: .None }) == [.{ link: 3, unit: .None }, .{ link: 4, unit: .None }]
@@ -379,12 +375,12 @@ test "a registry directory counts as touched when nothing unchanged is left" {
 }
 
 test "loading fails with the first error in path order" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { Sources.Listed([]), Paths.Listed([]), std.tasks.PoolTasks } {
         let targets: Vec<doclint.RepoPath> = []
         for i in 10..90 { targets.push(test_path("d$i.md")?) }
-        let ix = PathIndex.new("/nonexistent", [], [])
+        let ix = PathIndex.new([], [])
         let s = Selection { inventory: [], unresolved: [], targets, diff: .NotRequested, frozen_changed: [], registries: std.BTreeMap.new() }
         let why = (try LoadedDocs.load(s, ix, test_policy()?)).err()
-        assert why == .Some(.Io { path: "/nonexistent/d10.md", source: "No such file or directory (os error 2)" })
+        assert why == .Some(.Io { path: "d10.md", source: "not listed" })
     }
 }

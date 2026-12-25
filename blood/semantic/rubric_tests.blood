@@ -29,7 +29,7 @@ test "a defect settles a case and a stopped run leaves the rest unfinished" {
     let docs: Vec<doclint.workspace.LoadedDoc> = [doc_of("a.md", "A"), doc_of("b.md", "B"), doc_of("c.md", "C"), doc_of("d.md", "D")]
     // Pairs count for both members: (a, b) is defective, and (c, d) never finished.
     let members: Vec<(u64, Entity)> = [(0, .Int(1)), (1, .Int(1)), (2, .Int(2)), (3, .Int(2))]
-    let all = doclint.workspace.LoadedDocs { docs: docs.clone(), is_target: [true, true, true, true] }
+    let all = doclint.workspace.LoadedDocs { docs: docs.clone() }
     let items = entity_pairs(all, 0, "team", members)
     let cases = labels(["c.md", "d.md"], ["a.md", "b.md"])?
     check_items(cases, .SharedEntityPair, docs, items)?

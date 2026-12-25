@@ -52,13 +52,14 @@ priv fn not_a_work_tree(root: str) -> GitError {
 }
 
 /// `git` with untranslated diagnostics and no inherited pathspec mode: `check-ignore` rejects
-/// literal pathspecs, and `--literal-pathspecs` is passed where wanted. `env` edits the
+/// literal pathspecs, and `--literal-pathspecs` is passed where wanted. `GIT_FLUSH=0` would hold back
+/// the answers `Ignores.Git` waits for. `env` edits the
 /// environment, because reading it here would add `std.sys.Env` to every caller.
 priv fn git_command(cwd: str, args: Vec<str>) -> std.sys.Command {
     let cmd = std.sys.command("env")
     cmd.args = [
         "-u", "GIT_LITERAL_PATHSPECS", "-u", "GIT_GLOB_PATHSPECS", "-u", "GIT_NOGLOB_PATHSPECS",
-        "-u", "GIT_ICASE_PATHSPECS", "LC_ALL=C", "git",
+        "-u", "GIT_ICASE_PATHSPECS", "-u", "GIT_FLUSH", "LC_ALL=C", "git",
     ]
     for a in args { cmd.args.push(a.clone()) }
     cmd.cwd = cwd.clone()
@@ -76,21 +77,23 @@ priv fn unavailable(ran: Ran) -> Option<str> {
     .Some("cannot run `git`: ${io_text(std.sys.io(kind, ""))}")
 }
 
-/// Runs `git` to completion. Input is fed while both outputs are drained, so a batch larger
-/// than the pipe buffers cannot deadlock.
-priv fn collect(cwd: str, args: Vec<str>, input: Option<std.bytes.Bytes>) -> Ran needs { std.sys.Process } fails { GitError } {
+/// Starts `git` in `cwd` with both outputs captured.
+///
+/// A missing `cwd` and a missing Git fail with the same code, so the directory is looked at to
+/// tell which of the two is not there.
+priv fn spawn_git(cwd: str, args: Vec<str>, feeds: bool) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let options = std.sys.SpawnOptions {
-        stdin: if input is .Some(_) { .Pipe } else { .Null },
+        stdin: if feeds { .Pipe } else { .Null },
         stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
     }
-    let child = std.sys.spawn_io(git_command(cwd, args), options) catch { e => {
-        fail GitError { message: "cannot run `git` in `$cwd`: ${io_text(e)}" }
+    std.sys.spawn_io(git_command(cwd, args), options) catch { e => {
+        let place = if (try follow_kind(cwd)) is .Ok(.Dir) { "" } else { " in `$cwd`" }
+        fail GitError { message: "cannot run `git`$place: ${io_text(e)}" }
     } }
-    let unwritten: Option<str> = .None
-    if input is .Some(bytes) {
-        child.write_all(bytes) catch { e => { unwritten = .Some(io_text(e)) } }
-        child.close_stdin()
-    }
+}
+
+/// Reads what is left of both outputs and waits for the end.
+priv fn finish(move child: std.sys.IoChild, args: Vec<str>, move unwritten: Option<str>) -> Ran needs { std.sys.Process } fails { GitError } {
     let stdout = std.bytes.Bytes.new()
     let stderr = std.bytes.Bytes.new()
     let broken: Option<str> = .None
@@ -110,11 +113,23 @@ priv fn collect(cwd: str, args: Vec<str>, input: Option<std.bytes.Bytes>) -> Ran
     ran
 }
 
+/// Runs `git` to completion. Input is fed while both outputs are drained, so a batch larger
+/// than the pipe buffers cannot deadlock.
+priv fn collect(cwd: str, args: Vec<str>, input: Option<std.bytes.Bytes>) -> Ran needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    let child = spawn_git(cwd, args, input.is_some())?
+    let unwritten: Option<str> = .None
+    if input is .Some(bytes) {
+        child.write_all(bytes) catch { e => { unwritten = .Some(io_text(e)) } }
+        child.close_stdin()
+    }
+    finish(move child, args, move unwritten)?
+}
+
 /// Runs `git` in `cwd` and returns its stdout when the exit code is one of `accepted`.
 ///
 /// The exit status is judged before the input: when Git dies early, its own diagnostic
 /// explains the broken pipe and is the error worth reporting.
-priv fn run(cwd: str, args: Vec<str>, input: Option<std.bytes.Bytes>, accepted: Vec<u8>) -> std.bytes.Bytes needs { std.sys.Process } fails { GitError } {
+priv fn run(cwd: str, args: Vec<str>, input: Option<std.bytes.Bytes>, accepted: Vec<u8>) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs } fails { GitError } {
     let ran = collect(cwd, args, input)?
     let ok = match ran.status { .Code { code } => accepted.contains(code), _ => false }
     if !ok { fail failed(args, ran) }

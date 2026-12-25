@@ -1,0 +1,22 @@
+/// The whole offline linter as one function.
+namespace doclint.rules
+
+pub struct Linted {
+    pub ix: doclint.workspace.PathIndex
+    pub docs: doclint.workspace.LoadedDocs
+    pub checked: Checked
+}
+
+/// Loads what `s` selected and every document the rules read beside it, then runs the rules.
+///
+/// Its needs are all it can touch, so the tree may be a disk, or a list of texts in a test.
+pub fn lint(policy: doclint.config.CompiledPolicy, mut s: doclint.workspace.Selection) -> Linted needs { doclint.workspace.Sources, doclint.workspace.Paths, doclint.git.Ignores, std.tasks.Tasks } fails { RulesError } {
+    let ix = doclint.workspace.PathIndex.new(std.mem.take(mut s.inventory), std.mem.take(mut s.unresolved))
+    let docs = doclint.workspace.LoadedDocs.load(s, ix, policy) catch { e => fail .Workspace(e) }
+    let extras = docs.check_extras(s, ix, policy)
+    docs.load_extras(extras, ix, policy) catch { e => fail .Workspace(e) }
+    let checked = check(policy, s, ix, docs)?
+    Linted { ix, docs, checked }
+}
+
+pub fn RulesError.message(e: RulesError) -> str { match e { .Workspace(w) => w.message(), .Config(c) => c.message() } }

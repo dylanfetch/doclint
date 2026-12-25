@@ -61,12 +61,12 @@ priv fn directories_of(files: [doclint.RepoPath]) -> Vec<doclint.RepoPath> {
 /// not counting the ones an inline exception excuses.
 ///
 /// Fails when a link the answer depends on cannot be examined.
-priv fn check_registry(rule: doclint.config.RegistryRule, settings: doclint.config.Settings, ix: doclint.workspace.PathIndex, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) needs { std.sys.Fs } fails { doclint.workspace.WorkspaceError } {
-    let listed = registry_entries(rule, settings, doc, mut out)
+priv fn check_registry(run: Run, rule: doclint.config.RegistryRule, doc: doclint.workspace.LoadedDoc, mut out: Vec<doclint.Finding>) needs { doclint.workspace.Paths } fails { doclint.workspace.WorkspaceError } {
+    let listed = registry_entries(rule, run.policy.settings, doc, mut out)
     let sources = if rule.source is .Directory {
-        ix.directories_matching({ dir => rule.is_source(doc.path, dir) })?
+        run.ix.directories_matching({ dir => rule.is_source(doc.path, dir) })?
     } else {
-        ix.files_matching({ file => file != doc.path && rule.is_source(doc.path, file) })?
+        run.ix.files_matching({ file => file != doc.path && rule.is_source(doc.path, file) })?
     }
     let globs = rule.sources_from_root(doc.path)
     for source in sources {

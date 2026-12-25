@@ -2,38 +2,35 @@
 /// (`src/rules/frontmatter.rs`).
 namespace doclint.rules
 
-priv fn check_frontmatter(policy: doclint.config.CompiledPolicy, doc: doclint.workspace.LoadedDoc, g: Gate, mut out: Vec<doclint.Finding>) {
-    if runs(g, .Fmt001) { frontmatter_block(policy, doc, g, mut out) }
-    let .Some(at) = g.kind else { return }
-    let kind: view doclint.config.Kind = policy.kinds[at]
+priv fn check_frontmatter(v: Visit, mut out: Vec<doclint.Finding>) {
+    if runs(v, .Fmt001) { frontmatter_block(v, mut out) }
+    let .Some(at) = v.kind else { return }
+    let kind: view doclint.config.Kind = v.run.policy.kinds[at]
     if kind.frontmatter is .Some(schema) {
         let none: Vec<doclint.markdown.FrontmatterEntry> = []
-        match doc.parsed.frontmatter {
-            .Parsed { entries, .. } => check_fields(schema, entries, doc, g, runs(g, .Fmt002), mut out),
-            .Absent => check_fields(schema, none, doc, g, runs(g, .Fmt002), mut out),
+        match v.doc.parsed.frontmatter {
+            .Parsed { entries, .. } => check_fields(v, schema, entries, runs(v, .Fmt002), mut out),
+            .Absent => check_fields(v, schema, none, runs(v, .Fmt002), mut out),
             // Invalid YAML is `FMT001` alone: with no entries to read, every required field would
             // be reported as a second, misleading defect.
-            .Invalid { .. } => check_fields(schema, none, doc, g, false, mut out),
+            .Invalid { .. } => check_fields(v, schema, none, false, mut out),
         }
     }
-    if runs(g, .Knd001) { required_headings(kind, doc, mut out) }
-    if runs(g, .Knd002) { required_phrases(kind, doc, mut out) }
+    if runs(v, .Knd001) { required_headings(kind, v.doc, mut out) }
+    if runs(v, .Knd002) { required_phrases(kind, v.doc, mut out) }
 }
 
-priv fn check_fields(
-    schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>,
-    doc: doclint.workspace.LoadedDoc, g: Gate, values: bool, mut out: Vec<doclint.Finding>,
-) {
+priv fn check_fields(v: Visit, schema: doclint.config.FrontmatterSchema, entries: Vec<doclint.markdown.FrontmatterEntry>, values: bool, mut out: Vec<doclint.Finding>) {
     if values {
-        required_fields(schema, entries, doc.path, mut out)
+        required_fields(schema, entries, v.doc.path, mut out)
         for e in entries {
             let .Some(name) = schema.canonical_key(e.key) else { continue }
-            if schema.fields.get_view(name) is .Some(spec) { check_entry(e, name, spec, doc.path, mut out) }
+            if schema.fields.get_view(name) is .Some(spec) { check_entry(e, name, spec, v.doc.path, mut out) }
         }
     }
-    if runs(g, .Fmt003) { unknown_keys(schema, entries, doc.path, mut out) }
-    if runs(g, .Fmt004) { renamed_keys(schema, entries, doc.path, mut out) }
-    if runs(g, .Fmt005) { naming(schema, entries, doc.path, mut out) }
+    if runs(v, .Fmt003) { unknown_keys(schema, entries, v.doc.path, mut out) }
+    if runs(v, .Fmt004) { renamed_keys(schema, entries, v.doc.path, mut out) }
+    if runs(v, .Fmt005) { naming(schema, entries, v.doc.path, mut out) }
 }
 
 /// `FRZ001`: one finding per changed path of frozen scope, including deleted paths that have no
@@ -52,16 +49,16 @@ priv fn frozen_changes(policy: doclint.config.CompiledPolicy, changed: Vec<docli
 }
 
 /// `FMT001`: invalid YAML in any document, or a block the kind requires but is absent.
-priv fn frontmatter_block(policy: doclint.config.CompiledPolicy, doc: doclint.workspace.LoadedDoc, g: Gate, mut out: Vec<doclint.Finding>) {
-    if doc.parsed.frontmatter is .Invalid { message, line, .. } {
+priv fn frontmatter_block(v: Visit, mut out: Vec<doclint.Finding>) {
+    if v.doc.parsed.frontmatter is .Invalid { message, line, .. } {
         out.push(builtin(
-            .Fmt001, doc.path, at_line(line), .Document, message.clone(),
+            .Fmt001, v.doc.path, at_line(line), .Document, message.clone(),
             "make the block one YAML mapping of `key: value` lines closed by `---`",
         ))
     }
-    if !(doc.parsed.frontmatter is .Absent) { return }
-    let .Some(at) = g.kind else { return }
-    let kind: view doclint.config.Kind = policy.kinds[at]
+    if !(v.doc.parsed.frontmatter is .Absent) { return }
+    let .Some(at) = v.kind else { return }
+    let kind: view doclint.config.Kind = v.run.policy.kinds[at]
     if kind.frontmatter is .Some(schema) {
         if !schema.required_block { return }
         let required: Vec<str> = []
@@ -74,7 +71,7 @@ priv fn frontmatter_block(policy: doclint.config.CompiledPolicy, doc: doclint.wo
             "start the file with a `---` block that sets ${code_list(required)}"
         }
         out.push(builtin(
-            .Fmt001, doc.path, .Document, .Document,
+            .Fmt001, v.doc.path, .Document, .Document,
             "missing the frontmatter block kind `${kind.name}` requires", remedy,
         ))
     }

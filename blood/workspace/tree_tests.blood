@@ -1,0 +1,26 @@
+/// Trees without a disk, for the tests of this namespace and of the rules.
+namespace doclint.workspace
+
+/// Paths that exist only here. A name that ends in `/` is a directory, one that ends in `!` cannot
+/// be examined, and what is not listed is missing.
+pub layer Paths.Listed(move names: Vec<str>): Paths {
+    fn kind(path: doclint.RepoPath) -> PathKind fails { WorkspaceError } { listed_kind(names, path.as_str().to_owned())? }
+    fn kind_outside(path: str) -> PathKind fails { WorkspaceError } { listed_kind(names, path)? }
+}
+
+priv fn listed_kind(names: Vec<str>, path: str) -> PathKind fails { WorkspaceError } {
+    for name in names {
+        if name == path { return .File }
+        if name == "$path/" { return .Directory }
+        if name == "$path!" { fail .Io { path: path.clone(), source: "locked" } }
+    }
+    .Missing
+}
+
+/// Documents as pairs of a path and a text.
+pub layer Sources.Listed(move files: Vec<(str, str)>): Sources {
+    fn read(path: doclint.RepoPath) -> str fails { WorkspaceError } {
+        for f in files { if f.0 == path.as_str() { return f.1.clone() } }
+        fail .Io { path: path.as_str().to_owned(), source: "not listed" }
+    }
+}

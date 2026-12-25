@@ -1,0 +1,154 @@
+/// Whether Git ignores a path.
+namespace doclint.git
+
+/// The one question the rules ask Git.
+pub shareable service Ignores {
+    /// `true` when an ignore rule matches `path`, which is read as a directory with `as_dir`.
+    /// Never for a path below a symbolic link or inside a submodule, because the rules of this
+    /// work tree do not reach it, nor for any path outside a work tree.
+    fn ignored(path: doclint.RepoPath, as_dir: bool) -> bool fails { GitError }
+}
+
+/// Asks the `git` of the work tree around `root`.
+///
+/// Git starts with the first question, so a run that has none never starts it, and the same
+/// process answers every later one. A question is asked once. After a failure every question
+/// fails with the same error.
+pub layer Ignores.Git(move root: str): Ignores needs { std.sys.Process, std.sys.Fs } {
+    let talk: std.sync.Mutex<Talk> = pick_up(move root)
+    defer hang_up(move talk)
+
+    fn ignored(path: doclint.RepoPath, as_dir: bool) -> bool fails { GitError } {
+        talk.with { mut t => t.ask(IgnoreQuery { path: path.clone(), as_dir })? }
+    }
+}
+
+/// How far a conversation with Git got.
+priv enum Line {
+    /// Nothing has been asked.
+    Idle
+    /// `root` is in no work tree.
+    Outside
+    Open
+    Broken(GitError)
+}
+
+/// One conversation with `git check-ignore`. `child` runs exactly while `line` is `Open`.
+priv linear struct Talk {
+    root: str
+    line: Line
+    child: Option<std.sys.IoChild>
+    submodules: std.BTreeSet<doclint.RepoPath>
+    /// Whether each directory looked at so far is a symbolic link.
+    links: Map<str, bool>
+    answers: Map<IgnoreQuery, bool>
+}
+
+priv fn pick_up(move root: str) -> std.sync.Mutex<Talk> {
+    std.sync.Mutex.new(Talk { root, line: .Idle, child: .None, submodules: std.BTreeSet.new(), links: Map.new(), answers: Map.new() })
+}
+
+/// `--verbose --non-matching` answers every path, also the ones that no rule matches, and Git
+/// flushes each answer when its output is a pipe.
+priv const CHECK_IGNORE: [str; 5] = ["check-ignore", "--stdin", "-z", "--verbose", "--non-matching"]
+
+priv fn Talk.ask(mut t: Talk, move q: IgnoreQuery) -> bool needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    if t.answers.get_cloned(q) is .Some(known) { return known }
+    if t.line is .Idle { t.start() }
+    match t.line {
+        .Broken(why) => fail why.clone(),
+        .Idle | .Outside => return false,
+        .Open => {}
+    }
+    let reached = !in_submodule(q.path, t.submodules) && !is_beyond_symlink(t.root, q.path, q.as_dir, mut t.links)?
+    let is_ignored = reached && t.exchange(q)?
+    t.answers.insert(move q, is_ignored)
+    is_ignored
+}
+
+/// Finds the work tree and starts the process that answers for it.
+priv fn Talk.start(mut t: Talk) needs { std.sys.Process, std.sys.Fs } {
+    t.line = try {
+        if GitContext.discover(t.root)?.is_some() {
+            t.submodules = gitlinks(t.root)?
+            hold(mut t.child, spawn_git(t.root, CHECK_IGNORE.to_vec(), true)?)
+            .Open
+        } else {
+            .Outside
+        }
+    } catch { e => .Broken(e) }
+}
+
+/// One question and its answer. A Git that does not answer is let go, and what it said on the way
+/// out is the error.
+priv fn Talk.exchange(mut t: Talk, q: IgnoreQuery) -> bool needs { std.sys.Process } fails { GitError } {
+    let .Some(child) = std.mem.replace(mut t.child, .None) else { return false }
+    let answer = try converse(mut child, q)
+    match answer {
+        .Ok(.Some(is_ignored)) => {
+            hold(mut t.child, move child)
+            is_ignored
+        }
+        .Ok(.None) => {
+            let why = last_words(move child)
+            t.line = .Broken(why.clone())
+            fail why
+        }
+        .Err(why) => {
+            std.sys.IoChild.abort(move child)
+            t.line = .Broken(why.clone())
+            fail why.clone()
+        }
+    }
+}
+
+/// Fields of one answer: the rule file, its line, the rule, and the path as it was sent.
+priv const ANSWER_FIELDS: u64 = 4
+
+/// Sends one path and reads Git's answer; `None` when Git stops talking.
+priv fn converse(mut child: std.sys.IoChild, q: IgnoreQuery) -> Option<bool> fails { GitError } {
+    // `./` keeps a leading `:` from being read as pathspec magic.
+    let sent = std.bytes.of_str("./${q.path.as_str()}${if q.as_dir { "/" } else { "" }}\0")
+    let got = std.bytes.Bytes.new()
+    try {
+        child.write_all(sent)?
+        while std.bytes.count_byte(got, 0) < ANSWER_FIELDS {
+            if child.read_stdout_some(mut got)? == 0 { return .None }
+        }
+    } catch { std.sys.IoError { .. } => return .None }
+    .Some(read_answer(got, sent)?)
+}
+
+/// Reads one answer about the path `sent`. Without a rule that matches, Git leaves the first three
+/// fields empty; the rule alone does not tell, because a blank line that ends in CRLF is a rule without text.
+/// A rule that starts with `!` takes a path back from an earlier one.
+priv fn read_answer(got: [u8], sent: [u8]) -> bool fails { GitError } {
+    let ends: Vec<u64> = [i for i in 0..got.len() if got[i] == 0]
+    if ends.len() != ANSWER_FIELDS || !std.slice.eq(got[ends[2] + 1..], sent) {
+        fail malformed(CHECK_IGNORE.to_vec(), "`${std.text.from_utf8_lossy(got)}` does not answer `${std.text.from_utf8_lossy(sent)}`")
+    }
+    ends[0] > 0 && got[ends[1] + 1] != '!'
+}
+
+/// Puts `child` where `Talk.exchange` finds it.
+priv fn hold(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.mem.replace(mut slot, .Some(move child)) {
+        .Some(old) => std.sys.IoChild.abort(move old),
+        .None => {}
+    }
+}
+
+/// Why Git stopped talking.
+priv fn last_words(move child: std.sys.IoChild) -> GitError needs { std.sys.Process } {
+    let ran = finish(move child, CHECK_IGNORE.to_vec(), .None) catch { why => return why }
+    failed(CHECK_IGNORE.to_vec(), ran)
+}
+
+priv fn hang_up(move m: std.sync.Mutex<Talk>) needs { std.sys.Process } {
+    let Talk { child, .. } = std.sync.Mutex.into_inner(move m)
+    // Every answer is in, so how Git leaves no longer matters.
+    match move child {
+        .Some(c) => { let _ = try std.sys.IoChild.close_exit(move c) }
+        .None => {}
+    }
+}

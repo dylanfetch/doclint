@@ -37,6 +37,7 @@ priv fn path_of(raw: str) -> doclint.RepoPath { doclint.RepoPath.parse(raw) catc
 /// A document whose facts the test fills in itself.
 priv fn doc_of(path: str, source: str) -> doclint.workspace.LoadedDoc {
     doclint.workspace.LoadedDoc {
+        role: .Target,
         path: path_of(path), source: source.clone(), links: [], exceptions: [],
         parsed: doclint.markdown.ParsedDoc {
             line_index: doclint.markdown.LineIndex { starts: [0] }, frontmatter: .Absent,

@@ -24,8 +24,38 @@ priv fn rule_header(id: str) -> doclint.config.RuleHeader {
     doclint.config.RuleHeader { id: id.clone(), severity: .Error, description: .None, message: .None, remedy: .None }
 }
 
-/// Every built-in rule runs; the document has no kind.
-priv fn all_rules() -> Gate { Gate { rules: doclint.BuiltinRule.values(), kind: .None } }
+/// Settings of an empty config, as far as the tests read them.
+priv fn bare_settings() -> doclint.config.Settings {
+    doclint.config.Settings {
+        include_set: doclint.config.GlobList.empty(), ignore_set: doclint.config.GlobList.empty(), dir_prune_set: doclint.config.GlobList.empty(),
+        respect_gitignore: true, slugger: .Gfm, duplicate_heading_slugs: .Suffix, admonition_tab_files: doclint.config.GlobList.empty(),
+        jsx_component_files: doclint.config.GlobList.empty(), external_schemes: std.BTreeSet.new(), reserved_heading_ids: std.BTreeSet.new(),
+        root_link_base: .None, generated_targets: doclint.config.GlobList.empty(),
+        link_fallbacks: doclint.config.LinkFallbacks { extensions: [], index_files: [], aliases: std.BTreeMap.new() },
+        file_url_roots: [], ignore_unmounted_file_urls: [], baseline: .None,
+    }
+}
+
+/// What `judge` reports about `doc` among `files` when only the built-in rules `rules` run.
+priv fn judged(doc: doclint.workspace.LoadedDoc, files: Vec<str>, rules: Vec<doclint.BuiltinRule>, judge: (Visit, mut Vec<doclint.Finding>) -> ()) -> Vec<str> {
+    let policy = doclint.config.CompiledPolicy {
+        settings: bare_settings(), selection: doclint.config.RuleSelection { select: .None, ignore: std.BTreeSet.new() }, kinds: [], custom_rules: [],
+    }
+    let ix = doclint.workspace.PathIndex.new(at_paths(files), [])
+    let docs = doclint.workspace.LoadedDocs { docs: [doc.clone()] }
+    let run = Run { policy, ix, docs, stems: new_stem_pool(ix.files, ix.remedy_files()) }
+    let out: Vec<doclint.Finding> = []
+    judge(Visit { run, doc: run.docs.docs[0], rules: rules.clone(), kind: .None }, mut out)
+    shown(out)
+}
+
+/// What the link rules among `rules` report about `doc`.
+priv fn judged_links(doc: doclint.workspace.LoadedDoc, files: Vec<str>, rules: Vec<doclint.BuiltinRule>) -> Vec<str> needs { doclint.workspace.Paths, doclint.git.Ignores } fails { doclint.workspace.WorkspaceError } {
+    let failed: Option<doclint.workspace.WorkspaceError> = .None
+    let found = judged(doc, files, rules) { v, out => check_links(v, mut out) catch { e => { failed = .Some(e) } } }
+    if failed is .Some(e) { fail e.clone() }
+    found
+}
 
 priv fn span_at(line: u64, col: u64, from: u64, to: u64) -> doclint.markdown.SourceSpan {
     doclint.markdown.SourceSpan { bytes: doclint.text.range(from, to), line, col, end_line: line }
@@ -40,7 +70,7 @@ priv fn span_of(source: str, piece: str, line: u64) -> doclint.markdown.SourceSp
 /// A document whose whole source is body text without any parsed fact.
 priv fn plain_doc(file: str, source: str) -> doclint.workspace.LoadedDoc {
     doclint.workspace.LoadedDoc {
-        path: at_path(file), source: source.clone(), links: [], exceptions: [],
+        role: .Target, path: at_path(file), source: source.clone(), links: [], exceptions: [],
         parsed: doclint.markdown.ParsedDoc {
             line_index: doclint.markdown.LineIndex { starts: [0] }, frontmatter: .Absent,
             body: doclint.text.range(0, source.len()), headings: [], anchors: [], raw_html: [], tables: [], links: [],

@@ -100,7 +100,7 @@ priv fn in_scope(s: doclint.config.Settings, files: Option<Vec<doclint.RepoPath>
 }
 
 /// Selection from gathered evidence; every list is sorted.
-priv fn Selection.from_inventory(policy: doclint.config.CompiledPolicy, move inventory: Vec<doclint.RepoPath>, move unresolved: Vec<doclint.RepoPath>, files: Option<Vec<doclint.RepoPath>>, move diff: DiffScope, gitignored: Vec<doclint.RepoPath>) -> Selection {
+pub fn Selection.from_inventory(policy: doclint.config.CompiledPolicy, move inventory: Vec<doclint.RepoPath>, move unresolved: Vec<doclint.RepoPath>, files: Option<Vec<doclint.RepoPath>>, move diff: DiffScope, gitignored: Vec<doclint.RepoPath>) -> Selection {
     let s = Selection { inventory, unresolved, targets: [], diff, frozen_changed: [], registries: std.BTreeMap.new() }
     // Links nobody could examine are rare, so the merged list is only built for them.
     if s.unresolved.is_empty() {

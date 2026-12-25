@@ -1,0 +1,16 @@
+/// Gits without a repository, for the tests of the rules.
+namespace doclint.git
+
+/// A Git that ignores the listed paths; a name that ends in `/` is ignored only as a directory.
+pub layer Ignores.Listed(move names: Vec<str>): Ignores {
+    fn ignored(path: doclint.RepoPath, as_dir: bool) -> bool fails { GitError } {
+        names.contains(path.as_str()) || (as_dir && names.contains("${path.as_str()}/"))
+    }
+}
+
+/// A Git that cannot answer, which also shows whether it was asked.
+pub layer Ignores.Broken: Ignores {
+    fn ignored(path: doclint.RepoPath, _as_dir: bool) -> bool fails { GitError } {
+        fail GitError { message: "asked about ${path.as_str()}" }
+    }
+}

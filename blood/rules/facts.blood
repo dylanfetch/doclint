@@ -18,17 +18,18 @@ priv fn edges_of(doc: doclint.workspace.LoadedDoc) -> Vec<Edge> {
 }
 
 /// Indexes of the loaded documents that link to each document.
-priv fn inbound_links(settings: doclint.config.Settings, docs: doclint.workspace.LoadedDocs) -> Map<doclint.RepoPath, Vec<u64>> {
+priv fn inbound_links(run: Run) -> Map<doclint.RepoPath, Vec<u64>> {
+    let docs: view doclint.workspace.LoadedDocs = run.docs
     let linkers: Map<doclint.RepoPath, Vec<u64>> = Map.new()
     for at in 0..docs.docs.len() {
-        if !doclint.workspace.is_document(settings, docs.docs[at].path) { continue }
+        if !doclint.workspace.is_document(run.policy.settings, docs.docs[at].path) { continue }
         for e in edges_of(docs.docs[at]) { linkers.push_entry(e.target.clone(), at) }
     }
     linkers
 }
 
 /// Runs the checks of `rule` on the document in schema order.
-priv fn check_facts(rule: doclint.config.FactsRule, settings: doclint.config.Settings, docs: doclint.workspace.LoadedDocs, doc: doclint.workspace.LoadedDoc, inbound: Map<doclint.RepoPath, Vec<u64>>, mut out: Vec<doclint.Finding>) {
+priv fn check_facts(run: Run, rule: doclint.config.FactsRule, doc: doclint.workspace.LoadedDoc, inbound: Map<doclint.RepoPath, Vec<u64>>, mut out: Vec<doclint.Finding>) {
     let linked = edges_of(doc)
     let reports: Vec<Report> = []
     for c in rule.checks {
@@ -36,20 +37,20 @@ priv fn check_facts(rule: doclint.config.FactsRule, settings: doclint.config.Set
             .ForeignKey { field, targets } => foreign_key(doc, field, targets, mut reports),
             .RequireLinks { targets } => require_links(linked, targets, mut reports),
             .ForbidTargetFrontmatter { fields, replacement_field } => {
-                forbid_target_frontmatter(settings, docs, doc, linked, fields, replacement_field, mut reports)
+                forbid_target_frontmatter(run, doc, linked, fields, replacement_field, mut reports)
             }
             .ForbidLinksTo { targets } => forbid_links_to(doc, linked, targets, mut reports),
             .AllowLinksTo { targets } => allow_links_to(doc, linked, targets, mut reports),
             .RequireInboundFrom { sources } => {
                 let found = false
                 if inbound.get_view(doc.path) is .Some(linkers) {
-                    for k in 0..linkers.len() { if sources.matches(docs.docs[linkers[k]].path) { found = true } }
+                    for k in 0..linkers.len() { if sources.matches(run.docs.docs[linkers[k]].path) { found = true } }
                 }
                 if !found { reports.push(missing_inbound(doc.path, sources)) }
             }
             .DateOrder { fields } => date_order(doc.parsed.frontmatter, fields, mut reports),
             .DateWithinLinked { field, targets, start, end } => {
-                date_within_linked(settings, docs, doc, linked, field, targets, start, end, mut reports)
+                date_within_linked(run, doc, linked, field, targets, start, end, mut reports)
             }
         }
     }
@@ -124,11 +125,11 @@ priv fn require_links(linked: Vec<Edge>, targets: doclint.config.GlobList, mut o
 }
 
 /// No link may lead to a document whose frontmatter holds a forbidden value.
-priv fn forbid_target_frontmatter(settings: doclint.config.Settings, docs: doclint.workspace.LoadedDocs, doc: doclint.workspace.LoadedDoc, linked: Vec<Edge>, fields: std.BTreeMap<str, Vec<str>>, replacement: Option<str>, mut out: Vec<Report>) {
+priv fn forbid_target_frontmatter(run: Run, doc: doclint.workspace.LoadedDoc, linked: Vec<Edge>, fields: std.BTreeMap<str, Vec<str>>, replacement: Option<str>, mut out: Vec<Report>) {
     for e in linked {
-        if !doclint.workspace.is_document(settings, e.target) { continue }
-        let .Some(at) = docs.find(e.target) else { continue }
-        let front: view doclint.markdown.FrontmatterState = docs.docs[at].parsed.frontmatter
+        if !doclint.workspace.is_document(run.policy.settings, e.target) { continue }
+        let .Some(at) = run.docs.find(e.target) else { continue }
+        let front: view doclint.markdown.FrontmatterState = run.docs.docs[at].parsed.frontmatter
         let target = path_text(e.target)
         for field in fields.keys_cloned() {
             let .Some(value) = forbidden_field(front, field, fields.get_cloned(field) ?? []) else { continue }
@@ -212,14 +213,14 @@ priv fn date_order(f: doclint.markdown.FrontmatterState, fields: Vec<str>, mut o
 
 /// The date in `field` must lie within the inclusive `start`..`end` dates of every linked document
 /// matching `targets`; a missing bound leaves that side open.
-priv fn date_within_linked(settings: doclint.config.Settings, docs: doclint.workspace.LoadedDocs, doc: doclint.workspace.LoadedDoc, linked: Vec<Edge>, field: str, targets: doclint.config.GlobList, start: str, end: str, mut out: Vec<Report>) {
+priv fn date_within_linked(run: Run, doc: doclint.workspace.LoadedDoc, linked: Vec<Edge>, field: str, targets: doclint.config.GlobList, start: str, end: str, mut out: Vec<Report>) {
     let .Some(own) = date_of(doc.parsed.frontmatter, field) else { return }
     let seen: Set<doclint.RepoPath> = Set.new()
     for e in linked {
-        if !targets.matches(e.target) || !doclint.workspace.is_document(settings, e.target) || !seen.insert(e.target.clone()) { continue }
-        let .Some(at) = docs.find(e.target) else { continue }
-        let from = bound_of(docs.docs[at].parsed.frontmatter, start)
-        let until = bound_of(docs.docs[at].parsed.frontmatter, end)
+        if !targets.matches(e.target) || !doclint.workspace.is_document(run.policy.settings, e.target) || !seen.insert(e.target.clone()) { continue }
+        let .Some(at) = run.docs.find(e.target) else { continue }
+        let from = bound_of(run.docs.docs[at].parsed.frontmatter, start)
+        let until = bound_of(run.docs.docs[at].parsed.frontmatter, end)
         let early = !from.is_empty() && std.text.cmp(own.date, from) is .Less
         let late = !until.is_empty() && std.text.cmp(own.date, until) is .Greater
         if !early && !late { continue }
