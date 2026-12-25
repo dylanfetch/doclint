@@ -62,7 +62,7 @@ pub fn sections() -> Vec<Section> {
 priv fn header_fields() -> Vec<SchemaKey> {
     [
         req("id", .Text, "Unique rule ID (`[A-Za-z0-9][A-Za-z0-9._-]*`), distinct from built-in codes and `ALL`."),
-        opt("severity", .Enum(doclint.Severity.rows()), "\"error\"", "Severity of the rule's findings."),
+        opt("severity", .Enum(doclint.vocabulary<doclint.Severity>()), "\"error\"", "Severity of the rule's findings."),
         opt("description", .Text, "", "One-line summary of the rule in `doclint rules` and `--explain`; never part of a finding. Unset uses `message`, or else a summary generated from the rule's keys."),
         opt("message", .Text, "", "Fixed text that replaces the message of every finding. Omit it to keep the per-finding message, which names the offending path, text, or check."),
         opt("remedy", .Text, "", "Fixed text that replaces the fix guidance of every finding. Omit it to keep the per-finding remedy."),
@@ -106,8 +106,8 @@ Section {
                 opt("respect_gitignore", .Bool, "false", "Also exclude files matched by Git ignore rules (`.gitignore`, `.git/info/exclude`, and global Git excludes) when inside a Git repository. Composes with `ignore`/`extend_ignore`; hidden dotfiles (such as `.github/`) and `.ignore` files stay unfiltered, and existing relative link targets on disk still resolve."),
                 opt("select", .Selectors, "", "Exact set of enabled rules: `ALL`, rule IDs, or ID prefixes. Unset enables every default-on rule."),
                 opt("ignore_rules", .Selectors, "[]", "Rules switched off everywhere. Wins over every `select`."),
-                opt("slugger", .Enum(doclint.SluggerDialect.rows()), "\"gfm\"", "Heading anchor slugger."),
-                opt("duplicate_heading_slugs", .Enum(doclint.DuplicateHeadingSlugs.rows()), "\"suffix\"", "Repeated automatic heading slugs. An explicit heading ID always replaces the automatic slug."),
+                opt("slugger", .Enum(doclint.vocabulary<doclint.SluggerDialect>()), "\"gfm\"", "Heading anchor slugger."),
+                opt("duplicate_heading_slugs", .Enum(doclint.vocabulary<doclint.DuplicateHeadingSlugs>()), "\"suffix\"", "Repeated automatic heading slugs. An explicit heading ID always replaces the automatic slug."),
                 opt("admonition_tab_files", .Globs, "[]", "Parse four-space Markdown bodies of admonitions and quoted tabs in matching files. Does not expand include."),
                 opt("jsx_component_files", .Globs, "[]", "Parse Markdown inside balanced standalone JSX component tags in matching files. Does not expand include."),
                 opt("external_schemes", .Texts, toml_list(default_schemes()), "URL schemes treated as external links and not resolved. Setting it replaces the defaults; `[]` leaves none. Any other `scheme://` link is `LNK001`."),
@@ -161,7 +161,7 @@ priv fn kind_sections() -> Vec<Section> {
                 req("name", .Text, "Unique kind name."),
                 req("files", .Globs, "Documents that belong to the kind."),
                 opt("exclude", .Globs, "[]", "Documents matching `files` that do not belong to the kind, such as an index or a template. A later kind may still match them."),
-                opt("scope", .Enum(doclint.DocScope.rows()), "\"live\"", "Lifecycle scope of matching documents."),
+                opt("scope", .Enum(doclint.vocabulary<doclint.DocScope>()), "\"live\"", "Lifecycle scope of matching documents."),
                 opt("required_headings", .Texts, "[]", "Heading texts every document must contain (`KND001`)."),
                 opt("required_phrases", .Texts, "[]", "Phrases every document must contain (`KND002`)."),
                 opt("select", .Selectors, "", "Replaces `settings.select` for this kind."),
@@ -229,13 +229,13 @@ severity = "warning""#,
             summary: "Constraints of one frontmatter field (`FMT002`, `FMT004`, and the `FMT005` date checks).",
             keys: [
                 opt("required", .Bool, "false", "The field must be present. Contradicts `deprecated`."),
-                opt("type", .Enum(doclint.FrontmatterType.rows()), "", "Expected YAML type. Unset accepts any type."),
+                opt("type", .Enum(doclint.vocabulary<doclint.FrontmatterType>()), "", "Expected YAML type. Unset accepts any type."),
                 opt("enum", .Texts, "", "Allowed values."),
                 opt("aliases", .Texts, "[]", "Alternate keys accepted for the field and reported for renaming. Must not collide with another field or alias."),
                 opt("csv", .Bool, "false", "The value is a comma-separated string validated item by item. Needs a string `type`."),
                 opt("pattern", .Regex, "", "Pattern the whole value must match."),
                 opt("deprecated", .Bool, "false", "Report any use of the field."),
-                opt("severity", .Enum(doclint.Severity.rows()), "", "Severity of every finding about this field: `FMT002`, `FMT004`, and an `FMT005` date mismatch. Unset keeps each rule's default, so a schema can be adopted field by field."),
+                opt("severity", .Enum(doclint.vocabulary<doclint.Severity>()), "", "Severity of every finding about this field: `FMT002`, `FMT004`, and an `FMT005` date mismatch. Unset keeps each rule's default, so a schema can be adopted field by field."),
             ],
             example: r#"[[kinds]]
 name = "adr"
@@ -510,7 +510,7 @@ priv fn semantic_sections() -> Vec<Section> {
             name: "rules.semantic", header: "[[rules.semantic]]",
             summary: "Binary decision-model check, run only by `doclint check --semantic` and calibrated with `doclint lint-rubric`. A score of at least 0.5 is a finding. Keys of another mode are rejected.",
             keys: doc_rule_fields([
-                opt("mode", .Enum(doclint.SemanticMode.rows()), "\"doc\"", "What one request holds: a document, a changed hunk (needs `--diff-base`), or a pair."),
+                opt("mode", .Enum(doclint.vocabulary<doclint.SemanticMode>()), "\"doc\"", "What one request holds: a document, a changed hunk (needs `--diff-base`), or a pair."),
                 req("criteria", .Table("rules.semantic.criteria"), "Contrastive description of the defect."),
                 opt("targets", .Globs, "", "Restricts the linked or cited documents that are read and sent. Only for `linked_pair` and `claim_citation`."),
                 opt("entity_field", .Text, "", "Frontmatter field whose equal scalar value, of the same YAML type, pairs documents. Required for, and only for, `shared_entity_pair`."),

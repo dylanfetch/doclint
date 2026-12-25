@@ -283,7 +283,7 @@ priv fn check_value(n: Node, all: Vec<Section>, ty: KeyType) fails { Bad } {
         .Enum(rows) => {
             let names = row_names(rows)
             let .Str(s) = n.val else { fail wrong(n, "one of: ${std.text.join(names, ", ")}") }
-            if doclint.vocab_index(rows, s).is_none() {
+            if !rows.any({ r => r.name == s }) {
                 fail Bad { span: n.span, msg: "unknown variant `$s`, expected ${one_of(names)}" }
             }
         }

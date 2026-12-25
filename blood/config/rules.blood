@@ -17,7 +17,7 @@ priv fn compile_header(raw: Node, context: str) -> RuleHeader fails { ConfigErro
         if raw.text(key) is .Some(t) { require_non_blank(t, "$context.$key")? }
     }
     RuleHeader {
-        id, severity: doclint.Severity.parse_name(raw.text("severity") ?? "") ?? .Error,
+        id, severity: doclint.Severity.from_name(raw.text("severity") ?? "") ?? .Error,
         description: raw.text("description"), message: raw.text("message"), remedy: raw.text("remedy"),
     }
 }
@@ -214,7 +214,7 @@ priv fn compile_semantic(raw: Node, move header: RuleHeader, context: str) -> Se
     let when_true = named(criteria.text("true") ?? "", "$context.criteria.true")?
     let when_false = named(criteria.text("false") ?? "", "$context.criteria.false")?
     let docs = compile_docs(raw, context)?
-    let mode = doclint.SemanticMode.parse_name(raw.text("mode") ?? "") ?? .Doc
+    let mode = doclint.SemanticMode.from_name(raw.text("mode") ?? "") ?? .Doc
     let globs = raw.texts("targets")
     let entity = raw.text("entity_field")
     if globs.is_some() && mode != .LinkedPair && mode != .ClaimCitation {

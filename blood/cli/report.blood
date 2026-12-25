@@ -1,12 +1,8 @@
 /// Check reports (`CheckReport`), `doclint rules`, and `--explain` (`src/native.rs`).
 namespace doclint.cli
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Name)
 pub enum Verdict { Pass, Warn, Fail, Incomplete }
-
-pub fn Verdict.name(v: Verdict) -> str {
-    match v { .Pass => "pass", .Warn => "warn", .Fail => "fail", .Incomplete => "incomplete" }
-}
 
 pub fn Verdict.exit(v: Verdict, deny_warnings: bool) -> u8 {
     match v { .Pass => 0, .Warn => if deny_warnings { 1 } else { 2 }, .Fail => 1, .Incomplete => 75 }

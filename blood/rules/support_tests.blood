@@ -25,7 +25,7 @@ priv fn rule_header(id: str) -> doclint.config.RuleHeader {
 }
 
 /// Every built-in rule runs; the document has no kind.
-priv fn all_rules() -> Gate { Gate { rules: doclint.BuiltinRule.all(), kind: .None } }
+priv fn all_rules() -> Gate { Gate { rules: doclint.BuiltinRule.values(), kind: .None } }
 
 priv fn span_at(line: u64, col: u64, from: u64, to: u64) -> doclint.markdown.SourceSpan {
     doclint.markdown.SourceSpan { bytes: doclint.text.range(from, to), line, col, end_line: line }

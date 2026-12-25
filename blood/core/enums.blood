@@ -1,182 +1,103 @@
-/// Configuration vocabularies (`src/config/enums.rs`). `name` owns each spelling and
-/// `table` lists the variants in schema order; `rows` and `parse_name` derive from the two.
+/// Configuration vocabularies (`src/config/enums.rs`). Each is one enum: `@derive(std.Enum)` spells,
+/// parses, and lists its variants, and `Described` lends `doclint schema` their comments.
 namespace doclint
 
 /// One variant of a vocabulary as `doclint schema` prints it.
 pub struct VocabRow { pub name: str, pub description: str }
 
-priv fn row(name: str, description: str) -> VocabRow {
-    VocabRow { name: name.clone(), description: description.clone() }
+/// Every variant of `T` in declaration order, which is schema order.
+pub fn vocabulary<T: std.Name + std.Variants + Described>() -> Vec<VocabRow> {
+    [VocabRow { name: v.name(), description: v.about() } for v in std.Variants.values<T>()]
 }
 
-/// Position of `raw` in a vocabulary table.
-pub fn vocab_index(rows: Vec<VocabRow>, raw: str) -> Option<u64> {
-    for i in 0..rows.len() { if rows[i].name == raw { return .Some(i) } }
-    .None
+/// How automatic heading IDs are spelled.
+@derive(Copy, Eq, Ord, Hash, Default, std.Enum, Described)
+pub enum SluggerDialect {
+    /// GitHub Flavored Markdown heading slugger
+    @std.Default(default) Gfm
+    /// Table-of-contents compatible heading slugger
+    Toc
 }
 
-@derive(Copy, Eq, Ord, Hash, Default)
-pub enum SluggerDialect { @std.Default(default) Gfm, Toc }
-priv fn SluggerDialect.table() -> Vec<(SluggerDialect, str)> {
-    [
-        (.Gfm, "GitHub Flavored Markdown heading slugger"),
-        (.Toc, "Table-of-contents compatible heading slugger"),
-    ]
-}
-pub fn SluggerDialect.rows() -> Vec<VocabRow> {
-    let out: Vec<VocabRow> = []
-    for r in SluggerDialect.table() { out.push(row(r.0.name(), r.1)) }
-    out
-}
-pub fn SluggerDialect.name(v: SluggerDialect) -> str { match v { .Gfm => "gfm", .Toc => "toc" } }
-pub fn SluggerDialect.parse_name(raw: str) -> Option<SluggerDialect> {
-    for r in SluggerDialect.table() { if r.0.name() == raw { return .Some(r.0) } }
-    .None
+/// What happens to a heading ID that repeats.
+@derive(Copy, Eq, Ord, Hash, Default, std.Enum, Described)
+pub enum DuplicateHeadingSlugs {
+    /// Append -1, -2, … to keep automatic slugs unique
+    @std.Default(default) Suffix
+    /// Keep repeated slugs unchanged so STR001 reports collisions
+    Error
 }
 
-@derive(Copy, Eq, Ord, Hash, Default)
-pub enum DuplicateHeadingSlugs { @std.Default(default) Suffix, Error }
-priv fn DuplicateHeadingSlugs.table() -> Vec<(DuplicateHeadingSlugs, str)> {
-    [
-        (.Suffix, "Append -1, -2, … to keep automatic slugs unique"),
-        (.Error, "Keep repeated slugs unchanged so STR001 reports collisions"),
-    ]
-}
-pub fn DuplicateHeadingSlugs.rows() -> Vec<VocabRow> {
-    let out: Vec<VocabRow> = []
-    for r in DuplicateHeadingSlugs.table() { out.push(row(r.0.name(), r.1)) }
-    out
-}
-pub fn DuplicateHeadingSlugs.name(v: DuplicateHeadingSlugs) -> str {
-    match v { .Suffix => "suffix", .Error => "error" }
-}
-pub fn DuplicateHeadingSlugs.parse_name(raw: str) -> Option<DuplicateHeadingSlugs> {
-    for r in DuplicateHeadingSlugs.table() { if r.0.name() == raw { return .Some(r.0) } }
-    .None
+/// Lifecycle of the documents of a kind.
+@derive(Copy, Eq, Ord, Hash, Default, std.Enum, Described)
+pub enum DocScope {
+    /// Active documentation subject to standard lint rules
+    @std.Default(default) Live
+    /// Archived documentation skipped by live rules
+    Archive
+    /// Immutable documentation skipped by live rules like `archive`, and protected against edits (`FRZ001`) only under --diff-base
+    Frozen
 }
 
-@derive(Copy, Eq, Ord, Hash, Default)
-pub enum DocScope { @std.Default(default) Live, Archive, Frozen }
-priv fn DocScope.table() -> Vec<(DocScope, str)> {
-    [
-        (.Live, "Active documentation subject to standard lint rules"),
-        (.Archive, "Archived documentation skipped by live rules"),
-        (.Frozen, "Immutable documentation skipped by live rules like `archive`, and protected against edits (`FRZ001`) only under --diff-base"),
-    ]
-}
-pub fn DocScope.rows() -> Vec<VocabRow> {
-    let out: Vec<VocabRow> = []
-    for r in DocScope.table() { out.push(row(r.0.name(), r.1)) }
-    out
-}
-pub fn DocScope.name(v: DocScope) -> str {
-    match v { .Live => "live", .Archive => "archive", .Frozen => "frozen" }
-}
-pub fn DocScope.parse_name(raw: str) -> Option<DocScope> {
-    for r in DocScope.table() { if r.0.name() == raw { return .Some(r.0) } }
-    .None
+/// How much a finding matters.
+@derive(Copy, Eq, Ord, Hash, std.Enum, Described)
+pub enum Severity {
+    /// Hard diagnostic failure (exit code 1)
+    Error
+    /// Advisory diagnostic warning (exit code 2, or 1 with --deny-warnings)
+    Warning
 }
 
-@derive(Copy, Eq, Ord, Hash)
-pub enum Severity { Error, Warning }
-priv fn Severity.table() -> Vec<(Severity, str)> {
-    [
-        (.Error, "Hard diagnostic failure (exit code 1)"),
-        (.Warning, "Advisory diagnostic warning (exit code 2, or 1 with --deny-warnings)"),
-    ]
-}
-pub fn Severity.rows() -> Vec<VocabRow> {
-    let out: Vec<VocabRow> = []
-    for r in Severity.table() { out.push(row(r.0.name(), r.1)) }
-    out
-}
-pub fn Severity.name(v: Severity) -> str { match v { .Error => "error", .Warning => "warning" } }
-pub fn Severity.parse_name(raw: str) -> Option<Severity> {
-    for r in Severity.table() { if r.0.name() == raw { return .Some(r.0) } }
-    .None
+/// What one semantic request holds.
+@derive(Copy, Eq, Ord, Hash, std.Enum, Described)
+pub enum SemanticMode {
+    /// Evaluate a single matched document
+    Doc
+    /// Evaluate changed diff hunks against --diff-base
+    Diff
+    /// Evaluate pairs of documents connected by a link or wikilink
+    LinkedPair
+    /// Evaluate document pairs sharing a frontmatter or entity key
+    SharedEntityPair
+    /// Evaluate paragraph or bullet claims against their cited targets
+    ClaimCitation
 }
 
-@derive(Copy, Eq, Ord, Hash)
-pub enum SemanticMode { Doc, Diff, LinkedPair, SharedEntityPair, ClaimCitation }
-priv fn SemanticMode.table() -> Vec<(SemanticMode, str)> {
-    [
-        (.Doc, "Evaluate a single matched document"),
-        (.Diff, "Evaluate changed diff hunks against --diff-base"),
-        (.LinkedPair, "Evaluate pairs of documents connected by a link or wikilink"),
-        (.SharedEntityPair, "Evaluate document pairs sharing a frontmatter or entity key"),
-        (.ClaimCitation, "Evaluate paragraph or bullet claims against their cited targets"),
-    ]
-}
-pub fn SemanticMode.rows() -> Vec<VocabRow> {
-    let out: Vec<VocabRow> = []
-    for r in SemanticMode.table() { out.push(row(r.0.name(), r.1)) }
-    out
-}
-pub fn SemanticMode.name(v: SemanticMode) -> str {
-    match v {
-        .Doc => "doc", .Diff => "diff", .LinkedPair => "linked_pair",
-        .SharedEntityPair => "shared_entity_pair", .ClaimCitation => "claim_citation",
-    }
-}
-pub fn SemanticMode.parse_name(raw: str) -> Option<SemanticMode> {
-    for r in SemanticMode.table() { if r.0.name() == raw { return .Some(r.0) } }
-    .None
+/// YAML type a frontmatter field may demand.
+@derive(Copy, Eq, Ord, Hash, std.Enum, Described)
+pub enum FrontmatterType {
+    /// YAML string scalar
+    String
+    /// YAML integer scalar
+    Int
+    /// YAML floating-point scalar
+    Float
+    /// YAML integer or floating-point scalar
+    Number
+    /// YAML boolean scalar
+    Bool
+    /// YAML sequence/list
+    List
+    /// YAML mapping/object
+    Map
+    /// Calendar-real ISO-8601 date (YYYY-MM-DD)
+    Date
 }
 
-@derive(Copy, Eq, Ord, Hash)
-pub enum FrontmatterType { String, Int, Float, Number, Bool, List, Map, Date }
-priv fn FrontmatterType.table() -> Vec<(FrontmatterType, str)> {
-    [
-        (.String, "YAML string scalar"),
-        (.Int, "YAML integer scalar"),
-        (.Float, "YAML floating-point scalar"),
-        (.Number, "YAML integer or floating-point scalar"),
-        (.Bool, "YAML boolean scalar"),
-        (.List, "YAML sequence/list"),
-        (.Map, "YAML mapping/object"),
-        (.Date, "Calendar-real ISO-8601 date (YYYY-MM-DD)"),
-    ]
-}
-pub fn FrontmatterType.rows() -> Vec<VocabRow> {
-    let out: Vec<VocabRow> = []
-    for r in FrontmatterType.table() { out.push(row(r.0.name(), r.1)) }
-    out
-}
-pub fn FrontmatterType.name(v: FrontmatterType) -> str {
-    match v {
-        .String => "string", .Int => "int", .Float => "float", .Number => "number",
-        .Bool => "bool", .List => "list", .Map => "map", .Date => "date",
-    }
-}
-pub fn FrontmatterType.parse_name(raw: str) -> Option<FrontmatterType> {
-    for r in FrontmatterType.table() { if r.0.name() == raw { return .Some(r.0) } }
-    .None
+test "every spelling is the one config files use" {
+    assert [r.name.clone() for r in vocabulary<SluggerDialect>()] == ["gfm", "toc"]
+    assert [r.name.clone() for r in vocabulary<DuplicateHeadingSlugs>()] == ["suffix", "error"]
+    assert [r.name.clone() for r in vocabulary<DocScope>()] == ["live", "archive", "frozen"]
+    assert [r.name.clone() for r in vocabulary<Severity>()] == ["error", "warning"]
+    assert [r.name.clone() for r in vocabulary<SemanticMode>()] == ["doc", "diff", "linked_pair", "shared_entity_pair", "claim_citation"]
+    assert [r.name.clone() for r in vocabulary<FrontmatterType>()] == ["string", "int", "float", "number", "bool", "list", "map", "date"]
 }
 
-test "every spelling resolves to its variant and prints back" {
-    for r in [("gfm", SluggerDialect.Gfm), ("toc", SluggerDialect.Toc)] {
-        assert SluggerDialect.parse_name(r.0) == .Some(r.1) && r.1.name() == r.0
-    }
-    assert SluggerDialect.rows().len() == 2
-    for r in [("suffix", DuplicateHeadingSlugs.Suffix), ("error", DuplicateHeadingSlugs.Error)] {
-        assert DuplicateHeadingSlugs.parse_name(r.0) == .Some(r.1) && r.1.name() == r.0
-    }
-    assert DuplicateHeadingSlugs.rows().len() == 2
-    for r in [("live", DocScope.Live), ("archive", DocScope.Archive), ("frozen", DocScope.Frozen)] {
-        assert DocScope.parse_name(r.0) == .Some(r.1) && r.1.name() == r.0
-    }
-    assert DocScope.rows().len() == 3
-    for r in [("error", Severity.Error), ("warning", Severity.Warning)] {
-        assert Severity.parse_name(r.0) == .Some(r.1) && r.1.name() == r.0
-    }
-    assert Severity.rows().len() == 2
-    for r in [("doc", SemanticMode.Doc), ("diff", SemanticMode.Diff), ("linked_pair", SemanticMode.LinkedPair), ("shared_entity_pair", SemanticMode.SharedEntityPair), ("claim_citation", SemanticMode.ClaimCitation)] {
-        assert SemanticMode.parse_name(r.0) == .Some(r.1) && r.1.name() == r.0
-    }
-    assert SemanticMode.rows().len() == 5
-    for r in [("string", FrontmatterType.String), ("int", FrontmatterType.Int), ("float", FrontmatterType.Float), ("number", FrontmatterType.Number), ("bool", FrontmatterType.Bool), ("list", FrontmatterType.List), ("map", FrontmatterType.Map), ("date", FrontmatterType.Date)] {
-        assert FrontmatterType.parse_name(r.0) == .Some(r.1) && r.1.name() == r.0
-    }
-    assert FrontmatterType.rows().len() == 8
-    assert Severity.parse_name("Error") == .None
+test "a spelling is matched exactly" {
+    assert Severity.from_name("error") == .Some(.Error)
+    assert Severity.from_name("Error") == .None
+}
+
+test "the schema prints a variant's own comment" {
+    assert DuplicateHeadingSlugs.Suffix.about() == "Append -1, -2, … to keep automatic slugs unique"
 }

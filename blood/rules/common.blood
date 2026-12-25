@@ -8,7 +8,7 @@ priv struct Gate { rules: Vec<doclint.BuiltinRule>, kind: Option<u64> }
 priv fn gate_of(policy: doclint.config.CompiledPolicy, path: doclint.RepoPath) -> Gate {
     let place = policy.for_doc(path)
     let rules: Vec<doclint.BuiltinRule> = []
-    for r in doclint.BuiltinRule.all() { if place.builtin_applies(policy, r) { rules.push(r) } }
+    for r in doclint.BuiltinRule.values() { if place.builtin_applies(policy, r) { rules.push(r) } }
     Gate { rules, kind: place.kind }
 }
 

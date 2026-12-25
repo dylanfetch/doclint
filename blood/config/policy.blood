@@ -205,10 +205,10 @@ pub struct RuleInfo {
 
 pub fn CompiledPolicy.rule_summaries(p: CompiledPolicy) -> Vec<RuleInfo> {
     let out: Vec<RuleInfo> = []
-    for r in doclint.BuiltinRule.all() {
+    for r in doclint.BuiltinRule.values() {
         let spec = r.spec()
         out.push(RuleInfo {
-            id: spec.code.clone(), builtin: .Some(r), custom: .None, tier: spec.tier,
+            id: r.code(), builtin: .Some(r), custom: .None, tier: spec.tier,
             severity: spec.default_severity, summary: spec.summary.clone(), state: summarize(p, .Builtin(r), []),
         })
     }
