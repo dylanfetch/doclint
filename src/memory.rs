@@ -57,16 +57,17 @@ pub fn check_memory(
     );
     selection.require_targets(&policy)?;
     let index = PathIndex::memory(files, std::mem::take(&mut selection.inventory));
-    let (_, findings, excused) = deterministic(&policy, &selection, &index)?;
+    let checked = deterministic(&policy, &selection, &index)?;
     Ok(Collected {
         files: selection.targets.len(),
-        findings,
-        excused,
+        findings: checked.findings,
+        excused: checked.excused,
+        skipped_links: checked.skipped_links,
         #[cfg(feature = "semantic")]
         semantic: None,
     }
     .sorted()
-    .into_report(accepted))
+    .into_report(accepted, Some(&policy)))
 }
 
 #[derive(Debug, Clone)]

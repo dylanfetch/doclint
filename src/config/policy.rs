@@ -18,11 +18,13 @@ use serde::Serialize;
 
 #[cfg(any(feature = "native", test))]
 use super::Severity;
-#[cfg(any(feature = "native", test))]
-use super::custom::RegistryIndex;
 use super::custom::{CustomRule, compile_rules};
+#[cfg(any(feature = "native", test))]
+use super::custom::{RegistryIndex, RegistryRule};
 use super::kinds::Kind;
 use super::raw::RawConfig;
+#[cfg(feature = "native")]
+use super::selector::IgnoreEntry;
 use super::selector::{OffReason, RuleSelection, SelectorResolver, enablement};
 use super::settings::Settings;
 use super::{ConfigError, DocScope};
@@ -30,8 +32,8 @@ use crate::diagnostic::RepoPath;
 #[cfg(any(feature = "native", test))]
 use crate::diagnostic::RuleSummary;
 #[cfg(any(feature = "native", test))]
-use crate::rules::{BUILTIN_RULES, RuleId, RuleTier};
-use crate::rules::{BuiltinRule, BuiltinRuleSpec};
+use crate::rules::{BUILTIN_RULES, RuleTier};
+use crate::rules::{BuiltinRule, BuiltinRuleSpec, RuleId};
 
 /// File name of the config looked up in the lint root.
 #[cfg(feature = "native")]
@@ -165,6 +167,124 @@ impl CompiledPolicy {
         kinds.map(move |kind| (self.activity(subject, kind), kind))
     }
 
+    /// Whether a deterministic check of the whole tree finds everything `rule` could
+    /// report: a baseline entry it does not match is then stale, and an `ignore_rules`
+    /// entry that hides nothing from it is unneeded.
+    ///
+    /// `FRZ001` reports only under `--diff-base`, and a semantic rule runs only under
+    /// `--semantic`, for some modes also only under `--diff-base`, and may stop early.
+    /// A rule that is off or no longer configured reports nothing, which settles it.
+    pub fn whole_tree_settles(&self, rule: &RuleId) -> bool {
+        match rule {
+            RuleId::Builtin(rule) => *rule != BuiltinRule::Frz001,
+            RuleId::Custom(id) => !self.custom_rules.iter().any(|custom| {
+                matches!(custom, CustomRule::Semantic(_)) && custom.header().id == *id
+            }),
+        }
+    }
+
+    /// Every `ignore_rules` entry: of `[settings]`, then of each kind.
+    #[cfg(feature = "native")]
+    pub fn ignore_entries(&self) -> impl Iterator<Item = PlacedIgnore<'_>> {
+        let settings = iter::once((None, &self.selection));
+        let kinds = self.kinds.iter();
+        let lists = settings.chain(kinds.map(|kind| (Some(kind.name.as_str()), &kind.selection)));
+        lists.flat_map(|(kind, selection)| {
+            let entries = selection.ignore.iter().enumerate();
+            entries.map(move |(position, entry)| PlacedIgnore {
+                kind,
+                position,
+                entry,
+            })
+        })
+    }
+
+    /// This policy as if its config did not have the `ignore_rules` entries `left_out`.
+    #[cfg(feature = "native")]
+    pub fn without_ignores(&self, left_out: &[PlacedIgnore<'_>]) -> Self {
+        let mut policy = self.clone();
+        let kinds = policy.kinds.iter_mut();
+        let kinds = kinds.map(|kind| (Some(kind.name.as_str()), &mut kind.selection));
+        for (kind, selection) in iter::once((None, &mut policy.selection)).chain(kinds) {
+            let mut position = 0;
+            selection.ignore.retain(|_| {
+                let gone = left_out
+                    .iter()
+                    .any(|entry| entry.kind == kind && entry.position == position);
+                position += 1;
+                !gone
+            });
+        }
+        policy
+    }
+
+    /// The first rule `ignored` names that runs under this policy for a kind of document
+    /// the entry covers, and that [`Self::whole_tree_settles`] does not hold for.
+    #[cfg(feature = "native")]
+    pub fn unsettled_rule_of<'a>(&self, ignored: &PlacedIgnore<'a>) -> Option<&'a RuleId> {
+        let runs = |rule: &RuleId| {
+            let subject = match rule {
+                RuleId::Builtin(rule) => Some(Subject::Builtin(rule.spec())),
+                RuleId::Custom(id) => {
+                    let mut customs = self.custom_rules.iter();
+                    let custom = customs.find(|custom| custom.header().id == *id);
+                    custom.map(Subject::Custom)
+                }
+            };
+            subject.is_some_and(|subject| {
+                self.activities(subject).any(|(activity, kind)| {
+                    let covered = ignored.kind.is_none()
+                        || ignored.kind == kind.map(|kind| kind.name.as_str());
+                    covered && activity == Activity::Active
+                })
+            })
+        };
+        let mut rules = ignored.entry.rules.iter();
+        rules.find(|rule| !self.whole_tree_settles(rule) && runs(rule))
+    }
+
+    /// Paths of `paths` whose kind is `kind`; `None` selects the unclassified ones.
+    #[cfg(feature = "native")]
+    pub fn documents_of_kind<'a>(
+        &'a self,
+        kind: Option<&'a Kind>,
+        paths: impl IntoIterator<Item = &'a RepoPath>,
+    ) -> impl Iterator<Item = &'a RepoPath> {
+        let name = |kind: Option<&'a Kind>| kind.map(|kind| kind.name.as_str());
+        let paths = paths.into_iter();
+        paths.filter(move |path| name(self.for_doc(path).kind()) == name(kind))
+    }
+
+    /// Whether `select` or `ignore_rules` turns custom `rule` off wherever it could run.
+    #[cfg(feature = "native")]
+    pub fn custom_is_deselected(&self, rule: &CustomRule) -> bool {
+        self.deselected(Subject::Custom(rule)).is_some()
+    }
+
+    /// Why rule selection turns `subject` off, or `None` when some kind of document leaves
+    /// it on, or when only a scope or missing kind configuration keeps it from running.
+    #[cfg(any(feature = "native", test))]
+    fn deselected(&self, subject: Subject<'_>) -> Option<OffReason> {
+        // A registry with one index only runs there. Other kinds cannot enable it.
+        if let Some(index) = subject.only_document() {
+            return match self.activity(subject, self.for_doc(index).kind()) {
+                Activity::Off(reason) => Some(reason),
+                Activity::Active | Activity::OutOfScope | Activity::Unconfigured => None,
+            };
+        }
+        let mut first_reason = None;
+        for (activity, _) in self.activities(subject) {
+            match activity {
+                Activity::Active => return None,
+                Activity::Off(reason) => {
+                    first_reason.get_or_insert(reason);
+                }
+                Activity::OutOfScope | Activity::Unconfigured => {}
+            }
+        }
+        first_reason
+    }
+
     /// Returns `false` when custom `rule` is off for every kind and for unclassified
     /// documents, so that it can run on no document whatever its path.
     pub fn custom_can_run(&self, rule: &CustomRule) -> bool {
@@ -175,35 +295,33 @@ impl CompiledPolicy {
     /// Folds per-kind activity and rule-specific `conditions` into one [`RuleSummary`].
     #[cfg(any(feature = "native", test))]
     fn summarize(&self, subject: Subject<'_>, mut conditions: Vec<String>) -> RuleSummary {
-        // A registry with one index only runs there. Other kinds cannot enable it.
-        if let Subject::Custom(CustomRule::Registry(registry)) = subject
-            && let RegistryIndex::One(index) = &registry.index
-        {
+        if let Some(reason) = self.deselected(subject) {
+            return RuleSummary::Off {
+                reason: reason.to_string(),
+            };
+        }
+        if let Some(index) = subject.only_document() {
             let doc = self.for_doc(index);
-            return match self.activity(subject, doc.kind()) {
-                Activity::OutOfScope | Activity::Unconfigured => RuleSummary::Off {
-                    reason: format!("registry index has scope `{}`", doc.scope()),
-                },
-                Activity::Off(reason) => RuleSummary::Off {
-                    reason: reason.to_string(),
-                },
-                Activity::Active => RuleSummary::Conditional {
+            return if self.activity(subject, doc.kind()) == Activity::Active {
+                RuleSummary::Conditional {
                     detail: conditions.join("; "),
-                },
+                }
+            } else {
+                RuleSummary::Off {
+                    reason: format!("registry index has scope `{}`", doc.scope()),
+                }
             };
         }
 
         let mut unclassified_active = false;
         let mut active_kinds = Vec::new();
         let mut off_kinds = Vec::new();
-        let mut first_reason = None;
         let mut out_of_scope_configured = false;
         for (activity, kind) in self.activities(subject) {
             match (activity, kind) {
                 (Activity::Active, None) => unclassified_active = true,
                 (Activity::Active, Some(kind)) => active_kinds.push(kind.name.as_str()),
-                (Activity::Off(reason), kind) => {
-                    first_reason.get_or_insert(reason);
+                (Activity::Off(_), kind) => {
                     off_kinds.extend(kind.map(|kind| kind.name.as_str()));
                 }
                 (Activity::OutOfScope, kind) => {
@@ -214,16 +332,9 @@ impl CompiledPolicy {
         }
 
         if !unclassified_active && active_kinds.is_empty() {
-            let reason = first_reason.map_or_else(
-                || {
-                    subject
-                        .unconfigured_reason(out_of_scope_configured)
-                        .unwrap_or_else(|| {
-                            format!("no kind has scope `{}`", subject.required_scope())
-                        })
-                },
-                |reason| reason.to_string(),
-            );
+            let reason = subject
+                .unconfigured_reason(out_of_scope_configured)
+                .unwrap_or_else(|| format!("no kind has scope `{}`", subject.required_scope()));
             return RuleSummary::Off { reason };
         }
         if !unclassified_active {
@@ -248,6 +359,18 @@ impl CompiledPolicy {
     }
 }
 
+/// One `ignore_rules` entry and where the config has it.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, Copy)]
+pub struct PlacedIgnore<'a> {
+    /// Name of the kind that lists the entry; `None` for `[settings]`.
+    pub kind: Option<&'a str>,
+    /// Index in its `ignore_rules` list.
+    position: usize,
+    /// The selector and the rules it names.
+    pub entry: &'a IgnoreEntry,
+}
+
 /// A rule as seen by rule selection: either a built-in spec or a compiled custom rule.
 #[derive(Debug, Clone, Copy)]
 enum Subject<'a> {
@@ -256,6 +379,18 @@ enum Subject<'a> {
 }
 
 impl Subject<'_> {
+    /// The one document a rule can run on, when the config names it.
+    #[cfg(any(feature = "native", test))]
+    const fn only_document(&self) -> Option<&RepoPath> {
+        match self {
+            Self::Custom(CustomRule::Registry(RegistryRule {
+                index: RegistryIndex::One(index),
+                ..
+            })) => Some(index),
+            _ => None,
+        }
+    }
+
     fn code(&self) -> &str {
         match self {
             Self::Builtin(spec) => spec.code,

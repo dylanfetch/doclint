@@ -19,6 +19,22 @@ impl RuleSet {
     pub fn contains(&self, code: &str) -> bool {
         self.0.contains(code)
     }
+
+    /// The rules in code order.
+    #[cfg(feature = "native")]
+    pub fn iter(&self) -> impl Iterator<Item = &RuleId> {
+        self.0.iter()
+    }
+}
+
+/// One `ignore_rules` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoreEntry {
+    /// The selector as written.
+    #[cfg(feature = "native")]
+    pub selector: String,
+    /// Every rule the selector names.
+    pub rules: RuleSet,
 }
 
 /// Resolved `select` / `ignore_rules` pair of `[settings]` or one `[[kinds]]` entry.
@@ -26,8 +42,14 @@ impl RuleSet {
 pub struct RuleSelection {
     /// Explicit rule set, or `None` when `select` is unset.
     pub select: Option<RuleSet>,
-    /// Rules switched off regardless of `select`.
-    pub ignore: RuleSet,
+    /// Rules switched off regardless of `select`, by entry in declaration order.
+    pub ignore: Vec<IgnoreEntry>,
+}
+
+impl RuleSelection {
+    fn ignores(&self, code: &str) -> bool {
+        self.ignore.iter().any(|entry| entry.rules.contains(code))
+    }
 }
 
 /// Why a rule is inactive for a document or kind.
@@ -64,10 +86,10 @@ pub(super) fn enablement(
     global: &RuleSelection,
     kind: Option<&RuleSelection>,
 ) -> Result<(), OffReason> {
-    if global.ignore.contains(code) {
+    if global.ignores(code) {
         return Err(OffReason::IgnoredBySettings);
     }
-    if kind.is_some_and(|kind| kind.ignore.contains(code)) {
+    if kind.is_some_and(|kind| kind.ignores(code)) {
         return Err(OffReason::IgnoredByKind);
     }
     let (selected, missing) = match (kind.and_then(|kind| kind.select.as_ref()), &global.select) {
@@ -100,43 +122,50 @@ impl SelectorResolver {
         ignore_rules: &[String],
         context: &str,
     ) -> Result<RuleSelection, ConfigError> {
+        let select = select.map(|selectors| {
+            let context = format!("{context}.select");
+            let mut resolved = BTreeSet::new();
+            for selector in selectors {
+                resolved.extend(self.resolve(selector, &context)?.0);
+            }
+            Ok(RuleSet(resolved))
+        });
+        let context = format!("{context}.ignore_rules");
+        let ignore = ignore_rules.iter().map(|selector| {
+            Ok(IgnoreEntry {
+                #[cfg(feature = "native")]
+                selector: selector.clone(),
+                rules: self.resolve(selector, &context)?,
+            })
+        });
         Ok(RuleSelection {
-            select: select
-                .map(|selectors| self.resolve(selectors, &format!("{context}.select")))
-                .transpose()?,
-            ignore: self.resolve(ignore_rules, &format!("{context}.ignore_rules"))?,
+            select: select.transpose()?,
+            ignore: ignore.collect::<Result<_, ConfigError>>()?,
         })
     }
 
-    /// Resolves each selector as `ALL`, then an exact rule ID, then an ID prefix.
-    fn resolve(&self, selectors: &[String], context: &str) -> Result<RuleSet, ConfigError> {
-        let mut resolved = BTreeSet::new();
-        for selector in selectors {
-            if selector.is_empty() {
-                return Err(ConfigError::invalid(context, "selector must not be empty"));
-            }
-            let exact = self.universe.iter().any(|id| id.as_str() == selector);
-            let matched: Vec<&RuleId> = self
-                .universe
-                .iter()
-                .filter(|id| match selector.as_str() {
-                    RESERVED_ALL_SELECTOR => true,
-                    _ if exact => id.as_str() == selector,
-                    prefix => id.as_str().starts_with(prefix),
-                })
-                .collect();
-            if matched.is_empty() {
-                return Err(ConfigError::invalid(
-                    context,
-                    format!(
-                        "selector `{selector}` matches no built-in or custom rule; \
-                         use `ALL`, a rule ID, or an ID prefix (see `doclint rules`)"
-                    ),
-                ));
-            }
-            resolved.extend(matched.into_iter().cloned());
+    /// Resolves `selector` as `ALL`, then an exact rule ID, then an ID prefix.
+    fn resolve(&self, selector: &str, context: &str) -> Result<RuleSet, ConfigError> {
+        if selector.is_empty() {
+            return Err(ConfigError::invalid(context, "selector must not be empty"));
         }
-        Ok(RuleSet(resolved))
+        let exact = self.universe.iter().any(|id| id.as_str() == selector);
+        let matched = self.universe.iter().filter(|id| match selector {
+            RESERVED_ALL_SELECTOR => true,
+            _ if exact => id.as_str() == selector,
+            prefix => id.as_str().starts_with(prefix),
+        });
+        let matched: BTreeSet<RuleId> = matched.cloned().collect();
+        if matched.is_empty() {
+            return Err(ConfigError::invalid(
+                context,
+                format!(
+                    "selector `{selector}` matches no built-in or custom rule; \
+                     use `ALL`, a rule ID, or an ID prefix (see `doclint rules`)"
+                ),
+            ));
+        }
+        Ok(RuleSet(matched))
     }
 }
 
@@ -164,7 +193,10 @@ mod tests {
             codes(select),
             ["LNK001", "LNK002", "LNK003", "LNK004", "PAT1", "STR003"]
         );
-        assert_eq!(policy.selection.ignore.0.len(), BUILTIN_RULES.len() + 2);
+        let [all] = policy.selection.ignore.as_slice() else {
+            panic!("one entry per selector");
+        };
+        assert_eq!(all.rules.0.len(), BUILTIN_RULES.len() + 2);
 
         let prefixed = compile_for_test(&format!("[settings]\nselect = ['PAT']\n{TWO_PATTERNS}"))
             .expect("compile");
@@ -178,7 +210,7 @@ mod tests {
     fn unset_select_differs_from_an_explicit_empty_set() {
         let unset = compile_for_test("").expect("compile");
         assert_eq!(unset.selection.select, None);
-        assert!(unset.selection.ignore.0.is_empty());
+        assert_eq!(unset.selection.ignore.len(), 0);
 
         let empty = compile_for_test("[settings]\nselect = []").expect("compile");
         assert_eq!(empty.selection.select, Some(RuleSet::default()));

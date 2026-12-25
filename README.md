@@ -123,6 +123,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | `--baseline PATH` | Hide the findings recorded in `PATH`, instead of the configured `[settings] baseline`; only new findings are reported and decide the verdict |
 | `--list-files` | Print the files that would be linted, without parsing them; an index that only a registry rule checks is shown by `--explain` instead |
 | `--explain` | Show the selected files per kind and what every rule runs on; add `--list-files` to expand the counts into paths |
+| `--unused-config` | List the config entries that have no effect, instead of findings; see [Unused config](#unused-config) |
 | `--semantic` | Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`. With `--explain` it only describes what they would run on |
 | `--model ID` | Decision model, as listed by `doclint models` |
 | `--max-cost USD` | Hard spending cap of the run (default `0`) |
@@ -136,9 +137,38 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
 
-- **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files` and `--explain` never open a baseline.
-- **After adding an [inline exception](#inline-exceptions)** for a finding the baseline already records, write the baseline again. The spare record would otherwise hide the next identical finding.
-- **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (17 files, 0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. A record that matches nothing is not counted. Without a baseline the count is absent.
+- **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files`, `--explain`, and `--unused-config` never open a baseline.
+- **After adding an [inline exception](#inline-exceptions)** for a finding the baseline already records, delete its line from the baseline. The spare record would otherwise hide the next identical finding.
+- **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (17 files, 0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. Without a baseline the count is absent.
+- **Stale entries:** `3 stale` after that count (`"stale": 3` in JSON) means that three lines of the baseline hid nothing, because the finding was fixed, its file is gone, or its rule is off. It never changes the verdict. Only a check without `--file` and `--diff-base` counts them, and it leaves out lines of `FRZ001` and of `[[rules.semantic]]` rules, which it may not have evaluated.
+- **To remove stale entries,** write a second baseline to another path and list the lines that only the current one has. Delete those lines from the current baseline, but keep the ones of `FRZ001` and of semantic rules. Do not write over the current file: that drops the lines you should keep and accepts every new finding.
+
+  ```bash
+  fresh=$(mktemp) && doclint check --write-baseline "$fresh" &&
+    comm -23 <(tr -d '\r' < doclint-baseline.txt | sort) <(sort "$fresh")
+  ```
+
+### Unused config
+
+`doclint check --unused-config` lists the config entries that have no effect on the tree, such as a rule whose `files` has a typo. It reports no findings, and an ordinary check never mentions these entries. It reads the documents only when `ignore_rules` is set, and it never sends a semantic request. It exits `0` when there are none and `2` otherwise, so it can be its own CI step.
+
+It reports:
+
+- a glob in the `files` of a kind or custom rule that matches no linted document
+- a kind or custom rule that no document is left for, because of `exclude`, an earlier kind, or a scope that is not `live`, and a `[[rules.registry]]` rule without an index to check
+- an `extend_ignore` glob that hides nothing, or only files no rule would read
+- a `prefix_roots` entry whose directory does not exist
+- an `ignore_rules` entry, in `[settings]` or on a kind, whose rules would report nothing
+
+To judge `ignore_rules`, `doclint` checks the documents without the entries. Inline exceptions apply, but the baseline does not, so an entry that hides only accepted findings is still needed. The rules can depend on each other, so remove the reported `ignore_rules` entries together. Then run `--unused-config` again, because a rule that is on again can make another entry needed.
+
+An entry can be there on purpose, for example in a config that several repositories share, so read the remedy before you remove one. A rule that `select` or `ignore_rules` turns off is not reported.
+
+An entry that cannot be judged is listed as not checked, and does not change the exit code. That happens to an `extend_ignore` or `prefix_roots` entry when a directory is unreadable, and to an `ignore_rules` entry when the check without it fails, or when it turns off `FRZ001` or a `[[rules.semantic]]` rule that is otherwise on for a kind of document the entry covers. The `files` of a semantic rule are not considered there, because a wrong answer could lead to paid requests.
+
+With `--format json` the output is `{"targets": 17, "unused": [...]}`. Every entry has `key`, `reason`, and `remedy`, and where they apply `name` (the kind or rule ID) and `value` (the glob, prefix, or rule selector). `unchecked` is a list of the same shape for the entries that could not be judged, and is absent when there are none.
+
+The flag judges the whole tree, so it cannot be combined with `--file`, `--diff-base`, or any flag that shapes a report or a semantic run.
 
 ### Inline exceptions
 
@@ -200,6 +230,7 @@ source_dir_glob = "packages/*"
 - **Link labels:** a backticked link label that names its own link's target is not reported a second time when `LNK001` already reports it.
 - **Frontmatter dates and severity:** `filename_date_matches = "date"` requires the `YYYY-MM-DD` prefix of the file name to equal that field, as `dir_date_matches` does for the parent directory; the two baseline separately. `severity = "warning"` on `[kinds.frontmatter.fields.<name>]` applies to every `FMT002`, `FMT004`, and `FMT005` date finding about that field, so a schema can be adopted one field at a time.
 - **Link allowlists:** `allow_links_to = ["notes/**"]` in `[[rules.facts]]` reports every link to another file outside the globs. It requires no link, and ignores external URLs and broken links.
+- **Patterns in frontmatter:** `[[rules.pattern]]` searches the body only. `include_frontmatter = true` also searches the raw YAML between the `---` lines, including keys and comments, on its own: `^` matches at the start of each part, and no match spans both.
 - **Vocabulary:** an avoided spelling is not flagged inside a URL, with or without a scheme (`example.com/org/repo`), nor as one hyphen-joined part of an identifier (`tool-5-upgrade`). A spelling with a hyphen of its own, such as `e-mail`, is matched whole.
 
 **Heading anchors** follow `[settings] slugger` (`"gfm"` or `"toc"`). A trailing attribute list such as `{#intro}`, `{: #intro .chapter }` or `{.chapter title="Part one"}` is removed from visible text. Bare braces such as `{box}` stay visible. An explicit ID replaces the automatic anchor and consumes no suffix in either mode. HTML elements can also declare an `id`, and `<a>` can declare a `name`.
@@ -244,8 +275,8 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 - **Published links** use exact paths by default. With the settings above, `/about` and `/about.html` can resolve to `about.md`, and `/guide/` can resolve to the directory’s `index.md`. Existing files always win. Directories (including `/` under `root_link_base`) try only index filenames and remain valid without one. A trailing slash never selects a sibling file. Fallbacks try indexed files in order, match case exactly and apply once. Images, wikilinks and `file:` URLs keep their usual resolution.
 - **Generated targets** are lint-root-relative globs for build outputs. If a link, image or in-repo `file:` URL still has no target, only its original normalized path can match. Absent matches skip the missing-file error and provide no anchors or graph edges. Registry entries still need an existing file. Present files get normal checks. Git-ignored misses still produce `LNK001` with a hint to verify the build output.
 - **Schemes:** `external_schemes` replaces the default list and `extend_external_schemes` adds to it. An undeclared `scheme://` URL or one preceded by stray delimiters produces `LNK001` with the URL as written.
-- **Default ignores:** `.git`, `.doclint`, `node_modules`, `target`, `.venv`, `.venv-ci`, `dist`, `build`, `__pycache__`, and Obsidian's `.obsidian` and `.trash` are neither linted nor offered as wikilink targets. `ignore` replaces the list and `extend_ignore` adds to it. Set `respect_gitignore = true` (default `false`) to also exclude paths matched by `.gitignore`, `.git/info/exclude`, and global Git excludes when inside a Git repository; hidden dotfiles and `.ignore` files stay unaffected, and existing relative link targets on disk still resolve.
-- **`file:` URLs:** a link below a `file_url_roots` prefix is always checked (`LNK001`, `LNK002`); one below an `ignore_unmounted_file_urls` prefix is skipped; any other is `LNK003`. A prefix is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL that may name a host, and `file://host` alone exempts a whole host. Hosts and drive letters match in any case, the rest of the path exactly.
+- **Default ignores:** `node_modules` at any depth, and at the lint root `.git`, `.doclint`, `target`, `.venv`, `.venv-ci`, `dist`, `build`, `__pycache__`, and Obsidian's `.obsidian` and `.trash`, are neither linted nor offered as wikilink targets. `ignore` replaces the list and `extend_ignore` adds to it. Set `respect_gitignore = true` (default `false`) to also exclude paths matched by `.gitignore`, `.git/info/exclude`, and global Git excludes when inside a Git repository; hidden dotfiles and `.ignore` files stay unaffected, and existing relative link targets on disk still resolve.
+- **`file:` URLs:** a link below a `file_url_roots` prefix is always checked (`LNK001`, `LNK002`); one below an `ignore_unmounted_file_urls` prefix is skipped; any other is `LNK003`. Where `LNK003` is on, the verdict counts the skipped links (`84 links skipped`, `"skipped_links": 84` in JSON). A prefix is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL that may name a host, and `file://host` alone exempts a whole host. Hosts and drive letters match in any case, the rest of the path exactly.
 - **Rejected at config load:** a prefix that is relative, root-only, or holds `.`/`..`, a `?query`, a `#fragment`, a port, or user info, and one that starts with two separators (`//host/share`, `\\host\share`): write `file://host/share` for another host, or one leading `/` for a local directory.
 
 ## Tier 3 semantic checks

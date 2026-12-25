@@ -22,12 +22,14 @@ use crate::semantic::{
     self, AuthLoginOptions, AuthStatusOptions, ClientError, DecisionClient, Endpoint,
     EndpointError, RubricError, SemanticSetup, context::Context, rubric,
 };
+use crate::unused_config::UnusedConfig;
 use crate::workspace::{DiffScope, PathIndex, Selection, SelectionRequest};
 #[cfg(feature = "semantic")]
 use crate::workspace::{LoadedDocs, WorkspaceError};
 use crate::{Baseline, CheckError, CheckFailure, Collected, OutputFormat, deterministic};
 
-fn single_line(text: &str) -> String {
+/// Keeps `text` on one output line.
+pub(crate) fn single_line(text: &str) -> String {
     text.replace('\r', "\\r")
         .replace('\n', "\\n")
         .replace('\t', "\\t")
@@ -117,6 +119,10 @@ pub enum CheckMode {
         /// Whether `--list-files` was also given.
         list_files: bool,
     },
+    /// `--unused-config`: list the config entries that have no effect on the whole tree,
+    /// so it accepts neither [`CheckOptions::files`] nor [`CheckOptions::diff_base`].
+    /// Documents are checked only to judge `ignore_rules`, and no finding is reported.
+    UnusedConfig,
     /// Lint the targets.
     Lint {
         /// `--summary`: report counts and verdict without individual findings.
@@ -216,6 +222,11 @@ fn tier3_setup(mode: &CheckMode, flags: &Tier3Flags) -> Result<Option<SemanticSe
         .find_map(|(flag, value)| value.as_ref().and(Some(*flag)));
     let usage = |message: String| Err(CheckError(CheckFailure::Usage(message)));
     match (mode, flags.semantic, execution_flag) {
+        (CheckMode::UnusedConfig, semantic, flag) if semantic || flag.is_some() => usage(format!(
+            "`{}` cannot be combined with `--unused-config`: it judges the semantic rules \
+             by the documents they would run on, and sends nothing",
+            flag.unwrap_or("--semantic")
+        )),
         (CheckMode::ListFiles | CheckMode::Explain { .. }, _, Some(flag)) => usage(format!(
             "`{flag}` cannot be combined with `--list-files` or `--explain`: inspection \
              sends nothing and costs nothing"
@@ -252,6 +263,24 @@ fn tier3_setup(flags: &Tier3Flags) -> Result<(), CheckError> {
     Ok(())
 }
 
+/// Rejects a scope for a mode that judges the whole tree.
+fn require_whole_tree(options: &CheckOptions) -> Result<(), CheckError> {
+    if options.mode != CheckMode::UnusedConfig {
+        return Ok(());
+    }
+    let flag = if !options.files.is_empty() {
+        "--file"
+    } else if options.diff_base.is_some() {
+        "--diff-base"
+    } else {
+        return Ok(());
+    };
+    Err(CheckError(CheckFailure::Usage(format!(
+        "`{flag}` cannot be combined with `--unused-config`: an entry is unused only when \
+         it has no effect on the whole tree"
+    ))))
+}
+
 /// Rejects a file given as `ROOT`, naming the flags of the command that take one.
 fn require_directory(root: &Path, flags: &str) -> Result<(), CheckError> {
     if root.is_file() {
@@ -270,7 +299,9 @@ fn require_directory(root: &Path, flags: &str) -> Result<(), CheckError> {
 /// of the config below `root`. Inspection never touches a baseline.
 fn effective_baseline(mode: &CheckMode, policy: &CompiledPolicy, root: &Path) -> BaselineAction {
     match mode {
-        CheckMode::ListFiles | CheckMode::Explain { .. } => BaselineAction::None,
+        CheckMode::ListFiles | CheckMode::Explain { .. } | CheckMode::UnusedConfig => {
+            BaselineAction::None
+        }
         CheckMode::Lint { baseline, .. } => match (baseline, &policy.settings.baseline) {
             (BaselineAction::None, Some(path)) => BaselineAction::Read(root.join(path.as_path())),
             (action, _) => action.clone(),
@@ -296,6 +327,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     let setup = tier3_setup(&options.mode, &options.tier3)?;
     #[cfg(not(feature = "semantic"))]
     tier3_setup(&options.tier3)?;
+    require_whole_tree(options)?;
     require_directory(root, "`--file PATH`")?;
     let policy = CompiledPolicy::load(root, options.config.as_deref())?;
     let baseline = effective_baseline(&options.mode, &policy, root);
@@ -335,6 +367,18 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
                 explanation.to_text()
             }));
         }
+        CheckMode::UnusedConfig => {
+            selection.require_targets(&policy)?;
+            let unused = UnusedConfig::find(root, &policy, selection);
+            return Ok(CheckOutput {
+                stdout: if json {
+                    to_json(&unused)?
+                } else {
+                    unused.to_text()
+                },
+                exit: unused.verdict().to_exit_code(false),
+            });
+        }
         CheckMode::Lint {
             summary,
             deny_warnings,
@@ -343,7 +387,8 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     };
 
     // A scoped run may have nothing to do; a run of the whole tree never should.
-    if options.files.is_empty() && diff_base.is_none() {
+    let whole_tree = options.files.is_empty() && diff_base.is_none();
+    if whole_tree {
         selection.require_targets(&policy)?;
     }
 
@@ -373,7 +418,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     if let (BaselineAction::Write(path), true) = (&baseline, complete) {
         return Ok(success(collected.write_baseline(path, json)?));
     }
-    let report = collected.into_report(accepted);
+    let report = collected.into_report(accepted, whole_tree.then_some(&policy));
     Ok(CheckOutput {
         stdout: if json {
             report.to_json(summary)? + "\n"
@@ -638,10 +683,11 @@ pub(crate) fn collect_findings(
         std::mem::take(&mut selection.inventory),
         std::mem::take(&mut selection.unresolved),
     );
+    let checked = deterministic(policy, &selection, &index)?;
     #[cfg(feature = "semantic")]
-    let (mut docs, mut findings, excused) = deterministic(policy, &selection, &index)?;
+    let (mut docs, mut findings) = (checked.docs, checked.findings);
     #[cfg(not(feature = "semantic"))]
-    let (_, findings, excused) = deterministic(policy, &selection, &index)?;
+    let findings = checked.findings;
 
     #[cfg(feature = "semantic")]
     let semantic = match tier3 {
@@ -668,7 +714,8 @@ pub(crate) fn collect_findings(
     Ok(Collected {
         files: selection.targets.len(),
         findings,
-        excused,
+        excused: checked.excused,
+        skipped_links: checked.skipped_links,
         #[cfg(feature = "semantic")]
         semantic,
     }
@@ -748,19 +795,13 @@ impl<'a> Explanation<'a> {
         let targets = &selection.targets;
         // A count, and the counted paths themselves under `--list-files`.
         let counted = |paths: Vec<&'a RepoPath>| (paths.len(), list_files.then_some(paths));
-        let matching = |applies: &dyn Fn(&RepoPath) -> bool, paths: &'a [RepoPath]| {
-            counted(paths.iter().filter(|path| applies(path)).collect())
-        };
 
         let declared = policy.kinds.iter().map(|kind| (Some(kind), kind.scope));
         let kinds = declared
             .chain([(None, DocScope::Live)])
             .map(|(kind, scope)| {
                 let name = kind.map(|kind| kind.name.as_str());
-                let of_kind = |path: &RepoPath| {
-                    policy.for_doc(path).kind().map(|kind| kind.name.as_str()) == name
-                };
-                let (files, paths) = matching(&of_kind, targets);
+                let (files, paths) = counted(policy.documents_of_kind(kind, targets).collect());
                 KindRow {
                     kind: name,
                     scope,
@@ -774,29 +815,20 @@ impl<'a> Explanation<'a> {
             let frozen = info.id == RuleId::Builtin(BuiltinRule::Frz001);
             let mut custom_rules = policy.custom_rules.iter();
             let custom = custom_rules.find(|rule| rule.header().id.as_str() == info.id.as_str());
-            let applies = |path: &RepoPath| {
-                let doc = policy.for_doc(path);
-                match (info.id.as_builtin(), custom) {
-                    (Some(rule), _) => doc.builtin_applies(rule),
-                    (None, Some(rule)) => doc.custom_applies(rule),
-                    (None, None) => false,
-                }
-            };
             // `FRZ001` judges changed frozen paths, deleted ones included, not targets.
             let subjects = if frozen {
                 &selection.frozen_changed
             } else {
                 targets
             };
-            // A registry rule runs once on each index the selection selected, which
-            // under `--diff-base` need not be a target.
-            let (files, paths) = match custom {
-                Some(CustomRule::Registry(rule)) => {
-                    let selected = selection.registries.get(&rule.header.id);
-                    counted(selected.into_iter().flatten().collect())
+            let (files, paths) = counted(match (info.id.as_builtin(), custom) {
+                (Some(rule), _) => {
+                    let applies = |path: &&RepoPath| policy.for_doc(path).builtin_applies(rule);
+                    subjects.iter().filter(applies).collect()
                 }
-                _ => matching(&applies, subjects),
-            };
+                (None, Some(rule)) => selection.documents_of(policy, rule),
+                (None, None) => Vec::new(),
+            });
             let execution = match (custom, frozen && !has_diff) {
                 (Some(CustomRule::Semantic(rule)), _) => {
                     semantic_execution(rule, semantic, has_diff)

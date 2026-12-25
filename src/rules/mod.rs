@@ -691,7 +691,8 @@ impl<'a> DocContext<'a> {
 }
 
 /// Runs every applicable built-in rule over the loaded targets and the frozen change
-/// evidence of `selection`, returning the findings unsorted.
+/// evidence of `selection`, returning the findings unsorted beside how many links
+/// `settings.ignore_unmounted_file_urls` kept from `LNK003`.
 ///
 /// Broken frontmatter never suppresses body checks: every checker runs on every target.
 /// The only failure is a mapped external `file:` target whose existence cannot be
@@ -701,24 +702,27 @@ pub fn check_builtins(
     selection: &Selection,
     index: &PathIndex,
     docs: &LoadedDocs,
-) -> Result<Vec<Finding>, WorkspaceError> {
+) -> Result<(Vec<Finding>, usize), WorkspaceError> {
     let targets: Vec<_> = docs
         .targets()
         .map(|target| DocContext::new(policy, index, docs, target))
         .collect();
     let evidence = links::IgnoreEvidence::gather(index, &targets);
-    let per_doc: Vec<Result<Vec<Finding>, WorkspaceError>> = index.map_ordered(&targets, |ctx| {
+    let per_doc: Vec<Result<_, WorkspaceError>> = index.map_ordered(&targets, |ctx| {
         let mut findings = Vec::new();
         structure::check(ctx, &mut findings);
         frontmatter::check(ctx, &mut findings);
-        links::check(ctx, &evidence, &mut findings)?;
-        Ok(findings)
+        let skipped_links = links::check(ctx, &evidence, &mut findings)?;
+        Ok((findings, skipped_links))
     });
     let mut findings = frontmatter::frozen_changes(policy, &selection.frozen_changed);
-    for doc_findings in per_doc {
-        findings.extend(doc_findings?);
+    let mut skipped_links = 0;
+    for checked in per_doc {
+        let (doc_findings, doc_skipped) = checked?;
+        findings.extend(doc_findings);
+        skipped_links += doc_skipped;
     }
-    Ok(findings)
+    Ok((findings, skipped_links))
 }
 
 /// Most candidates one remedy lists.
