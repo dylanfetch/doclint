@@ -38,6 +38,7 @@ The commands, messages, and output are those of the Rust build. The inside is wr
 | `blood/workspace/` | `doclint.workspace` | The `Sources` and `Paths` services, the walk, the index, and link resolution | `src/workspace/` |
 | `blood/rules/` | `doclint.rules` | The rules and the linter that runs them | `src/rules/` |
 | `blood/semantic/` | `doclint.semantic` | Checks that ask a model | `src/semantic/` |
+| `blood/cli/` | `doclint.cli` | The commands, their reports, baselines, and `--unused-config` | `src/main.rs`, `src/native.rs`, `src/baseline.rs`, `src/unused_config.rs`, `src/init.rs` |
 
 ## Known differences
 
