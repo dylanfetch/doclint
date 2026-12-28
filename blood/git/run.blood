@@ -2,11 +2,11 @@
 namespace doclint.git
 
 /// `e` as Rust's `io::Error` displays it, such as `No such file or directory (os error 2)`.
-/// `std.sys` reports `EPERM` and `EACCES` as one kind, so both read as `EACCES`.
 pub fn io_text(e: std.sys.IoError) -> str {
     let code: i32 = match e.kind {
         .NotFound => std.os.ENOENT,
         .Denied => std.os.EACCES,
+        .NotPermitted => std.os.EPERM,
         .Exists => std.os.EEXIST,
         .NotDir => std.os.ENOTDIR,
         .IsDir => std.os.EISDIR,

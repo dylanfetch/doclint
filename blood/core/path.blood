@@ -82,19 +82,19 @@ pub fn RepoPath.dirs(p: RepoPath) -> Vec<view str> {
 
 /// Resolves `relative` against the directory that holds this file.
 pub fn RepoPath.resolve_relative(p: RepoPath, relative: view str) -> RepoPath fails { RepoPathError } {
-    normalize_segments(p.dirs(), relative)?
+    normalize_segments(move p.dirs(), relative)?
 }
 
 /// Resolves `relative` treating this path as a directory.
 pub fn RepoPath.join(p: RepoPath, relative: view str) -> RepoPath fails { RepoPathError } {
-    normalize_segments(doclint.text.pieces(p.raw, '/'), relative)?
+    normalize_segments(move doclint.text.pieces(p.raw, '/'), relative)?
 }
 
-priv fn normalize_segments(base: Vec<view str>, raw: view str) -> RepoPath fails { RepoPathError } {
+priv fn normalize_segments(move base: Vec<view str>, raw: view str) -> RepoPath fails { RepoPathError } {
     if raw.contains("\0") { fail .NullByte }
     let unified = raw.to_owned().replace("\\", "/")
     if unified.starts_with("/") || has_drive(unified) { fail .Absolute(raw.to_owned()) }
-    let segs: Vec<view str> = base.clone()
+    let segs = move base
     for seg in move doclint.text.pieces(unified, '/') {
         if seg.is_empty() || seg == "." { continue }
         if seg == ".." {

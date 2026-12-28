@@ -4,7 +4,7 @@ Package {
     name: "doclint"
     version: "0.3.0"
     entry: "doclint.main"
-    toolchain: "0.0.22"
+    toolchain: "0.0.25"
     deps: [
         Dep { name: "regex", source: .Blood }
         Dep { name: "toml", source: .Blood }
