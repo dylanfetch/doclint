@@ -179,6 +179,7 @@ test "malformed patches are rejected" {
 }
 
 test "OS errors read as Rust prints them" {
+    assert io_text(std.sys.io_of(1, "x")) == "Operation not permitted (os error 1)"
     assert io_text(std.sys.io_of(2, "x")) == "No such file or directory (os error 2)"
     assert io_text(std.sys.io_of(13, "x")) == "Permission denied (os error 13)"
     assert io_text(std.sys.io_of(40, "x")) == "Too many levels of symbolic links (os error 40)"
