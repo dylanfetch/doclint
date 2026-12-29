@@ -617,6 +617,9 @@ fn a_link_is_judged_once_when_either_of_its_ends_changed() {
             let mut run = lint(&tree, &config, &server, &SINCE_HEAD);
             let tones = run.lines().iter().filter(|l| l.starts_with("tone")).count();
             assert_eq!(tones, usize::from(source_changed), "{mode} {changed:?}");
+            assert!(run.report.outcome.is_complete(), "{mode} {changed:?}");
+            // The `doc` rule comes last, so its one request ends the full log.
+            assert_eq!(run.posts.len(), count, "{mode} {changed:?}");
             run.posts.truncate(expected.len());
             assert_eq!(judged_links(&run), expected, "{mode} {changed:?}");
         }
