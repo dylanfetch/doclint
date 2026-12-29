@@ -42,6 +42,18 @@ pub(super) enum UrlSkip {
     UrlsAndDomainPaths,
 }
 
+/// How a block of a [`Part`] is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Syntax {
+    Markdown,
+    Table,
+    /// Code or YAML, where no character is a Markdown marker, except the `>` that each
+    /// further line of a code block in this many quotes starts with.
+    Literal {
+        quotes: usize,
+    },
+}
+
 /// The body or the frontmatter of one document without its valid inline exceptions, so that
 /// adding one never changes what a regex matches on its line.
 pub(super) struct Part<'a> {
@@ -128,12 +140,26 @@ impl<'a> Part<'a> {
         starts.filter(|&start| start < self.text.len()).collect()
     }
 
-    /// `true` when the text at `offset` is no Markdown: code, or anything in the frontmatter.
-    pub(super) fn is_literal(&self, offset: usize) -> bool {
+    /// How the text at `offset` is written: as Markdown or literally.
+    pub(super) fn syntax(&self, offset: usize) -> Syntax {
         let parsed = &self.doc.parsed;
+        if self.range.start < parsed.body.start {
+            return Syntax::Literal { quotes: 0 };
+        }
         let at = self.range.start + self.written(offset);
         let mut code = parsed.code_blocks.iter().map(|block| &block.span.bytes);
-        self.range.start < parsed.body.start || code.any(|code| code.contains(&at))
+        if let Some(code) = code.find(|code| code.contains(&at)) {
+            let before = self.doc.source.get(..code.start).unwrap_or_default();
+            let line = before.rsplit('\n').next().unwrap_or_default();
+            return Syntax::Literal {
+                quotes: line.matches('>').count(),
+            };
+        }
+        if parsed.tables.iter().any(|table| table.contains(&at)) {
+            Syntax::Table
+        } else {
+            Syntax::Markdown
+        }
     }
 
     /// Offset in `text` of byte `written` of the written part.

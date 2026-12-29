@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::pattern::Part;
+use super::pattern::{Part, Syntax};
 use crate::workspace::LoadedDoc;
 
 /// Sentences the changed documents held before the change, as [`normalized`] text.
@@ -43,14 +43,22 @@ pub(super) fn of(part: &Part<'_>) -> Vec<Sentence> {
     for block in cuts.windows(2) {
         let &[start, end] = block else { continue };
         let block = text.get(start..end).unwrap_or_default();
-        // In code and YAML, a `#` or `-` is no Markdown marker.
-        let is_literal = part.is_literal(start);
-        let skipped = if is_literal { 0 } else { markers_len(block) };
+        let syntax = part.syntax(start);
+        let skipped = match syntax {
+            Syntax::Literal { quotes } if text[..start].ends_with('\n') => {
+                quotes_len(block, quotes)
+            }
+            Syntax::Literal { .. } => 0,
+            Syntax::Markdown | Syntax::Table => markers_len(block),
+        };
         let mut range_start = start + (block.len() - block.trim_start().len());
         let mut from = start + skipped;
         let is_heading = headings.contains(&start);
-        if from == end && range_start < end {
-            if !is_heading {
+        if from == end {
+            // An empty item or heading has no text on the line of its marker.
+            if block.contains('\n') || is_heading {
+                markers = None;
+            } else if range_start < end {
                 markers.get_or_insert(range_start);
             }
             continue;
@@ -66,8 +74,8 @@ pub(super) fn of(part: &Part<'_>) -> Vec<Sentence> {
             .filter(|rest| !rest.trim().is_empty())
         {
             let len = sentence_len(rest);
-            let normalized = normalized(&rest[..len], is_literal);
-            if !is_table_line(&normalized) || is_literal {
+            let normalized = normalized(&rest[..len]);
+            if syntax != Syntax::Table || !is_table_line(&normalized) {
                 let range =
                     markers.take().unwrap_or(range_start)..from + rest[..len].trim_end().len();
                 found.push(Sentence { range, normalized });
@@ -123,6 +131,18 @@ fn markers_len(block: &str) -> usize {
     block.len() - rest.len()
 }
 
+/// Bytes of up to `quotes` quote markers that the code line `line` starts with.
+fn quotes_len(line: &str, quotes: usize) -> usize {
+    let mut rest = line;
+    for _ in 0..quotes {
+        let Some(after) = rest.trim_start().strip_prefix('>') else {
+            break;
+        };
+        rest = after;
+    }
+    line.len() - rest.len()
+}
+
 /// `text` after the one block marker it starts with.
 fn without_marker(text: &str) -> Option<&str> {
     if let Some(after) = text.strip_prefix('>') {
@@ -166,11 +186,10 @@ fn sentence_len(text: &str) -> usize {
     text.len()
 }
 
-/// `sentence` on one line, without the quote marker of each further line unless it
-/// `is_literal`.
-fn normalized(sentence: &str, is_literal: bool) -> String {
+/// `sentence` on one line, without the quote marker of each further line.
+fn normalized(sentence: &str) -> String {
     let lines = sentence.lines().enumerate().map(|(number, line)| {
-        if number == 0 || is_literal {
+        if number == 0 {
             line
         } else {
             line.trim_start_matches(|c: char| c == '>' || c.is_whitespace())
@@ -241,6 +260,13 @@ mod tests {
                 "```sh\nrun a\nrun b\n```\n",
                 &["```sh", "run a", "run b", "```"],
             ),
+            // Code in a quote is the same code, and keeps a `>` of its own.
+            (
+                "> ```sh\n> run\n>\n> > out\n> ```\n",
+                &["```sh", "run", "> out", "```"],
+            ),
+            // Outside a table, its delimiters are text.
+            ("|---|\n", &["|---|"]),
             ("第一。第二！\n", &["第一。", "第二！"]),
             ("a\n\n---\n\n...\n", &["a", "---", "..."]),
         ] {
@@ -250,8 +276,9 @@ mod tests {
 
     #[test]
     fn frontmatter_lines_end_a_sentence_and_ranges_point_at_the_text() {
-        let doc =
-            doc("---\na: x\nb: y. Z\n# c\n---\n-  Never *push*. Go.\n\n1. loose\n\n2. item\n");
+        let doc = doc(
+            "---\na: x\nb: y. Z\n# c\n---\n-  Never *push*. Go.\n\n1. loose\n\n2. item\n\n-\n\nText\n",
+        );
         let front = Part::frontmatter(&doc).expect("frontmatter");
         let lines: Vec<String> = of(&front).into_iter().map(|line| line.normalized).collect();
         assert_eq!(lines, ["a: x", "b: y.", "Z", "# c"]);
@@ -260,6 +287,9 @@ mod tests {
         let found = of(&body);
         let found: Vec<&str> = found.into_iter().map(|it| &body.text()[it.range]).collect();
         // Markers belong to the first sentence, so a match on them alone counts.
-        assert_eq!(found, ["-  Never *push*.", "Go.", "1. loose", "2. item"]);
+        assert_eq!(
+            found,
+            ["-  Never *push*.", "Go.", "1. loose", "2. item", "Text"]
+        );
     }
 }
