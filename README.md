@@ -118,7 +118,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | `--summary` | Print only the counts and the verdict |
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
-| `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on an unchanged index when a file or directory that index must list changed |
+| `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on an unchanged index when a file or directory that index must list changed. `[[rules.pattern]]` rules with `only_new_text` run only with this flag |
 | `--write-baseline PATH` | Record every current finding in `PATH` and exit `0`; no baseline is read |
 | `--baseline PATH` | Hide the findings recorded in `PATH`, instead of the configured `[settings] baseline`; only new findings are reported and decide the verdict |
 | `--list-files` | Print the files that would be linted, without parsing them; an index that only a registry rule checks is shown by `--explain` instead |
@@ -140,8 +140,8 @@ The result is the full check report even for warnings or failures. Errors have t
 - **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files`, `--explain`, and `--unused-config` never open a baseline.
 - **After adding an [inline exception](#inline-exceptions)** for a finding the baseline already records, delete its line from the baseline. The spare record would otherwise hide the next identical finding.
 - **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (17 files, 0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. Without a baseline the count is absent.
-- **Stale entries:** `3 stale` after that count (`"stale": 3` in JSON) means that three lines of the baseline hid nothing, because the finding was fixed, its file is gone, or its rule is off. It never changes the verdict. Only a check without `--file` and `--diff-base` counts them, and it leaves out lines of `FRZ001` and of `[[rules.semantic]]` rules, which it may not have evaluated.
-- **To remove stale entries,** write a second baseline to another path and list the lines that only the current one has. Delete those lines from the current baseline, but keep the ones of `FRZ001` and of semantic rules. Do not write over the current file: that drops the lines you should keep and accepts every new finding.
+- **Stale entries:** `3 stale` after that count (`"stale": 3` in JSON) means that three lines of the baseline hid nothing, because the finding was fixed, its file is gone, or its rule is off. It never changes the verdict. Only a check without `--file` and `--diff-base` counts them, and it leaves out lines of `FRZ001`, of `[[rules.semantic]]` rules, and of pattern rules with `only_new_text`, which it may not have evaluated.
+- **To remove stale entries,** write a second baseline to another path and list the lines that only the current one has. Delete those lines from the current baseline, but keep the ones of those rules. Do not write over the current file: that drops the lines you should keep and accepts every new finding.
 
   ```bash
   fresh=$(mktemp) && doclint check --write-baseline "$fresh" &&
@@ -164,7 +164,7 @@ To judge `ignore_rules`, `doclint` checks the documents without the entries. Inl
 
 An entry can be there on purpose, for example in a config that several repositories share, so read the remedy before you remove one. A rule that `select` or `ignore_rules` turns off is not reported.
 
-An entry that cannot be judged is listed as not checked, and does not change the exit code. That happens to an `extend_ignore` or `prefix_roots` entry when a directory is unreadable, and to an `ignore_rules` entry when the check without it fails, or when it turns off `FRZ001` or a `[[rules.semantic]]` rule that is otherwise on for a kind of document the entry covers. The `files` of a semantic rule are not considered there, because a wrong answer could lead to paid requests.
+An entry that cannot be judged is listed as not checked, and does not change the exit code. That happens to an `extend_ignore` or `prefix_roots` entry when a directory is unreadable, and to an `ignore_rules` entry when the check without it fails, or when it turns off `FRZ001`, a `[[rules.semantic]]` rule, or a pattern rule with `only_new_text` that is otherwise on for a kind of document the entry covers. The `files` of a semantic rule are not considered there, because a wrong answer could lead to paid requests.
 
 With `--format json` the output is `{"targets": 17, "unused": [...]}`. Every entry has `key`, `reason`, and `remedy`, and where they apply `name` (the kind or rule ID) and `value` (the glob, prefix, or rule selector). `unchecked` is a list of the same shape for the entries that could not be judged, and is absent when there are none.
 
@@ -187,11 +187,11 @@ See the [changelog](CHANGELOG.md).
 - **`EXC001` warns** about an exception that is malformed or excuses nothing. It cannot be excused itself.
 - **Not document content:** no rule reads a valid exception, so its reason may contain any text and `STR003` does not report it. The one exception is a `[[rules.semantic]]` rule with `mode = "diff"`, which sends the Git hunks as they are.
 - **IDs stay last:** a heading's `{#id}` and a block's `^id` count only at the end of their line, for renderers too. Put the comment on its own line there.
-- **Limits:** findings without a line and findings in frontmatter cannot be excused, nor can `[[rules.semantic]]` rules or the first body row of a table. Use `exclude`, `ignore_rules`, or a baseline there.
+- **Limits:** findings without a line and findings in frontmatter cannot be excused, nor can `[[rules.semantic]]` rules, pattern rules with `only_new_text`, or the first body row of a table. Use `exclude`, `ignore_rules`, or a baseline there.
 
 ### Custom rule text
 
-Every `[[rules.*]]` table takes three optional texts. `description` is the rule's one-line summary in `doclint rules` and `--explain` and never appears in a finding. `message` and `remedy` replace the text of every finding of the rule with a fixed string, so leave them out to keep the per-finding wording, which names the offending path, text, or check. Without a `description`, the summary is the `message`, or else generated from the rule's keys.
+Every `[[rules.*]]` table takes three optional texts. `description` is the rule's one-line summary in `doclint rules` and `--explain` and never appears in a finding. `message` and `remedy` replace the text of every finding of the rule with a fixed string, so leave them out to keep the per-finding wording, which names the offending path, text, or check. Pattern rules with `only_new_text` and semantic `diff` rules still quote the new text after a `message`. Without a `description`, the summary is the `message`, or else generated from the rule's keys.
 
 ```toml
 [[rules.registry]]
@@ -279,6 +279,82 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 - **`file:` URLs:** a link below a `file_url_roots` prefix is always checked (`LNK001`, `LNK002`); one below an `ignore_unmounted_file_urls` prefix is skipped; any other is `LNK003`. Where `LNK003` is on, the verdict counts the skipped links (`84 links skipped`, `"skipped_links": 84` in JSON). A prefix is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL that may name a host, and `file://host` alone exempts a whole host. Hosts and drive letters match in any case, the rest of the path exactly.
 - **Rejected at config load:** a prefix that is relative, root-only, or holds `.`/`..`, a `?query`, a `#fragment`, a port, or user info, and one that starts with two separators (`//host/share`, `\\host\share`): write `file://host/share` for another host, or one leading `/` for a local directory.
 
+### Checks for new text
+
+`only_new_text = true` on a `[[rules.pattern]]` table reports only sentences added since `--diff-base`, such as the ones a branch adds. The rule can then look for words that are common in the older text, without a baseline. The finding quotes the sentence, also after a `message` of your own.
+
+- **New** means that no linted document changed since the diff base had the sentence before, deleted and renamed documents included. Editing, rewrapping, or moving the text around a sentence does not report it. Rewording it does.
+- **Without `--diff-base`** the rule does not run. The [in-memory check](#checking-a-draft-in-memory) has no diff, so it never runs there.
+- **To accept a finding,** merge it: the next diff base has the sentence. An inline exception would be left over after that, so `EXC001` reports one for such a rule.
+
+The recipes below warn about text that coding agents often add without being asked: standing rules made from a one-off instruction, credits such as `(operator, 2026-05-01)` that make a rule look approved, and notes that something was removed. All of these are sometimes right, so they only warn. Run them as a separate step, `doclint check --diff-base origin/main`, if your main check uses `--deny-warnings`. The wording of `remedy` matters: agents that were asked "does the user want this?" always answered yes.
+
+```toml
+[[rules.pattern]]
+id = "new-standing-rule"
+files = ["**/{AGENTS,CLAUDE,GEMINI,SKILL}.md"]
+pattern = '''(?im)\b(?:must|never|always|do not|don't|cannot|only)\b|^[ \t]*[-*][ \t]+(?:\*\*)?no\b'''
+only_new_text = true
+severity = "warning"
+message = "this change adds a standing rule that every later agent will follow"
+remedy = "Keep the line only if the user's message says to add a rule or names this file. \"Don't do X\" is an instruction for this task, not a request for a rule, even when the user has said it before. Otherwise delete the line and offer it in your reply, in one sentence."
+
+[[rules.pattern]]
+id = "signed-rule"
+pattern = '''(?i)\([^()\n]*\b(?:owner|operator|user|maintainer)\b[^()\n]*\b\d{4}-\d{2}-\d{2}\b[^()\n]*\)'''
+only_new_text = true
+severity = "warning"
+message = "this change credits a person and a date, which makes the text look approved"
+remedy = "Delete the credit; Git records who changed the text and when. Keep it only if the user's message asks for it."
+
+[[rules.pattern]]
+id = "removal-note"
+exclude = [
+  "**/*{CHANGELOG,HISTORY,RELEASE,UPGRAD,MIGRAT}*",
+  "**/*{changelog,history,release,upgrad,migrat}*",
+  "**/{changelogs,releases,migrations}/**",
+]
+pattern = '''(?imx)
+  \b(?:was|were|has\ been|have\ been)\s+(?:\w+ly\s+)?(?:removed|retired|deleted|dropped|reverted|discontinued)\b
+| \b(?:is|are)\s+(?:now\s+)?(?:retired|discontinued)\b
+| \([^()\n]*\b(?:removed|retired|deleted|dropped|reverted|discontinued)\b[^()\n]*\)
+| ^[^.\n]{0,60}\bremoved\.?[ \t]*\|?$
+| \bno\ longer\s+(?:used|supported|needed|available|read|runs?)\b
+| \b(?:it|they|we|this|that|which|there)\s+used\ to\b
+| ^[^\w\n]*(?:previously|formerly)\b
+| ~~\w'''
+only_new_text = true
+severity = "warning"
+message = "this change says that something is gone"
+remedy = "Delete the sentence, so the page describes only what exists now; Git keeps the history. Keep it only if the user's message asks for a note about the removal, or the page is a changelog or upgrade notes."
+```
+
+The removal patterns also match ordinary sentences, such as "the lock was removed by the job". On public repositories, about one hit in four was a real note, so expect to dismiss some. Leave out documents that describe the past, such as decision records, with `exclude`.
+
+Some additions have no telling word: "Commit related changes together." is a new rule, and "There is no rival city." may be a removal note. A [semantic](#tier-3-semantic-checks) `diff` rule can judge those. It needs `--semantic`, a `--model`, and a budget, and its finding quotes the first lines the change adds.
+
+```toml
+[[rules.semantic]]
+id = "adds-standing-rule"
+files = ["**/{AGENTS,CLAUDE,GEMINI,SKILL}.md"]
+mode = "diff"
+severity = "warning"
+
+[rules.semantic.criteria]
+true = "The added lines give people or agents a standing instruction they must follow from now on, or make an existing one stricter: a new must, never, always, only, or do-not."
+false = "The added lines state facts about how the software behaves, or they remove, move, or relax instructions. No new obligation or prohibition for people or agents appears."
+
+[[rules.semantic]]
+id = "adds-removal-note"
+exclude = ["**/*{CHANGELOG,changelog,release,upgrad,migrat}*"]
+mode = "diff"
+severity = "warning"
+
+[rules.semantic.criteria]
+true = "The added lines tell the reader about something this project removed, reverted, or decided against: that it is gone, retired, no longer done, or must not come back. A reader who never saw the old version gains nothing from them."
+false = "The added lines describe how things work now. They may describe a program that deletes or removes things, list a removal in a changelog, or warn users about something deprecated that still works. Lines that only disappear are also fine."
+```
+
 ## Tier 3 semantic checks
 
 `doclint check --semantic --model ID` also evaluates every `[[rules.semantic]]` rule. Each rule asks a decision model one yes/no question, given by its contrastive `criteria = { true = "...", false = "..." }`, about one input at a time. A score of at least `0.5` is the defect and becomes a finding under the rule's `id` and `severity`, in the same report and baseline flow as every other finding. Without `--semantic` nothing is sent and no key is read.
@@ -286,7 +362,7 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 | Mode | One request holds | Finding |
 | --- | --- | --- |
 | `doc` | The whole document, frontmatter included | On the document |
-| `diff` | One changed hunk since `--diff-base` (committed, staged, unstaged, or untracked); skipped without `--diff-base` | On the document, identified by the hunk's content |
+| `diff` | One changed hunk since `--diff-base` (committed, staged, unstaged, or untracked); skipped without `--diff-base` | On the document, quoting the first added lines, identified by the hunk's content |
 | `linked_pair` | The document and one document it links to, once per linked document, narrowed by `targets` | At the first link, identified by the linked path |
 | `shared_entity_pair` | Two matched documents whose `entity_field` holds the same scalar of the same YAML type | On the first of the two that is being linted, identified by the other path |
 | `claim_citation` | One paragraph or list item and one document it links to, narrowed by `targets` | At the paragraph or list item, identified by a digest of its text and the cited path |

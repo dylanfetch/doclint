@@ -35,6 +35,27 @@ pub struct LoadedDoc {
 }
 
 impl LoadedDoc {
+    /// Parses `source` as the document at `path`, without resolving its links.
+    pub(crate) fn unlinked(path: &RepoPath, mut source: String, policy: &CompiledPolicy) -> Self {
+        let settings = &policy.settings;
+        let mut parsed = ParsedDoc::parse_with(
+            &source,
+            MarkdownOptions {
+                dialect: settings.slugger,
+                duplicates: settings.duplicate_heading_slugs,
+                admonition_tabs: settings.admonition_tab_files.is_match(path),
+                jsx_components: settings.jsx_component_files.is_match(path),
+            },
+        );
+        let exceptions = exceptions::extract(&mut source, &mut parsed, policy);
+        Self {
+            source,
+            parsed,
+            links: Vec::new(),
+            exceptions,
+        }
+    }
+
     /// `true` when an inline exception hides a finding of `rule` at `position`.
     pub fn excuses(&self, rule: &str, position: Position) -> bool {
         exceptions::excused(&self.exceptions, rule, position)
@@ -45,6 +66,9 @@ impl LoadedDoc {
         exceptions::valid_bytes(&self.exceptions)
     }
 }
+
+/// Text the changed documents had at the merge base of `--diff-base`.
+pub(crate) type BaseTexts = BTreeMap<RepoPath, String>;
 
 /// Parsed lint targets plus the extra documents a command loaded on demand.
 #[derive(Debug, Clone)]
@@ -425,23 +449,7 @@ fn load_doc(
     index: &PathIndex,
     policy: &CompiledPolicy,
 ) -> Result<LoadedDoc, WorkspaceError> {
-    let mut source = index.read_text(path)?;
-    let settings = &policy.settings;
-    let mut parsed = ParsedDoc::parse_with(
-        &source,
-        MarkdownOptions {
-            dialect: settings.slugger,
-            duplicates: settings.duplicate_heading_slugs,
-            admonition_tabs: settings.admonition_tab_files.is_match(path),
-            jsx_components: settings.jsx_component_files.is_match(path),
-        },
-    );
-    let exceptions = exceptions::extract(&mut source, &mut parsed, policy);
-    let links = resolve_links(path, &parsed, index, policy)?;
-    Ok(LoadedDoc {
-        source,
-        parsed,
-        links,
-        exceptions,
-    })
+    let mut doc = LoadedDoc::unlinked(path, index.read_text(path)?, policy);
+    doc.links = resolve_links(path, &doc.parsed, index, policy)?;
+    Ok(doc)
 }

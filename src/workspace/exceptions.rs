@@ -37,7 +37,7 @@ pub struct InlineException {
 /// One rule excused on one line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Excuse {
-    /// The excused rule: known, deterministic, and not `EXC001`.
+    /// The excused rule: known, deterministic, not limited to new text, and not `EXC001`.
     pub rule: RuleId,
     /// The next line with content, or `None` when the document ends first.
     pub line: Option<NonZeroUsize>,
@@ -56,6 +56,8 @@ pub enum Defect {
     UnknownRule(String),
     /// A `[[rules.semantic]]` rule, which an ordinary check does not run.
     SemanticRule(String),
+    /// A pattern rule with `only_new_text`, which stops reporting a text once it is merged.
+    NewTextRule(String),
     /// `EXC001` itself.
     OwnRule,
     /// The comment does not end on the line it starts on.
@@ -83,6 +85,13 @@ impl fmt::Display for Defect {
                 write!(
                     f,
                     "`{id}` is a semantic rule, which only a baseline can accept"
+                )
+            }
+            Self::NewTextRule(id) => {
+                write!(
+                    f,
+                    "`{id}` checks only new text, so the comment would be left over after the \
+                     merge"
                 )
             }
             Self::OwnRule => write!(f, "`{}` cannot be excused", BuiltinRule::Exc001),
@@ -275,6 +284,7 @@ fn parse(comment: &str, place: &Place<'_>, policy: &CompiledPolicy) -> Result<Ru
     let mut rules = policy.custom_rules.iter();
     match rules.find(|rule| rule.header().id.as_str() == id) {
         Some(CustomRule::Semantic(_)) => Err(Defect::SemanticRule(id.to_owned())),
+        Some(rule) if rule.checks_only_new_text() => Err(Defect::NewTextRule(id.to_owned())),
         Some(rule) => Ok(rule.header().id.clone().into()),
         None => Err(Defect::UnknownRule(id.to_owned())),
     }

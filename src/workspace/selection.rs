@@ -51,6 +51,15 @@ impl DiffScope {
         }
     }
 
+    /// Object IDs of what the changed paths held at the merge base.
+    #[cfg(feature = "native")]
+    pub(crate) const fn base_blobs(&self) -> Option<&BTreeMap<RepoPath, String>> {
+        match self {
+            Self::NotRequested => None,
+            Self::Changed(changed) => Some(&changed.base_blobs),
+        }
+    }
+
     /// Changed paths where a submodule was added or removed.
     fn submodules(&self) -> &[RepoPath] {
         match self {
@@ -80,6 +89,9 @@ pub struct Selection {
     /// Changed paths of `frozen` scope inside the `--file` scope, sorted. Deleted and
     /// renamed-away paths stay listed, and whether `FRZ001` is enabled plays no part.
     pub frozen_changed: Vec<RepoPath>,
+    /// Changed paths a check without `--file` would lint, sorted, deleted and renamed-away
+    /// ones included: the documents whose earlier text `only_new_text` rules compare with.
+    pub changed_documents: Vec<RepoPath>,
     /// Indexes each `[[rules.registry]]` rule is evaluated on, once each and in path
     /// order. A rule without a selected index is absent.
     ///
@@ -169,6 +181,12 @@ impl Selection {
             })
             .cloned()
             .collect();
+        let changed_documents = changed
+            .iter()
+            .flatten()
+            .filter(|path| settings.is_included(path) && !gitignored.contains(**path))
+            .map(|&path| path.clone())
+            .collect();
         // Not intersected with the inventory, so deleted frozen files stay reportable.
         let frozen_changed = changed
             .iter()
@@ -194,6 +212,7 @@ impl Selection {
             targets,
             diff,
             frozen_changed,
+            changed_documents,
             registries,
         }
     }

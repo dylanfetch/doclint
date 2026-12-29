@@ -57,7 +57,7 @@ pub fn check_memory(
     );
     selection.require_targets(&policy)?;
     let index = PathIndex::memory(files, std::mem::take(&mut selection.inventory));
-    let checked = deterministic(&policy, &selection, &index)?;
+    let checked = deterministic(&policy, &selection, &index, None)?;
     Ok(Collected {
         files: selection.targets.len(),
         findings: checked.findings,

@@ -351,7 +351,7 @@ fn findings(root: &Path, policy: &CompiledPolicy) -> Result<Vec<Finding>, String
         std::mem::take(&mut selection.inventory),
         std::mem::take(&mut selection.unresolved),
     );
-    let checked = deterministic(policy, &selection, &index).map_err(|err| err.to_string())?;
+    let checked = deterministic(policy, &selection, &index, None).map_err(|err| err.to_string())?;
     Ok(checked.findings)
 }
 

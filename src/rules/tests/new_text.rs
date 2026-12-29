@@ -1,0 +1,228 @@
+//! `[[rules.pattern]]` with `only_new_text`, and the README recipes that use it.
+
+use super::{memory_report, try_lint};
+use crate::config::CompiledPolicy;
+use crate::diagnostic::Finding;
+use crate::testutil::TempTree;
+use crate::workspace::{Selection, SelectionRequest};
+
+const RULE: &str = "[[rules.pattern]]\nid = 'strict'\npattern = '(?i)\\b(must|never)\\b'\n\
+                    only_new_text = true\n";
+
+/// Tree whose `base` tag holds `documents`.
+fn repo(name: &str, documents: &[(&str, &str)]) -> TempTree {
+    let tree = TempTree::repo(name);
+    for (path, text) in documents {
+        tree.write(path, text);
+    }
+    tree.commit_all("base");
+    tree.git(&["tag", "base"]);
+    tree
+}
+
+/// Location and identity of every finding since `base`.
+fn found(tree: &TempTree, config: &str) -> Vec<String> {
+    let lines = try_lint(tree, config, Some("base")).expect("lint");
+    let place = |line: String| line.split(" => ").next().unwrap_or_default().to_owned();
+    lines.into_iter().map(place).collect()
+}
+
+/// Every message since `base`.
+fn messages(tree: &TempTree, config: &str) -> Vec<String> {
+    let policy = CompiledPolicy::compile(config, tree.path()).expect("valid config");
+    let request = SelectionRequest {
+        files: &[],
+        diff_base: Some("base"),
+    };
+    let selection = Selection::select(tree.path(), &policy, request).expect("selection");
+    let collected = crate::native::collect_findings(
+        tree.path(),
+        &policy,
+        selection,
+        #[cfg(feature = "semantic")]
+        None,
+    )
+    .expect("lint");
+    let findings = collected.findings.into_iter();
+    findings.map(|finding| finding.message).collect()
+}
+
+#[test]
+fn only_sentences_added_since_the_diff_base_are_reported() {
+    let old = "# Guide\n\nYou must test. Old text here. You must never\npush alone.\n\n\
+               - Never skip.\n- Second.\n";
+    let tree = repo("new-text", &[("a.md", old), ("same.md", "Never.\n")]);
+
+    // An edit in the same paragraph, a rewrap, a bullet turned into a numbered item in
+    // quotes, and new text without a match.
+    tree.write(
+        "a.md",
+        "# Guide\n\nYou must test. New text here. You must\nnever push alone.\n\n\
+         > 1. Never skip.\n> 2. Third.\n",
+    );
+    assert_eq!(found(&tree, RULE), [""; 0]);
+
+    // Two matches in one new sentence are one finding, at the first match.
+    tree.write(
+        "a.md",
+        "# Guide\n\nYou must test. It must\nnever fail. Old text here.\n\n- Never skip!\n",
+    );
+    let expected = [
+        "strict a.md:3:19 match:It must never fail.",
+        "strict a.md:6:3 match:Never skip!",
+    ];
+    assert_eq!(found(&tree, RULE), expected);
+    // Staged and committed text counts the same.
+    tree.git(&["add", "."]);
+    assert_eq!(found(&tree, RULE), expected);
+    tree.commit_all("change");
+    assert_eq!(found(&tree, RULE), expected);
+    // Without a diff base the rule does not run.
+    assert_eq!(try_lint(&tree, RULE, None).expect("lint"), [""; 0]);
+    let in_memory = memory_report(&[("a.md", "Never.\n")], RULE);
+    assert_eq!(in_memory.findings(), []);
+}
+
+#[test]
+fn moved_text_is_known_and_text_from_an_unlinted_file_is_new() {
+    let tree = repo(
+        "new-text-moved",
+        &[
+            ("a.md", "You must test.\n"),
+            ("gone.md", "Never skip.\n"),
+            ("private/b.md", "You must hide.\n"),
+            ("notes.txt", "You must note.\n"),
+        ],
+    );
+    tree.git(&["rm", "--quiet", "gone.md", "private/b.md", "notes.txt"]);
+    tree.write(
+        "new.md",
+        "Never skip. You must hide. You must note. You must add.\n",
+    );
+    let config = format!("[settings]\nextend_ignore = ['private/**']\n\n{RULE}");
+    assert_eq!(
+        found(&tree, &config),
+        [
+            "strict new.md:1:17 match:You must hide.",
+            "strict new.md:1:32 match:You must note.",
+            "strict new.md:1:47 match:You must add.",
+        ]
+    );
+}
+
+#[test]
+fn skipped_text_and_frontmatter_follow_the_keys_of_the_rule() {
+    let tree = repo("new-text-skips", &[("a.md", "Text.\n")]);
+    tree.write(
+        "a.md",
+        "---\nnote: old\nrule: You must ask.\n---\nText. `must`\n\n```sh\nmust run\n```\n\n\
+         [x](https://example.com/never/must)\n",
+    );
+    assert_eq!(found(&tree, RULE), [""; 0]);
+    let all = "include_frontmatter = true\nexclude_code_blocks = false\n";
+    assert_eq!(
+        found(&tree, &format!("{RULE}{all}")),
+        [
+            "strict a.md:3:11 match:rule%3A You must ask.",
+            "strict a.md:8:1 match:must run",
+        ]
+    );
+}
+
+#[test]
+fn a_finding_quotes_the_sentence_after_either_message() {
+    let tree = repo("new-text-quote", &[("a.md", "Text.\n")]);
+    tree.write(
+        "a.md",
+        format!("Never\nskip.\n\nNever {}.\n", "x".repeat(300)),
+    );
+    let long = format!("Never {}…", "x".repeat(194));
+    assert_eq!(
+        messages(&tree, RULE),
+        [
+            "new text matches the forbidden pattern `(?i)\\b(must|never)\\b`: \"Never skip.\""
+                .to_owned(),
+            format!("new text matches the forbidden pattern `(?i)\\b(must|never)\\b`: \"{long}\""),
+        ]
+    );
+    assert_eq!(
+        messages(&tree, &format!("{RULE}message = 'A new rule.'\n")),
+        [
+            "A new rule: \"Never skip.\"".to_owned(),
+            format!("A new rule: \"{long}\"")
+        ]
+    );
+}
+
+#[test]
+fn an_inline_exception_for_new_text_is_refused() {
+    let comment = "<!-- doclint-disable-next-line strict -- why -->\n";
+    let report = memory_report(&[("a.md", &format!("{comment}Never.\n"))], RULE);
+    let messages: Vec<&str> = report.findings().iter().map(Finding::message).collect();
+    assert_eq!(
+        messages,
+        [
+            "malformed exception: `strict` checks only new text, so the comment would be left \
+             over after the merge"
+        ]
+    );
+}
+
+/// TOML blocks of the README section on new text: the pattern recipes, then the semantic
+/// ones.
+fn recipes() -> Vec<&'static str> {
+    let readme = include_str!("../../../README.md");
+    let section = readme.split("### Checks for new text\n").nth(1);
+    let section = section.and_then(|rest| rest.split("\n## ").next());
+    let blocks = section.expect("section").split("```toml\n").skip(1);
+    blocks
+        .filter_map(|block| block.split("```").next())
+        .collect()
+}
+
+#[test]
+fn the_readme_recipes_flag_seeded_text_and_pass_ordinary_text() {
+    let recipes = recipes();
+    let tree = repo(
+        "new-text-recipes",
+        &[
+            ("AGENTS.md", "# Guide\n\n- Never push to main.\n"),
+            ("docs/status.md", "# Status\n\nThe old tool was removed.\n"),
+            ("CHANGELOG.md", "# Changes\n"),
+        ],
+    );
+    tree.write(
+        "AGENTS.md",
+        "# Guide\n\n- Never push to main.\n- **Never** back up the database locally. \
+         (operator, 2026-05-01)\n- No local dumps.\n- Backups run in the cloud (see `never`).\n",
+    );
+    tree.write(
+        "docs/status.md",
+        "# Status\n\nThe old tool was removed. Local backups were removed. Exports used to \
+         run nightly, and it used to fail.\n\n- ~~Nightly export~~\n- Local dumps removed\n\
+         - The nightly job (retired in May)\n\nThe command removes old files. This key is used \
+         to sign. There are no limits.\n",
+    );
+    tree.write(
+        "CHANGELOG.md",
+        "# Changes\n\n- Local backups were removed.\n",
+    );
+    let found = found(&tree, recipes[0]);
+    assert_eq!(
+        found,
+        [
+            "new-standing-rule AGENTS.md:4:5 match:**Never** back up the database locally. \
+             (operator, 2026-05-01)",
+            "signed-rule AGENTS.md:4:43 match:**Never** back up the database locally. \
+             (operator, 2026-05-01)",
+            "new-standing-rule AGENTS.md:5:3 match:No local dumps.",
+            "removal-note docs/status.md:3:41 match:Local backups were removed.",
+            "removal-note docs/status.md:3:88 match:Exports used to run nightly, and it used to \
+             fail.",
+            "removal-note docs/status.md:5:3 match:~~Nightly export~~",
+            "removal-note docs/status.md:6:3 match:Local dumps removed",
+            "removal-note docs/status.md:7:19 match:The nightly job (retired in May)",
+        ]
+    );
+    CompiledPolicy::compile(recipes[1], tree.path()).expect("semantic recipes");
+}

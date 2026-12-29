@@ -413,6 +413,54 @@ fn changed_files_union_all_four_sources_with_deletions_and_renames() {
 }
 
 #[test]
+fn base_blobs_hold_what_each_changed_file_was_at_the_merge_base() {
+    let repo = changed_repo("git-base-blobs");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("kept.md", repo.path().join("docs/link.md")).expect("link");
+        repo.git(&["add", "docs/link.md"]);
+        repo.git(&["commit", "--quiet", "-m", "link", "docs/link.md"]);
+    }
+    // Committed first and edited again: only the oldest text counts.
+    repo.write("docs/committed.md", "# committed\n\nchanged twice\n");
+    // From a nested root, whose paths Git reports relative to it.
+    let git = GitContext::require(&repo.path().join("docs")).expect("nested root");
+    let blobs = git.changed_files_since("base").expect("changed").base_blobs;
+    let texts = git.read_blobs(blobs.values().map(String::as_str));
+    let found: Vec<(&str, String)> = blobs
+        .keys()
+        .map(RepoPath::as_str)
+        .zip(texts.expect("blobs"))
+        .collect();
+    let original = |name| {
+        let text = format!("# {name}\n\noriginal body of {name}\n");
+        (name, text)
+    };
+    let expected = [
+        "committed",
+        "deleted",
+        "old-name",
+        "reverted",
+        "staged",
+        "unstaged",
+    ];
+    let expected: Vec<(String, String)> = expected
+        .map(original)
+        .map(|(name, text)| (format!("{name}.md"), text))
+        .to_vec();
+    let found: Vec<(String, String)> = found
+        .into_iter()
+        .map(|(name, text)| (name.to_owned(), text))
+        .collect();
+    assert_eq!(found, expected);
+
+    let absent = "0".repeat(40);
+    assert_eq!(git.read_blobs([]).expect("no blobs"), [""; 0]);
+    let error = git.read_blobs([absent.as_str()]).expect_err("absent blob");
+    assert!(error.to_string().contains(&format!("no blob `{absent}`")));
+}
+
+#[test]
 fn diff_base_is_validated_before_it_reaches_git() {
     let repo = changed_repo("git-base");
     let git = context(&repo);

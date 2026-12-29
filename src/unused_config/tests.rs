@@ -557,6 +557,8 @@ fn an_ignored_rule_that_a_plain_check_does_not_run_is_unchecked() {
     let frz = "settings.ignore_rules = ['FRZ001']\n";
     let docs = "[[kinds]]\nname = 'docs'\nfiles = ['docs/**']\nignore_rules = ['FRZ001']\n";
     let tone = "settings.ignore_rules = ['LNKtone', 'STR']\n";
+    let new_text = "settings.ignore_rules = ['strict']\n\n[[rules.pattern]]\nid = 'strict'\n\
+                    pattern = 'x'\nonly_new_text = true\n";
     assert_ignored(
         &tree,
         &[
@@ -565,6 +567,7 @@ fn an_ignored_rule_that_a_plain_check_does_not_run_is_unchecked() {
             // The rule runs for frozen documents only, which this kind has none of.
             (&format!("{frozen}{docs}"), &["docs FRZ001"], &[]),
             (&format!("{tone}{TONE}"), &["STR"], &["LNKtone"]),
+            (new_text, &[], &["strict"]),
             (
                 &format!("settings.select = ['STR']\n{tone}{TONE}"),
                 &["LNKtone", "STR"],
