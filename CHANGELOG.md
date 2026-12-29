@@ -2,7 +2,7 @@
 
 What each version changes for users of `doclint`. The 0.2.0 section lists only config you can simplify; for everything else before 0.3.0, see the [GitHub releases](https://github.com/dylanfetch/doclint/releases).
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-29)
 
 A config that works on 0.2.0 stays valid. Three changes can turn a passing check into a failing one: a check that selects no files, paths written with a line number or an anchor, and wikilinks to files in a nested `node_modules`.
 
