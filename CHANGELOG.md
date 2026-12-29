@@ -2,6 +2,12 @@
 
 What each version changes for users of `doclint`. The 0.2.0 section lists only config you can simplify; for everything else before 0.3.0, see the [GitHub releases](https://github.com/dylanfetch/doclint/releases).
 
+## Unreleased
+
+### Fixed
+
+- **`check --semantic --diff-base` judges links to changed documents.** `linked_pair` and `claim_citation` rules used to skip a document that did not change itself, even when a document it links to did. They now judge those links and report in the unchanged document. A run may send more requests than before, under the same `--max-cost`; if that cap is too low, it exits `75`.
+
 ## 0.3.0 (2026-12-29)
 
 A config that works on 0.2.0 stays valid. Three changes can turn a passing check into a failing one: a check that selects no files, paths written with a line number or an anchor, and wikilinks to files in a nested `node_modules`.

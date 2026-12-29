@@ -1467,7 +1467,8 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
                 .expect("rule")
         };
         let specs = ["specs/api.md", "specs/plain.md", "specs/spec notes.md"];
-        let extras_of = |rules: &[&CustomRule]| docs.rubric_extras(&index, &policy, rules);
+        let extras_of =
+            |rules: &[&CustomRule]| docs.rubric_extras(&selection, &index, &policy, rules);
         assert_eq!(names(&extras_of(&[rule("pair")])), specs);
         assert_eq!(names(&extras_of(&[rule("cited")])), specs);
         assert_eq!(names(&extras_of(&[rule("entity")])), ["teams/web.md"]);
@@ -1757,18 +1758,18 @@ false = 'Consistent.'
         names(&docs.check_extras(&BTreeMap::new(), &index, &policy)),
         ["guide.mdx"]
     );
+    let selection =
+        Selection::select(tree.path(), &policy, SelectionRequest::default()).expect("selection");
     #[cfg(feature = "semantic")]
     {
         let semantic_rules: Vec<_> = policy.custom_rules.iter().collect();
         assert!(
-            docs.rubric_extras(&index, &policy, &semantic_rules)
+            docs.rubric_extras(&selection, &index, &policy, &semantic_rules)
                 .is_empty()
         );
     }
     docs.load_extras(extra, &index, &policy)
         .expect("load targets");
-    let selection =
-        Selection::select(tree.path(), &policy, SelectionRequest::default()).expect("selection");
     let custom_findings = crate::rules::custom::check(&policy, &selection, &index, &docs, None)
         .expect("custom rules");
     // Only `require_inbound_from` fires because `guide.mdx` (outside `include`) does not
@@ -1807,7 +1808,7 @@ fn an_unresolved_link_is_a_shared_entity_member_that_fails_to_load() {
     );
     let mut docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
     let rules: Vec<&CustomRule> = policy.custom_rules.iter().collect();
-    let extras = docs.rubric_extras(&index, &policy, &rules);
+    let extras = docs.rubric_extras(&selection, &index, &policy, &rules);
     assert!(extras.contains(&path("teams/loop.md")), "{extras:?}");
     let err = docs
         .load_extras(extras, &index, &policy)

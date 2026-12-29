@@ -559,6 +559,156 @@ fn diff_mode_sends_each_hunk_and_identifies_it_by_content_not_by_line() {
     );
 }
 
+/// `source -> peer` of every pair or citation the server was asked about, in order.
+fn judged_links(run: &Lint) -> Vec<String> {
+    let link = |state: Value| match state["mode"].as_str() {
+        Some("linked_pair") => (state["source"]["path"].clone(), state["linked"].clone()),
+        Some("claim_citation") => (state["path"].clone(), state["cited"].clone()),
+        mode => panic!("unexpected mode {mode:?}"),
+    };
+    let links = run.states().into_iter().map(link);
+    links
+        .map(|(source, peer)| {
+            let name = |path: &Value| path.as_str().expect("path").to_owned();
+            format!("{} -> {}", name(&source), name(&peer["path"]))
+        })
+        .collect()
+}
+
+/// A committed source linking to two destinations, and a page linking to neither.
+fn linked_tree(name: &str) -> TempTree {
+    let tree = TempTree::repo(name);
+    tree.write(
+        "a.md",
+        "Limit 5, see [b](b.md).\n\nRate 7, see [c](c.md).\n",
+    );
+    tree.write("b.md", "Limit 5.\n");
+    tree.write("c.md", "Rate 7.\n");
+    tree.write("other.md", "Unrelated.\n");
+    tree.commit_all("base");
+    tree
+}
+
+const SINCE_HEAD: Flags<'static> = Flags {
+    diff_base: Some("HEAD"),
+    ..FREE_RUN
+};
+
+#[test]
+fn a_link_is_judged_once_when_either_of_its_ends_changed() {
+    for mode in ["linked_pair", "claim_citation"] {
+        // The `doc` rule shows that an unchanged source is read for the link rule only.
+        let config = rule("agree", &format!("mode = '{mode}'"))
+            + &rule("tone", "mode = 'doc'\nfiles = ['a.md']");
+        for (changed, expected) in [
+            (&["b.md"][..], &["a.md -> b.md"][..]),
+            (&["a.md"], &["a.md -> b.md", "a.md -> c.md"]),
+            (&["a.md", "b.md"], &["a.md -> b.md", "a.md -> c.md"]),
+            (&["other.md"], &[]),
+        ] {
+            let tree = linked_tree("sem-diff-links");
+            for &file in changed {
+                let text = std::fs::read_to_string(tree.path().join(file)).expect("text");
+                tree.write(file, text + "\nEdited.\n");
+            }
+            let source_changed = changed.contains(&"a.md");
+            let count = expected.len() + usize::from(source_changed);
+            let server = server((0..count).map(|_| answer(0.9, None)).collect());
+            let mut run = lint(&tree, &config, &server, &SINCE_HEAD);
+            let tones = run.lines().iter().filter(|l| l.starts_with("tone")).count();
+            assert_eq!(tones, usize::from(source_changed), "{mode} {changed:?}");
+            run.posts.truncate(expected.len());
+            assert_eq!(judged_links(&run), expected, "{mode} {changed:?}");
+        }
+    }
+}
+
+#[test]
+fn a_changed_destination_replays_the_decision_and_repeats_the_finding_of_a_full_check() {
+    let tree = linked_tree("sem-diff-replay");
+    tree.write("b.md", "Limit 9.\n");
+    let config = rule("pair", "mode = 'linked_pair'") + &rule("cited", "mode = 'claim_citation'");
+    let server = server((0..4).map(|_| answer(0.9, None)).collect());
+    let full = lint(&tree, &config, &server, &FREE_RUN);
+    assert_eq!(full.findings.len(), 4);
+
+    let scoped = lint(&tree, &config, &server, &SINCE_HEAD);
+    assert_eq!(
+        (scoped.report.cost.fresh, scoped.report.cost.replayed),
+        (0, 2)
+    );
+    let of_b = [
+        format!(
+            "cited a.md:1:1 semantic:claim_citation:{}",
+            digest(&["Limit 5, see [b](b.md).", "b.md"])
+        ),
+        "pair a.md:1:14 semantic:linked_pair:b.md".to_owned(),
+    ];
+    assert_eq!(scoped.lines(), of_b);
+    assert!(of_b.iter().all(|line| full.lines().contains(line)));
+}
+
+#[test]
+fn a_changed_destination_reaches_only_sources_and_peers_the_run_and_rule_allow() {
+    let kind = "[[kinds]]\nname = 'quiet'\nfiles = ['a.md']\nignore_rules = ['agree']\n\n";
+    let pair = "mode = 'linked_pair'";
+    let judged = |files: &[&str], prefix: &str, keys: &str, deleted: bool| {
+        let tree = linked_tree("sem-diff-scope");
+        if deleted {
+            std::fs::remove_file(tree.path().join("b.md")).expect("delete");
+        } else {
+            tree.write("b.md", "Limit 9.\n");
+        }
+        let flags = Flags {
+            files,
+            ..SINCE_HEAD
+        };
+        let config = prefix.to_owned() + &rule("agree", keys);
+        judged_links(&lint(
+            &tree,
+            &config,
+            &server(vec![answer(0.1, None)]),
+            &flags,
+        ))
+    };
+    let link = ["a.md -> b.md"];
+    // `--file` and `include` bound the source a finding lands in, not the destination.
+    assert_eq!(judged(&["a.md"], "", pair, false), link);
+    let narrow = "[settings]\ninclude = ['a.md']\n\n";
+    assert_eq!(judged(&[], narrow, pair, false), link);
+
+    let none = [""; 0];
+    assert_eq!(judged(&["b.md"], "", pair, false), none);
+    assert_eq!(judged(&[], kind, pair, false), none);
+    let other_source = format!("{pair}\nfiles = ['other.md', 'b.md']");
+    assert_eq!(judged(&[], "", &other_source, false), none);
+    let other_target = format!("{pair}\ntargets = ['c.md']");
+    assert_eq!(judged(&[], "", &other_target, false), none);
+    let ignored = "[settings]\nextend_ignore = ['b.md']\n\n";
+    assert_eq!(judged(&[], ignored, pair, false), none);
+    assert_eq!(judged(&[], "", pair, true), none);
+}
+
+#[test]
+fn a_changed_destination_over_budget_stops_before_dispatch() {
+    let tree = linked_tree("sem-diff-budget");
+    tree.write("b.md", "Limit 9.\n");
+    let flags = Flags {
+        diff_base: Some("HEAD"),
+        ..paid("0.003099999999")
+    };
+    let config = rule("agree", "mode = 'linked_pair'");
+    let run = lint(&tree, &config, &server(vec![]), &flags);
+    assert_eq!((run.requests, run.posts.len()), (1, 0));
+    assert_eq!(run.stop().0, IncompleteReason::BudgetExhausted);
+    let (site, remaining) = run.stop_context();
+    let site = site.expect("failure site");
+    assert_eq!(
+        (site.file.as_str(), site.subject.as_str(), remaining),
+        ("a.md", "b.md", Some(1))
+    );
+}
+
 #[test]
 fn a_request_is_reserved_at_the_catalog_worst_case_before_it_is_sent() {
     // Exact fit: the reservation equals the cap, and the metered surplus is released.

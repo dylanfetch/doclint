@@ -4,6 +4,8 @@ use super::custom::RuleHeader;
 use super::matchers::{DocMatcher, GlobList, require_non_blank};
 use super::raw::RawSemantic;
 use super::{ConfigError, SemanticMode};
+#[cfg(any(feature = "native", test))]
+use crate::diagnostic::RepoPath;
 
 /// Contrastive criteria of a binary decision-model predicate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +27,7 @@ pub enum SemanticContext {
     /// A matched document paired with each document it links to.
     LinkedPair {
         /// Restricts the linked side of the pair; `None` pairs with every link target.
-        #[cfg(any(feature = "semantic", test))]
+        #[cfg(any(feature = "native", test))]
         targets: Option<GlobList>,
     },
     /// Pairs of matched documents sharing the same value of a frontmatter field.
@@ -37,7 +39,7 @@ pub enum SemanticContext {
     /// Paragraph or bullet claims paired with the documents they cite.
     ClaimCitation {
         /// Restricts cited documents; `None` checks every citation.
-        #[cfg(any(feature = "semantic", test))]
+        #[cfg(any(feature = "native", test))]
         targets: Option<GlobList>,
     },
 }
@@ -52,6 +54,17 @@ impl SemanticContext {
             Self::LinkedPair { .. } => SemanticMode::LinkedPair,
             Self::SharedEntityPair { .. } => SemanticMode::SharedEntityPair,
             Self::ClaimCitation { .. } => SemanticMode::ClaimCitation,
+        }
+    }
+
+    /// `true` for a mode that follows links, when its `targets` accept `path` as the
+    /// linked document.
+    pub fn follows_links_to(&self, path: &RepoPath) -> bool {
+        match self {
+            Self::LinkedPair { targets } | Self::ClaimCitation { targets } => {
+                targets.as_ref().is_none_or(|globs| globs.is_match(path))
+            }
+            Self::Doc | Self::Diff | Self::SharedEntityPair { .. } => false,
         }
     }
 }
@@ -122,17 +135,17 @@ fn compile_context(raw: &RawSemantic, context: &str) -> Result<SemanticContext, 
         .map(|globs| GlobList::compile_non_empty(globs, &format!("{context}.targets")))
         .transpose()?;
 
-    #[cfg(not(any(feature = "semantic", test)))]
+    #[cfg(not(any(feature = "native", test)))]
     drop(targets);
     Ok(match mode {
         SemanticMode::Doc => SemanticContext::Doc,
         SemanticMode::Diff => SemanticContext::Diff,
         SemanticMode::LinkedPair => SemanticContext::LinkedPair {
-            #[cfg(any(feature = "semantic", test))]
+            #[cfg(any(feature = "native", test))]
             targets,
         },
         SemanticMode::ClaimCitation => SemanticContext::ClaimCitation {
-            #[cfg(any(feature = "semantic", test))]
+            #[cfg(any(feature = "native", test))]
             targets,
         },
         SemanticMode::SharedEntityPair => {

@@ -502,7 +502,9 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
     );
     let mut docs = LoadedDocs::load(&selection, &index, &policy)?;
     let rules = [custom];
-    let context = Context::load(root, &policy, &index, &mut docs, &rules, diff_base)?;
+    let context = Context::load(
+        root, &policy, &selection, &index, &mut docs, &rules, diff_base,
+    )?;
     let items = context.items();
     rubric::check_items(rule, &cases, &items)?;
 
@@ -672,8 +674,8 @@ pub(crate) struct Tier3<'a> {
 ///
 /// One index and one parse of the targets serve both. Only the documents a rule reads
 /// are loaded beside the targets, and only the targets receive findings, except that a
-/// registry rule reports on every index `selection` selected for it either way. The semantic
-/// rules run last, so nothing is sent when a deterministic rule cannot be evaluated; a
+/// registry rule reports on every index `selection` selected for it either way, and a
+/// link-following semantic rule on the unchanged documents it added. The semantic rules run last, so nothing is sent when a deterministic rule cannot be evaluated; a
 /// run that stops incomplete keeps the findings of the items it finished.
 pub(crate) fn collect_findings(
     root: &Path,
@@ -702,7 +704,15 @@ pub(crate) fn collect_findings(
                     if semantic_execution(rule, true, has_diff) == Execution::Runs)
             };
             let rules: Vec<&CustomRule> = policy.custom_rules.iter().filter(active).collect();
-            let context = Context::load(root, policy, &index, &mut docs, &rules, tier3.diff_base)?;
+            let context = Context::load(
+                root,
+                policy,
+                &selection,
+                &index,
+                &mut docs,
+                &rules,
+                tier3.diff_base,
+            )?;
             let items = context.items();
             let run = semantic::execute(root, tier3.setup, &tier3.client, &items);
             let defective = items
@@ -791,7 +801,8 @@ struct RuleRow<'a> {
     info: RuleInfo,
     execution: Execution,
     /// Selected files the rule applies to, which are the files it runs on; for `FRZ001`,
-    /// changed frozen paths; for a registry rule, the indexes this run evaluates it on.
+    /// changed frozen paths; for a registry rule, the indexes this run evaluates it on;
+    /// for a semantic rule that follows links, also the unchanged documents it reads.
     files: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     paths: Option<Vec<&'a RepoPath>>,

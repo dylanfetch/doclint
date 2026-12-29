@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use ignore::WalkBuilder;
 
 use super::WorkspaceError;
+#[cfg(feature = "native")]
+use super::docs::is_document;
 use super::index::directories_of;
 #[cfg(feature = "native")]
 use crate::config::Settings;
@@ -103,6 +105,14 @@ pub struct Selection {
     /// when a path below it changed and no unchanged indexed file is left there, or when
     /// it is, or may be inside, a submodule that was added or removed. Such an index receives the findings of these rules and of no other.
     pub registries: BTreeMap<CustomRuleId, Vec<RepoPath>>,
+    /// Unchanged documents each `linked_pair` or `claim_citation` rule also judges under a
+    /// diff base, in path order, because one of their links may lead to a changed document.
+    ///
+    /// They are the files the rule applies to that only their change state keeps from being
+    /// targets. A rule is absent unless a changed document exists that it may follow a link
+    /// to. No document is read here, so whether one really links there is not known yet.
+    #[cfg(feature = "native")]
+    pub linking: BTreeMap<CustomRuleId, Vec<RepoPath>>,
 }
 
 impl Selection {
@@ -206,6 +216,8 @@ impl Selection {
             gitignored,
         };
         let registries = candidates.registries(policy, in_scope);
+        #[cfg(feature = "native")]
+        let linking = candidates.linking(policy, in_scope);
         Self {
             inventory,
             unresolved,
@@ -214,11 +226,14 @@ impl Selection {
             frozen_changed,
             changed_documents,
             registries,
+            #[cfg(feature = "native")]
+            linking,
         }
     }
 
-    /// Selected files custom `rule` runs on: the targets it applies to, or the indexes
-    /// selected for a registry rule, which under a diff base need not be targets.
+    /// Selected files custom `rule` runs on, in path order: the targets it applies to and
+    /// the documents [`Selection::linking`] adds, or the indexes selected for a registry
+    /// rule, which under a diff base need not be targets.
     #[cfg(feature = "native")]
     pub(crate) fn documents_of<'a>(
         &'a self,
@@ -230,9 +245,22 @@ impl Selection {
             return selected.into_iter().flatten().collect();
         }
         let targets = self.targets.iter();
-        targets
+        let mut documents: Vec<&RepoPath> = targets
             .filter(|path| policy.for_doc(path).custom_applies(rule))
-            .collect()
+            .collect();
+        if let Some(linking) = self.linking.get(&rule.header().id) {
+            documents.extend(linking);
+            documents.sort_unstable();
+        }
+        documents
+    }
+
+    /// `true` when a rule that follows links judges a link from `source` to `peer`: every
+    /// link of a target, and of an unchanged document only one to a changed path.
+    #[cfg(feature = "semantic")]
+    pub(crate) fn judges_link(&self, source: &RepoPath, peer: &RepoPath) -> bool {
+        let changed = |paths: &[RepoPath]| paths.binary_search(peer).is_ok();
+        self.targets.binary_search(source).is_ok() || self.diff.paths().is_some_and(changed)
     }
 
     /// Fails when no document was selected.
@@ -249,7 +277,7 @@ impl Selection {
     }
 }
 
-/// Gathered paths that registry indexes are selected from.
+/// Gathered paths that registry indexes and linking documents are selected from.
 struct Candidates<'a> {
     inventory: &'a BTreeSet<RepoPath>,
     unresolved: &'a BTreeSet<RepoPath>,
@@ -319,6 +347,43 @@ impl Candidates<'_> {
             }
         }
         registries
+    }
+
+    /// See [`Selection::linking`].
+    #[cfg(feature = "native")]
+    fn linking(
+        &self,
+        policy: &CompiledPolicy,
+        in_scope: impl Fn(&RepoPath) -> bool,
+    ) -> BTreeMap<CustomRuleId, Vec<RepoPath>> {
+        let mut linking = BTreeMap::new();
+        let Some(changed) = self.changed else {
+            return linking;
+        };
+        for custom in &policy.custom_rules {
+            let CustomRule::Semantic(rule) = custom else {
+                continue;
+            };
+            let may_be_linked = |path: &&RepoPath| {
+                self.inventory.contains(*path)
+                    && is_document(&policy.settings, path)
+                    && rule.context.follows_links_to(path)
+            };
+            if !changed.iter().any(may_be_linked) {
+                continue;
+            }
+            let sources: Vec<RepoPath> = self
+                .inventory
+                .union(self.unresolved)
+                .filter(|path| in_scope(path) && !changed.contains(path))
+                .filter(|path| policy.for_doc(path).custom_applies(custom))
+                .cloned()
+                .collect();
+            if !sources.is_empty() {
+                linking.insert(rule.header.id.clone(), sources);
+            }
+        }
+        linking
     }
 
     /// Directories with a path of `evidence` below them and no unchanged indexed file:

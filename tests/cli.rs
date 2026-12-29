@@ -1008,6 +1008,37 @@ fn only_entries_a_whole_tree_check_could_match_are_stale() {
 }
 
 #[test]
+fn explain_names_the_unchanged_sources_of_a_changed_link_target() {
+    let dir = workdir("explain-link-sources");
+    let rule = |id: &str, target: &str| {
+        format!(
+            "[[rules.semantic]]\nid = '{id}'\nmode = 'linked_pair'\ntargets = ['{target}']\n\
+             criteria = {{ true = 'DEFECT', false = 'CLEAN' }}\n"
+        )
+    };
+    let config = rule("hit", "b.md") + &rule("miss", "c.md");
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    fs::write(dir.join("a.md"), "[b](b.md)\n").expect("write source");
+    fs::write(dir.join("b.md"), "Limit 5.\n").expect("write target");
+    git(&dir, &["init", "--quiet"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    fs::write(dir.join("b.md"), "Limit 9.\n").expect("edit target");
+
+    let since = ["check", "--diff-base", "HEAD", "--list-files"];
+    assert_eq!(stdout(&doclint(&dir, &since)), "b.md\n");
+    let args = [&since[..], &["--explain", "--format", "json"]].concat();
+    let explained: Value = serde_json::from_str(&stdout(&doclint(&dir, &args))).expect("JSON");
+    let paths = |id: &str| {
+        let rows = explained["rules"].as_array().expect("rules");
+        let row = rows.iter().find(|row| row["id"] == id).expect("row");
+        row["paths"].clone()
+    };
+    assert_eq!(paths("hit"), serde_json::json!(["a.md", "b.md"]));
+    assert_eq!(paths("miss"), serde_json::json!(["b.md"]));
+}
+
+#[test]
 fn a_rule_for_new_text_runs_only_with_a_diff_base() {
     let dir = workdir("check-new-text");
     let config = "[[rules.pattern]]\nid = 'strict'\npattern = '(?i)never'\nonly_new_text = true\n\
