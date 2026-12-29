@@ -35,10 +35,10 @@ mod selection;
 #[cfg(feature = "native")]
 mod tests;
 
+pub(crate) use docs::{BaseTexts, is_document, links_elsewhere};
 pub use docs::{LoadedDoc, LoadedDocs};
 #[cfg(feature = "semantic")]
 pub(crate) use docs::{entity_members, semantic_peers};
-pub(crate) use docs::{is_document, links_elsewhere};
 pub use exceptions::InlineException;
 pub(crate) use index::directories_of;
 pub use index::{PathIndex, PathKind};

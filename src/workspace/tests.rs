@@ -37,7 +37,7 @@ fn select(tree: &TempTree, config: &str, files: &[&str]) -> Result<Selection, Wo
 fn changed_scope(changed: &[&str]) -> DiffScope {
     DiffScope::Changed(ChangedPaths {
         paths: changed.iter().map(|raw| path(raw)).collect(),
-        submodules: Vec::new(),
+        ..ChangedPaths::default()
     })
 }
 
@@ -1769,8 +1769,8 @@ false = 'Consistent.'
         .expect("load targets");
     let selection =
         Selection::select(tree.path(), &policy, SelectionRequest::default()).expect("selection");
-    let custom_findings =
-        crate::rules::custom::check(&policy, &selection, &index, &docs).expect("custom rules");
+    let custom_findings = crate::rules::custom::check(&policy, &selection, &index, &docs, None)
+        .expect("custom rules");
     // Only `require_inbound_from` fires because `guide.mdx` (outside `include`) does not
     // count as an inbound linker, and neither `forbid_target_frontmatter` nor
     // `date_within_linked` inspects `guide.mdx`'s frontmatter.

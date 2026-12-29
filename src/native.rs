@@ -16,6 +16,7 @@ use crate::config::{SemanticMode, SemanticRule};
 use crate::diagnostic::RepoPath;
 #[cfg(feature = "semantic")]
 use crate::diagnostic::{RubricReport, SemanticReport};
+use crate::git::GitContext;
 use crate::rules::{BuiltinRule, RuleId};
 #[cfg(feature = "semantic")]
 use crate::semantic::{
@@ -23,9 +24,11 @@ use crate::semantic::{
     EndpointError, RubricError, SemanticSetup, context::Context, rubric,
 };
 use crate::unused_config::UnusedConfig;
-use crate::workspace::{DiffScope, PathIndex, Selection, SelectionRequest};
 #[cfg(feature = "semantic")]
-use crate::workspace::{LoadedDocs, WorkspaceError};
+use crate::workspace::LoadedDocs;
+use crate::workspace::{
+    BaseTexts, DiffScope, PathIndex, Selection, SelectionRequest, WorkspaceError,
+};
 use crate::{Baseline, CheckError, CheckFailure, Collected, OutputFormat, deterministic};
 
 /// Keeps `text` on one output line.
@@ -683,7 +686,8 @@ pub(crate) fn collect_findings(
         std::mem::take(&mut selection.inventory),
         std::mem::take(&mut selection.unresolved),
     );
-    let checked = deterministic(policy, &selection, &index)?;
+    let base = base_texts(root, policy, &selection)?;
+    let checked = deterministic(policy, &selection, &index, base.as_ref())?;
     #[cfg(feature = "semantic")]
     let (mut docs, mut findings) = (checked.docs, checked.findings);
     #[cfg(not(feature = "semantic"))]
@@ -722,14 +726,35 @@ pub(crate) fn collect_findings(
     .sorted())
 }
 
+/// Earlier texts of the changed documents, or `None` when no target has a rule limited to
+/// new text or there is no diff base.
+fn base_texts(
+    root: &Path,
+    policy: &CompiledPolicy,
+    selection: &Selection,
+) -> Result<Option<BaseTexts>, WorkspaceError> {
+    let rules = policy.custom_rules.iter();
+    let mut rules = rules.filter(|rule| rule.checks_only_new_text());
+    let is_needed = rules.any(|rule| !selection.documents_of(policy, rule).is_empty());
+    let Some(blobs) = selection.diff.base_blobs().filter(|_| is_needed) else {
+        return Ok(None);
+    };
+    let changed = selection.changed_documents.iter();
+    let (paths, ids): (Vec<_>, Vec<_>) = changed
+        .filter_map(|path| Some((path.clone(), blobs.get(path)?.as_str())))
+        .unzip();
+    let texts = GitContext::require(root)?.read_blobs(ids)?;
+    Ok(Some(paths.into_iter().zip(texts).collect()))
+}
+
 /// How one run treats a rule, as opposed to how the config enables it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Execution {
     /// The rule is evaluated on the counted files.
     Runs,
-    /// `FRZ001` and semantic `diff` rules have no change evidence to judge without
-    /// `--diff-base`.
+    /// `FRZ001`, semantic `diff` rules, and pattern rules limited to new text have no
+    /// change evidence to judge without `--diff-base`.
     NeedsDiffBase,
     /// A `[[rules.semantic]]` rule is matched against files but not evaluated without
     /// `--semantic`.
@@ -829,11 +854,11 @@ impl<'a> Explanation<'a> {
                 (None, Some(rule)) => selection.documents_of(policy, rule),
                 (None, None) => Vec::new(),
             });
-            let execution = match (custom, frozen && !has_diff) {
-                (Some(CustomRule::Semantic(rule)), _) => {
-                    semantic_execution(rule, semantic, has_diff)
-                }
-                (None, true) => Execution::NeedsDiffBase,
+            let execution = match custom {
+                Some(CustomRule::Semantic(rule)) => semantic_execution(rule, semantic, has_diff),
+                _ if has_diff => Execution::Runs,
+                Some(rule) if rule.checks_only_new_text() => Execution::NeedsDiffBase,
+                None if frozen => Execution::NeedsDiffBase,
                 _ => Execution::Runs,
             };
             RuleRow {

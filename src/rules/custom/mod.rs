@@ -17,13 +17,15 @@ use crate::config::{
     CompiledPolicy, CustomRule, RuleHeader, VocabSet, VocabularyRule, VocabularySource,
 };
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
-use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
+use crate::workspace::{BaseTexts, LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
+use sentences::KnownSentences;
 
 mod facts;
 mod generated;
 mod path_refs;
 mod pattern;
 mod registry;
+mod sentences;
 mod vocabulary;
 
 /// Findings of one document, and its path references, which are settled in one batch.
@@ -36,6 +38,8 @@ type DocResult<'a> = (Vec<Finding>, Vec<path_refs::Site<'a>>);
 /// index is checked once even when it is no lint target. An index that is no target
 /// receives the findings of the registry rules it is selected for and of nothing else.
 ///
+/// Pattern rules limited to new text compare with `base` and report nothing without it.
+///
 /// Fails when a glossary an active rule reads is invalid, when a registry glob matches
 /// nothing (see [`registry::require_matches`]), when Git or the disk cannot say whether
 /// a referenced path or a source exists, or when a selected index was not loaded.
@@ -44,12 +48,14 @@ pub(crate) fn check(
     selection: &Selection,
     index: &PathIndex,
     docs: &LoadedDocs,
+    base: Option<&BaseTexts>,
 ) -> Result<Vec<Finding>, CheckError> {
     if policy.custom_rules.is_empty() {
         return Ok(Vec::new());
     }
     let targets: Vec<(&RepoPath, &LoadedDoc)> = docs.targets().collect();
-    let shared = Shared::prepare(policy, docs, &targets)?;
+    let mut shared = Shared::prepare(policy, docs, &targets)?;
+    shared.known = base.map(|base| known_sentences(policy, index, base));
     let per_doc: Vec<Result<DocResult<'_>, WorkspaceError>> =
         index.map_ordered(&targets, |&target| {
             let ctx = DocContext::new(policy, index, docs, target);
@@ -57,7 +63,9 @@ pub(crate) fn check(
             let rules = policy.custom_rules.iter();
             for rule in rules.filter(|rule| ctx.policy.custom_applies(rule)) {
                 match rule {
-                    CustomRule::Pattern(rule) => pattern::check(&ctx, rule, &mut findings),
+                    CustomRule::Pattern(rule) => {
+                        pattern::check(&ctx, rule, shared.known.as_ref(), &mut findings);
+                    }
                     CustomRule::Vocabulary(rule) => {
                         if let Some(vocab) = shared.vocab(rule) {
                             vocabulary::check(&ctx, rule, vocab, &mut findings);
@@ -110,6 +118,19 @@ struct Shared<'a> {
     /// Loaded documents that link to each document; empty unless an active facts rule
     /// checks inbound links.
     inbound: facts::Inbound<'a>,
+    /// Sentences from before the change, when a rule limited to new text runs.
+    known: Option<KnownSentences>,
+}
+
+/// Every sentence of the documents in `base`.
+fn known_sentences(policy: &CompiledPolicy, index: &PathIndex, base: &BaseTexts) -> KnownSentences {
+    let texts: Vec<(&RepoPath, &String)> = base.iter().collect();
+    let per_doc = index.map_ordered(&texts, |&(path, text)| {
+        let mut known = KnownSentences::new();
+        sentences::collect(&LoadedDoc::unlinked(path, text.clone(), policy), &mut known);
+        known
+    });
+    per_doc.into_iter().flatten().collect()
 }
 
 impl<'a> Shared<'a> {
@@ -146,6 +167,7 @@ impl<'a> Shared<'a> {
         Ok(Self {
             glossaries,
             inbound,
+            known: None,
         })
     }
 
@@ -171,6 +193,24 @@ pub(crate) struct Report {
 /// The rule's ID and severity come from the header, whose `message` and `remedy` each
 /// replace the family's wording when set.
 pub(crate) fn finding(header: &RuleHeader, file: &RepoPath, report: Report) -> Finding {
+    finding_with_detail(header, file, report, "")
+}
+
+/// Like [`finding`], with `detail` after the message, a configured `message` included.
+///
+/// `detail` starts with the punctuation that joins it, so a full stop or colon that ends
+/// the message is dropped.
+pub(crate) fn finding_with_detail(
+    header: &RuleHeader,
+    file: &RepoPath,
+    report: Report,
+    detail: &str,
+) -> Finding {
+    let mut message = header.message.clone().unwrap_or(report.message);
+    if !detail.is_empty() {
+        message.truncate(message.trim_end_matches(['.', ':', ' ']).len());
+        message.push_str(detail);
+    }
     Finding::builder(
         RuleId::Custom(header.id.clone()),
         header.severity,
@@ -178,7 +218,7 @@ pub(crate) fn finding(header: &RuleHeader, file: &RepoPath, report: Report) -> F
     )
     .position(report.position)
     .identity(report.identity)
-    .message(header.message.clone().unwrap_or(report.message))
+    .message(message)
     .remedy(header.remedy.clone().unwrap_or(report.remedy))
     .build()
 }
@@ -227,9 +267,13 @@ fn prose_lines(doc: &LoadedDoc) -> impl Iterator<Item = (Range<usize>, &str)> {
 
 /// First line of `text`, shortened to fit a one-line message.
 pub(crate) fn excerpt(text: &str) -> String {
-    const MAX_CHARS: usize = 60;
+    shortened(text, 60)
+}
+
+/// First line of `text`, cut after `max` characters.
+pub(crate) fn shortened(text: &str, max: usize) -> String {
     let line = text.lines().next().unwrap_or_default();
-    let mut shown: String = line.chars().take(MAX_CHARS).collect();
+    let mut shown: String = line.chars().take(max).collect();
     if shown.len() < text.len() {
         shown.push('…');
     }

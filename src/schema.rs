@@ -373,7 +373,7 @@ fn settings_section() -> Section {
             optional("link_extension_aliases", Type::TextListMap, "{}", "Replace a missing Markdown link's final published extension with each source extension in order, once. Use dotted alphanumeric extensions and nonempty lists without duplicates or self-aliases."),
             optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL prefix to a directory, relative to the lint root or absolute, so links below it are checked. A key is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL, which may name a host (`file://host/share`). Hosts and drive letters match in any case, the rest of the path exactly; the longest prefix wins. A relative, root-only, `.`/`..`, or `//host/share` key is rejected."),
             optional("ignore_unmounted_file_urls", Type::Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`, and the verdict counts them where `LNK003` is on. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
-            optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`, and a check without `--file` and `--diff-base` counts entries that match nothing as `stale`, except those of `FRZ001` and of `[[rules.semantic]]` rules. The file must exist: create it with `doclint check --write-baseline PATH`. It holds one `code|file|identity` line per accepted finding. `--baseline` with an empty file bypasses it for one run."),
+            optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`, and a check without `--file` and `--diff-base` counts entries that match nothing as `stale`, except those of `FRZ001`, of `[[rules.semantic]]` rules, and of pattern rules with `only_new_text`. The file must exist: create it with `doclint check --write-baseline PATH`. It holds one `code|file|identity` line per accepted finding. `--baseline` with an empty file bypasses it for one run."),
         ],
         example: r#"[settings]
 include = ["**/*.md", "**/*.mdx"]
@@ -498,7 +498,7 @@ fn header_fields() -> Vec<Field> {
         required("id", Type::Text, "Unique rule ID (`[A-Za-z0-9][A-Za-z0-9._-]*`), distinct from built-in codes and `ALL`."),
         optional("severity", vocabulary(Severity::VARIANTS, Severity::json_schema()), "\"error\"", "Severity of the rule's findings."),
         optional("description", Type::Text, "", "One-line summary of the rule in `doclint rules` and `--explain`; never part of a finding. Unset uses `message`, or else a summary generated from the rule's keys."),
-        optional("message", Type::Text, "", "Fixed text that replaces the message of every finding. Omit it to keep the per-finding message, which names the offending path, text, or check."),
+        optional("message", Type::Text, "", "Fixed text that replaces the message of every finding. Omit it to keep the per-finding message, which names the offending path, text, or check. Pattern rules with `only_new_text` and semantic `diff` rules still quote the new text after it."),
         optional("remedy", Type::Text, "", "Fixed text that replaces the fix guidance of every finding. Omit it to keep the per-finding remedy."),
     ]
 }
@@ -522,7 +522,7 @@ terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
         Section {
             name: "rules",
             header: "[rules]",
-            summary: "Custom rules by family. Rules are on unless a `select` or `ignore_rules` excludes their `id`, and check `live` documents only. To excuse one finding, end the line above it with `<!-- doclint-disable-next-line RULE-ID -- reason -->`.",
+            summary: "Custom rules by family. Rules are on unless a `select` or `ignore_rules` excludes their `id`, and check `live` documents only. To excuse one finding, end the line above it with `<!-- doclint-disable-next-line RULE-ID -- reason -->`; this does not work for `[[rules.semantic]]` rules and for pattern rules with `only_new_text`.",
             fields: vec![
                 optional("pattern", Type::Tables("rules.pattern"), "[]", "Regex bans and requirements."),
                 optional("vocabulary", Type::Tables("rules.vocabulary"), "[]", "Controlled vocabulary."),
@@ -541,6 +541,7 @@ terms = [{ prefer = "GitHub", avoid = ["Github", "git hub"] }]"#;
             fields: doc_rule_fields(vec![
                 required("pattern", Type::Regex, "Regex searched in the document body, and in the frontmatter with `include_frontmatter`."),
                 optional("require", Type::Bool, "false", "`true` demands at least one match per document instead of banning matches."),
+                optional("only_new_text", Type::Bool, "false", "Report only sentences added since `--diff-base`, each once and quoted; the rule does not run without that flag. A sentence is new when no linted document that changed had it before, so editing, rewrapping, or moving the text around a sentence does not report it, but rewording it does. In code blocks and frontmatter, a line break also ends a sentence. Cannot be combined with `require`."),
                 optional("include_frontmatter", Type::Bool, "false", "Also search the raw YAML between the `---` lines, including keys and comments. It is searched apart from the body, so no match spans both. Backticks and indentation are plain text there. `exclude_urls` skips bare URLs and the wikilink targets the parser locates exactly; in YAML that does not parse, it skips nothing."),
                 optional("exclude_code_blocks", Type::Bool, "true", "Skip fenced and indented code blocks."),
                 optional("exclude_inline_code", Type::Bool, "true", "Skip inline code spans. Set `false` to catch names usually written in backticks, such as a retired flag or environment variable."),

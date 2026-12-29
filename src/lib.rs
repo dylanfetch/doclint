@@ -18,7 +18,7 @@ use diagnostic::HiddenCounts;
 use diagnostic::SemanticReport;
 #[cfg(feature = "semantic")]
 use semantic::{RubricError, SetupError};
-use workspace::{LoadedDocs, PathIndex, Selection, WorkspaceError};
+use workspace::{BaseTexts, LoadedDocs, PathIndex, Selection, WorkspaceError};
 
 pub(crate) mod baseline;
 pub(crate) mod config;
@@ -256,16 +256,18 @@ struct Deterministic {
 }
 
 /// Load all required text and finish deterministic checks before any semantic request.
+/// Rules limited to new text run only with the earlier texts in `base`.
 fn deterministic(
     policy: &CompiledPolicy,
     selection: &Selection,
     index: &PathIndex,
+    base: Option<&BaseTexts>,
 ) -> Result<Deterministic, CheckError> {
     let mut docs = LoadedDocs::load(selection, index, policy)?;
     let extras = docs.check_extras(&selection.registries, index, policy);
     docs.load_extras(extras, index, policy)?;
     let (mut findings, skipped_links) = rules::check_builtins(policy, selection, index, &docs)?;
-    findings.extend(rules::custom::check(policy, selection, index, &docs)?);
+    findings.extend(rules::custom::check(policy, selection, index, &docs, base)?);
     let excused = rules::exceptions::apply(policy, &docs, &mut findings);
 
     Ok(Deterministic {

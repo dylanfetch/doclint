@@ -61,11 +61,14 @@ impl RuleHeader {
     }
 }
 
-/// Whether a pattern rule bans its regex or demands at least one match per document.
+/// Whether a pattern rule bans its regex, everywhere or in new text, or demands at least
+/// one match per document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternExpectation {
     /// Every match is a finding.
     Forbid,
+    /// Every sentence a match touches is a finding when it was added since `--diff-base`.
+    ForbidInNewText,
     /// A document without any match is a finding.
     Require,
 }
@@ -106,10 +109,17 @@ impl PatternRule {
             header,
             docs: DocMatcher::compile(raw.files.as_deref(), &raw.exclude, context)?,
             regex: compile_regex(&raw.pattern, &format!("{context}.pattern"))?,
-            expectation: if raw.require {
-                PatternExpectation::Require
-            } else {
-                PatternExpectation::Forbid
+            expectation: match (raw.require, raw.only_new_text) {
+                (false, false) => PatternExpectation::Forbid,
+                (false, true) => PatternExpectation::ForbidInNewText,
+                (true, false) => PatternExpectation::Require,
+                (true, true) => {
+                    return Err(ConfigError::invalid(
+                        format!("{context}.only_new_text"),
+                        "cannot be combined with `require = true`, which asks for one match \
+                         anywhere in the document",
+                    ));
+                }
             },
             scope: if raw.include_frontmatter {
                 PatternScope::FrontmatterAndBody
@@ -665,6 +675,18 @@ impl CustomRule {
         }
     }
 
+    /// Whether this is a pattern rule with `only_new_text`, which reports nothing without
+    /// `--diff-base`.
+    pub const fn checks_only_new_text(&self) -> bool {
+        matches!(
+            self,
+            Self::Pattern(PatternRule {
+                expectation: PatternExpectation::ForbidInNewText,
+                ..
+            })
+        )
+    }
+
     /// Returns `true` when the rule checks the document at `path`.
     pub fn applies_to(&self, path: &RepoPath) -> bool {
         match self {
@@ -712,6 +734,9 @@ impl CustomRule {
         match self {
             Self::Pattern(rule) => match rule.expectation {
                 PatternExpectation::Forbid => format!("Forbidden pattern `{}`", rule.regex),
+                PatternExpectation::ForbidInNewText => {
+                    format!("Forbidden pattern `{}` in new text", rule.regex)
+                }
                 PatternExpectation::Require => format!("Required pattern `{}`", rule.regex),
             },
             Self::Vocabulary(_) => "Controlled vocabulary".to_owned(),
@@ -734,6 +759,9 @@ impl CustomRule {
                 conditions.push("requires --semantic and --diff-base".to_owned());
             }
             Self::Semantic(_) => conditions.push("requires --semantic".to_owned()),
+            Self::Pattern(_) if self.checks_only_new_text() => {
+                conditions.push("requires --diff-base".to_owned());
+            }
             Self::Registry(rule) => {
                 conditions.push(match &rule.index {
                     RegistryIndex::One(index) => format!("index: {index}"),
@@ -882,6 +910,24 @@ mod tests {
         assert_eq!(rule.expectation, PatternExpectation::Require);
         assert!(!rule.exclude_code_blocks && !rule.exclude_inline_code && !rule.exclude_urls);
         assert_eq!(rule.scope, PatternScope::FrontmatterAndBody);
+    }
+
+    #[test]
+    fn a_pattern_rule_for_new_text_needs_a_diff_base() {
+        let rule = only_rule(
+            "[[rules.pattern]]\nid = 'strict'\npattern = 'must'\nonly_new_text = true\n\
+             files = ['docs/**']",
+        );
+        assert!(rule.checks_only_new_text());
+        assert_eq!(rule.summary(), "Forbidden pattern `must` in new text");
+        assert_eq!(rule.conditions()[0], "requires --diff-base");
+
+        let required = compile_error(
+            "[[rules.pattern]]\nid = 'p'\npattern = 'x'\nrequire = true\nonly_new_text = true",
+        );
+        assert!(required.contains(
+            "rules.pattern[0] (`p`).only_new_text: cannot be combined with `require = true`"
+        ));
     }
 
     #[test]

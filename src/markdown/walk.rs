@@ -25,6 +25,7 @@ pub(super) struct BodyParts {
     pub anchors: Vec<Anchor>,
     pub raw_html: Vec<SourceSpan>,
     pub tables: Vec<Range<usize>>,
+    pub block_edges: Vec<usize>,
     pub links: Vec<Link>,
     pub link_destinations: Vec<Range<usize>>,
     pub code_blocks: Vec<CodeBlock>,
@@ -68,6 +69,8 @@ pub(super) fn walk(
     for (_, definition) in events.reference_definitions().iter() {
         walk.definition_destination(in_document(definition.span.clone()));
     }
+    walk.parts.block_edges.sort_unstable();
+    walk.parts.block_edges.dedup();
     walk.parts
         .link_destinations
         .sort_by_key(|range| range.start);
@@ -119,6 +122,9 @@ impl Walk<'_> {
         let closes_link = matches!(event, Event::End(TagEnd::Link | TagEnd::Image));
         if let (false, Some(Some(text_end))) = (closes_link, self.open_links.last_mut()) {
             *text_end = (*text_end).max(range.end);
+        }
+        if is_block(&event) {
+            self.parts.block_edges.extend([range.start, range.end]);
         }
         match event {
             Event::Start(tag) => self.start(tag, range),
@@ -422,6 +428,24 @@ fn destination_at(text: &str, from: usize) -> Option<Range<usize>> {
     });
     let len = end.unwrap_or(rest.len());
     (len > 0).then(|| start..start + len)
+}
+
+/// `true` for an event whose range is a whole block.
+const fn is_block(event: &Event<'_>) -> bool {
+    match event {
+        Event::Rule => true,
+        Event::Start(tag) => !matches!(
+            tag,
+            Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Superscript
+                | Tag::Subscript
+                | Tag::Link { .. }
+                | Tag::Image { .. }
+        ),
+        _ => false,
+    }
 }
 
 const fn level_number(level: HeadingLevel) -> u8 {

@@ -3,16 +3,21 @@
 //! rule.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use regex::{Match, Regex};
 
-use super::{Report, excerpt, finding};
+use super::sentences::{self, KnownSentences};
+use super::{Report, excerpt, finding, finding_with_detail, shortened};
 use crate::config::{PatternExpectation, PatternRule, PatternScope};
 use crate::diagnostic::{Finding, FindingIdentity, Position};
 use crate::markdown::SpanProvenance;
 use crate::rules::DocContext;
 use crate::workspace::LoadedDoc;
+
+/// Longest quote of a new sentence, in characters.
+const MAX_QUOTED: usize = 200;
 
 /// Text a rule does not search.
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +42,18 @@ pub(super) enum UrlSkip {
     UrlsAndDomainPaths,
 }
 
+/// How a block of a [`Part`] is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Syntax {
+    Markdown,
+    Table,
+    /// Code or YAML, where no character is a Markdown marker, except the `>` that each
+    /// further line of a code block in this many quotes starts with.
+    Literal {
+        quotes: usize,
+    },
+}
+
 /// The body or the frontmatter of one document without its valid inline exceptions, so that
 /// adding one never changes what a regex matches on its line.
 pub(super) struct Part<'a> {
@@ -56,7 +73,7 @@ impl<'a> Part<'a> {
     }
 
     /// The YAML text between the `---` lines, if the document has a closed block.
-    fn frontmatter(doc: &'a LoadedDoc) -> Option<Self> {
+    pub(super) fn frontmatter(doc: &'a LoadedDoc) -> Option<Self> {
         Some(Self::new(doc, doc.parsed.frontmatter.yaml()?))
     }
 
@@ -80,6 +97,68 @@ impl<'a> Part<'a> {
             range,
             text,
             gaps,
+        }
+    }
+
+    /// The text of the part, without its valid inline exceptions.
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Offsets in the text where a block starts or ends, unsorted. Every line of a code
+    /// block and of the frontmatter counts as a block of its own.
+    pub(super) fn block_edges(&self) -> Vec<usize> {
+        let parsed = &self.doc.parsed;
+        let in_part = |at: &usize| (self.range.start..=self.range.end).contains(at);
+        let line_ends = |range: Range<usize>| {
+            let lines = self.doc.source.get(range.clone()).unwrap_or_default();
+            let ends = lines.match_indices('\n');
+            ends.map(move |(at, _)| range.start + at + 1)
+        };
+        let mut edges: Vec<usize> = if self.range.start < parsed.body.start {
+            line_ends(self.range.clone()).collect()
+        } else {
+            let code = parsed.code_blocks.iter();
+            let code = code.flat_map(|block| line_ends(block.span.bytes.clone()));
+            parsed.block_edges.iter().copied().chain(code).collect()
+        };
+        edges.retain(in_part);
+        let edges = edges.into_iter();
+        edges
+            .map(|edge| self.offset(edge - self.range.start))
+            .collect()
+    }
+
+    /// Offsets in the text where a heading starts.
+    pub(super) fn heading_starts(&self) -> BTreeSet<usize> {
+        let headings = self.doc.parsed.headings.iter();
+        let starts = headings.filter_map(|heading| {
+            let written = heading.span.bytes.start.checked_sub(self.range.start)?;
+            Some(self.offset(written))
+        });
+        // The frontmatter has none, and headings are positioned in the body after it.
+        starts.filter(|&start| start < self.text.len()).collect()
+    }
+
+    /// How the text at `offset` is written: as Markdown or literally.
+    pub(super) fn syntax(&self, offset: usize) -> Syntax {
+        let parsed = &self.doc.parsed;
+        if self.range.start < parsed.body.start {
+            return Syntax::Literal { quotes: 0 };
+        }
+        let at = self.range.start + self.written(offset);
+        let mut code = parsed.code_blocks.iter().map(|block| &block.span.bytes);
+        if let Some(code) = code.find(|code| code.contains(&at)) {
+            let before = self.doc.source.get(..code.start).unwrap_or_default();
+            let line = before.rsplit('\n').next().unwrap_or_default();
+            return Syntax::Literal {
+                quotes: line.matches('>').count(),
+            };
+        }
+        if parsed.tables.iter().any(|table| table.contains(&at)) {
+            Syntax::Table
+        } else {
+            Syntax::Markdown
         }
     }
 
@@ -311,7 +390,15 @@ fn is_host_name(host: &str) -> bool {
 
 /// Reports every match of a banned pattern, or one finding for a required pattern that
 /// matches nowhere in the searched text.
-pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec<Finding>) {
+///
+/// A rule that checks only new text compares with the sentences `known` from before the
+/// change, and reports nothing without them.
+pub(super) fn check(
+    ctx: &DocContext<'_>,
+    rule: &PatternRule,
+    known: Option<&KnownSentences>,
+    findings: &mut Vec<Finding>,
+) {
     let pattern = rule.regex.as_str();
     let skip = Skip {
         code_blocks: rule.exclude_code_blocks,
@@ -331,11 +418,11 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec
             continue;
         }
         let text = SearchText::new(part, skip);
-        let mut matches = text.matches(&rule.regex);
+        let matches = || text.matches(&rule.regex);
         match rule.expectation {
             // An empty match names no text to remove.
             PatternExpectation::Forbid => {
-                for found in matches.filter(|found| !found.is_empty()) {
+                for found in matches().filter(|found| !found.is_empty()) {
                     let shown = excerpt(found.as_str());
                     let report = Report {
                         position: text.position(found.start()),
@@ -346,8 +433,13 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec
                     findings.push(finding(&rule.header, ctx.path, report));
                 }
             }
+            PatternExpectation::ForbidInNewText => {
+                if let Some(known) = known {
+                    new_sentences(ctx, rule, &text, known, findings);
+                }
+            }
             PatternExpectation::Require => {
-                if matches.next().is_some() {
+                if matches().next().is_some() {
                     return;
                 }
             }
@@ -361,6 +453,40 @@ pub(super) fn check(ctx: &DocContext<'_>, rule: &PatternRule, findings: &mut Vec
             remedy: format!("add text that matches `{pattern}`"),
         };
         findings.push(finding(&rule.header, ctx.path, report));
+    }
+}
+
+/// Reports every sentence of `text` that a match touches and that is not `known`, once
+/// each, where the match first touches it.
+fn new_sentences(
+    ctx: &DocContext<'_>,
+    rule: &PatternRule,
+    text: &SearchText<'_>,
+    known: &KnownSentences,
+    findings: &mut Vec<Finding>,
+) {
+    let sentences = sentences::of(&text.part);
+    // Matches come in text order, so a sentence before `next` is settled.
+    let mut next = 0;
+    for found in text.matches(&rule.regex).filter(|found| !found.is_empty()) {
+        next += sentences[next..].partition_point(|sentence| sentence.range.end <= found.start());
+        while let Some(sentence) = sentences.get(next) {
+            if found.end() <= sentence.range.start {
+                break;
+            }
+            next += 1;
+            if known.contains(&sentence.normalized) {
+                continue;
+            }
+            let report = Report {
+                position: text.position(found.start().max(sentence.range.start)),
+                identity: FindingIdentity::TextMatch(sentence.normalized.clone()),
+                message: format!("new text matches the forbidden pattern `{}`", rule.regex),
+                remedy: "remove or rewrite the quoted sentence".to_owned(),
+            };
+            let detail = format!(": \"{}\"", shortened(&sentence.normalized, MAX_QUOTED));
+            findings.push(finding_with_detail(&rule.header, ctx.path, report, &detail));
+        }
     }
 }
 

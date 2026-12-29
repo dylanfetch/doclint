@@ -127,6 +127,9 @@ pub struct ParsedDoc {
     pub raw_html: Vec<SourceSpan>,
     /// Extent of every table, in document order.
     pub tables: Vec<Range<usize>>,
+    /// Where a block starts or ends, sorted: paragraphs, headings, quotes, lists and their
+    /// items, table cells, code, raw HTML, footnotes, and thematic breaks.
+    pub block_edges: Vec<usize>,
     /// Markdown links and images.
     pub links: Vec<Link>,
     /// Where link destinations are written, sorted: inline link and image destinations,
@@ -174,6 +177,7 @@ impl ParsedDoc {
             anchors: parts.anchors,
             raw_html: parts.raw_html,
             tables: parts.tables,
+            block_edges: parts.block_edges,
             links: parts.links,
             link_destinations: parts.link_destinations,
             code_blocks: parts.code_blocks,

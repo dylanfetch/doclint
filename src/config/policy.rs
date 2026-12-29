@@ -171,14 +171,17 @@ impl CompiledPolicy {
     /// report: a baseline entry it does not match is then stale, and an `ignore_rules`
     /// entry that hides nothing from it is unneeded.
     ///
-    /// `FRZ001` reports only under `--diff-base`, and a semantic rule runs only under
-    /// `--semantic`, for some modes also only under `--diff-base`, and may stop early.
+    /// `FRZ001` and a pattern rule with `only_new_text` report only under `--diff-base`,
+    /// and a semantic rule runs only under `--semantic`, for some modes also only under
+    /// `--diff-base`, and may stop early.
     /// A rule that is off or no longer configured reports nothing, which settles it.
     pub fn whole_tree_settles(&self, rule: &RuleId) -> bool {
         match rule {
             RuleId::Builtin(rule) => *rule != BuiltinRule::Frz001,
             RuleId::Custom(id) => !self.custom_rules.iter().any(|custom| {
-                matches!(custom, CustomRule::Semantic(_)) && custom.header().id == *id
+                let settles =
+                    !matches!(custom, CustomRule::Semantic(_)) && !custom.checks_only_new_text();
+                !settles && custom.header().id == *id
             }),
         }
     }

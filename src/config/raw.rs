@@ -170,6 +170,8 @@ rule_table!(RawPattern {
     #[serde(default)]
     require: bool,
     #[serde(default)]
+    only_new_text: bool,
+    #[serde(default)]
     include_frontmatter: bool,
     #[serde(default)]
     exclude_code_blocks: Option<bool>,

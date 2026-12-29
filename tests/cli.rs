@@ -1008,6 +1008,45 @@ fn only_entries_a_whole_tree_check_could_match_are_stale() {
 }
 
 #[test]
+fn a_rule_for_new_text_runs_only_with_a_diff_base() {
+    let dir = workdir("check-new-text");
+    let config = "[[rules.pattern]]\nid = 'strict'\npattern = '(?i)never'\nonly_new_text = true\n\
+                  severity = 'warning'\nmessage = 'A new rule'\nremedy = 'Ask first.'\n";
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    fs::write(dir.join("a.md"), "Never push.\n").expect("write document");
+    git(&dir, &["init", "--quiet"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    fs::write(dir.join("a.md"), "Never push. Never pull.\n").expect("write document");
+    let since = ["check", "--diff-base", "HEAD"];
+
+    assert_eq!(
+        report(&doclint(&dir, &since), 2),
+        "warning[strict] a.md:1:13: A new rule: \"Never pull.\"\n  remedy: Ask first.\n\n\
+         verdict: warn (1 file, 0 errors, 1 warning)\n"
+    );
+    report(&doclint(&dir, &["check", "--deny-warnings"]), 0);
+
+    let explained = stdout(&doclint(&dir, &["check", "--explain"]));
+    let row = explained.lines().find(|row| row.contains("strict"));
+    let row = row.expect("rule row");
+    assert!(row.contains("conditional (requires --diff-base)"), "{row}");
+    assert!(row.ends_with("matches 1 file(s); not run without --diff-base"));
+    let explained = stdout(&doclint(&dir, &[&since[..], &["--explain"]].concat()));
+    let row = explained.lines().find(|row| row.contains("strict"));
+    assert!(row.is_some_and(|row| row.ends_with("runs on 1 file(s)")));
+
+    // A baseline accepts the finding, and a check that cannot see it calls nothing stale.
+    let written = ["--write-baseline", "accepted.txt"];
+    stdout(&doclint(&dir, &[&since[..], &written].concat()));
+    let accepted = ["--baseline", "accepted.txt"];
+    let hidden = report(&doclint(&dir, &[&since[..], &accepted].concat()), 0);
+    assert!(hidden.contains("1 baselined)"), "{hidden}");
+    let plain = report(&doclint(&dir, &[&["check"][..], &accepted].concat()), 0);
+    assert!(!plain.contains("stale"), "{plain}");
+}
+
+#[test]
 fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     let dir = workdir("check-settings-baseline");
     let config = "[settings]\nbaseline = 'lint/accepted.txt'\n";

@@ -4,6 +4,7 @@
 //! compares every finding as one line: `CODE location identity => remedy`.
 
 mod exceptions;
+mod new_text;
 
 use crate::config::{CompiledPolicy, CustomRule, Severity};
 use crate::testutil::TempTree;

@@ -21,6 +21,8 @@ A config that works on 0.2.0 stays valid. Three changes can turn a passing check
 - **Inline exceptions:** `<!-- doclint-disable-next-line RULE-ID -- reason -->` excuses one rule on the next line. The verdict counts them, and the new warning `EXC001` reports one that is malformed or excuses nothing.
 - **`[[rules.path_refs]]`:** `ignore_paths` exempts names that only look like paths, and `doc_relative` also accepts paths beside the document.
 - **`[[rules.pattern]]`:** `include_frontmatter = true` also searches the YAML frontmatter, including its keys and comments.
+- **Checks for new text:** `only_new_text = true` on `[[rules.pattern]]` reports only sentences added since `--diff-base` and quotes them. The [README](README.md#checks-for-new-text) has recipes that warn about standing rules, credits, and removal notes that a change adds.
+- **Semantic `diff` findings quote the added text**, also after a `message` of your own.
 - **`[[rules.registry]]`:** `index_glob` checks every matching index with one rule, and `source_dir_glob` lists directories instead of files.
 - **`[[kinds]]`:** `exclude` leaves files out of a kind.
 - **Skipped links are counted:** the verdict ends with, for example, `84 links skipped` (`"skipped_links": 84` in JSON) when `settings.ignore_unmounted_file_urls` kept links from `LNK003`. Scripts that parse the verdict line must allow it.
