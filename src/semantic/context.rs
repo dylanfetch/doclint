@@ -16,7 +16,7 @@ use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, SemanticFa
 use crate::git::{GitContext, Hunk};
 use crate::markdown::FrontmatterValue;
 use crate::rules::custom::{Report, excerpt, finding_with_detail, shortened};
-use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, WorkspaceError};
+use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
 use crate::workspace::{entity_members, semantic_peers};
 
 /// A document as the model sees it: its root-relative path and full original source,
@@ -100,7 +100,8 @@ impl Input<'_> {
 pub(crate) struct Item<'a> {
     /// Rule whose criteria judge the input.
     pub rule: &'a SemanticRule,
-    /// Lint target a defect is reported in.
+    /// Document a defect is reported in: a lint target, or an unchanged document that
+    /// links to a changed one.
     pub file: &'a RepoPath,
     /// Second lint target of a `shared_entity_pair` item, when both documents are
     /// targets; calibration counts the result for both.
@@ -206,6 +207,7 @@ fn added_text(patch: &str) -> String {
 #[derive(Debug)]
 pub(crate) struct Context<'a> {
     policy: &'a CompiledPolicy,
+    selection: &'a Selection,
     index: &'a PathIndex,
     docs: &'a LoadedDocs,
     /// Rules the workspace was loaded for; items are assembled for exactly these.
@@ -214,20 +216,25 @@ pub(crate) struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    /// Loads the peers `rules` read beside the targets and, when a `diff` rule applies
-    /// to some target, batches the hunks since `diff_base` in one Git query.
+    /// Loads the unchanged sources and the peers `rules` read beside the targets and, when a
+    /// `diff` rule applies to some target, batches the hunks since `diff_base` in one Git
+    /// query.
     ///
     /// A `diff` rule without a diff base assembles nothing. Git and read failures are
     /// errors, never an empty context.
     pub(crate) fn load(
         root: &Path,
         policy: &'a CompiledPolicy,
+        selection: &'a Selection,
         index: &'a PathIndex,
         docs: &'a mut LoadedDocs,
         rules: &[&'a CustomRule],
         diff_base: Option<&str>,
     ) -> Result<Self, WorkspaceError> {
-        let extras = docs.rubric_extras(index, policy, rules);
+        let linking = rules.iter();
+        let linking = linking.filter_map(|rule| selection.linking.get(&rule.header().id));
+        docs.load_extras(linking.flatten().cloned(), index, policy)?;
+        let extras = docs.rubric_extras(selection, index, policy, rules);
         docs.load_extras(extras, index, policy)?;
         let docs: &'a LoadedDocs = docs;
         let is_diff = |rule: &SemanticRule| rule.context.mode() == SemanticMode::Diff;
@@ -248,6 +255,7 @@ impl<'a> Context<'a> {
         };
         Ok(Self {
             policy,
+            selection,
             index,
             docs,
             rules: rules.to_vec(),
@@ -266,8 +274,9 @@ impl<'a> Context<'a> {
                 self.entity_pairs(custom, rule, entity_field, &mut items);
                 continue;
             }
-            for (path, doc) in self.docs.targets() {
-                if self.policy.for_doc(path).custom_applies(custom) {
+            for path in self.selection.documents_of(self.policy, custom) {
+                // `load` read every document selected for these same rules.
+                if let Some(doc) = self.docs.get(path) {
                     self.target_items(rule, path, doc, &mut items);
                 }
             }
@@ -275,7 +284,7 @@ impl<'a> Context<'a> {
         items
     }
 
-    /// Items of a per-document `rule` for the lint target `doc` at `path`.
+    /// Items of a per-document `rule` for the selected document `doc` at `path`.
     fn target_items(
         &'a self,
         rule: &'a SemanticRule,
@@ -315,7 +324,14 @@ impl<'a> Context<'a> {
                 }
             }
             SemanticContext::LinkedPair { .. } | SemanticContext::ClaimCitation { .. } => {
-                for peer in semantic_peers(self.index, self.policy, path, doc, &rule.context) {
+                for peer in semantic_peers(
+                    self.selection,
+                    self.index,
+                    self.policy,
+                    path,
+                    doc,
+                    &rule.context,
+                ) {
                     // `load` read every peer this same gate names for these same rules.
                     let Some(linked) = self.docs.get(peer.peer) else {
                         continue;

@@ -240,12 +240,14 @@ impl LoadedDocs {
     /// Documents not loaded yet that the Tier 3 context builders read for `rules`: the
     /// active semantic rules of `check`, or the one rule `lint-rubric` calibrates.
     ///
-    /// `linked_pair` and `claim_citation` rules read the peers [`semantic_peers`] names,
-    /// and a `shared_entity_pair` rule that applies to some target reads every document
+    /// `linked_pair` and `claim_citation` rules read the peers [`semantic_peers`] names, for
+    /// which the documents of `Selection::linking` must be loaded already, and a
+    /// `shared_entity_pair` rule that applies to some target reads every document
     /// [`entity_members`] names. `doc` and `diff` rules read nothing else.
     #[cfg(feature = "semantic")]
     pub fn rubric_extras(
         &self,
+        selection: &Selection,
         index: &PathIndex,
         policy: &CompiledPolicy,
         rules: &[&CustomRule],
@@ -255,16 +257,17 @@ impl LoadedDocs {
             let CustomRule::Semantic(semantic) = rule else {
                 continue;
             };
-            let mut applies = false;
-            for (path, doc) in self.targets() {
-                if !policy.for_doc(path).custom_applies(rule) {
+            let sources = selection.documents_of(policy, rule);
+            for &path in &sources {
+                let Some(doc) = self.docs.get(path) else {
                     continue;
-                }
-                applies = true;
-                let peers = semantic_peers(index, policy, path, doc, &semantic.context);
+                };
+                let peers = semantic_peers(selection, index, policy, path, doc, &semantic.context);
                 extras.extend(peers.into_iter().map(|peer| peer.peer.clone()));
             }
-            if applies && matches!(semantic.context, SemanticContext::SharedEntityPair { .. }) {
+            if !sources.is_empty()
+                && matches!(semantic.context, SemanticContext::SharedEntityPair { .. })
+            {
                 extras.extend(entity_members(index, policy, rule).cloned());
             }
         }
@@ -302,30 +305,26 @@ pub(crate) struct SemanticPeer<'a> {
 /// `path`, in source order; empty for every other mode.
 ///
 /// This is the one eligibility gate of the extras loader and the context builders, so a
-/// document is opened exactly when it is sent. A peer is another indexed document
-/// (never an ignored file, an asset, or the document itself) that matches the rule's
-/// `targets`. `linked_pair` keeps one peer per document. `claim_citation` keeps one per
-/// claim unit, and only for a body link written entirely inside that unit.
+/// document is opened exactly when it is sent. A peer is another indexed document (never an
+/// ignored file, an asset, or the document itself) that matches the rule's `targets`, and one
+/// that changed when `doc` did not ([`Selection::judges_link`]). `linked_pair` keeps one peer
+/// per document. `claim_citation` keeps one per claim unit, and only for a body link written
+/// entirely inside that unit.
 #[cfg(feature = "semantic")]
 pub(crate) fn semantic_peers<'a>(
+    selection: &Selection,
     index: &PathIndex,
     policy: &CompiledPolicy,
     path: &'a RepoPath,
     doc: &'a LoadedDoc,
     context: &SemanticContext,
 ) -> Vec<SemanticPeer<'a>> {
-    let (targets, cited) = match context {
-        SemanticContext::LinkedPair { targets } => (targets, false),
-        SemanticContext::ClaimCitation { targets } => (targets, true),
-        SemanticContext::Doc | SemanticContext::Diff | SemanticContext::SharedEntityPair { .. } => {
-            return Vec::new();
-        }
-    };
+    let cited = matches!(context, SemanticContext::ClaimCitation { .. });
     let units = &doc.parsed.claim_units;
     let mut seen = BTreeSet::new();
     let mut peers = Vec::new();
     for (link, peer) in links_elsewhere(path, doc) {
-        let wanted = targets.as_ref().is_none_or(|globs| globs.is_match(peer));
+        let wanted = context.follows_links_to(peer) && selection.judges_link(path, peer);
         if !wanted || !index.files().contains(peer) || !is_document(&policy.settings, peer) {
             continue;
         }
