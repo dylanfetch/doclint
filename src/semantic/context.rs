@@ -15,7 +15,7 @@ use crate::config::{CompiledPolicy, CustomRule, SemanticContext, SemanticMode, S
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, SemanticFailureSite};
 use crate::git::{GitContext, Hunk};
 use crate::markdown::FrontmatterValue;
-use crate::rules::custom::{Report, excerpt, finding};
+use crate::rules::custom::{Report, excerpt, finding_with_detail, shortened};
 use crate::workspace::{LoadedDoc, LoadedDocs, PathIndex, WorkspaceError};
 use crate::workspace::{entity_members, semantic_peers};
 
@@ -169,8 +169,36 @@ impl Item<'_> {
             ),
             remedy: format!("{fix} until this holds: {}", criteria.when_false),
         };
-        finding(&self.rule.header, self.file, report)
+        let detail = match &self.input {
+            Input::Diff { patch, .. } => added_text(patch),
+            _ => String::new(),
+        };
+        finding_with_detail(&self.rule.header, self.file, report, &detail)
     }
+}
+
+/// Quotes the first lines a hunk adds, as the end of a finding message; empty when it only
+/// removes text. The model judges the hunk as a whole, so no single line is to blame.
+fn added_text(patch: &str) -> String {
+    const MAX_LINES: usize = 3;
+    const MAX_CHARS: usize = 200;
+    let added = patch.lines().skip(1);
+    let added = added.filter_map(|line| line.strip_prefix('+').map(str::trim));
+    let mut added = added.filter(|line| !line.is_empty());
+    let quoted: Vec<String> = added
+        .by_ref()
+        .take(MAX_LINES)
+        .map(|line| format!("\"{}\"", shortened(line, MAX_CHARS)))
+        .collect();
+    if quoted.is_empty() {
+        return String::new();
+    }
+    let more = match added.count() {
+        0 => String::new(),
+        1 => " and 1 more line".to_owned(),
+        more => format!(" and {more} more lines"),
+    };
+    format!("; added text: {}{more}", quoted.join(", "))
 }
 
 /// Workspace of one Tier 3 evaluation: the loaded documents and the hunks of the run's
@@ -403,5 +431,29 @@ impl<'a> Entity<'a> {
             FrontmatterValue::String(text) => (!text.trim().is_empty()).then_some(Self::Text(text)),
             FrontmatterValue::Null | FrontmatterValue::List(_) | FrontmatterValue::Map(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::added_text;
+
+    #[test]
+    fn a_diff_finding_quotes_the_first_added_lines() {
+        assert_eq!(added_text("@@ -1 +1,0 @@\n-gone\n"), "");
+        assert_eq!(
+            added_text("@@ -1,2 +1,4 @@ +not text\n kept\n-old\n+ - One.\n+\n+Two.\n"),
+            "; added text: \"- One.\", \"Two.\""
+        );
+        assert_eq!(
+            added_text("@@ -0,0 +1,4 @@\n+a\n+b\n+c\n+d\n"),
+            "; added text: \"a\", \"b\", \"c\" and 1 more line"
+        );
+        let long = format!("@@ -0,0 +1,5 @@\n+{}\n+b\n+c\n+d\n+e\n", "x".repeat(201));
+        let quoted = format!(
+            "; added text: \"{}…\", \"b\", \"c\" and 2 more lines",
+            "x".repeat(200)
+        );
+        assert_eq!(added_text(&long), quoted);
     }
 }

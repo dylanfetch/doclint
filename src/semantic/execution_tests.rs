@@ -526,7 +526,8 @@ fn diff_mode_sends_each_hunk_and_identifies_it_by_content_not_by_line() {
     assert_eq!(run.findings[0].position, Position::Document);
     assert_eq!(
         run.findings[0].message,
-        "semantic rule `change` judged the unstaged change `@@ -13,7 +13,7 @@` defective: DEFECT"
+        "semantic rule `change` judged the unstaged change `@@ -13,7 +13,7 @@` defective: DEFECT; \
+         added text: \"line 16 changed\""
     );
     assert_eq!(
         run.findings[0].remedy,
