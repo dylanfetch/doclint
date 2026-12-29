@@ -130,6 +130,27 @@ fn skipped_text_and_frontmatter_follow_the_keys_of_the_rule() {
 }
 
 #[test]
+fn markers_comments_and_placeholders_can_match() {
+    let tree = repo("new-text-markers", &[("a.md", "- old\n")]);
+    tree.write(
+        "a.md",
+        "---\n# private\n---\n- old\n\n* [ ] later\n\n* [ ] never\n\n```py\n...\n# code\n```\n",
+    );
+    let config = "[[rules.pattern]]\nid = 'p'\nonly_new_text = true\ninclude_frontmatter = true\n\
+                  exclude_code_blocks = false\npattern = '(?m)^#|^\\.\\.\\.$|^[-*]( \\[ \\])?'\n";
+    assert_eq!(
+        found(&tree, config),
+        [
+            "p a.md:2:1 match:# private",
+            "p a.md:6:1 match:later",
+            "p a.md:8:1 match:never",
+            "p a.md:11:1 match:...",
+            "p a.md:12:1 match:# code",
+        ]
+    );
+}
+
+#[test]
 fn a_finding_quotes_the_sentence_after_either_message() {
     let tree = repo("new-text-quote", &[("a.md", "Text.\n")]);
     tree.write(
@@ -215,12 +236,12 @@ fn the_readme_recipes_flag_seeded_text_and_pass_ordinary_text() {
              (operator, 2026-05-01)",
             "signed-rule AGENTS.md:4:43 match:**Never** back up the database locally. \
              (operator, 2026-05-01)",
-            "new-standing-rule AGENTS.md:5:3 match:No local dumps.",
+            "new-standing-rule AGENTS.md:5:1 match:No local dumps.",
             "removal-note docs/status.md:3:41 match:Local backups were removed.",
             "removal-note docs/status.md:3:88 match:Exports used to run nightly, and it used to \
              fail.",
             "removal-note docs/status.md:5:3 match:~~Nightly export~~",
-            "removal-note docs/status.md:6:3 match:Local dumps removed",
+            "removal-note docs/status.md:6:1 match:Local dumps removed",
             "removal-note docs/status.md:7:19 match:The nightly job (retired in May)",
         ]
     );

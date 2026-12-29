@@ -415,12 +415,6 @@ fn changed_files_union_all_four_sources_with_deletions_and_renames() {
 #[test]
 fn base_blobs_hold_what_each_changed_file_was_at_the_merge_base() {
     let repo = changed_repo("git-base-blobs");
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("kept.md", repo.path().join("docs/link.md")).expect("link");
-        repo.git(&["add", "docs/link.md"]);
-        repo.git(&["commit", "--quiet", "-m", "link", "docs/link.md"]);
-    }
     // Committed first and edited again: only the oldest text counts.
     repo.write("docs/committed.md", "# committed\n\nchanged twice\n");
     // From a nested root, whose paths Git reports relative to it.
@@ -453,6 +447,18 @@ fn base_blobs_hold_what_each_changed_file_was_at_the_merge_base() {
         .map(|(name, text)| (name.to_owned(), text))
         .collect();
     assert_eq!(found, expected);
+
+    #[cfg(unix)]
+    {
+        let repo = TempTree::repo("git-base-blobs-link");
+        std::os::unix::fs::symlink("a.md", repo.path().join("link.md")).expect("link");
+        repo.commit_all("base");
+        fs::remove_file(repo.path().join("link.md")).expect("remove link");
+        repo.write("link.md", "text\n");
+        let changed = context(&repo).changed_files_since("HEAD").expect("changed");
+        assert_eq!(names(&changed.paths), ["link.md"]);
+        assert_eq!(changed.base_blobs, BTreeMap::new());
+    }
 
     let absent = "0".repeat(40);
     assert_eq!(git.read_blobs([]).expect("no blobs"), [""; 0]);

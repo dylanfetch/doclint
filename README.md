@@ -287,7 +287,7 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 - **Without `--diff-base`** the rule does not run. The [in-memory check](#checking-a-draft-in-memory) has no diff, so it never runs there.
 - **To accept a finding,** merge it: the next diff base has the sentence. An inline exception would be left over after that, so `EXC001` reports one for such a rule.
 
-The recipes below warn about text that coding agents often add without being asked: standing rules made from a one-off instruction, credits such as `(operator, 2026-05-01)` that make a rule look approved, and notes that something was removed. All of these are sometimes right, so they only warn. Run them as a separate step, `doclint check --diff-base origin/main`, if your main check uses `--deny-warnings`. The wording of `remedy` matters: agents that were asked "does the user want this?" always answered yes.
+The recipes below warn about text that coding agents often add without being asked: standing rules made from a one-off instruction, credits such as `(operator, 2026-05-01)` that make a rule look approved, and notes that something was removed. All of these are sometimes right, so the recipes only warn. A check with warnings exits with `2`, so a CI step that only informs accepts that code: `doclint check --diff-base origin/main || [ $? -eq 2 ]`. Errors still fail it. The wording of `remedy` matters: agents that were asked "does the user want this?" always answered yes.
 
 ```toml
 [[rules.pattern]]

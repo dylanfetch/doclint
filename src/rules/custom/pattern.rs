@@ -3,6 +3,7 @@
 //! rule.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use regex::{Match, Regex};
@@ -114,6 +115,25 @@ impl<'a> Part<'a> {
         edges
             .map(|edge| self.offset(edge - self.range.start))
             .collect()
+    }
+
+    /// Offsets in the text where a heading starts.
+    pub(super) fn heading_starts(&self) -> BTreeSet<usize> {
+        let headings = self.doc.parsed.headings.iter();
+        let starts = headings.filter_map(|heading| {
+            let written = heading.span.bytes.start.checked_sub(self.range.start)?;
+            Some(self.offset(written))
+        });
+        // The frontmatter has none, and headings are positioned in the body after it.
+        starts.filter(|&start| start < self.text.len()).collect()
+    }
+
+    /// `true` when the text at `offset` is no Markdown: code, or anything in the frontmatter.
+    pub(super) fn is_literal(&self, offset: usize) -> bool {
+        let parsed = &self.doc.parsed;
+        let at = self.range.start + self.written(offset);
+        let mut code = parsed.code_blocks.iter().map(|block| &block.span.bytes);
+        self.range.start < parsed.body.start || code.any(|code| code.contains(&at))
     }
 
     /// Offset in `text` of byte `written` of the written part.

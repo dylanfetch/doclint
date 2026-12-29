@@ -536,6 +536,10 @@ fn diff_mode_sends_each_hunk_and_identifies_it_by_content_not_by_line() {
 
     // Lines added above move the hunk: it is a new request, and the same finding.
     tree.write("log/a.md", lines("above\nabove\nabove\n", &[2, 16]));
+    let config = rule(
+        "change",
+        "mode = 'diff'\nfiles = ['log/**']\nmessage = 'Not allowed.'",
+    );
     let again = lint(&tree, &config, &server, &flags);
     assert_eq!(again.posts.len(), 5);
     assert!(
@@ -544,6 +548,11 @@ fn diff_mode_sends_each_hunk_and_identifies_it_by_content_not_by_line() {
             .is_some_and(|state| state.contains("@@ -13,7 +16,7 @@"))
     );
     assert_eq!(again.lines(), [identity.as_str()]);
+    // A configured message keeps the quote.
+    assert_eq!(
+        again.findings[0].message,
+        "Not allowed; added text: \"line 16 changed\""
+    );
     assert_eq!(
         (again.report.cost.fresh, again.report.cost.replayed),
         (2, 2)

@@ -14,9 +14,9 @@ pub(super) type KnownSentences = BTreeSet<String>;
 
 /// One sentence of a part.
 pub(super) struct Sentence {
-    /// Bytes in the text of the part, without list markers and surrounding whitespace.
+    /// Bytes in the text of the part, block markers before the sentence included.
     pub range: Range<usize>,
-    /// The sentence on one line, without quote markers: equal for a rewrapped sentence.
+    /// The sentence on one line, without block markers: equal for a rewrapped sentence.
     pub normalized: String,
 }
 
@@ -27,32 +27,91 @@ pub(super) fn collect(doc: &LoadedDoc, known: &mut KnownSentences) {
     }
 }
 
-/// Sentences of `part` that hold a letter or digit, in text order.
+/// Sentences of `part` in text order: everything but whitespace, block markers without
+/// text, and the lines of a table.
 pub(super) fn of(part: &Part<'_>) -> Vec<Sentence> {
     let text = part.text();
     let mut cuts = part.block_edges();
     cuts.extend([0, text.len()]);
     cuts.sort_unstable();
     cuts.dedup();
+    let headings = part.heading_starts();
 
-    let mut found = Vec::new();
+    let mut found: Vec<Sentence> = Vec::new();
+    // Start of markers that a block edge separates from their text, as in a loose list.
+    let mut markers = None;
     for block in cuts.windows(2) {
         let &[start, end] = block else { continue };
         let block = text.get(start..end).unwrap_or_default();
-        let mut from = start + markers_len(block);
-        while let Some(rest) = text.get(from..end).filter(|rest| !rest.is_empty()) {
+        // In code and YAML, a `#` or `-` is no Markdown marker.
+        let is_literal = part.is_literal(start);
+        let skipped = if is_literal { 0 } else { markers_len(block) };
+        let mut range_start = start + (block.len() - block.trim_start().len());
+        let mut from = start + skipped;
+        let is_heading = headings.contains(&start);
+        if from == end && range_start < end {
+            if !is_heading {
+                markers.get_or_insert(range_start);
+            }
+            continue;
+        }
+        let text_len = if is_heading {
+            heading_text_len(block)
+        } else {
+            block.len()
+        };
+        let (first, text_end) = (found.len(), start + text_len);
+        while let Some(rest) = text
+            .get(from..text_end)
+            .filter(|rest| !rest.trim().is_empty())
+        {
             let len = sentence_len(rest);
-            let sentence = &rest[..len];
-            let normalized = normalized(sentence);
-            if normalized.contains(char::is_alphanumeric) {
-                let start = from + (len - sentence.trim_start().len());
-                let range = start..start + sentence.trim().len();
+            let normalized = normalized(&rest[..len], is_literal);
+            if !is_table_line(&normalized) || is_literal {
+                let range =
+                    markers.take().unwrap_or(range_start)..from + rest[..len].trim_end().len();
                 found.push(Sentence { range, normalized });
             }
             from += len;
+            let after = text.get(from..text_end).unwrap_or_default();
+            range_start = from + (after.len() - after.trim_start().len());
+        }
+        // What closes a heading belongs to its last sentence.
+        if let Some(last) = found[first..].last_mut() {
+            last.range.end = last.range.end.max(start + block.trim_end().len());
         }
     }
     found
+}
+
+/// `true` for the delimiters of a table, which the parser leaves between its cells.
+fn is_table_line(text: &str) -> bool {
+    text.contains('|')
+        && text
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '>'))
+}
+
+/// Bytes of the heading `block` before its underline or its closing `#` marks.
+fn heading_text_len(block: &str) -> usize {
+    let block = block.trim_end();
+    if let Some((text, last)) = block.rsplit_once('\n') {
+        let underline = last.trim_start_matches([' ', '\t', '>']);
+        let is_underline = ['=', '-']
+            .iter()
+            .any(|&mark| underline.chars().all(|c| c == mark));
+        return if is_underline {
+            text.len()
+        } else {
+            block.len()
+        };
+    }
+    let text = block.trim_end_matches('#');
+    if text.ends_with([' ', '\t']) {
+        text.len()
+    } else {
+        block.len()
+    }
 }
 
 /// Bytes of the list, task, heading, and quote markers that `block` starts with.
@@ -107,10 +166,11 @@ fn sentence_len(text: &str) -> usize {
     text.len()
 }
 
-/// `sentence` on one line, without the quote marker of each further line.
-fn normalized(sentence: &str) -> String {
+/// `sentence` on one line, without the quote marker of each further line unless it
+/// `is_literal`.
+fn normalized(sentence: &str, is_literal: bool) -> String {
     let lines = sentence.lines().enumerate().map(|(number, line)| {
-        if number == 0 {
+        if number == 0 || is_literal {
             line
         } else {
             line.trim_start_matches(|c: char| c == '>' || c.is_whitespace())
@@ -164,6 +224,11 @@ mod tests {
                 &["one", "two", "three", "four", "five.", "Six"],
             ),
             ("1. loose\n\n2. item\n", &["loose", "item"]),
+            // The same heading in every syntax, and a `#` that belongs to the text.
+            (
+                "## Go on ##\n\nGo on\n---\n\n> Go\n> on\n> ===\n\n# In C#\n",
+                &["Go on", "Go on", "Go on", "In C#"],
+            ),
             (
                 "> quoted\n> text. And\n> more\n",
                 &["quoted text.", "And more"],
@@ -172,9 +237,12 @@ mod tests {
                 "| a | b. C |\n| - | - |\n| d | `e` |\n",
                 &["a", "b.", "C", "d", "`e`"],
             ),
-            ("```sh\nrun a\nrun b\n```\n", &["```sh", "run a", "run b"]),
+            (
+                "```sh\nrun a\nrun b\n```\n",
+                &["```sh", "run a", "run b", "```"],
+            ),
             ("第一。第二！\n", &["第一。", "第二！"]),
-            ("a\n\n---\n\n* * *\n", &["a"]),
+            ("a\n\n---\n\n...\n", &["a", "---", "..."]),
         ] {
             assert_eq!(sentences(source), expected, "{source}");
         }
@@ -182,13 +250,16 @@ mod tests {
 
     #[test]
     fn frontmatter_lines_end_a_sentence_and_ranges_point_at_the_text() {
-        let doc = doc("---\na: x\nb: y. Z\n---\n-  Never *push*.\n");
+        let doc =
+            doc("---\na: x\nb: y. Z\n# c\n---\n-  Never *push*. Go.\n\n1. loose\n\n2. item\n");
         let front = Part::frontmatter(&doc).expect("frontmatter");
         let lines: Vec<String> = of(&front).into_iter().map(|line| line.normalized).collect();
-        assert_eq!(lines, ["a: x", "b: y.", "Z"]);
+        assert_eq!(lines, ["a: x", "b: y.", "Z", "# c"]);
 
         let body = Part::body(&doc);
         let found = of(&body);
-        assert_eq!(&body.text()[found[0].range.clone()], "Never *push*.");
+        let found: Vec<&str> = found.into_iter().map(|it| &body.text()[it.range]).collect();
+        // Markers belong to the first sentence, so a match on them alone counts.
+        assert_eq!(found, ["-  Never *push*.", "Go.", "1. loose", "2. item"]);
     }
 }
