@@ -217,8 +217,8 @@ struct ReportArgs {
 /// Flags that describe a run instead of linting.
 #[derive(Debug, clap::Args)]
 struct InspectArgs {
-    /// Print the files that would be linted, without parsing them. An unchanged
-    /// file that `--diff-base` adds for a single rule is not one of them; `--explain` shows it.
+    /// Print the files that would be linted, without parsing them. An unchanged file that
+    /// `--diff-base` adds for a single rule is not one of them; `--explain` shows it.
     #[arg(long, conflicts_with_all = REPORT_FLAGS)]
     list_files: bool,
     /// Describe the selected files, their kinds, and what every rule runs on.

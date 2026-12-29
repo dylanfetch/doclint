@@ -216,8 +216,9 @@ pub(crate) struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    /// Loads the unchanged sources and the peers `rules` read beside the targets and, when a `diff` rule applies
-    /// to some target, batches the hunks since `diff_base` in one Git query.
+    /// Loads the unchanged sources and the peers `rules` read beside the targets and, when a
+    /// `diff` rule applies to some target, batches the hunks since `diff_base` in one Git
+    /// query.
     ///
     /// A `diff` rule without a diff base assembles nothing. Git and read failures are
     /// errors, never an empty context.

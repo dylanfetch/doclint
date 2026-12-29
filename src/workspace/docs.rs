@@ -240,8 +240,9 @@ impl LoadedDocs {
     /// Documents not loaded yet that the Tier 3 context builders read for `rules`: the
     /// active semantic rules of `check`, or the one rule `lint-rubric` calibrates.
     ///
-    /// `linked_pair` and `claim_citation` rules read the peers [`semantic_peers`] names,
-    /// for which the documents of `Selection::linking` must be loaded already, and a `shared_entity_pair` rule that applies to some target reads every document
+    /// `linked_pair` and `claim_citation` rules read the peers [`semantic_peers`] names, for
+    /// which the documents of `Selection::linking` must be loaded already, and a
+    /// `shared_entity_pair` rule that applies to some target reads every document
     /// [`entity_members`] names. `doc` and `diff` rules read nothing else.
     #[cfg(feature = "semantic")]
     pub fn rubric_extras(
@@ -304,11 +305,11 @@ pub(crate) struct SemanticPeer<'a> {
 /// `path`, in source order; empty for every other mode.
 ///
 /// This is the one eligibility gate of the extras loader and the context builders, so a
-/// document is opened exactly when it is sent. A peer is another indexed document
-/// (never an ignored file, an asset, or the document itself) that matches the rule's
-/// `targets`, and one that changed when `doc` did not
-/// ([`Selection::judges_link`]). `linked_pair` keeps one peer per document. `claim_citation` keeps one per
-/// claim unit, and only for a body link written entirely inside that unit.
+/// document is opened exactly when it is sent. A peer is another indexed document (never an
+/// ignored file, an asset, or the document itself) that matches the rule's `targets`, and one
+/// that changed when `doc` did not ([`Selection::judges_link`]). `linked_pair` keeps one peer
+/// per document. `claim_citation` keeps one per claim unit, and only for a body link written
+/// entirely inside that unit.
 #[cfg(feature = "semantic")]
 pub(crate) fn semantic_peers<'a>(
     selection: &Selection,

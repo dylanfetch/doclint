@@ -672,11 +672,12 @@ pub(crate) struct Tier3<'a> {
 /// deterministic custom rule and, when `tier3` is given, with the semantic rules this
 /// run executes. Returns the findings in report order beside the Tier 3 report.
 ///
-/// One index and one parse of the targets serve both. Only the documents a rule reads
-/// are loaded beside the targets, and only the targets receive findings, except that a
-/// registry rule reports on every index `selection` selected for it either way, and a
-/// link-following semantic rule on the unchanged documents it added. The semantic rules run last, so nothing is sent when a deterministic rule cannot be evaluated; a
-/// run that stops incomplete keeps the findings of the items it finished.
+/// One index and one parse of the targets serve both. Only the documents a rule reads are
+/// loaded beside the targets, and only the targets receive findings, except that a registry
+/// rule reports on every index `selection` selected for it either way, and a link-following
+/// semantic rule on the unchanged documents it added. The semantic rules run last, so nothing
+/// is sent when a deterministic rule cannot be evaluated; a run that stops incomplete keeps
+/// the findings of the items it finished.
 pub(crate) fn collect_findings(
     root: &Path,
     policy: &CompiledPolicy,

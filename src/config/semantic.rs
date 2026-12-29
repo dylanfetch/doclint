@@ -4,7 +4,7 @@ use super::custom::RuleHeader;
 use super::matchers::{DocMatcher, GlobList, require_non_blank};
 use super::raw::RawSemantic;
 use super::{ConfigError, SemanticMode};
-#[cfg(any(feature = "native", test))]
+#[cfg(feature = "native")]
 use crate::diagnostic::RepoPath;
 
 /// Contrastive criteria of a binary decision-model predicate.
@@ -59,6 +59,7 @@ impl SemanticContext {
 
     /// `true` for a mode that follows links, when its `targets` accept `path` as the
     /// linked document.
+    #[cfg(feature = "native")]
     pub fn follows_links_to(&self, path: &RepoPath) -> bool {
         match self {
             Self::LinkedPair { targets } | Self::ClaimCitation { targets } => {
