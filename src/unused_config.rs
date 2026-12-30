@@ -142,7 +142,8 @@ impl Reason {
             }
             Self::ExemptsNoReference => {
                 "correct the glob, or remove it; it must match the path as the document writes \
-                 it, without a leading `./`, a line number, or an `#anchor`"
+                 it, without a leading `./`, a line number, or an `#anchor`; if you also remove \
+                 an `ignore_rules` entry, do that first and run `--unused-config` again"
             }
             Self::NoDirectory(_) => "correct the directory, or remove the entry",
             Self::HiddenFilesUnknown(_) => {

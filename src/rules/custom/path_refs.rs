@@ -879,8 +879,7 @@ mod tests {
     /// `-` for text that is no reference.
     fn show(written: &str, rule: &PathRefsRule) -> String {
         let file = RepoPath::parse("pkg/docs/a.md").expect("valid repo path");
-        let ignored = rule.ignore_paths.is_match_str(exemptible(written));
-        match classify(written, &file, rule).filter(|_| !ignored) {
+        match classify(written, &file, rule) {
             None => "-".to_owned(),
             Some(Reference::Escapes(_)) => "escapes".to_owned(),
             Some(Reference::Path {
@@ -1002,26 +1001,50 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native")]
     fn ignored_references_are_matched_as_written() {
-        let rule = rule(
-            "check_dirs = true\nignore_paths = ['tools/list', 'src/', 'ops/**', '@app/gen/**', '../up/**']\n\
-             [rules.path_refs.prefix_roots]\n'@app' = 'packages/app'",
-        );
+        let config = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n\
+             ignore_paths = ['tools/list', 'src/', 'ops/**', '@app/gen/**', '../up/**']\n\
+             [rules.path_refs.prefix_roots]\n'@app' = 'packages/app'";
+        let policy = compile_for_test(config).expect("compile");
+        let Some(CustomRule::PathRefs(rule)) = policy.custom_rules.first() else {
+            panic!("expected a path_refs rule");
+        };
+        // Whether `collect` keeps `written` as a site or reports it as an escape.
+        let collected = |written: &str| {
+            let tree = TempTree::new("path-refs-ignored");
+            tree.write("a.md", format!("`{written}`\n"));
+            let selection = Selection::select(tree.path(), &policy, SelectionRequest::default());
+            let mut selection = selection.expect("selection");
+            let inventory = std::mem::take(&mut selection.inventory);
+            let index = PathIndex::new(tree.path(), inventory, BTreeSet::new());
+            let docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
+            let target = docs.targets().next().expect("one document");
+            let (mut sites, mut findings) = (Vec::new(), Vec::new());
+            let ctx = DocContext::new(&policy, &index, &docs, target);
+            collect(&ctx, rule, &mut sites, &mut findings);
+            match (sites.as_slice(), findings.len()) {
+                ([], 0) => "-".to_owned(),
+                ([], 1) => "escapes".to_owned(),
+                ([site], 0) => site.target.to_string(),
+                _ => panic!("one reference gives one result: `{written}`"),
+            }
+        };
         for (written, expected) in [
             ("tools/list", "-"),
-            ("tools/lists", "unanchored tools/lists"),
+            ("tools/lists", "tools/lists"),
             // Only the bare directory is exempt, not what lies below it.
             ("src/", "-"),
             ("./src/", "-"),
-            ("src/gone.rs", "file src/gone.rs"),
+            ("src/gone.rs", "src/gone.rs"),
             ("ops/a/run.json", "-"),
             // The shorthand as written, not the directory it stands for.
             ("@app/gen/x.rs", "-"),
-            ("packages/app/gen/x.rs", "file packages/app/gen/x.rs"),
+            ("packages/app/gen/x.rs", "packages/app/gen/x.rs"),
             ("../up/x.md", "-"),
             ("../other/x.md", "escapes"),
         ] {
-            assert_eq!(show(written, &rule), expected, "`{written}`");
+            assert_eq!(collected(written), expected, "`{written}`");
         }
     }
 
