@@ -1154,6 +1154,9 @@ fn vocabulary_glossaries_are_read_lazily_and_validated() {
     assert_eq!(lint(&tree, config), NONE);
 }
 
+/// Leaves what Git ignores in the inventory, for tests of rules that ask Git themselves.
+const KEEP_GITIGNORED: &str = "[settings]\nrespect_gitignore = false\n";
+
 const PATH_REFS: &str = "\
 [[rules.path_refs]]
 id = 'paths'
@@ -1302,7 +1305,10 @@ fn moved_files_tree(tree: TempTree) -> TempTree {
 
 #[test]
 fn missing_path_remedies_rank_by_shared_path_and_skip_ignored_candidates() {
-    let config = format!("[settings]\nextend_ignore = ['vendor/**']\n\n{PATH_REFS}");
+    // The setting is off, so the inventory holds the ignored copies the remedies must skip.
+    let config = format!(
+        "[settings]\nrespect_gitignore = false\nextend_ignore = ['vendor/**']\n\n{PATH_REFS}"
+    );
     let moved = |places: &str, reference: &str| {
         format!("`tsconfig.json` exists at {places}; update the {reference} to point there")
     };
@@ -1551,7 +1557,7 @@ fn path_refs_overflow_batches_handle_many_ignored_candidates_and_mixed_spellings
     );
 
     assert_eq!(
-        lint(&tree, PATH_REFS),
+        lint(&tree, &format!("{KEEP_GITIGNORED}{PATH_REFS}")),
         [
             "paths docs/guide.md:1:24 path_ref:src/alpha.rs => did you mean `live/alphb.rs`?",
             "paths docs/guide.md:2:23 path_ref:src/mod_999.rs => did you mean `live/mod_990.rs`?",
@@ -1579,7 +1585,7 @@ fn path_refs_shared_ignore_batches_preserve_ranked_candidate_order() {
     );
 
     assert_eq!(
-        lint(&tree, PATH_REFS),
+        lint(&tree, &format!("{KEEP_GITIGNORED}{PATH_REFS}")),
         [
             "paths docs/guide.md:1:12 path_ref:missing/a/widget.rs => \
              `widget.rs` exists at `bb/a/widget.rs`, `cc/a/widget.rs`, `dd/a/widget.rs`; \

@@ -28,7 +28,7 @@ pub(super) struct RawSettings {
     pub include: Option<Vec<String>>,
     pub ignore: Option<Vec<String>>,
     pub extend_ignore: Vec<String>,
-    pub respect_gitignore: bool,
+    pub respect_gitignore: Option<bool>,
     pub select: Option<Vec<String>>,
     pub ignore_rules: Vec<String>,
     pub slugger: SluggerDialect,

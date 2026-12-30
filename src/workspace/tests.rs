@@ -247,7 +247,7 @@ fn stray_delimiters_are_only_detected_immediately_before_a_leading_url() {
 }
 
 #[test]
-fn selection_follows_settings_and_ignores_gitignore() {
+fn selection_follows_settings_and_gitignore() {
     let tree = TempTree::repo("ws-walk");
     tree.write(".gitignore", "target/\n*.secret.md\n");
     for file in [
@@ -268,7 +268,7 @@ fn selection_follows_settings_and_ignores_gitignore() {
         }
     }
 
-    // Defaults prune `target/` and `node_modules/`; `.gitignore` and dotfiles play no part.
+    // Defaults prune `target/`, `node_modules/` and what Git ignores; dotfiles stay.
     let default = select(&tree, "", &[]).expect("default selection");
     assert_eq!(
         names(&default.targets),
@@ -276,7 +276,6 @@ fn selection_follows_settings_and_ignores_gitignore() {
             ".hidden/note.md",
             "README.md",
             "docs/guide.md",
-            "docs/plan.secret.md",
             "docs/scratch.tmp.md",
             "drafts/idea.md",
         ]
@@ -294,8 +293,12 @@ fn selection_follows_settings_and_ignores_gitignore() {
     assert_eq!(default.diff, DiffScope::NotRequested);
     assert_eq!(default.frozen_changed, []);
 
-    // An explicit empty `ignore` ignores nothing, whatever `.gitignore` says.
-    let everything = select(&tree, "[settings]\nignore = []", &[]).expect("no ignores");
+    // An explicit empty `ignore` clears the built-in globs, but not Git's rules.
+    let unignored = select(&tree, "[settings]\nignore = []", &[]).expect("no own ignores");
+    assert!(unignored.targets.contains(&path(".doclint/notes.md")));
+    assert!(!unignored.targets.contains(&path("target/fixture.md")));
+    let config = "[settings]\nignore = []\nrespect_gitignore = false";
+    let everything = select(&tree, config, &[]).expect("no ignores");
     for kept in [
         ".doclint/notes.md",
         "target/fixture.md",
@@ -310,12 +313,7 @@ fn selection_follows_settings_and_ignores_gitignore() {
     let narrowed = select(&tree, extended, &[]).expect("extended ignores");
     assert_eq!(
         names(&narrowed.targets),
-        [
-            ".hidden/note.md",
-            "README.md",
-            "docs/guide.md",
-            "docs/plan.secret.md"
-        ]
+        [".hidden/note.md", "README.md", "docs/guide.md"]
     );
     assert!(!narrowed.inventory.contains(&path("drafts/idea.md")));
 }
@@ -1597,16 +1595,25 @@ fn respect_gitignore_filters_git_ignores_info_exclude_and_composes_with_settings
         repo.write(file, "# Doc\n");
     }
 
-    // Default (`respect_gitignore = false`) ignores `.gitignore` and `.git/info/exclude`.
-    let default = select(&repo, "", &[]).expect("default selection");
-    assert!(default.targets.contains(&path("docs/gen/skipped.md")));
-    assert!(default.targets.contains(&path("personal-notes/note.md")));
+    // Patterns decide, not the index, so a file Git tracks all the same is left out too.
+    repo.git(&["add", "--force", "docs/gen/skipped.md"]);
 
-    // Opting in applies root/nested `.gitignore` (with negations) and `.git/info/exclude`,
+    // `false` plays by neither `.gitignore` nor `.git/info/exclude`.
+    let config = "[settings]\nrespect_gitignore = false";
+    let unfiltered = select(&repo, config, &[]).expect("unfiltered selection");
+    for kept in [
+        "docs/gen/skipped.md",
+        "docs/sub/nested-skip.md",
+        "personal-notes/note.md",
+    ] {
+        assert!(unfiltered.targets.contains(&path(kept)), "{kept}");
+    }
+
+    // The default applies root/nested `.gitignore` (with negations) and `.git/info/exclude`,
     // preserves hidden dotfiles and `.ignore`-listed files, and composes with `extend_ignore`.
-    let opt_in = select(&repo, "[settings]\nrespect_gitignore = true", &[]).expect("opt-in");
+    let default = select(&repo, "", &[]).expect("default selection");
     assert_eq!(
-        names(&opt_in.targets),
+        names(&default.targets),
         [
             ".github/README.md",
             "docs/gen/keep.md",
@@ -1617,7 +1624,7 @@ fn respect_gitignore_filters_git_ignores_info_exclude_and_composes_with_settings
     );
     let composed = select(
         &repo,
-        "[settings]\nrespect_gitignore = true\nextend_ignore = ['vendor/**', 'docs/gen/keep.md']",
+        "[settings]\nextend_ignore = ['vendor/**', 'docs/gen/keep.md']",
         &[],
     )
     .expect("composed");
@@ -1632,11 +1639,17 @@ fn respect_gitignore_filters_git_ignores_info_exclude_and_composes_with_settings
 
     // Linting a subdirectory respects parent `.gitignore` rules up to the Git root.
     let sub_root = repo.path().join("docs");
-    let sub_policy = CompiledPolicy::compile("[settings]\nrespect_gitignore = true", &sub_root)
-        .expect("sub policy");
+    let sub_policy = CompiledPolicy::compile("", &sub_root).expect("sub policy");
     let sub = Selection::select(&sub_root, &sub_policy, SelectionRequest::default())
         .expect("sub selection");
     assert_eq!(names(&sub.targets), ["gen/keep.md", "guide.md"]);
+
+    // An ignored directory named as the lint root was asked for, so it is linted.
+    let named = repo.path().join("personal-notes");
+    let named_policy = CompiledPolicy::compile("", &named).expect("named policy");
+    let named = Selection::select(&named, &named_policy, SelectionRequest::default())
+        .expect("named selection");
+    assert_eq!(names(&named.targets), ["note.md"]);
 
     // Outside a Git repository, `respect_gitignore` is a no-op: stray `.gitignore` files
     // are not loaded, even if they contain malformed patterns.
@@ -1644,7 +1657,7 @@ fn respect_gitignore_filters_git_ignores_info_exclude_and_composes_with_settings
     plain.write(".gitignore", "skipped.md\nbad[z-a]\n");
     plain.write("skipped.md", "# Doc\n");
     plain.write("kept.md", "# Doc\n");
-    let non_git = select(&plain, "[settings]\nrespect_gitignore = true", &[]).expect("non-git");
+    let non_git = select(&plain, "", &[]).expect("non-git");
     assert_eq!(names(&non_git.targets), ["kept.md", "skipped.md"]);
 }
 
@@ -1663,7 +1676,7 @@ fn respect_gitignore_handles_linked_worktrees_links_diff_and_invalid_rules() {
     repo.write("personal-notes/note.md", "# Personal\n");
 
     // Relative links to existing gitignored files still resolve; wikilinks do not match them.
-    let cfg = "[settings]\nrespect_gitignore = true\n";
+    let cfg = "";
     assert_eq!(
         outcomes(&repo, cfg, "docs/guide.md"),
         [
@@ -1689,7 +1702,6 @@ fn respect_gitignore_handles_linked_worktrees_links_diff_and_invalid_rules() {
     repo.write("pruned/.gitignore", "bad[z-a]\n");
     let diff_cfg = "\
 [settings]
-respect_gitignore = true
 extend_ignore = ['pruned/**']
 [[kinds]]
 name = 'legal'

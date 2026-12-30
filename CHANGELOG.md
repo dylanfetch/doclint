@@ -13,6 +13,10 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
   - **Rust API:** `BaselineAction`, `MemoryCheckOptions::baseline`, `CheckReport::baselined`, `CheckReport::stale`, and the `baseline` field of `CheckMode::Lint` are gone.
 - **A command that could not run exits `3` instead of `1`**, for example after an invalid config, an unreadable file, or a bad flag. `1` now always means errors, denied warnings, or `lint-rubric` mismatches. A script that reads `1` as "findings or failure" must also handle `3`.
 - **Under `--format json`, such a failure prints `{"error": "..."}` on stdout**, which used to stay empty. The message on stderr does not change. Scripts that read the report must check for `error` or for exit `3` first.
+- **Files that Git ignores are no longer checked** inside a Git repository, because `settings.respect_gitignore` is now `true` by default. This covers `.gitignore`, `.git/info/exclude`, and global Git excludes, and also a file added with `git add -f` that a pattern matches. To keep checking them, set `respect_gitignore = false`.
+  - Wikilinks, suggestions, and rules that list files no longer find them. An ordinary link to one still works.
+  - `--unused-config` reports an `extend_ignore` glob that repeats `.gitignore`, and exits `2`. Remove the glob, unless you set `respect_gitignore = false` or also use the config outside Git, for example in a source archive.
+  - If that leaves nothing to check, the check fails and names the setting.
 
 ### New
 
