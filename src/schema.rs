@@ -353,7 +353,7 @@ fn settings_section() -> Section {
         header: "[settings]",
         summary: "Global file selection, rule selection, link settings, and the default baseline. Globs and paths are relative to the lint root; `*` stays within one directory and `**` crosses directories.",
         fields: vec![
-            optional("min_version", Type::Text, "", "Oldest `doclint` release this config works with, as `MAJOR.MINOR.PATCH`. An older one stops and says to upgrade, before it judges the rest of the file. Releases before 0.4.0 report the key itself as unknown."),
+            optional("min_version", Type::Text, "", "Oldest `doclint` release this config works with, as `MAJOR.MINOR.PATCH`. An older one stops and says to upgrade, before it judges the rest of the file. Releases that predate this key report it as unknown."),
             optional("include", Type::Globs, &toml_list(DEFAULT_INCLUDE), "Files to lint."),
             optional("ignore", Type::Globs, &toml_list(DEFAULT_IGNORE), "Files never linted. Setting it replaces the defaults; `[]` ignores nothing."),
             optional("extend_ignore", Type::Globs, "[]", "Appended to `ignore` or to its defaults."),
