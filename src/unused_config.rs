@@ -360,7 +360,7 @@ impl<'a> IgnoredRules<'a> {
 }
 
 /// Findings of a deterministic check of the whole tree below `root`, or why it failed.
-/// Inline exceptions apply, a baseline does not.
+/// Inline exceptions apply.
 fn findings(root: &Path, policy: &CompiledPolicy) -> Result<Vec<Finding>, String> {
     // Selected again because the indexes of a registry rule depend on which rules are on.
     let mut selection = Selection::select(root, policy, SelectionRequest::default())

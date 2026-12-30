@@ -45,7 +45,6 @@ pub(super) struct RawSettings {
     pub link_extension_aliases: BTreeMap<String, Vec<String>>,
     pub file_url_roots: BTreeMap<String, String>,
     pub ignore_unmounted_file_urls: Vec<String>,
-    pub baseline: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

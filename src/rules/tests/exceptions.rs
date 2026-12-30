@@ -122,20 +122,19 @@ fn an_exception_in_the_body_leaves_frontmatter_matches_alone() {
 fn an_exception_at_the_end_of_a_line_leaves_pattern_matches_there_alone() {
     let link = except("LNK001");
     let forbid = "[[rules.pattern]]\nid = 'old'\npattern = '(?m)^.*deprecated.*$'\n";
-    let baselined = |source: &str, baseline: Option<&str>| {
+    let checked = |source: &str| {
         let tree = MemorySnapshot {
             documents: [("a.md".to_owned(), source.to_owned())].into(),
             assets: Vec::new(),
         };
         let options = MemoryCheckOptions {
             config_toml: forbid.to_owned(),
-            baseline: baseline.map(str::to_owned),
         };
         check_memory(tree, &options).expect("check")
     };
-    // The match, and so its baseline record, is the same with and without the exception.
+    // The match, and so its identity, is the same with and without the exception.
     let source = format!("Über. {link}\n[x](gone.md)\nA deprecated flag. {link}\n[x](gone.md)\n");
-    let report = baselined(&source, None);
+    let report = checked(&source);
     let found: Vec<_> = report
         .findings()
         .iter()
@@ -146,9 +145,14 @@ fn an_exception_at_the_end_of_a_line_leaves_pattern_matches_there_alone() {
         ["`A deprecated flag.` matches the forbidden pattern `(?m)^.*deprecated.*$`"]
     );
     assert_eq!(report.findings()[0].location_display(), "a.md:3:1");
-    let record = "old|a.md|match:A deprecated flag.\n";
-    let report = baselined(&source, Some(record));
-    assert!(report.findings().is_empty(), "{:?}", report.findings());
+    let identity = "match:A deprecated flag.";
+    assert_eq!(report.findings()[0].identity(), identity);
+    let plain = checked(&source.replace(&format!(" {link}"), ""));
+    let plain = plain.findings().iter().find(|it| it.code() == "old");
+    assert_eq!(
+        plain.map(crate::Finding::identity).as_deref(),
+        Some(identity)
+    );
 
     // An anchored requirement is neither met nor missed because of one.
     let require = |pattern: &str| {
@@ -267,7 +271,7 @@ fn exc001_reports_unused_and_malformed_exceptions() {
         ),
         (
             except("tone") + "\nFine.\n",
-            "malformed exception: `tone` is a semantic rule, which only a baseline can accept",
+            "malformed exception: `tone` is a semantic rule, which no comment can excuse; change the text or the rule",
             form,
         ),
         (

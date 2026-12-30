@@ -21,8 +21,8 @@ Instructions for pre-code plan reviewers in `dylanfetch/doclint`. **Always read 
 
 1. **Factual premises & edit/deletion scope:** File and symbol existence, signatures, every caller of a widened predicate/helper, actual locked crate APIs, and claims that code or files are unused or safe to delete.
 2. **Existing owners & contract-coupled siblings:** Non-trivial existing owners the plan would duplicate instead of reusing or extracting, and sibling consumers or enforcement paths left behind by a changed contract (`doclint schema`, `doclint rules`, `doclint init`, docs).
-3. **Data safety & operational lifecycles:** Writes that could overwrite or contaminate shared state (baselines, caches, user files), partial-failure and recovery behavior, and external/non-atomic uncertainty hidden behind booleans or zeros.
-4. **Architecture, dependencies & compatibility:** Module boundaries, direct dependencies, CLI/JSON contracts, `doclint.toml` schema, baseline identities, Tier 3 privacy/billing guardrails, repo-specific conventions hardcoded into `src/`, and [rust-standards.md](rust-standards.md).
+3. **Data safety & operational lifecycles:** Writes that could overwrite or contaminate shared state (caches, user files), partial-failure and recovery behavior, and external/non-atomic uncertainty hidden behind booleans or zeros.
+4. **Architecture, dependencies & compatibility:** Module boundaries, direct dependencies, CLI/JSON contracts, `doclint.toml` schema, finding identities, Tier 3 privacy/billing guardrails, repo-specific conventions hardcoded into `src/`, and [rust-standards.md](rust-standards.md).
 5. **Existing test & gate breakage:** Existing tests, fixtures, helpers, or `scripts/check.py` steps the planned changes would break.
 
 ## Severity Calibration

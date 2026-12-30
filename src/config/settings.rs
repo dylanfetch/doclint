@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use super::custom::repo_path;
 use super::matchers::{GlobList, require_non_blank};
 use super::raw::RawSettings;
 use super::{ConfigError, DuplicateHeadingSlugs, SluggerDialect};
@@ -213,8 +212,6 @@ pub struct Settings {
     /// Canonical `file:` URL prefixes that are skipped when no mount covers them, longest
     /// first: `/path`, `file://host/path`, or a whole host as `file://host`.
     pub ignore_unmounted_file_urls: Vec<String>,
-    /// Baseline file a lint reads when no baseline flag is given, relative to the lint root.
-    pub baseline: Option<RepoPath>,
 }
 
 impl Settings {
@@ -265,7 +262,6 @@ impl Settings {
             link_fallbacks: LinkFallbacks::compile(raw)?,
             ignore_unmounted_file_urls: compile_exemptions(raw, &file_url_roots)?,
             file_url_roots,
-            baseline: compile_baseline(raw.baseline.as_deref())?,
         })
     }
 
@@ -348,13 +344,6 @@ fn compile_root_link_base(raw: Option<&str>) -> Result<Option<RepoPath>, ConfigE
             err.to_string(),
         )),
     }
-}
-
-/// Validates the default baseline path lexically; the file is only read by a lint.
-fn compile_baseline(raw: Option<&str>) -> Result<Option<RepoPath>, ConfigError> {
-    let Some(raw) = raw else { return Ok(None) };
-    require_non_blank(raw, "settings.baseline")?;
-    repo_path(raw, "settings.baseline").map(Some)
 }
 
 fn compile_mounts(raw: &RawSettings, lint_root: &Path) -> Result<Vec<FileUrlMount>, ConfigError> {
@@ -526,7 +515,6 @@ mod tests {
         assert_eq!(settings.link_fallbacks, LinkFallbacks::default());
         assert_eq!(settings.file_url_roots, []);
         assert_eq!(settings.ignore_unmounted_file_urls, [""; 0]);
-        assert_eq!(settings.baseline, None);
         assert!(settings.respect_gitignore);
 
         assert!(settings.is_included(&path("docs/guide.md")));
@@ -741,28 +729,6 @@ mod tests {
         ] {
             let err = compile_error(&format!("[settings]\n{toml}"));
             assert!(err.contains(needle), "`{toml}` → {err}");
-        }
-    }
-
-    #[test]
-    fn baseline_is_a_normalized_file_path_inside_the_lint_root() {
-        let settings = compile_for_test("[settings]\nbaseline = './lint/../lint/accepted.txt'")
-            .expect("compile")
-            .settings;
-        assert_eq!(settings.baseline, Some(path("lint/accepted.txt")));
-
-        for (value, needle) in [
-            ("' '", "settings.baseline: must not be empty"),
-            (
-                "'.'",
-                "settings.baseline: repository path must not be empty or root-only",
-            ),
-            ("'/abs/accepted.txt'", "must be relative, not absolute"),
-            ("'../accepted.txt'", "escapes the repository root"),
-            ("['a.txt']", "invalid type"),
-        ] {
-            let err = compile_error(&format!("[settings]\nbaseline = {value}"));
-            assert!(err.contains(needle), "`{value}` → {err}");
         }
     }
 

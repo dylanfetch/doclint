@@ -549,15 +549,6 @@ pub enum RuleId {
 }
 
 impl RuleId {
-    /// Parses a rule code, canonicalizing built-in codes into [`RuleId::Builtin`]
-    /// and validating custom identifiers via [`CustomRuleId::parse`].
-    pub fn parse(raw: &str) -> Result<Self, RuleIdError> {
-        if let Some(builtin) = BuiltinRule::from_code(raw) {
-            return Ok(Self::Builtin(builtin));
-        }
-        CustomRuleId::parse(raw).map(Self::Custom)
-    }
-
     /// Borrowed canonical rule code string.
     pub fn as_str(&self) -> &str {
         match self {
@@ -1036,23 +1027,19 @@ mod registry_tests {
     }
 
     #[test]
-    fn rule_id_parse_and_serialize_canonicalize_and_validate() {
-        let builtin = RuleId::parse("LNK001").expect("parse builtin");
-        assert_eq!(builtin, RuleId::Builtin(BuiltinRule::Lnk001));
+    fn rule_id_serializes_as_its_code() {
+        let builtin = RuleId::Builtin(BuiltinRule::Lnk001);
         assert_eq!(builtin.as_builtin(), Some(BuiltinRule::Lnk001));
         assert_eq!(serde_json::to_string(&builtin).expect("json"), "\"LNK001\"");
 
-        let custom = RuleId::parse("custom.rule-1").expect("parse custom");
+        let custom = CustomRuleId::parse("custom.rule-1").map(RuleId::Custom);
+        let custom = custom.expect("parse custom");
         assert_eq!(custom.as_builtin(), None);
         assert_eq!(custom.as_str(), "custom.rule-1");
         assert_eq!(
             serde_json::to_string(&custom).expect("json"),
             "\"custom.rule-1\""
         );
-
-        assert_eq!(RuleId::parse("ALL"), Err(RuleIdError::ReservedSelector));
-        assert!(RuleId::parse("bad|id").is_err());
-        assert!(RuleId::parse("").is_err());
     }
 
     #[test]

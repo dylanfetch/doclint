@@ -857,7 +857,7 @@ fn family<R: RawRule>(
 }
 
 /// Parses a repository-relative path, reporting failures with config context.
-pub(super) fn repo_path(raw: &str, context: &str) -> Result<RepoPath, ConfigError> {
+fn repo_path(raw: &str, context: &str) -> Result<RepoPath, ConfigError> {
     RepoPath::parse(raw).map_err(|err| ConfigError::invalid(context, err.to_string()))
 }
 

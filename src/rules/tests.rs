@@ -69,7 +69,6 @@ fn memory_report(documents: &[(&str, &str)], config: &str) -> CheckReport {
     };
     let options = MemoryCheckOptions {
         config_toml: config.to_owned(),
-        baseline: None,
     };
     check_memory(tree, &options).expect("check")
 }
@@ -1383,7 +1382,7 @@ fn path_refs_with_a_line_number_or_an_anchor_are_checked_as_the_file() {
     );
     let config = "[[rules.path_refs]]\nid = 'paths'\nignore_paths = ['gen/*.rs']\n\
                   [rules.path_refs.prefix_roots]\n'@s' = 'src'\n";
-    // The identity holds no line number, so a baseline survives an edit of it.
+    // The identity holds no line number, so it survives an edit of the suffix.
     assert_eq!(
         lint(&tree, config),
         [

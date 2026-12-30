@@ -33,8 +33,8 @@ use crate::diagnostic::RepoPath;
 #[cfg(any(feature = "native", test))]
 use crate::diagnostic::RuleSummary;
 #[cfg(any(feature = "native", test))]
-use crate::rules::{BUILTIN_RULES, RuleTier};
-use crate::rules::{BuiltinRule, BuiltinRuleSpec, RuleId};
+use crate::rules::{BUILTIN_RULES, RuleId, RuleTier};
+use crate::rules::{BuiltinRule, BuiltinRuleSpec};
 
 /// File name of the config looked up in the lint root.
 #[cfg(feature = "native")]
@@ -170,13 +170,13 @@ impl CompiledPolicy {
     }
 
     /// Whether a deterministic check of the whole tree finds everything `rule` could
-    /// report: a baseline entry it does not match is then stale, and an `ignore_rules`
-    /// entry that hides nothing from it is unneeded.
+    /// report: an `ignore_rules` entry that hides nothing from it is then unneeded.
     ///
     /// `FRZ001` and a pattern rule with `only_new_text` report only under `--diff-base`,
     /// and a semantic rule runs only under `--semantic`, for some modes also only under
     /// `--diff-base`, and may stop early.
     /// A rule that is off or no longer configured reports nothing, which settles it.
+    #[cfg(feature = "native")]
     pub fn whole_tree_settles(&self, rule: &RuleId) -> bool {
         match rule {
             RuleId::Builtin(rule) => *rule != BuiltinRule::Frz001,

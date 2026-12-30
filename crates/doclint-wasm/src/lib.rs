@@ -19,7 +19,6 @@ mod json {
         assets: Vec<String>,
         #[serde(default)]
         config_toml: String,
-        baseline: Option<String>,
     }
 
     // A normal map deserializer would silently replace the first copy of a document.
@@ -68,7 +67,6 @@ mod json {
         };
         let options = MemoryCheckOptions {
             config_toml: request.config_toml,
-            baseline: request.baseline,
         };
         match check_memory(snapshot, &options) {
             Ok(report) => report
@@ -163,6 +161,7 @@ mod tests {
             br#"{"documents":{},"documents":{}}"#,
             br#"{"documents":{"a.md":"x","a.md":"y"}}"#,
             br#"{"documents":{},"unknown":1}"#,
+            br#"{"documents":{},"baseline":null}"#,
         ] {
             assert_eq!(check(request)["error"]["kind"], "input");
         }
@@ -175,9 +174,8 @@ mod tests {
         let failed = check(br#"{"documents":{"a.md":"[b](b.md)"}}"#);
         assert_eq!(failed["verdict"], "fail");
         assert_eq!(failed["findings"][0]["code"], "LNK001");
-        let clean = check(br#"{"documents":{"a.md":"![b](b.png)"},"assets":["b.png"],"config_toml":"[settings]\nbaseline='missing'","baseline":""}"#);
+        let clean = check(br#"{"documents":{"a.md":"![b](b.png)\n\n~~~\nopen"},"assets":["b.png"],"config_toml":"[settings]\nignore_rules=['STR005']"}"#);
         assert_eq!(clean["verdict"], "pass");
-        assert_eq!(clean["baselined"], 0);
         assert!(clean.get("excused").is_none());
         let excused = check(br#"{"documents":{"a.md":"<!-- doclint-disable-next-line LNK001 -- built later -->\n[b](b.md)"}}"#);
         assert_eq!(
