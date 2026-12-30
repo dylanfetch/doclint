@@ -5,13 +5,11 @@
 //! when a referenced path is missing, mismatched, or unreadable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::ops::Range;
-use std::path::Path;
 
 use super::{Report, finding};
-#[cfg(feature = "native")]
-use crate::config::CompiledPolicy;
-use crate::config::{PathRefsRule, RuleHeader};
+use crate::config::{CompiledPolicy, PathRefsRule};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathError, split_name};
 #[cfg(feature = "native")]
 use crate::git::{GitContext, IgnoreChecker, IgnoreQuery, IgnoreStatus};
@@ -23,6 +21,11 @@ use crate::rules::{BuiltinRule, DocContext};
 #[cfg(feature = "native")]
 use crate::workspace::LoadedDocs;
 use crate::workspace::{LinkOrigin, PathIndex, PathKind, RepoTarget, WorkspaceError};
+use mapping::Mappings;
+use words::{CommandWord, command_words};
+
+mod mapping;
+mod words;
 
 /// Initial per-target candidate cap for the first `git check-ignore` batch.
 ///
@@ -33,17 +36,35 @@ const INITIAL_CANDIDATE_BATCH: usize = 16;
 
 /// One written path reference waiting for its existence check.
 pub(super) struct Site<'a> {
-    header: &'a RuleHeader,
+    rule: &'a PathRefsRule,
     file: &'a RepoPath,
     position: Position,
-    /// The reference as written in the document, apart from a line number or an anchor.
+    /// The reference as written in the document, apart from a line number or an anchor,
+    /// and from the `--flag=` or `@` before it in a command.
     written: &'a str,
+    path: NamedPath,
+}
+
+/// A path inside the lint root that a reference names.
+struct NamedPath {
     /// Repository path it names, after any `prefix_roots` shorthand is expanded.
     target: RepoPath,
     /// The other place it may name under `doc_relative`: the same path from the
     /// directory of its document.
     beside: Option<RepoPath>,
     spelling: Spelling,
+    /// For text that may be something else than a path: the first directories it may start
+    /// from, one of which must exist for it to be a reference. `None` when it surely is one.
+    first_dirs: Option<Vec<RepoPath>>,
+}
+
+/// The first directory of `path` from the lint root, and from the directory of the document
+/// `file` when the path may also start there.
+fn first_dirs(path: &str, file: &RepoPath, doc_relative: bool) -> Vec<RepoPath> {
+    let first = path.split('/').next().unwrap_or_default();
+    let beside = doc_relative.then(|| file.resolve_relative(first).ok());
+    let from_root = RepoPath::parse(first).ok().into_iter();
+    from_root.chain(beside.flatten()).collect()
 }
 
 /// What the spelling of a reference says it names.
@@ -55,9 +76,8 @@ enum Spelling {
     /// a shorthand): a file or a directory.
     Either,
     /// No extension, and only a `/` suggests a path, as in `bin/tool` but also `N/A`,
-    /// `origin/main`, and `text/html`: a file or a directory when its first component
-    /// is an existing directory at a place it may start from, and otherwise no
-    /// reference at all.
+    /// `origin/main`, and `text/html`: a file or a directory, if it is a reference at all
+    /// (see [`NamedPath::first_dirs`]).
     Unanchored,
     /// A trailing `/`, or a shorthand on its own: a directory.
     Directory,
@@ -77,12 +97,7 @@ impl Spelling {
 /// What a code span or fence word refers to, when it is spelled like a repository path.
 enum Reference<'a> {
     /// A path inside the lint root.
-    Path {
-        target: RepoPath,
-        /// See [`Site::beside`].
-        beside: Option<RepoPath>,
-        spelling: Spelling,
-    },
+    Path(NamedPath),
     /// A path that climbs out of the shorthand's directory, or out of the lint root.
     Escapes(Option<&'a RepoPath>),
 }
@@ -108,10 +123,11 @@ fn references<'a>(ctx: &DocContext<'a>, rule: &'a PathRefsRule) -> Vec<Written<'
     let (source, parsed) = (ctx.doc.source.as_str(), &ctx.doc.parsed);
     let labels = LinkLabels::new(ctx);
     let spans = parsed.inline_code.iter();
-    let mut words: Vec<(usize, &str)> = spans
-        .map(|span| {
-            let code = span.slice(source).trim_matches('`').trim();
-            (span.bytes.start, code)
+    let mut words: Vec<CommandWord<'a>> = spans
+        .map(|span| CommandWord {
+            offset: span.bytes.start,
+            text: span.slice(source).trim_matches('`').trim(),
+            maybe_package: false,
         })
         .collect();
     for block in &parsed.code_blocks {
@@ -136,16 +152,25 @@ fn references<'a>(ctx: &DocContext<'a>, rule: &'a PathRefsRule) -> Vec<Written<'
         // Everything between the opening fence line and the closing one, if there is one.
         let body = lines.len().saturating_sub(1 + usize::from(*closed));
         for &(start, line) in lines.iter().skip(1).take(body) {
-            words.extend(split_words(line).map(|(at, word)| (start + at, word)));
+            words.extend(command_words(line, rule).map(|word| CommandWord {
+                offset: start + word.offset,
+                ..word
+            }));
         }
     }
 
-    let references = words.into_iter().filter_map(|(offset, word)| {
-        let text = without_location(word, rule);
-        let reference = classify(text, ctx.path, rule)?;
-        let owned = labels.owns(offset, text, &reference, rule);
+    let references = words.into_iter().filter_map(|word| {
+        let text = without_location(word.text, rule);
+        let mut reference = classify(text, ctx.path, rule)?;
+        if let Reference::Path(path) = &mut reference
+            && word.maybe_package
+        {
+            // As written: a shorthand must not make a path of a package, or hide one.
+            path.first_dirs = Some(first_dirs(text, ctx.path, rule.doc_relative));
+        }
+        let owned = labels.owns(word.offset, text, &reference, rule);
         (!owned).then_some(Written {
-            offset,
+            offset: word.offset,
             text,
             reference,
         })
@@ -171,18 +196,12 @@ pub(super) fn collect<'a>(
         let written = found.text;
         let position = parsed.line_index.position(source, found.offset);
         match found.reference {
-            Reference::Path {
-                target,
-                beside,
-                spelling,
-            } => sites.push(Site {
-                header: &rule.header,
+            Reference::Path(path) => sites.push(Site {
+                rule,
                 file: ctx.path,
                 position,
                 written,
-                target,
-                beside,
-                spelling,
+                path,
             }),
             Reference::Escapes(root) => {
                 let (out_of, stay) = match root {
@@ -239,12 +258,8 @@ pub(crate) fn idle_exemptions<'a>(
                 continue;
             }
             let anchored = match &found.reference {
-                Reference::Path {
-                    target,
-                    beside,
-                    spelling: Spelling::Unanchored,
-                } => first_dirs.anchor(index, path, target, beside.as_ref()),
-                Reference::Path { .. } | Reference::Escapes(_) => Ok(true),
+                Reference::Path(named) => first_dirs.is_reference(index, named),
+                Reference::Escapes(_) => Ok(true),
             };
             match anchored {
                 Ok(true) => used.extend(globs),
@@ -305,13 +320,12 @@ impl<'a> LinkLabels<'a> {
             return false;
         };
         let from_root = match reference {
-            Reference::Path { target, .. } => Some(target),
+            Reference::Path(path) => Some(&path.target),
             // `../x.md` may still name a place from the document's directory.
             Reference::Escapes(_) => None,
         };
         // A shorthand names only the place it expands to.
-        let mut roots = rule.prefix_roots.iter();
-        let beside = if roots.any(|root| below(written, &root.prefix).is_some()) {
+        let beside = if shorthand(written, rule).is_some() {
             None
         } else {
             self.file.resolve_relative(written).ok()
@@ -328,19 +342,6 @@ impl<'a> LinkLabels<'a> {
     }
 }
 
-/// Whitespace-separated words of `line` with their byte offsets.
-fn split_words(line: &str) -> impl Iterator<Item = (usize, &str)> {
-    let (mut rest, mut consumed) = (line, 0);
-    std::iter::from_fn(move || {
-        let word = rest.trim_start();
-        let start = consumed + (rest.len() - word.len());
-        let len = word.find(char::is_whitespace).unwrap_or(word.len());
-        let (word, after) = word.split_at(len);
-        (rest, consumed) = (after, start + len);
-        (!word.is_empty()).then_some((start, word))
-    })
-}
-
 /// `word` without the place it names inside a file: `:12`, `:12-20`, `:12:5`, or
 /// `#anchor`.
 ///
@@ -354,9 +355,8 @@ fn without_location<'a>(word: &'a str, rule: &PathRefsRule) -> &'a str {
         let (first, last) = text.split_once(['-', ':']).unwrap_or((text, "0"));
         digits(first) && digits(last)
     };
-    let mut roots = rule.prefix_roots.iter();
-    let shorthand = roots.find(|root| below(word, &root.prefix).is_some());
-    let (_, rest) = word.split_at(shorthand.map_or(0, |root| root.prefix.len()));
+    let shorthand = shorthand(word, rule);
+    let rest = shorthand.map_or(word, |(_, below)| below);
     let path = match rest.split_once('#') {
         Some((path, anchor)) if !anchor.is_empty() && !digits(anchor) => path,
         Some(_) => return word,
@@ -365,29 +365,42 @@ fn without_location<'a>(word: &'a str, rule: &PathRefsRule) -> &'a str {
             _ => return word,
         },
     };
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let extension = split_name(name).1;
-    // As in `classify`, an explicit path may end in an extension without a letter.
     let explicit = shorthand.is_some() || word.starts_with("./");
-    if extension.is_some_and(|ext| explicit || ext.contains(char::is_alphabetic)) {
+    if names_file(path, explicit) {
         &word[..word.len() - rest.len() + path.len()]
     } else {
         word
     }
 }
 
+/// `true` when the last segment of `path` has a file extension.
+///
+/// A real extension is plain letters and digits, unlike the tail of `text/vnd.x+json`.
+/// One without a letter is more likely a version, as in `org/model-1.2`, unless the text
+/// is `explicit` about being a path.
+fn names_file(path: &str, explicit: bool) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let extension = split_name(name).1;
+    extension.is_some_and(|ext| explicit || ext.contains(char::is_alphabetic))
+}
+
+/// The directory of the `prefix_roots` shorthand `written` uses, and the text below it.
+/// They are sorted longest first, so the first match wins.
+fn shorthand<'a, 'w>(written: &'w str, rule: &'a PathRefsRule) -> Option<(&'a RepoPath, &'w str)> {
+    let mut roots = rule.prefix_roots.iter();
+    roots.find_map(|root| Some((&root.root, below(written, &root.prefix)?)))
+}
+
 /// Decides whether `written`, found in the document `file`, is a repository path
 /// reference the rule checks unless `ignore_paths` exempts it.
 ///
-/// The first matching `prefix_roots` shorthand wins; they are sorted longest first.
-/// Otherwise the text must be spelled as a path from the lint root. Placeholders, globs,
-/// URLs, and commands are never references. A path without a file extension may be a
-/// directory, so it is checked only under `check_dirs`, and unless it ends in `/`,
-/// starts with `./`, or uses a shorthand, only once [`settle`] finds its first directory.
+/// Without a [`shorthand`], the text must be spelled as a path from the lint root.
+/// Placeholders, globs, URLs, and commands are never references. A path without a file
+/// extension may be a directory, so it is checked only under `check_dirs`, and unless it
+/// ends in `/`, starts with `./`, or uses a shorthand, only once [`settle`] finds its
+/// first directory.
 fn classify<'a>(written: &str, file: &RepoPath, rule: &'a PathRefsRule) -> Option<Reference<'a>> {
-    let mut roots = rule.prefix_roots.iter();
-    let shorthand = roots.find_map(|root| Some((&root.root, below(written, &root.prefix)?)));
-    let (root, path) = match shorthand {
+    let (root, path) = match shorthand(written, rule) {
         Some((root, path)) => (Some(root), path),
         None => (None, written),
     };
@@ -400,17 +413,9 @@ fn classify<'a>(written: &str, file: &RepoPath, rule: &'a PathRefsRule) -> Optio
         return None;
     }
     let explicit = root.is_some() || written.starts_with("./");
-    // A real extension is plain letters and digits, unlike the tail of `text/vnd.x+json`.
-    // One without a letter is more likely a version, as in `org/model-1.2`, unless the
-    // text is explicit about being a path.
-    let is_file = Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| split_name(name).1)
-        .is_some_and(|ext| explicit || ext.contains(char::is_alphabetic));
     let spelling = if path.is_empty() || path.ends_with('/') {
         Spelling::Directory
-    } else if is_file {
+    } else if names_file(path, explicit) {
         Spelling::File
     } else if explicit {
         Spelling::Either
@@ -436,21 +441,27 @@ fn classify<'a>(written: &str, file: &RepoPath, rule: &'a PathRefsRule) -> Optio
     } else {
         None
     };
-    match (target, beside) {
-        (Ok(target), beside) => Some(Reference::Path {
-            beside: beside.filter(|beside| *beside != target),
-            target,
-            spelling,
-        }),
+    let (target, beside) = match (target, beside) {
+        (Ok(target), beside) => {
+            let beside = beside.filter(|beside| *beside != target);
+            (target, beside)
+        }
         // `../x.md` leaves the lint root from there, but not from the document.
-        (Err(RepoPathError::EscapesRoot(_)), Some(target)) => Some(Reference::Path {
-            target,
-            beside: None,
-            spelling,
-        }),
-        (Err(RepoPathError::EscapesRoot(_)), None) => Some(Reference::Escapes(root)),
-        (Err(_), _) => None,
+        (Err(RepoPathError::EscapesRoot(_)), Some(target)) => (target, None),
+        (Err(RepoPathError::EscapesRoot(_)), None) => return Some(Reference::Escapes(root)),
+        (Err(_), _) => return None,
+    };
+    let mut path = NamedPath {
+        target,
+        beside,
+        spelling,
+        first_dirs: None,
+    };
+    if spelling == Spelling::Unanchored {
+        let from_document = path.beside.is_some();
+        path.first_dirs = Some(first_dirs(path.target.as_str(), file, from_document));
     }
+    Some(Reference::Path(path))
 }
 
 /// Text of `written` below the shorthand `prefix`.
@@ -490,11 +501,13 @@ fn starts_at_lint_root(path: &str) -> bool {
 /// tree every path is checked and every candidate stands. Only a confirmed absence is a
 /// finding; a failed Git or disk query is an error.
 pub(super) fn settle(
+    policy: &CompiledPolicy,
     index: &PathIndex,
     sites: &[Site<'_>],
     findings: &mut Vec<Finding>,
 ) -> Result<(), WorkspaceError> {
     let survey = Survey::new(index, sites)?;
+    let mappings = Mappings::new(&policy.settings, index);
     #[cfg(feature = "native")]
     if let Some(root) = index.disk_root() {
         let mut survey = survey;
@@ -528,12 +541,13 @@ pub(super) fn settle(
             })
         };
 
-        return report_sites(survey, findings, is_ignored, offered);
+        return report_sites(mappings, survey, findings, is_ignored, offered);
     }
-    report_sites(survey, findings, |_, _| false, |_| true)
+    report_sites(mappings, survey, findings, |_, _| false, |_| true)
 }
 
 fn report_sites(
+    mut mappings: Mappings<'_>,
     mut survey: Survey<'_>,
     findings: &mut Vec<Finding>,
     is_ignored: impl Fn(&RepoPath, bool) -> bool,
@@ -541,9 +555,9 @@ fn report_sites(
 ) -> Result<(), WorkspaceError> {
     let nowhere = MovedCandidates::default();
     for site in &survey.sites {
-        let (written, target) = (site.written, &site.target);
+        let (written, target, spelling) = (site.written, &site.path.target, site.path.spelling);
         let kind = survey.kinds.get(target).copied();
-        if kind.is_some_and(|kind| site.spelling.accepts(kind)) {
+        if kind.is_some_and(|kind| spelling.accepts(kind)) {
             continue;
         }
         if site.places().any(|place| {
@@ -555,13 +569,13 @@ fn report_sites(
             return Err(unknown);
         }
         // A file beside the document, spelled as a directory, is what the text means.
-        let beside = site.beside.as_ref();
+        let beside = site.path.beside.as_ref();
         let file_beside = beside.filter(|place| survey.kinds.get(place) == Some(&PathKind::File));
         let (target, kind) = match (kind, file_beside) {
             (Some(PathKind::Missing), Some(place)) => (place, Some(PathKind::File)),
             _ => (target, kind),
         };
-        let (problem, remedy) = match (kind, site.spelling) {
+        let (problem, mut remedy) = match (kind, spelling) {
             (Some(PathKind::Missing), Spelling::Directory) => (
                 "does not exist",
                 format!("fix the path, or create the directory `{target}`"),
@@ -576,6 +590,13 @@ fn report_sites(
             ),
             _ => continue,
         };
+        if kind == Some(PathKind::Missing)
+            && let Some(entry) = mappings.entry_for(site)
+        {
+            let or = if remedy.ends_with('?') { " Or" } else { ", or" };
+            // Writing to a `String` cannot fail.
+            let _ = write!(remedy, "{or} map it in `prefix_roots`: `{entry}`");
+        }
         // A shorthand or an unnormalized spelling is shown with the path it names.
         let named = if written.trim_end_matches('/') == target.as_str() {
             String::new()
@@ -588,19 +609,19 @@ fn report_sites(
             message: format!("path `{written}`{named} {problem}"),
             remedy,
         };
-        findings.push(finding(site.header, site.file, report));
+        findings.push(finding(&site.rule.header, site.file, report));
     }
     Ok(())
 }
 
 impl Site<'_> {
     const fn may_be_directory(&self) -> bool {
-        !matches!(self.spelling, Spelling::File)
+        !matches!(self.path.spelling, Spelling::File)
     }
 
     /// Every place the reference may name; one that fits is enough.
     fn places(&self) -> impl Iterator<Item = &RepoPath> {
-        std::iter::once(&self.target).chain(&self.beside)
+        std::iter::once(&self.path.target).chain(&self.path.beside)
     }
 }
 
@@ -609,30 +630,28 @@ impl Site<'_> {
 struct FirstDirs(BTreeMap<RepoPath, bool>);
 
 impl FirstDirs {
-    /// `true` when an unanchored spelling in the document `file` is a reference: the first
-    /// directory of `target`, or of the same path from the document's directory when there
-    /// is a `beside`, exists.
+    /// `true` when `path` is a reference: nothing depends on its first directory, or one
+    /// of the [`NamedPath::first_dirs`] exists.
     ///
-    /// Fails when the disk cannot say so for one place and the other has none.
-    fn anchor(
+    /// Fails when the disk cannot say so for one of them and no other exists.
+    fn is_reference(
         &mut self,
         index: &PathIndex,
-        file: &RepoPath,
-        target: &RepoPath,
-        beside: Option<&RepoPath>,
+        path: &NamedPath,
     ) -> Result<bool, WorkspaceError> {
-        let first = target.as_str().split('/').next().unwrap_or_default();
-        let beside = beside.and_then(|_| file.resolve_relative(first).ok());
+        let Some(dirs) = &path.first_dirs else {
+            return Ok(true);
+        };
         // One confirmed directory is enough, whatever the other lookup says.
         let mut failed = None;
-        for dir in RepoPath::parse(first).ok().into_iter().chain(beside) {
-            let exists = if let Some(&known) = self.0.get(&dir) {
+        for dir in dirs {
+            let exists = if let Some(&known) = self.0.get(dir) {
                 known
             } else {
-                match index.kind(&dir) {
+                match index.kind(dir) {
                     Ok(kind) => {
                         let exists = kind == PathKind::Directory;
-                        self.0.insert(dir, exists);
+                        self.0.insert(dir.clone(), exists);
                         exists
                     }
                     Err(err) => {
@@ -652,8 +671,8 @@ impl FirstDirs {
 /// What the index and the disk say about the gathered sites: everything [`settle`]
 /// learns before it asks Git.
 struct Survey<'a> {
-    /// The sites that are references: all but the unanchored ones whose first component
-    /// is no existing directory.
+    /// The sites that are references: all but those that need an existing first
+    /// directory and have none.
     sites: Vec<&'a Site<'a>>,
     /// What each distinct target names.
     kinds: BTreeMap<&'a RepoPath, PathKind>,
@@ -674,9 +693,7 @@ impl<'a> Survey<'a> {
         let mut first_dirs = FirstDirs::default();
         let mut sites = Vec::with_capacity(gathered.len());
         for site in gathered {
-            if site.spelling != Spelling::Unanchored
-                || first_dirs.anchor(index, site.file, &site.target, site.beside.as_ref())?
-            {
+            if first_dirs.is_reference(index, &site.path)? {
                 sites.push(site);
             }
         }
@@ -699,13 +716,14 @@ impl<'a> Survey<'a> {
         }
         // A reference that fits beside its document needs no finding, remedy, or Git query.
         sites.retain(|site| {
-            let beside = site.beside.as_ref().and_then(|place| kinds.get(place));
-            !beside.is_some_and(|&kind| site.spelling.accepts(kind))
+            let beside = site.path.beside.as_ref().and_then(|place| kinds.get(place));
+            !beside.is_some_and(|&kind| site.path.spelling.accepts(kind))
         });
         for site in &sites {
-            let target = &site.target;
-            if kinds.get(target) == Some(&PathKind::Missing) && site.spelling != Spelling::Directory
-            {
+            let NamedPath {
+                target, spelling, ..
+            } = &site.path;
+            if kinds.get(target) == Some(&PathKind::Missing) && *spelling != Spelling::Directory {
                 missing_files.insert(target);
             }
         }
@@ -731,8 +749,8 @@ impl<'a> Survey<'a> {
     /// `true` when Git ignore status can change whether `site` emits a finding or error.
     #[cfg(feature = "native")]
     fn site_needs_git(&self, site: &Site<'_>) -> bool {
-        let kind = self.kinds.get(&site.target);
-        kind.is_none_or(|&kind| !site.spelling.accepts(kind))
+        let kind = self.kinds.get(&site.path.target);
+        kind.is_none_or(|&kind| !site.path.spelling.accepts(kind))
     }
 
     /// The initial deduplicated ignore batch: every failing, mismatched, or unreadable
@@ -778,8 +796,8 @@ impl<'a> Survey<'a> {
     ) -> Vec<IgnoreQuery> {
         let mut active_missing: BTreeSet<&'a RepoPath> = BTreeSet::new();
         for site in &self.sites {
-            if site.spelling == Spelling::Directory
-                || self.kinds.get(&site.target) != Some(&PathKind::Missing)
+            if site.path.spelling == Spelling::Directory
+                || self.kinds.get(&site.path.target) != Some(&PathKind::Missing)
             {
                 continue;
             }
@@ -788,7 +806,7 @@ impl<'a> Survey<'a> {
                     || (site.may_be_directory() && checker.is_ignored(place, true))
             });
             if !ignored {
-                active_missing.insert(&site.target);
+                active_missing.insert(&site.path.target);
             }
         }
 
@@ -866,7 +884,7 @@ mod tests {
     #[cfg(feature = "native")]
     use crate::workspace::{Selection, SelectionRequest};
 
-    fn rule(body: &str) -> PathRefsRule {
+    pub(super) fn rule(body: &str) -> PathRefsRule {
         let config = format!("[[rules.path_refs]]\nid = 'paths'\n{body}");
         let mut rules = compile_for_test(&config).expect("compile").custom_rules;
         match rules.remove(0) {
@@ -882,9 +900,9 @@ mod tests {
         match classify(written, &file, rule) {
             None => "-".to_owned(),
             Some(Reference::Escapes(_)) => "escapes".to_owned(),
-            Some(Reference::Path {
+            Some(Reference::Path(NamedPath {
                 target, spelling, ..
-            }) => {
+            })) => {
                 let spelling = match spelling {
                     Spelling::File => "file",
                     Spelling::Either => "either",
@@ -1026,7 +1044,7 @@ mod tests {
             match (sites.as_slice(), findings.len()) {
                 ([], 0) => "-".to_owned(),
                 ([], 1) => "escapes".to_owned(),
-                ([site], 0) => site.target.to_string(),
+                ([site], 0) => site.path.target.to_string(),
                 _ => panic!("one reference gives one result: `{written}`"),
             }
         };
@@ -1064,18 +1082,12 @@ mod tests {
         let sites: Vec<Site<'_>> = written
             .iter()
             .filter_map(|&written| match classify(written, &file, rule)? {
-                Reference::Path {
-                    target,
-                    beside,
-                    spelling,
-                } => Some(Site {
-                    header: &rule.header,
+                Reference::Path(path) => Some(Site {
+                    rule,
                     file: &file,
                     position: Position::Document,
                     written,
-                    target,
-                    beside,
-                    spelling,
+                    path,
                 }),
                 Reference::Escapes(_) => None,
             })
@@ -1204,12 +1216,5 @@ mod tests {
 
     fn rule_without_dirs(body: &str) -> PathRefsRule {
         rule(&body.replace("check_dirs = true\n", ""))
-    }
-
-    #[test]
-    fn words_keep_their_byte_offsets() {
-        let words: Vec<(usize, &str)> = split_words("  é src/a.rs\tb \n").collect();
-        assert_eq!(words, [(2, "é"), (5, "src/a.rs"), (14, "b")]);
-        assert_eq!(split_words(" \n").count(), 0);
     }
 }

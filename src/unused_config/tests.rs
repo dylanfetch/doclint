@@ -413,6 +413,29 @@ fn an_ignore_paths_glob_is_needed_while_the_rule_would_check_a_reference_it_matc
 }
 
 #[test]
+fn ignore_paths_globs_are_judged_by_the_path_of_a_command_argument() {
+    let tree = TempTree::new("unused-exemptions-commands");
+    tree.write("scripts/real.sh", "");
+    tree.write(
+        "a.md",
+        "```sh\nrun @scripts/gone.sh @org/socket.io --out=gen/x.json\n```\n",
+    );
+    for (glob, needed) in [
+        ("scripts/**", true),
+        ("gen/**", true),
+        // The text before the path is no part of it.
+        ("@scripts/**", false),
+        ("--out=gen/**", false),
+        // `org/` is no directory, so the word is a package and needs no exemption.
+        ("org/**", false),
+        ("@org/**", false),
+    ] {
+        let config = exempting(&format!("'{glob}'"), "fenced_flags = ['sh']");
+        assert_eq!(idle_globs(&tree, &config).is_empty(), needed, "{glob}");
+    }
+}
+
+#[test]
 fn ignore_paths_globs_are_unchecked_when_a_document_cannot_be_read() {
     let tree = TempTree::new("unused-exemptions-unread");
     tree.write("a.md", "`gen/x.rs`\n");
