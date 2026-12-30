@@ -14,7 +14,7 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | **Tier 2** | Whole-corpus relative links, `#heading`/`#anchor` candidates, Obsidian `[[wikilinks]]`/`![[embeds]]`/`#^block-ids`, mapped `file://` roots, backticked repo paths, registries, generated blocks, typed cross-doc facts, frozen scopes | Milliseconds, `$0`, offline | On |
 | **Tier 3** | Opt-in calibrated binary (`noul`) decision models (`--semantic`, `lint-rubric`) with split `inference_sha256` caching, hard `--max-cost` caps, non-subscription guardrails, and 5 context modes | Cached `$0` on replay; local loopback or OpenRouter | Opt-in |
 
-The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config, reads mixed baselines, and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `1` in this build.
+The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config, reads mixed baselines, and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `3` in this build.
 
 ## Install
 
@@ -105,7 +105,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Config file:** `check` and `lint-rubric` read `<ROOT>/doclint.toml`; `rules` and `models` read `./doclint.toml`. Without that file, a command uses zero-config defaults. `--config PATH` on any of the four reads another file instead and moves nothing else: globs, `--file`, the configured baseline, and the Tier 3 cache still belong to `ROOT`. A relative `PATH` starts at the working directory, and a named file that is missing or invalid is an error.
 
-**Failures and pipes:** command failures exit `1` and are reported on stderr. When the reader of stdout closes early, as in `doclint check . --format json | head -n 1`, the command ends quietly with the exit status it computed.
+**Failures and pipes:** a command that could not run, such as one with an invalid config, an unreadable file, or a bad flag, exits `3` and reports the reason on stderr. Under `--format json`, stdout then holds one object with the same message, `{"error": "..."}`, unless stdout itself cannot be written. When the reader of stdout closes early, as in `doclint check . --format json | head -n 1`, the command ends quietly with the exit status it computed.
 
 ## `doclint check`
 
@@ -135,7 +135,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Skipped semantic rules:** without `--semantic`, the verdict ends with, for example, `2 semantic rules skipped` (`"skipped_semantic_rules": 2` in JSON, also under `--summary`) when that flag alone would have run two `[[rules.semantic]]` rules on a checked document. A `diff` rule counts only with `--diff-base`, and a rule about links or pairs counts even if none turns up. The count never changes the verdict or the exit code, needs no key or request, and is absent at zero. `--explain` names the rules.
 
-**Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`) and command failures, `2` warnings only, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
+**Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`), `2` warnings only, `3` the command could not run, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
 
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
 
@@ -413,7 +413,7 @@ exit "$status"
 - `--pass PATH` (repeatable) labels a document every input of which must be judged clean; `--fail PATH` (repeatable) labels one with at least one input judged defective. At least one of each is required, and labels are never sent.
 - `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
 - Every case is validated before anything is sent: it must be a lint target the rule applies to, be given once, and yield at least one input.
-- **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity) and command failures, `75` the run could not finish; unfinished cases are reported as such, never as passes.
+- **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity), `3` the command could not run, `75` the run could not finish; unfinished cases are reported as such, never as passes.
 
 ### Calibrating a rule
 

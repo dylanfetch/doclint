@@ -311,11 +311,13 @@ def parse_check_json(
             "findings": None,
         }
     if not isinstance(parsed, dict) or "verdict" not in parsed:
+        # Under `--format json`, doclint reports a command that could not run as `error`.
+        message = parsed.get("error") if isinstance(parsed, dict) else None
         return {
             "status": "error",
             "exit_code": proc.returncode,
             "duration_ms": elapsed_ms,
-            "stderr_excerpt": "unexpected JSON payload from doclint check",
+            "stderr_excerpt": str(message or "unexpected JSON payload from doclint check")[:600],
             "verdict": None,
             "errors": None,
             "warnings": None,
