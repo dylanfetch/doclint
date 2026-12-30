@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Report, finding, relative_link, source_files};
+use super::{Report, finding, source_files};
 use crate::config::{ConfigError, RegistryIndex, RegistryRule, RegistrySource};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
 use crate::rules::DocContext;
@@ -128,7 +128,7 @@ pub(super) fn check(
         if listed.contains(&key) {
             continue;
         }
-        let link = relative_link(ctx.path, source);
+        let link = source.path_from(ctx.path);
         let report = Report {
             position: Position::Document,
             identity: FindingIdentity::RegistryEntry(key),

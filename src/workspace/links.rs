@@ -114,6 +114,15 @@ pub struct FileUrl {
     pub location: FileLocation,
 }
 
+/// Where the path of a repository link starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkBase {
+    /// The document that holds the link.
+    Document,
+    /// The lint root or `settings.root_link_base`: the decoded path starts with `/`.
+    Root,
+}
+
 /// What a link resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkOutcome {
@@ -121,6 +130,8 @@ pub enum LinkOutcome {
     Repo {
         /// What the path names.
         target: RepoTarget,
+        /// Where the path starts.
+        base: LinkBase,
         /// Whether the decoded path ended in a separator before normalization.
         trailing_slash: bool,
         /// Percent-decoded `#fragment`, when present and non-empty.
@@ -161,12 +172,14 @@ pub enum LinkOutcome {
         /// Percent-decoded `#fragment`, when present and non-empty.
         fragment: Option<String>,
     },
-    /// URL that is never resolved: a `settings.external_schemes` scheme, any autolink,
-    /// or a scheme-relative `//host/path` reference.
+    /// URL that is never resolved: a `settings.external_schemes` scheme or any autolink.
     External {
-        /// Lowercase scheme; empty for a scheme-relative reference.
+        /// Lowercase scheme.
         scheme: String,
     },
+    /// Link or image that starts with `//`, which is never resolved: nothing in the text
+    /// tells a URL without a scheme from a network share.
+    SchemeRelative,
     /// `scheme://…` link or image whose scheme is neither `file` nor one of
     /// `settings.external_schemes`. It is never read as a relative path.
     UnknownScheme {
@@ -359,7 +372,9 @@ impl Resolver<'_> {
         let external = match link.syntax {
             LinkSyntax::Email => Some("mailto".to_owned()),
             LinkSyntax::Autolink => Some(scheme.unwrap_or_default()),
-            LinkSyntax::Standard if destination.starts_with("//") => Some(String::new()),
+            LinkSyntax::Standard if destination.starts_with("//") => {
+                return Ok(LinkOutcome::SchemeRelative);
+            }
             LinkSyntax::Standard => match scheme {
                 Some(scheme) if is_external(&scheme) => Some(scheme),
                 // `app://open` is a URL of a scheme nobody declared, not the relative
@@ -385,9 +400,14 @@ impl Resolver<'_> {
             Ok(decoded) => decoded,
             Err(invalid) => return Ok(LinkOutcome::Invalid(invalid)),
         };
+        let base = if decoded.starts_with('/') {
+            LinkBase::Root
+        } else {
+            LinkBase::Document
+        };
         let resolved = if decoded.is_empty() {
             Ok(self.source.clone())
-        } else if decoded.starts_with('/') {
+        } else if base == LinkBase::Root {
             // The suffix is normalized on its own, so it cannot climb out of the base.
             let suffix = RepoPath::parse(decoded.trim_start_matches('/'));
             match (&self.settings.root_link_base, suffix) {
@@ -402,6 +422,7 @@ impl Resolver<'_> {
         Ok(match self.repo_target(resolved, &decoded, fallbacks)? {
             Ok(target) => LinkOutcome::Repo {
                 target,
+                base,
                 fragment,
                 trailing_slash: decoded.ends_with(['/', '\\']),
             },
