@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::diff::LineRange;
+use super::diff::{Hunk, LineRange, PrivateDir, TextPair, text_hunks};
 use super::*;
 use crate::testutil::TempTree;
 
@@ -591,10 +591,122 @@ fn diff_hunks_report_exact_ranges_despite_hostile_config() {
 }
 
 #[test]
+fn text_hunks_equal_the_hunks_of_the_same_commits() {
+    let section = |edited: &str| {
+        let filler = "text\n".repeat(12);
+        format!("# One\n{filler}{edited}\n{filler}## Two\n{filler}{edited}\n{filler}")
+    };
+    let changes = [
+        ("docs/README.md", section("old"), section("new")),
+        ("docs/new.md", String::new(), "one\ntwo".to_owned()),
+        ("docs/gone.md", "one\n".to_owned(), String::new()),
+        ("docs/no newline.md", "a\nb".to_owned(), "a\nb\n".to_owned()),
+        ("docs/\"naïve\".md", "a\n".to_owned(), "b\n".to_owned()),
+        ("docs/same.md", "a\n".to_owned(), "a\n".to_owned()),
+        ("docs/data.bin", "a\0".to_owned(), "b\0".to_owned()),
+    ];
+    let mut headers = BTreeSet::new();
+    for attributes in ["", "*.md diff=markdown\n", "README.md diff=markdown\n"] {
+        let repo = TempTree::repo("git-text-hunks");
+        repo.write(".gitattributes", attributes);
+        for (path, old, _) in &changes {
+            repo.write(path, old);
+        }
+        repo.commit_all("base");
+        repo.git(&["tag", "base"]);
+        for (path, _, new) in &changes {
+            repo.write(path, new);
+        }
+        repo.commit_all("change");
+        repo.git(&["config", "diff.noprefix", "true"]);
+        repo.git(&["config", "diff.context", "0"]);
+        repo.git(&["config", "color.ui", "always"]);
+
+        let files = changes.each_ref().map(|(path, ..)| self::path(path));
+        let mut committed = context(&repo).diff_hunks("base", &files).expect("hunks");
+        let expected: Vec<Vec<Hunk>> = files
+            .iter()
+            .map(|path| committed.remove(path).unwrap_or_default())
+            .collect();
+        let pairs = changes.each_ref().map(|(path, old, new)| TextPair {
+            name: path.rsplit('/').next().expect("file name"),
+            old,
+            new,
+        });
+        // A lint root below the top of the repository finds the same attributes.
+        for root in [repo.path().to_path_buf(), repo.path().join("docs")] {
+            assert_eq!(text_hunks(&root, &pairs).expect("hunks"), expected);
+        }
+        let counts: Vec<usize> = expected.iter().map(Vec::len).collect();
+        assert_eq!(counts, [2, 1, 1, 1, 1, 0, 0]);
+        headers.extend(expected[0][1].patch.lines().next().map(str::to_owned));
+    }
+    // The attribute decides the text after `@@`, so the comparison above covers it.
+    assert_eq!(headers.len(), 2, "{headers:?}");
+}
+
+#[test]
+fn text_hunks_need_no_repository_but_a_working_git() {
+    let pair = |old, new| TextPair {
+        name: "a.md",
+        old,
+        new,
+    };
+    let plain = TempTree::new("git-text-plain");
+    let hunks = text_hunks(plain.path(), &[pair("a\n", "b\n"), pair("a\n", "a\n")]);
+    let hunks = hunks.expect("hunks outside a repository");
+    assert_eq!(hunks[0][0].patch, "@@ -1 +1 @@\n-a\n+b\n");
+    assert_eq!(hunks[0][0].comparison, Comparison::Committed);
+    assert_eq!(hunks[1], []);
+    assert_eq!(text_hunks(plain.path(), &[]).expect("nothing"), [[]; 0]);
+
+    // On Windows, `C:a.md` is refused the same way.
+    for name in ["../a.md", "/a.md", "b/a.md", "a.md/", "..", ""] {
+        let outside = TextPair {
+            name,
+            ..pair("a\n", "b\n")
+        };
+        let err = text_hunks(plain.path(), &[outside]).expect_err("not a file name");
+        assert!(err.to_string().contains("not a plain file name"), "{err}");
+    }
+    #[cfg(windows)]
+    {
+        let drive = TextPair {
+            name: "C:a.md",
+            ..pair("a\n", "b\n")
+        };
+        assert!(text_hunks(plain.path(), &[drive]).is_err());
+    }
+
+    let broken = TempTree::repo("git-text-broken");
+    broken.write(".git/config", "[broken\n");
+    let err = text_hunks(broken.path(), &[pair("a\n", "b\n")]).expect_err("broken config");
+    assert!(matches!(err, GitError::Failed { .. }), "{err}");
+}
+
+#[test]
+fn a_private_directory_is_new_unreadable_to_others_and_removed_when_dropped() {
+    let (dir, other) = (PrivateDir::create(), PrivateDir::create());
+    let (dir, other) = (dir.expect("directory"), other.expect("directory"));
+    assert_ne!(dir.0, other.0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&dir.0).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    fs::create_dir(dir.0.join("a")).expect("subdirectory");
+    fs::write(dir.0.join("a/file"), "text").expect("file");
+    let path = dir.0.clone();
+    drop(dir);
+    assert!(!path.exists() && other.0.exists());
+}
+
+#[test]
 fn malformed_patches_are_rejected() {
     let parse = |patch: &str| {
         let mut out = BTreeMap::new();
-        diff::parse_patch(patch, Comparison::Committed, &mut out).map(|()| out)
+        diff::parse_patch(patch, Comparison::Committed, diff::changed_file, &mut out).map(|()| out)
     };
     let header = "diff --git a/a b.md b/a b.md\n--- a/a b.md\n+++ b/a b.md\n";
     let parsed = parse(&format!("{header}@@ -1,2 +1 @@ heading\n-x\n\n")).expect("blank context");

@@ -1,13 +1,35 @@
 //! Unified diff hunks for Tier 3 `diff` mode.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
 
-use super::{Comparison, GitContext, GitError, malformed};
+use super::{Comparison, GitContext, GitError, collect, failed, malformed};
 use crate::diagnostic::RepoPath;
 
 /// Longest pathspec list, in bytes, passed to one `git diff` call.
 const PATHSPEC_BUDGET: usize = 16 * 1024;
+
+/// `git diff` with the options that fix the shape of every hunk, whatever the user
+/// configured.
+const HUNK_DIFF: [&str; 13] = [
+    "-c",
+    "core.quotePath=false",
+    "--literal-pathspecs",
+    "diff",
+    "--relative",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-renames",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--inter-hunk-context=0",
+];
 
 #[cfg(feature = "semantic")]
 impl Comparison {
@@ -60,21 +82,6 @@ impl GitContext {
         let range = self.range_since(base)?;
         let wanted: BTreeSet<&RepoPath> = paths.iter().collect();
         let mut hunks = BTreeMap::new();
-        let options = [
-            "-c",
-            "core.quotePath=false",
-            "--literal-pathspecs",
-            "diff",
-            "--relative",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--unified=3",
-            "--inter-hunk-context=0",
-        ];
         let mut pending: Vec<&str> = Vec::new();
         let mut pending_bytes = 0;
         let mut paths = wanted.iter().map(|path| path.as_str()).peekable();
@@ -84,8 +91,9 @@ impl GitContext {
             if pending_bytes < PATHSPEC_BUDGET && paths.peek().is_some() {
                 continue;
             }
-            self.each_comparison(&range, &options, &pending, |comparison, args, stdout| {
-                parse_patch(&String::from_utf8_lossy(stdout), comparison, &mut hunks)
+            self.each_comparison(&range, &HUNK_DIFF, &pending, |comparison, args, stdout| {
+                let patch = String::from_utf8_lossy(stdout);
+                parse_patch(&patch, comparison, changed_file, &mut hunks)
                     .map_err(|detail| malformed(args, &detail))
             })?;
             pending.clear();
@@ -106,6 +114,136 @@ impl GitContext {
             }
         }
         Ok(hunks)
+    }
+}
+
+/// Two versions of a text that is in no repository, and the file name they would have.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextPair<'a> {
+    /// Name without directories; it decides which Git attributes apply.
+    pub name: &'a str,
+    /// Text before the change; empty for a new file.
+    pub old: &'a str,
+    /// Text after the change; empty for a deleted file.
+    pub new: &'a str,
+}
+
+/// Hunks between the two texts of each pair, in the order of `pairs`, as
+/// [`GitContext::diff_hunks`] would cut them for a committed change.
+///
+/// One `git diff --no-index` in `root` compares all pairs, so it works outside a
+/// repository, and inside one the attributes for a file name or an extension apply, but
+/// none tied to a directory, which can change or suppress the hunks of a real file. The
+/// texts are written to a private temporary directory only, which is gone on return. A
+/// pair without a textual change has no hunk; a failed comparison is an error.
+pub(crate) fn text_hunks(root: &Path, pairs: &[TextPair<'_>]) -> Result<Vec<Vec<Hunk>>, GitError> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = PrivateDir::create().map_err(|source| GitError::Io {
+        context: "cannot create a temporary directory".to_owned(),
+        source,
+    })?;
+    for (number, pair) in pairs.iter().enumerate() {
+        for (side, text) in [("a", pair.old), ("b", pair.new)] {
+            let parent = dir.0.join(side).join(number.to_string());
+            let written = fs::create_dir_all(&parent)
+                .and_then(|()| staged_file(&parent, pair.name))
+                .and_then(|mut file| file.write_all(text.as_bytes()));
+            written.map_err(|source| GitError::Io {
+                context: format!("cannot write `{}` to `{}`", pair.name, parent.display()),
+                source,
+            })?;
+        }
+    }
+
+    let sides = [dir.0.join("a"), dir.0.join("b")];
+    let [Some(old), Some(new)] = [sides[0].to_str(), sides[1].to_str()] else {
+        return Err(GitError::Io {
+            context: format!("cannot pass `{}` to Git", dir.0.display()),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "the path is not UTF-8"),
+        });
+    };
+    let args = [&HUNK_DIFF[..], &["--no-index", "--", old, new]].concat();
+    let (output, _) = collect(root, &args, None)?;
+    match output.status.code() {
+        // Git also exits 1 when it cannot read a file, and then prints no change.
+        Some(1) if output.stdout.is_empty() => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = format!("a difference without a change {stderr}");
+            return Err(malformed(&args, detail.trim_end()));
+        }
+        Some(0 | 1) => {}
+        _ => return Err(failed(&args, &output)),
+    }
+    // The file name holds no `/`, quoted or not, so its directory is the number of the pair.
+    let pair_of = |header: &str| {
+        let number = header.rsplit('/').nth(1).and_then(|dir| dir.parse().ok());
+        number
+            .filter(|&number: &usize| number < pairs.len())
+            .ok_or_else(|| unreadable(header))
+    };
+    let mut hunks = BTreeMap::new();
+    let patch = String::from_utf8_lossy(&output.stdout);
+    parse_patch(&patch, Comparison::Committed, pair_of, &mut hunks)
+        .map_err(|detail| malformed(&args, &detail))?;
+    let numbers = 0..pairs.len();
+    Ok(numbers
+        .map(|number| hunks.remove(&number).unwrap_or_default())
+        .collect())
+}
+
+/// Creates the file `name` in `parent`. A name that is more than a file name on this host,
+/// such as `C:a.md` on Windows, would leave `parent` and is refused.
+fn staged_file(parent: &Path, name: &str) -> io::Result<fs::File> {
+    let mut parts = Path::new(name).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(part)), None) if part == name => {
+            fs::File::create_new(parent.join(name))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it is not a plain file name on this system",
+        )),
+    }
+}
+
+/// New directory below the system's temporary one that only this user can read; removed
+/// with everything in it when dropped.
+#[derive(Debug)]
+pub(super) struct PrivateDir(pub(super) PathBuf);
+
+impl PrivateDir {
+    /// Creates the directory exclusively, so an existing one is never used.
+    pub(super) fn create() -> io::Result<Self> {
+        const ATTEMPTS: u32 = 16;
+        // Git runs in the lint root, so a relative `TMPDIR` must not reach it.
+        let parent = std::path::absolute(std::env::temp_dir())?;
+        #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        let mut taken = io::Error::from(io::ErrorKind::AlreadyExists);
+        for attempt in 0..ATTEMPTS {
+            let unique = RandomState::new().hash_one((std::process::id(), attempt));
+            let path = parent.join(format!("doclint-cases-{unique:016x}"));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => taken = err,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(taken)
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        // Nothing is left to report to, and the directory stays unreadable to others.
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -138,18 +276,20 @@ struct OpenHunk {
     new_left: usize,
 }
 
-/// Splits `git diff` output into per-file hunks, appending them to `out`.
+/// Splits `git diff` output into the hunks of each file, appending them to `out` under
+/// the key that `file_of` reads from what follows `diff --git `.
 ///
 /// Hunk body lines start with a space, `+`, `-`, or `\`, so a line starting with
 /// `diff --git ` or `@@ ` always opens a new file or hunk.
-pub(super) fn parse_patch(
+pub(super) fn parse_patch<K: Ord + Clone + Display>(
     patch: &str,
     comparison: Comparison,
-    out: &mut BTreeMap<RepoPath, Vec<Hunk>>,
+    file_of: impl Fn(&str) -> Result<K, String>,
+    out: &mut BTreeMap<K, Vec<Hunk>>,
 ) -> Result<(), String> {
-    let mut file: Option<RepoPath> = None;
+    let mut file: Option<K> = None;
     let mut open: Option<OpenHunk> = None;
-    let mut close = |file: &Option<RepoPath>, open: Option<OpenHunk>| match (file, open) {
+    let mut close = |file: &Option<K>, open: Option<OpenHunk>| match (file, open) {
         (Some(file), Some(open)) if open.old_left == 0 && open.new_left == 0 => {
             out.entry(file.clone()).or_default().push(open.hunk);
             Ok(())
@@ -163,9 +303,7 @@ pub(super) fn parse_patch(
         let text = line.trim_end_matches(['\r', '\n']);
         if let Some(header) = text.strip_prefix("diff --git ") {
             close(&file, open.take())?;
-            let named = header_path(header)
-                .ok_or_else(|| format!("cannot read the path of header `{text}`"))?;
-            file = Some(RepoPath::parse(&named).map_err(|err| err.to_string())?);
+            file = Some(file_of(header)?);
         } else if text.starts_with("diff --cc ") || text.starts_with("diff --combined ") {
             return Err(format!(
                 "`{text}` is an unmerged path; resolve the merge before diffing"
@@ -198,6 +336,16 @@ pub(super) fn parse_patch(
         }
     }
     close(&file, open.take())
+}
+
+/// Root-relative file a header of [`GitContext::diff_hunks`] names.
+pub(super) fn changed_file(header: &str) -> Result<RepoPath, String> {
+    let named = header_path(header).ok_or_else(|| unreadable(header))?;
+    RepoPath::parse(&named).map_err(|err| err.to_string())
+}
+
+fn unreadable(header: &str) -> String {
+    format!("cannot read the path of header `diff --git {header}`")
 }
 
 /// Path named by a `diff --git a/<path> b/<path>` header.

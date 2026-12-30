@@ -65,6 +65,15 @@ class TraceShimTests(unittest.TestCase):
             trace_shim.resolve_config_path(cwd, ["check", "--file", "a.md", "sub/repo"]),
             Path("/tmp/work/sub/repo/doclint.toml"),
         )
+        # The value of a flag is not ROOT.
+        rubric = ["lint-rubric", "--cases", "cases.toml", "--repeat", "3"]
+        self.assertEqual(
+            trace_shim.resolve_config_path(cwd, [*rubric, "sub/repo"]),
+            Path("/tmp/work/sub/repo/doclint.toml"),
+        )
+        self.assertEqual(
+            trace_shim.resolve_config_path(cwd, rubric), Path("/tmp/work/doclint.toml")
+        )
         self.assertEqual(
             trace_shim.resolve_config_path(cwd, ["check", "sub/repo", "--config", "alt.toml"]),
             Path("/tmp/work/alt.toml"),

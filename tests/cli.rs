@@ -2906,6 +2906,103 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
     assert_eq!(server.requests().len(), 4);
 }
 
+#[cfg(feature = "semantic")]
+#[test]
+fn lint_rubric_judges_a_case_file_in_repeated_rounds() {
+    let dir = semantic_dir("rubric-cases", TONE_RULE);
+    let below = dir.join("rubrics");
+    let temp = dir.join("tmp");
+    fs::create_dir(&below).expect("create directory");
+    fs::create_dir(&temp).expect("create directory");
+    let case = |name: &str, expect: &str, new: &str| {
+        format!(
+            "[[cases]]\nname = '{name}'\nexpect = '{expect}'\npath = 'docs/cli.md'\n\
+             old = ''\nnew = '{new}'\n"
+        )
+    };
+    let text = case("plain note", "pass", "One.") + &case("borderline note", "fail", "Two.");
+    fs::write(below.join("churn.toml"), text).expect("write cases");
+    let answers = ["0.1", "0.52", "0.1", "0.27", "0.1", "0.3"].map(verdict);
+    let catalog = [Reply::json(DECIDERS)];
+    let server = MockServer::start(catalog.into_iter().chain(answers).collect());
+    let origin = server.origin();
+    // The case file is found from the working directory, not from ROOT.
+    let run = |extra: &[&str]| {
+        let args = ["lint-rubric", "..", "--rule", "churn", "--model"];
+        Command::new(env!("CARGO_BIN_EXE_doclint"))
+            .args([&args[..], &["local/free", "--endpoint", &origin], extra].concat())
+            .current_dir(&below)
+            .env("TMPDIR", &temp)
+            .output()
+            .expect("run doclint")
+    };
+
+    let text = report(&run(&["--cases", "churn.toml", "--repeat", "3"]), 1);
+    assert_eq!(
+        text,
+        format!(
+            "match       plain note: expected pass, observed pass (0 of 3 decision(s) \
+             defective; max score 0.1, min 0.1, spread 0)\n\
+             MISMATCH    borderline note: expected fail, observed mixed (1 of 3 decision(s) \
+             defective; max score 0.52, min 0.27, spread 0.25)\n\
+             semantic: complete\nsemantic cost: 6 fresh, 0 replayed; {FREE_COST}reported 0 \
+             USD, 6 response(s) reported no cost)\n\
+             verdict: fail (rule `churn`: 1 matched, 1 mismatched, 0 unfinished)\n"
+        )
+    );
+    assert_eq!(server.requests().len(), 7);
+
+    for (args, needle) in [
+        (
+            &["--cases", "churn.toml", "--repeat", "1"][..],
+            "invalid `--repeat`",
+        ),
+        (
+            &["--cases", "churn.toml", "--pass", "good.md"],
+            "cannot be used with",
+        ),
+        (
+            &["--cases", "churn.toml", "--diff-base", "HEAD"],
+            "cannot be used with",
+        ),
+        (&["--repeat", "2"], "required arguments were not provided"),
+        (&["--cases", "../churn.toml"], "the file cannot be read"),
+    ] {
+        let err = failure(&run(args));
+        assert!(err.contains(needle), "{args:?} → {err}");
+    }
+    let config = dir.join("doclint.toml");
+    let config = config.to_str().expect("UTF-8 path");
+    let gone = [
+        "lint-rubric",
+        "gone",
+        "--rule",
+        "churn",
+        "--model",
+        "local/free",
+    ];
+    let cases = [
+        "--config",
+        config,
+        "--cases",
+        "churn.toml",
+        "--endpoint",
+        &origin,
+    ];
+    let err = failure(&doclint(&below, &[gone, cases].concat()));
+    assert!(err.contains("cannot lint `gone`"), "{err}");
+    assert!(!below.join("gone").exists());
+    // Git fails after the texts were written; they are gone all the same.
+    git(&dir, &["init", "--quiet"]);
+    fs::write(dir.join(".git/config"), "[broken\n").expect("break the repository");
+    let err = failure(&run(&["--cases", "churn.toml"]));
+    assert!(err.contains("--no-index"), "{err}");
+    #[cfg(unix)]
+    assert_eq!(fs::read_dir(&temp).expect("list").count(), 0);
+    assert!(!dir.join(".doclint").exists());
+    assert_eq!(server.requests().len(), 7);
+}
+
 /// Runs `doclint` with isolated user config directories (`XDG_CONFIG_HOME`, `HOME`,
 /// `APPDATA`) and `OPENROUTER_API_KEY` removed unless overridden in `env`.
 #[cfg(feature = "semantic")]
