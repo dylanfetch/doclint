@@ -238,6 +238,8 @@ source_dir_glob = "packages/*"
 - **Patterns in frontmatter:** `[[rules.pattern]]` searches the body only. `include_frontmatter = true` also searches the raw YAML between the `---` lines, including keys and comments, on its own: `^` matches at the start of each part, and no match spans both.
 - **Vocabulary:** an avoided spelling is not flagged inside a URL, with or without a scheme (`example.com/org/repo`), nor as one hyphen-joined part of an identifier (`tool-5-upgrade`). A spelling with a hyphen of its own, such as `e-mail`, is matched whole.
 
+**Minimum version:** `[settings] min_version = "0.4.0"` names the oldest `doclint` a config works with. An older one stops with `this config needs doclint 0.4.0 or later` instead of an error about a key it does not know. The value is a full release number. Releases before 0.4.0 do not know `min_version` and report it as unknown.
+
 **Heading anchors** follow `[settings] slugger` (`"gfm"` or `"toc"`). A trailing attribute list such as `{#intro}`, `{: #intro .chapter }` or `{.chapter title="Part one"}` is removed from visible text. Bare braces such as `{box}` stay visible. An explicit ID replaces the automatic anchor and consumes no suffix in either mode. HTML elements can also declare an `id`, and `<a>` can declare a `name`.
 
 `duplicate_heading_slugs` defaults to `"suffix"`. The headings `History {#early}`, `History`, `History` publish `early`, `history`, `history-1`. Choose `"error"` for sites that publish `history` twice. Then `STR001` reports the collision and `LNK002` rejects `#history-1` unless the page actually declares it.

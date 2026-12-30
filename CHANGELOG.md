@@ -10,6 +10,7 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 - **The README shows how to run semantic rules [in CI](README.md#semantic-rules-in-ci)**, where exit `75` means an incomplete run, and how to [calibrate a rule](README.md#calibrating-a-rule) before it blocks a change.
 - **Findings about new text show what matched.** A finding of a `[[rules.pattern]]` rule with `only_new_text` has a `matched` line in text and a `matched` field in JSON, also with your own `message`, unless only whitespace or a line break matched. A sentence over 200 characters is quoted around the match instead of from its start.
 - **Semantic findings show their score**, as a `score` line in text and a number in JSON. A score near `0.5` is a close call. Verdicts and baselines do not change.
+- **`[settings] min_version = "0.4.0"`** states the oldest `doclint` a config works with. An older one then says which version the config needs instead of naming a key it does not know. Releases before this one report `min_version` itself as an unknown key.
 - **Rust API:** `Finding::matched` and `Finding::score`.
 - **`check --unused-config` reports stale `ignore_paths` globs.** It lists each glob of a `[[rules.path_refs]]` rule that matches no reference the rule would check, so an exemption cannot outlive the text it was written for. A CI step that runs `--unused-config` can start to exit `2`.
 

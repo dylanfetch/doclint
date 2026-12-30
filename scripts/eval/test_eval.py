@@ -122,6 +122,11 @@ class TraceShimTests(unittest.TestCase):
             out = trace_shim.classify_outcome(["check", flag], 2, text, "")
             self.assertEqual((out["kind"], out["verdict"]), ("ok", None))
 
+    def test_shim_reads_a_config_for_a_newer_release_as_a_config_error(self) -> None:
+        stderr = "error: this config needs doclint 9.0.0 or later; this is 0.4.0; upgrade doclint\n"
+        out = trace_shim.classify_outcome(["check"], 1, "", stderr)
+        self.assertEqual(out["kind"], "config_error")
+
     def test_shim_records_null_uncertainty_and_preserves_closed_pipe_exit(self) -> None:
         doclint_bin = locate_doclint_bin()
         with tempfile.TemporaryDirectory(prefix="doclint-shim-test-") as td:

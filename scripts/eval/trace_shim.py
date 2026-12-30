@@ -176,6 +176,7 @@ def classify_outcome(
             for token in (
                 "doclint.toml",
                 "invalid config",
+                "this config needs doclint",
                 "toml parse error",
                 "unknown field",
                 "cannot read config",

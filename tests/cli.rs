@@ -280,6 +280,22 @@ fn rules_reports_effective_state_and_rejects_bad_configs() {
 }
 
 #[test]
+fn a_config_for_a_newer_release_names_the_version_to_upgrade_to() {
+    let dir = workdir("min-version");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nmin_version = '999.0.0'\nnew_key = 1\n",
+    )
+    .expect("write config");
+    let too_new = failure(&doclint(&dir, &["check"]));
+    let expected = format!(
+        "this config needs doclint 999.0.0 or later; this is {}; upgrade doclint\n",
+        doclint::VERSION
+    );
+    assert!(too_new.ends_with(&expected), "{too_new}");
+}
+
+#[test]
 fn init_creates_a_usable_config_and_never_overwrites() {
     let dir = workdir("init");
     let before = stdout(&doclint(&dir, &["rules"]));
