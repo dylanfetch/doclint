@@ -11,7 +11,7 @@ Both modes start with secret hygiene and finish with dogfood checks in two stage
 1. **Offline deterministic dogfood** (`cargo run --quiet -- check --config doclint.toml --deny-warnings --no-semantic .`, `--unused-config`, and `--no-semantic --diff-base <merge-base>` when a merge base exists), which must report zero errors, zero warnings, and zero unused config entries.
 2. **Tier 3 semantic dogfood** (`cargo run --quiet -- check --config doclint.toml --deny-warnings --diff-base <merge-base> .`, using `[settings.semantic]` from `doclint.toml` and `.doclint/cache/`), plus a whole-tree semantic run when `doclint.toml` changed, `--full` is passed, or no merge base exists. On diffs with no doc changes, the diff check completes at `$0` with zero requests and no credentials required. Any prior offline failure skips Tier 3 with zero requests, even under `--all`.
 
-The gate stops on the first failure unless given `--all`. Pass `--no-semantic` for offline checks only or `--semantic-only` for the Tier 3 steps alone; neither partial flag writes a push pass stamp. Cargo runs with `CARGO_NET_OFFLINE=true`; provision new dependencies first with `cargo fetch --locked`.
+The gate stops on the first failure unless given `--all`. Pass `--no-semantic` for offline checks only, `--semantic-only` for the Tier 3 steps alone, or `--diff-base <rev>` to override the diff base; none of those flags writes a push pass stamp. Cargo runs with `CARGO_NET_OFFLINE=true`; provision new dependencies first with `cargo fetch --locked`.
 
 Full mode runs these steps between hygiene and dogfood.
 
@@ -20,11 +20,11 @@ Full mode runs these steps between hygiene and dogfood.
 3. Run `python3 -m unittest discover -s scripts/eval -p 'test_*.py'`.
 
 - **Reader-based diff scoping:** Docs-only diffs (`AGENTS.md`, `LICENSE`, `docs/**`) run fast `docs-only` mode; any Rust, script, config, `README.md`, packaging, workflow, or test change — or any failed/unavailable Git diff or merge-base lookup — fails closed to `full` mode. Pass `--full` to force all suites and a whole-tree semantic check regardless of diff.
-- **Committed or fully staged tree required for stamp:** When a full `python3 scripts/check.py` run (without `--no-semantic` or `--semantic-only`) passes with no unstaged tracked changes (`git diff --quiet`) and no untracked non-ignored files, it writes a pass stamp to `<git-dir>/doclint-check-stamp.json` keyed to `(git write-tree, merge-base, mode)`.
+- **Committed or fully staged tree required for stamp:** When a full `python3 scripts/check.py` run (without `--no-semantic`, `--semantic-only`, or `--diff-base`) passes with a resolved merge base, no unstaged tracked changes (`git diff --quiet`), and no untracked non-ignored files, it writes a pass stamp to `<git-dir>/doclint-check-stamp.json` keyed to `(git write-tree, merge-base, mode)`.
 
 ## GitHub Workflows
 
-- **`.github/workflows/ci.yml`** checks out full history (`fetch-depth: 0`), runs `python3 scripts/check.py --full --no-semantic`, and runs `python3 scripts/check.py --semantic-only` (or `--full --semantic-only` on `push`) with `.doclint/cache` cached whenever `OPENROUTER_API_KEY` is configured as a repository secret (emitting a notice when unset, such as on fork PRs). Its `wasm` job runs `python3 scripts/check-wasm.py`.
+- **`.github/workflows/ci.yml`** checks out full history (`fetch-depth: 0`), runs `python3 scripts/check.py --full --no-semantic`, and runs `python3 scripts/check.py --semantic-only` (or `--full --semantic-only` on `push`) with `.doclint/cache` cached whenever `OPENROUTER_API_KEY` is configured as a repository secret (emitting a notice when unset, such as on fork PRs). On `push`, both steps pass `--diff-base` using the validated event `before` SHA so diff-only rules inspect the pushed commit rather than comparing `HEAD` to `origin/main`. Its `wasm` job runs `python3 scripts/check-wasm.py`.
 - **`.github/workflows/release.yml`** builds the release archive and runs it in older and newer Linux containers. A pull request that changes packaging stops there. A `v*` tag also publishes the GitHub Release, after confirming that the tag matches the version in `Cargo.toml` and is on `main`. The release notes are that version's section of [CHANGELOG.md](../../CHANGELOG.md) above GitHub's generated list, so the build fails without one, and on a tag also while its heading says `(unreleased)`: put the release date there first.
 - **Version after a release:** the first PR that changes what users see raises the version in both `Cargo.toml` files and `Cargo.lock` and opens its changelog section, so builds of `main` never pass for the released version.
 - Both pin one Rust toolchain in `RUSTUP_TOOLCHAIN`; raise the two together.
@@ -33,7 +33,7 @@ Full mode runs these steps between hygiene and dogfood.
 
 `scripts/hooks/pre-push` (installed per-worktree via `bash scripts/install-hooks.sh`) enforces the local gate on every push:
 
-1. Verifies that the pushed commit tree and resolved merge base match a valid pass stamp from `python3 scripts/check.py` with sufficient mode (`full` whenever non-doc files changed or Git diff/merge-base lookup fails), and refuses unstamped, stale-base, or under-covered pushes with the exact remedy command.
+1. Verifies that the pushed commit resolves a merge base against `origin/main` and matches a valid pass stamp from `python3 scripts/check.py` (tree, resolved merge base, and sufficient mode: `full` whenever non-doc files changed or Git diff lookup fails), refusing unstamped, unresolved-base, stale-base, or under-covered pushes with the exact remedy command.
 2. **WIP checkpoint override (feature branches only):** Before a long operation, handoff, or expected usage limit, push an unvalidated checkpoint to a **non-`main`** branch by setting `CHECKPOINT_REASON="<what is incomplete>"`. Never allowed on `main`.
 
 ## Out-of-Gate Checks

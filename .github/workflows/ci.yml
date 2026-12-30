@@ -26,8 +26,30 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
       - run: cargo fetch --locked
+      - name: Resolve push diff base
+        id: diff-base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            if ! git rev-parse --verify --quiet "${BEFORE_SHA}^{commit}" >/dev/null; then
+              echo "Cannot resolve push before commit $BEFORE_SHA" >&2
+              exit 1
+            fi
+            echo "sha=$BEFORE_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Offline gate
-        run: python3 scripts/check.py --full --no-semantic
+        env:
+          DIFF_BASE: ${{ steps.diff-base.outputs.sha }}
+        run: |
+          if [ -n "$DIFF_BASE" ]; then
+            python3 scripts/check.py --full --no-semantic --diff-base "$DIFF_BASE"
+          else
+            python3 scripts/check.py --full --no-semantic
+          fi
       - name: Check Tier 3 credentials
         id: semantic-auth
         env:
@@ -51,9 +73,14 @@ jobs:
         if: steps.semantic-auth.outputs.configured == 'true'
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          DIFF_BASE: ${{ steps.diff-base.outputs.sha }}
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
-            python3 scripts/check.py --full --semantic-only
+            if [ -n "$DIFF_BASE" ]; then
+              python3 scripts/check.py --full --semantic-only --diff-base "$DIFF_BASE"
+            else
+              python3 scripts/check.py --full --semantic-only
+            fi
           else
             python3 scripts/check.py --semantic-only
           fi

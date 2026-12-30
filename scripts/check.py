@@ -2,11 +2,12 @@
 """Single fail-fast local quality gate for doclint.
 
 Usage:
-  python3 scripts/check.py                 # fail-fast, reader-based fast path for docs-only diffs
-  python3 scripts/check.py --all           # run all offline steps even after a failure (skips semantic on failure)
-  python3 scripts/check.py --full          # run all suites and full-tree semantic checks regardless of diff
-  python3 scripts/check.py --no-semantic   # offline checks only (does not write a push pass stamp)
-  python3 scripts/check.py --semantic-only # Tier 3 semantic dogfood steps only (does not write a pass stamp)
+  python3 scripts/check.py                       # fail-fast, reader-based fast path for docs-only diffs
+  python3 scripts/check.py --all                 # run all offline steps even after a failure (skips semantic on failure)
+  python3 scripts/check.py --full                # run all suites and full-tree semantic checks regardless of diff
+  python3 scripts/check.py --no-semantic         # offline checks only (does not write a push pass stamp)
+  python3 scripts/check.py --semantic-only       # Tier 3 semantic dogfood steps only (does not write a pass stamp)
+  python3 scripts/check.py --diff-base <rev>     # override diff base target (does not write a push pass stamp)
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from typing import Literal
 
 StepStatus = Literal["PASS", "FAIL"]
 
-KNOWN_FLAGS = frozenset({"--all", "--no-fail-fast", "--full", "--no-semantic", "--semantic-only"})
+KNOWN_BOOL_FLAGS = frozenset({"--all", "--no-fail-fast", "--full", "--no-semantic", "--semantic-only"})
 
 FORBIDDEN_FILENAMES = (
     re.compile(r"^\.env($|\.)", re.I),
@@ -45,22 +46,47 @@ class GateFlags:
     force_full: bool
     no_semantic: bool
     semantic_only: bool
+    diff_base: str | None
 
 
 def parse_flags(argv: list[str]) -> GateFlags:
-    unknown = sorted(set(argv) - KNOWN_FLAGS)
+    bool_args: set[str] = set()
+    unknown: list[str] = []
+    diff_base: str | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in KNOWN_BOOL_FLAGS:
+            bool_args.add(arg)
+        elif arg == "--diff-base":
+            if diff_base is not None:
+                raise ValueError("--diff-base may only be specified once")
+            if i + 1 >= len(argv) or not argv[i + 1].strip():
+                raise ValueError("--diff-base requires a non-empty revision")
+            diff_base = argv[i + 1].strip()
+            i += 1
+        elif arg.startswith("--diff-base="):
+            if diff_base is not None:
+                raise ValueError("--diff-base may only be specified once")
+            value = arg.split("=", 1)[1].strip()
+            if not value:
+                raise ValueError("--diff-base requires a non-empty revision")
+            diff_base = value
+        else:
+            unknown.append(arg)
+        i += 1
     if unknown:
-        raise ValueError(f"unknown flag(s): {', '.join(unknown)}")
-    args = set(argv)
-    no_semantic = "--no-semantic" in args
-    semantic_only = "--semantic-only" in args
+        raise ValueError(f"unknown flag(s): {', '.join(sorted(set(unknown)))}")
+    no_semantic = "--no-semantic" in bool_args
+    semantic_only = "--semantic-only" in bool_args
     if no_semantic and semantic_only:
         raise ValueError("--no-semantic and --semantic-only cannot be combined")
     return GateFlags(
-        run_all="--all" in args or "--no-fail-fast" in args,
-        force_full="--full" in args,
+        run_all="--all" in bool_args or "--no-fail-fast" in bool_args,
+        force_full="--full" in bool_args,
         no_semantic=no_semantic,
         semantic_only=semantic_only,
+        diff_base=diff_base,
     )
 
 
@@ -148,10 +174,13 @@ def check_dogfood_semantic(root: Path, *, diff_base: str | None) -> tuple[StepSt
     return "FAIL", out
 
 
-def resolve_merge_base(root: Path, rev: str = "HEAD") -> str | None:
-    base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
-    target = f"origin/{base_ref}" if base_ref else "origin/main"
-    res = git(["merge-base", rev, target], cwd=root, allow_failure=True)
+def resolve_merge_base(root: Path, rev: str = "HEAD", *, target: str | None = None) -> str | None:
+    if target is not None:
+        base_target = target
+    else:
+        base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
+        base_target = f"origin/{base_ref}" if base_ref else "origin/main"
+    res = git(["merge-base", rev, base_target], cwd=root, allow_failure=True)
     if res.returncode == 0 and res.stdout.strip():
         return res.stdout.strip()
     return None
@@ -235,7 +264,10 @@ def main() -> int:
     git_dir_raw = git(["rev-parse", "--git-dir"], cwd=root).stdout.strip()
     git_dir = Path(git_dir_raw) if Path(git_dir_raw).is_absolute() else (root / git_dir_raw).resolve()
 
-    merge_base = resolve_merge_base(root)
+    merge_base = resolve_merge_base(root, target=flags.diff_base)
+    if flags.diff_base is not None and merge_base is None:
+        print(f"check.py: could not resolve merge base for --diff-base '{flags.diff_base}'", file=sys.stderr)
+        return 2
     changed = collect_changed_paths(root, merge_base)
     mode = classify_mode(changed, force_full=flags.force_full)
     merge_base_label = merge_base[:12] if merge_base else "UNKNOWN"
@@ -310,8 +342,16 @@ def main() -> int:
     if run_steps(semantic_steps, run_all=flags.run_all):
         return 1
 
-    if flags.no_semantic or flags.semantic_only:
-        print("Notice: partial gate run (--no-semantic/--semantic-only); pass stamp not written.")
+    if flags.no_semantic or flags.semantic_only or flags.diff_base is not None:
+        print("Notice: partial or custom-base gate run; pass stamp not written.")
+        return 0
+
+    if merge_base is None:
+        print(
+            "Warning: could not resolve merge base against origin/main (diff-only checks were skipped); "
+            "pass stamp not written. Run 'git fetch origin main' (or 'git fetch --unshallow') and re-run "
+            "'python3 scripts/check.py'."
+        )
         return 0
 
     # Stamp only when working tree is clean of unstaged/untracked changes
@@ -325,7 +365,7 @@ def main() -> int:
     tree = git(["write-tree"], cwd=root).stdout.strip()
     stamp_path = git_dir / "doclint-check-stamp.json"
     stamp_path.write_text(
-        json.dumps({"tree": tree, "merge_base": merge_base or "UNKNOWN", "mode": mode}, indent=2) + "\n",
+        json.dumps({"tree": tree, "merge_base": merge_base, "mode": mode}, indent=2) + "\n",
         encoding="utf-8",
     )
     print(f"Pass stamp written for tree {tree[:12]} ({mode}).")

@@ -48,9 +48,21 @@ if stamp.get("tree") != tree_sha:
     print("  remedy: run 'python3 scripts/check.py' on the committed tree, then push again.", file=sys.stderr)
     sys.exit(1)
 
-expected_base = resolve_merge_base(Path(root), local_sha) or "UNKNOWN"
+expected_base = resolve_merge_base(Path(root), local_sha)
+if expected_base is None:
+    print(
+        "pre-push: cannot resolve merge base against origin/main; diff-only checks cannot be verified.",
+        file=sys.stderr,
+    )
+    print(
+        "  remedy: run 'git fetch origin main' (or 'git fetch --unshallow' in a shallow clone), "
+        "then run 'python3 scripts/check.py' and push again.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 stamp_base = stamp.get("merge_base")
-if stamp_base != expected_base:
+if not isinstance(stamp_base, str) or not stamp_base or stamp_base == "UNKNOWN" or stamp_base != expected_base:
     print(
         f"pre-push: stamp merge base {str(stamp_base or '')[:12]} does not match "
         f"pushed commit merge base {expected_base[:12]}.",
