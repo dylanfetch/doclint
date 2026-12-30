@@ -238,22 +238,6 @@ fn source_files<'a>(
     index.files_matching(|file| file != doc && is_source(file))
 }
 
-/// Relative link from the directory of `from` to the file or directory `to`.
-fn relative_link(from: &RepoPath, to: &RepoPath) -> String {
-    let dirs: Vec<&str> = from
-        .parent_str()
-        .into_iter()
-        .flat_map(|dir| dir.split('/'))
-        .collect();
-    let target: Vec<&str> = to.as_str().split('/').collect();
-    let shared = dirs.iter().zip(&target).take_while(|(a, b)| a == b);
-    // The last segment of `to` is never a shared directory.
-    let shared = shared.count().min(target.len().saturating_sub(1));
-    let ups = std::iter::repeat_n("..", dirs.len() - shared);
-    let parts: Vec<&str> = ups.chain(target.iter().skip(shared).copied()).collect();
-    parts.join("/")
-}
-
 /// Body lines of `doc` outside code blocks, each with its byte range in the document
 /// (line break included).
 fn prose_lines(doc: &LoadedDoc) -> impl Iterator<Item = (Range<usize>, &str)> {
@@ -287,21 +271,6 @@ pub(crate) fn shortened(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn relative_links_climb_to_the_shared_directory() {
-        let path = |raw: &str| RepoPath::parse(raw).expect("valid repo path");
-        for (from, to, expected) in [
-            ("AGENTS.md", "docs/a.md", "docs/a.md"),
-            ("docs/index.md", "docs/a.md", "a.md"),
-            ("docs/adr/README.md", "docs/guide/a.md", "../guide/a.md"),
-            ("a/b/c.md", "top.md", "../../top.md"),
-            // A directory named like the target file is not shared with it.
-            ("docs/a/index.md", "docs/a", "../a"),
-        ] {
-            assert_eq!(relative_link(&path(from), &path(to)), expected, "{from}");
-        }
-    }
 
     #[test]
     fn excerpts_stay_on_one_short_line() {

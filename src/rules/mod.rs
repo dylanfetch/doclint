@@ -311,7 +311,7 @@ define_builtin_rules! {
         kind_requirement: KindRequirement::None,
         default_enabled: true,
         severity: Severity::Error,
-        summary: "Absolute local path, or file:// link below no settings.file_url_roots mount and no settings.ignore_unmounted_file_urls prefix",
+        summary: "Absolute local path (C:\\dir, \\dir, or \\\\host\\share), or file:// link below no settings.file_url_roots mount and no settings.ignore_unmounted_file_urls prefix; /path is LNK005 and //host is LNK006",
     },
     /// Broken Obsidian `[[wikilink]]`, `![[embed]]`, `#heading`, or `#^block-id`.
     Lnk004 => {
@@ -322,6 +322,26 @@ define_builtin_rules! {
         default_enabled: true,
         severity: Severity::Error,
         summary: "Broken Obsidian wikilink, embed, heading, or block-id reference",
+    },
+    /// Root-relative link or image (opt-in).
+    Lnk005 => {
+        code: "LNK005",
+        tier: RuleTier::Tier2,
+        scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
+        default_enabled: false,
+        severity: Severity::Error,
+        summary: "Root-relative link or image (/path) instead of one relative to the document",
+    },
+    /// Link or image that starts with `//` (opt-in).
+    Lnk006 => {
+        code: "LNK006",
+        tier: RuleTier::Tier2,
+        scope: DocScope::Live,
+        kind_requirement: KindRequirement::None,
+        default_enabled: false,
+        severity: Severity::Error,
+        summary: "Link or image that starts with //: a URL without a scheme, or a network share",
     },
     /// Missing required frontmatter block or invalid YAML frontmatter.
     Fmt001 => {
@@ -858,6 +878,24 @@ mod registry_tests {
             DocScope::Live,
             KindRequirement::None,
             true,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Lnk005,
+            "LNK005",
+            RuleTier::Tier2,
+            DocScope::Live,
+            KindRequirement::None,
+            false,
+            Severity::Error,
+        ),
+        (
+            BuiltinRule::Lnk006,
+            "LNK006",
+            RuleTier::Tier2,
+            DocScope::Live,
+            KindRequirement::None,
+            false,
             Severity::Error,
         ),
         (
