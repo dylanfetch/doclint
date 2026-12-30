@@ -58,19 +58,13 @@ struct NamedPath {
     first_dirs: Option<Vec<RepoPath>>,
 }
 
-impl NamedPath {
-    /// First directory of the target, and of the same path from the directory of the
-    /// document `file` when there is a `beside`.
-    fn possible_first_dirs(&self, file: &RepoPath) -> Vec<RepoPath> {
-        let first = self.target.as_str().split('/').next().unwrap_or_default();
-        let beside = self.beside.as_ref();
-        let beside = beside.and_then(|_| file.resolve_relative(first).ok());
-        RepoPath::parse(first)
-            .ok()
-            .into_iter()
-            .chain(beside)
-            .collect()
-    }
+/// The first directory of `path` from the lint root, and from the directory of the document
+/// `file` when the path may also start there.
+fn first_dirs(path: &str, file: &RepoPath, doc_relative: bool) -> Vec<RepoPath> {
+    let first = path.split('/').next().unwrap_or_default();
+    let beside = doc_relative.then(|| file.resolve_relative(first).ok());
+    let from_root = RepoPath::parse(first).ok().into_iter();
+    from_root.chain(beside.flatten()).collect()
 }
 
 /// What the spelling of a reference says it names.
@@ -171,11 +165,8 @@ fn references<'a>(ctx: &DocContext<'a>, rule: &'a PathRefsRule) -> Vec<Written<'
         if let Reference::Path(path) = &mut reference
             && word.maybe_package
         {
-            let mut dirs = path.possible_first_dirs(ctx.path);
-            // Below a shorthand, the directory as written tells a file argument too.
-            let written = text.split('/').next().unwrap_or_default();
-            dirs.extend(RepoPath::parse(written));
-            path.first_dirs = Some(dirs);
+            // As written: a shorthand must not make a path of a package, or hide one.
+            path.first_dirs = Some(first_dirs(text, ctx.path, rule.doc_relative));
         }
         let owned = labels.owns(word.offset, text, &reference, rule);
         (!owned).then_some(Written {
@@ -467,7 +458,8 @@ fn classify<'a>(written: &str, file: &RepoPath, rule: &'a PathRefsRule) -> Optio
         first_dirs: None,
     };
     if spelling == Spelling::Unanchored {
-        path.first_dirs = Some(path.possible_first_dirs(file));
+        let from_document = path.beside.is_some();
+        path.first_dirs = Some(first_dirs(path.target.as_str(), file, from_document));
     }
     Some(Reference::Path(path))
 }

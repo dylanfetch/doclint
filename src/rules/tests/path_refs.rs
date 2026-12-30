@@ -66,6 +66,15 @@ fn command_words_are_checked_as_the_path_they_carry() {
     let generated = config("") + "'scripts/gen' = 'generated/run'\n";
     tree.write("docs/a.md", "```bash\nrun @scripts/gen/x.json\n```\n");
     assert_eq!(missing(&tree, &generated), ["2:6 scripts/gen/x.json"]);
+    // Nor does it below a `scripts/` that exists only beside the document.
+    std::fs::remove_dir_all(tree.path().join("scripts")).expect("remove directory");
+    tree.write("docs/scripts/real.sh", "");
+    let beside = generated.replace("id = 'paths'", "id = 'paths'\ndoc_relative = true");
+    assert_eq!(missing(&tree, &beside), ["2:6 scripts/gen/x.json"]);
+    // A mapping for `org` makes no path of a package in that scope.
+    tree.write("docs/a.md", "```bash\nadd @org/socket.io\n```\n");
+    let mapped = config("") + "'org' = 'packages/app'\n";
+    assert_eq!(missing(&tree, &mapped), NONE);
 }
 
 const MAPPED: &str = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n";

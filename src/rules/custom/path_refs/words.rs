@@ -37,7 +37,9 @@ pub(super) fn command_words<'a>(
             // Both cuts are made at the front of the word.
             offset: start + word.len() - text.len(),
             text,
-            maybe_package: path.is_some_and(|path| !path.starts_with("./")),
+            // No package name starts with a dot segment.
+            maybe_package: path
+                .is_some_and(|path| !(path.starts_with("./") || path.starts_with("../"))),
         }
     })
 }
@@ -83,6 +85,7 @@ mod tests {
             // No package name starts with `./`.
             ("@./bin/tool", 1, "./bin/tool", false),
             ("@./src/a.json", 1, "./src/a.json", false),
+            ("@../src/a.json", 1, "../src/a.json", false),
             // A shorthand keeps its `@`, also as a value.
             ("@app/main.rs", 0, "@app/main.rs", false),
             ("--entry=@app/main.rs", 8, "@app/main.rs", false),
