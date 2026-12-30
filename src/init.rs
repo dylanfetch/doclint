@@ -29,9 +29,6 @@ extend_ignore = []
 # respect_gitignore = true
 # Rules switched off everywhere: rule IDs or ID prefixes such as "LNK".
 ignore_rules = []
-# Accepted findings to hide on every check, relative to the lint root. Create the file
-# first with `doclint check --write-baseline doclint-baseline.txt`, then uncomment.
-# baseline = "doclint-baseline.txt"
 # Custom URL schemes to accept as external links beside http, https, mailto, tel, and ftp.
 # extend_external_schemes = ["app"]
 # Allow missing build outputs. Existing files are still checked.
@@ -119,7 +116,6 @@ mod tests {
         let policy = compile_for_test(STARTER_CONFIG).expect("starter config must compile");
         assert_eq!(policy.settings.include_set.patterns(), DEFAULT_INCLUDE);
         assert_eq!(policy.settings.ignore_set.patterns(), DEFAULT_IGNORE);
-        assert_eq!(policy.settings.baseline, None);
         assert!(!policy.settings.respect_gitignore);
         let zero = compile_for_test("").expect("zero config").settings;
         assert!(policy.settings.generated_targets.is_empty());

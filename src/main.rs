@@ -9,9 +9,7 @@ use doclint::CONFIG_FILE_NAME;
 mod unavailable;
 #[cfg(feature = "semantic")]
 use doclint::{AuthLoginOptions, AuthStatusOptions, ModelsOptions, RubricOptions};
-use doclint::{
-    BaselineAction, CheckMode, CheckOptions, OutputFormat, SchemaView, Tier3Flags, init, schema,
-};
+use doclint::{CheckMode, CheckOptions, OutputFormat, SchemaView, Tier3Flags, init, schema};
 
 /// Fast, agent-first Markdown linter and typechecker.
 #[derive(Debug, Parser)]
@@ -120,7 +118,7 @@ struct ConfigArgs {
 }
 
 /// Flags that only shape a lint report, so they contradict the flags of [`InspectArgs`].
-const REPORT_FLAGS: [&str; 4] = ["summary", "deny_warnings", "baseline", "write_baseline"];
+const REPORT_FLAGS: [&str; 2] = ["summary", "deny_warnings"];
 
 #[derive(Debug, clap::Args)]
 struct CheckArgs {
@@ -205,12 +203,6 @@ struct ReportArgs {
     /// Exit 1 instead of 2 when warnings are the only findings.
     #[arg(long)]
     deny_warnings: bool,
-    /// Hide the findings this baseline file accepts, instead of the `[settings] baseline`.
-    #[arg(long, value_name = "PATH", conflicts_with = "write_baseline")]
-    baseline: Option<PathBuf>,
-    /// Record every current finding in this baseline file and exit 0.
-    #[arg(long, value_name = "PATH")]
-    write_baseline: Option<PathBuf>,
 }
 
 /// Flags that describe a run instead of linting.
@@ -248,11 +240,6 @@ impl CheckArgs {
             CheckMode::Lint {
                 summary: report.summary,
                 deny_warnings: report.deny_warnings,
-                baseline: match (report.baseline, report.write_baseline) {
-                    (Some(path), _) => BaselineAction::Read(path),
-                    (None, Some(path)) => BaselineAction::Write(path),
-                    (None, None) => BaselineAction::None,
-                },
             }
         };
         CheckOptions {

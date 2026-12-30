@@ -11,7 +11,6 @@
 use std::error::Error;
 use std::fmt;
 
-use baseline::{Baseline, BaselineError};
 use config::{CompiledPolicy, ConfigError};
 use diagnostic::HiddenCounts;
 #[cfg(feature = "semantic")]
@@ -20,7 +19,6 @@ use diagnostic::SemanticReport;
 use semantic::{RubricError, SetupError};
 use workspace::{BaseTexts, LoadedDocs, PathIndex, Selection, WorkspaceError};
 
-pub(crate) mod baseline;
 pub(crate) mod config;
 pub(crate) mod diagnostic;
 #[cfg(feature = "native")]
@@ -60,8 +58,7 @@ pub use native::{
 };
 #[cfg(feature = "native")]
 pub use native::{
-    BaselineAction, CheckMode, CheckOptions, CheckOutput, RulesError, Tier3Flags, rules_json,
-    rules_text, run,
+    CheckMode, CheckOptions, CheckOutput, RulesError, Tier3Flags, rules_json, rules_text, run,
 };
 pub use schema::{SchemaView, UnknownSection};
 #[cfg(feature = "semantic")]
@@ -110,33 +107,15 @@ impl Collected {
         self
     }
 
-    /// Applies the `accepted` baseline and builds the report.
-    ///
-    /// `whole_tree` is the policy of a run that checked every selected document. A run
-    /// limited to some of them passes `None` and counts no stale baseline entry.
-    fn into_report(
-        self,
-        accepted: Option<Baseline>,
-        whole_tree: Option<&CompiledPolicy>,
-    ) -> CheckReport {
-        let (remaining, baselined, stale) = match accepted {
-            Some(accepted) => {
-                let applied = accepted.suppress(self.findings, |rule| {
-                    whole_tree.is_some_and(|policy| policy.whole_tree_settles(rule))
-                });
-                (applied.remaining, Some(applied.hidden), applied.stale)
-            }
-            None => (self.findings, None, 0),
-        };
+    /// Builds the report.
+    fn into_report(self) -> CheckReport {
         CheckReport::build(
             self.files,
-            remaining,
+            self.findings,
             #[cfg(feature = "semantic")]
             self.semantic,
             HiddenCounts {
                 excused: self.excused,
-                baselined,
-                stale,
                 skipped_links: self.skipped_links,
                 skipped_semantic_rules: self.skipped_semantic_rules,
             },
@@ -163,8 +142,6 @@ enum CheckFailure {
     Config(ConfigError),
     /// Selecting, reading, or resolving the workspace failed.
     Workspace(WorkspaceError),
-    /// The baseline could not be read, validated, or written.
-    Baseline(BaselineError),
     /// The output could not be rendered as JSON.
     #[cfg(feature = "native")]
     Json(serde_json::Error),
@@ -181,7 +158,6 @@ impl fmt::Display for CheckError {
             CheckFailure::Rubric(source) => source.fmt(f),
             CheckFailure::Config(source) => source.fmt(f),
             CheckFailure::Workspace(source) => source.fmt(f),
-            CheckFailure::Baseline(source) => source.fmt(f),
             #[cfg(feature = "native")]
             CheckFailure::Json(source) => write!(f, "cannot render JSON output: {source}"),
         }
@@ -199,7 +175,6 @@ impl Error for CheckError {
             CheckFailure::Rubric(source) => Some(source),
             CheckFailure::Config(source) => Some(source),
             CheckFailure::Workspace(source) => Some(source),
-            CheckFailure::Baseline(source) => Some(source),
             #[cfg(feature = "native")]
             CheckFailure::Json(source) => Some(source),
         }
@@ -229,12 +204,6 @@ impl From<ConfigError> for CheckError {
 impl From<WorkspaceError> for CheckError {
     fn from(source: WorkspaceError) -> Self {
         Self(CheckFailure::Workspace(source))
-    }
-}
-
-impl From<BaselineError> for CheckError {
-    fn from(source: BaselineError) -> Self {
-        Self(CheckFailure::Baseline(source))
     }
 }
 

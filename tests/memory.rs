@@ -18,7 +18,6 @@ fn snapshot(documents: &[(&str, &str)], assets: &[&str]) -> MemorySnapshot {
 fn options(config: &str) -> MemoryCheckOptions {
     MemoryCheckOptions {
         config_toml: config.to_owned(),
-        baseline: None,
     }
 }
 
@@ -41,10 +40,7 @@ fn unchanged_source_tracks_heading_edits_deletion_and_restoration() {
     assert_eq!(run(&tree).verdict(), Verdict::Pass);
     tree.documents.insert("guide.md".into(), "# Install".into());
     let broken = run(&tree);
-    assert_eq!(
-        (broken.errors(), broken.warnings(), broken.baselined()),
-        (1, 0, None)
-    );
+    assert_eq!((broken.errors(), broken.warnings()), (1, 0));
     assert_eq!(broken.verdict(), Verdict::Fail);
     let finding = &broken.findings()[0];
     assert_eq!((finding.code(), finding.file()), ("LNK002", "index.md"));
@@ -164,7 +160,7 @@ fn schema_is_available_without_native_features() {
     assert!(
         schema(SchemaView::Section("settings"), OutputFormat::Text)
             .expect("schema")
-            .contains("baseline")
+            .contains("extend_ignore")
     );
     assert!(
         schema(SchemaView::Overview, OutputFormat::Json)
@@ -225,34 +221,6 @@ fn inline_exceptions_are_applied_and_counted() {
     let excuse = "<!-- doclint-disable-next-line LNK001 -- built later -->\n[a](gone.md)\n";
     let report = check_memory(snapshot(&[("a.md", excuse)], &[]), &options("")).expect("check");
     assert_eq!((report.excused(), report.verdict()), (1, Verdict::Pass));
-}
-
-#[test]
-fn explicit_baseline_wins_and_suppresses_only_accepted_occurrences() {
-    let mut opts = options("[settings]\nbaseline='build/accepted'");
-    let mut tree = snapshot(&[("a.md", "[one](gone.md) [two](gone.md)")], &[]);
-    assert!(check_memory(tree.clone(), &opts).is_err());
-    opts.baseline = Some(String::new());
-    let empty = check_memory(tree.clone(), &opts).expect("explicit empty");
-    assert_eq!((empty.baselined(), empty.errors()), (Some(0), 2));
-    opts.baseline = None;
-    tree.documents.insert(
-        "build/accepted".into(),
-        "tone|a.md|semantic:doc:document\nLNK001|a.md|link:gone.md\n".into(),
-    );
-    let report = check_memory(tree.clone(), &opts).expect("mixed baseline");
-    // No rule `tone` is configured, so its entry is stale.
-    assert_eq!(
-        (report.baselined(), report.stale(), report.errors()),
-        (Some(1), 1, 1)
-    );
-    opts.baseline = Some("LNK001|a.md|link:gone.md\ninvalid".into());
-    tree.assets.push("b.md".into());
-    let err = check_memory(tree, &opts)
-        .expect_err("baseline first")
-        .to_string();
-    assert!(err.contains("record 2"), "{err}");
-    assert!(!err.contains("--write-baseline"), "{err}");
 }
 
 const CUSTOM: &str = r#"[settings]
@@ -364,8 +332,7 @@ fn many_index_rules_report_per_index_and_fail_when_a_glob_matches_nothing() {
         ],
         &["pkg/a/x.rs", "pkg/b/src/x.rs"],
     );
-    let mut opts = options(rules);
-    let report = check_memory(tree.clone(), &opts).expect("check");
+    let report = check_memory(tree.clone(), &options(rules)).expect("check");
     let records: Vec<String> = report
         .findings()
         .iter()
@@ -393,11 +360,6 @@ fn many_index_rules_report_per_index_and_fail_when_a_glob_matches_nothing() {
         messages[1],
         "`docs/b/page.md` matches `docs/b/*.md` but this index does not link to it"
     );
-    opts.baseline = Some(records[1..].join("\n") + "\n");
-    let report = check_memory(tree.clone(), &opts).expect("baseline");
-    assert_eq!(report.findings()[0].file(), "docs/a/index.md");
-    assert_eq!((report.errors(), report.baselined()), (1, Some(3)));
-
     for (from, to, key) in [
         ("docs/**/index.md", "guides/**/index.md", "index_glob"),
         ("'*.md'", "'docs/**/*.md'", "source_glob"),
@@ -414,7 +376,7 @@ fn many_index_rules_report_per_index_and_fail_when_a_glob_matches_nothing() {
 #[cfg(feature = "native")]
 #[test]
 fn native_non_git_and_memory_reports_are_identical() {
-    use doclint::{BaselineAction, CheckMode, CheckOptions, Tier3Flags, run};
+    use doclint::{CheckMode, CheckOptions, Tier3Flags, run};
     use std::fs;
     let root = std::env::temp_dir().join(format!("doclint-parity-{}", std::process::id()));
     fs::create_dir(&root).expect("new tree");
@@ -443,7 +405,6 @@ fn native_non_git_and_memory_reports_are_identical() {
         mode: CheckMode::Lint {
             summary: false,
             deny_warnings: false,
-            baseline: BaselineAction::None,
         },
         tier3: Tier3Flags::default(),
     })

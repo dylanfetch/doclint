@@ -208,7 +208,7 @@ impl Site<'_> {
         }
     }
 
-    /// Baseline identity: the destination as written.
+    /// Finding identity: the destination as written.
     fn identity(&self) -> String {
         written(self.link)
     }
