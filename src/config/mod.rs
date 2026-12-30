@@ -21,6 +21,7 @@ mod raw;
 mod selector;
 mod semantic;
 mod settings;
+mod version;
 
 pub use custom::{
     CustomRule, GeneratedRule, PathRefsRule, PatternExpectation, PatternRule, PatternScope,
@@ -47,6 +48,7 @@ pub use settings::{
     DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, FileUrlMount, LinkFallbacks,
     MountTarget, Settings, UNSUGGESTED_DIRS,
 };
+pub use version::Version;
 
 /// Failure to read, parse, or compile a `doclint.toml`.
 #[derive(Debug)]
@@ -63,6 +65,11 @@ pub enum ConfigError {
     Parse {
         /// Parser message including line and column.
         message: String,
+    },
+    /// `settings.min_version` names a later release than this one.
+    TooNew {
+        /// Oldest release the config works with.
+        needed: Version,
     },
     /// The TOML is well-formed but declares an invalid or contradictory policy.
     Invalid {
@@ -97,6 +104,11 @@ impl fmt::Display for ConfigError {
                 write!(f, "cannot read config `{}`: {source}", path.display())
             }
             Self::Parse { message } => write!(f, "invalid config: {}", message.trim_end()),
+            Self::TooNew { needed } => write!(
+                f,
+                "this config needs doclint {needed} or later; this is {}; upgrade doclint",
+                crate::VERSION
+            ),
             Self::Invalid { context, message } => {
                 write!(f, "invalid config at {context}: {message}")
             }
@@ -109,7 +121,7 @@ impl Error for ConfigError {
         match self {
             #[cfg(feature = "native")]
             Self::Read { source, .. } => Some(source),
-            Self::Parse { .. } | Self::Invalid { .. } => None,
+            Self::Parse { .. } | Self::TooNew { .. } | Self::Invalid { .. } => None,
         }
     }
 }

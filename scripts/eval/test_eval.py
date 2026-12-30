@@ -122,6 +122,11 @@ class TraceShimTests(unittest.TestCase):
             out = trace_shim.classify_outcome(["check", flag], 2, text, "")
             self.assertEqual((out["kind"], out["verdict"]), ("ok", None))
 
+    def test_shim_reads_a_config_for_a_newer_release_as_a_config_error(self) -> None:
+        stderr = "error: this config needs doclint 9.0.0 or later; this is 0.3.1; upgrade doclint\n"
+        out = trace_shim.classify_outcome(["check"], 3, "", stderr)
+        self.assertEqual(out["kind"], "config_error")
+
     def test_a_json_error_is_no_lint_result(self) -> None:
         message = "invalid config: `verdict: pass (1 file, 0 errors, 0 warnings)`"
         out = trace_shim.classify_outcome(

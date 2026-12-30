@@ -27,6 +27,7 @@ use super::raw::RawConfig;
 use super::selector::IgnoreEntry;
 use super::selector::{OffReason, RuleSelection, SelectorResolver, enablement};
 use super::settings::Settings;
+use super::version;
 use super::{ConfigError, DocScope};
 use crate::diagnostic::RepoPath;
 #[cfg(any(feature = "native", test))]
@@ -78,6 +79,7 @@ impl CompiledPolicy {
 
     /// Parses and compiles `doclint.toml` text; relative `file:` mounts resolve against `lint_root`.
     pub fn compile(source: &str, lint_root: &Path) -> Result<Self, ConfigError> {
+        version::require_supported(source)?;
         let raw: RawConfig = toml::from_str(source).map_err(|err| ConfigError::Parse {
             message: err.to_string(),
         })?;
