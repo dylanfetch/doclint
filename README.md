@@ -150,7 +150,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 ### Unused config
 
-`doclint check --unused-config` lists the config entries that have no effect on the tree, such as a rule whose `files` has a typo. It reports no findings, and an ordinary check never mentions these entries. It reads the documents only when `ignore_rules` is set, and it never sends a semantic request. It exits `0` when there are none and `2` otherwise, so it can be its own CI step.
+`doclint check --unused-config` lists the config entries that have no effect on the tree, such as a rule whose `files` has a typo. It reports no findings, and an ordinary check never mentions these entries. It reads the documents only when `ignore_rules` is set or an active `[[rules.path_refs]]` rule sets `ignore_paths`, and it never sends a semantic request. It exits `0` when there are none and `2` otherwise, so it can be its own CI step.
 
 It reports:
 
@@ -158,13 +158,16 @@ It reports:
 - a kind or custom rule that no document is left for, because of `exclude`, an earlier kind, or a scope that is not `live`, and a `[[rules.registry]]` rule without an index to check
 - an `extend_ignore` glob that hides nothing, or only files no rule would read
 - a `prefix_roots` entry whose directory does not exist
+- an `ignore_paths` glob that matches no reference its rule would check
 - an `ignore_rules` entry, in `[settings]` or on a kind, whose rules would report nothing
 
 To judge `ignore_rules`, `doclint` checks the documents without the entries. Inline exceptions apply, but the baseline does not, so an entry that hides only accepted findings is still needed. The rules can depend on each other, so remove the reported `ignore_rules` entries together. Then run `--unused-config` again, because a rule that is on again can make another entry needed.
 
+An `ignore_paths` glob is needed as long as a document the rule checks has a reference it matches, even if the path exists or another glob matches it too. A matching file that no document names does not count.
+
 An entry can be there on purpose, for example in a config that several repositories share, so read the remedy before you remove one. A rule that `select` or `ignore_rules` turns off is not reported.
 
-An entry that cannot be judged is listed as not checked, and does not change the exit code. That happens to an `extend_ignore` or `prefix_roots` entry when a directory is unreadable, and to an `ignore_rules` entry when the check without it fails, or when it turns off `FRZ001`, a `[[rules.semantic]]` rule, or a pattern rule with `only_new_text` that is otherwise on for a kind of document the entry covers. The `files` of a semantic rule are not considered there, because a wrong answer could lead to paid requests.
+An entry that cannot be judged is listed as not checked, and does not change the exit code. That happens to an `extend_ignore` or `prefix_roots` entry when a directory is unreadable, to an `ignore_paths` glob when a document or the first directory of a matching path cannot be read, and to an `ignore_rules` entry when the check without it fails, or when it turns off `FRZ001`, a `[[rules.semantic]]` rule, or a pattern rule with `only_new_text` that is otherwise on for a kind of document the entry covers. The `files` of a semantic rule are not considered there, because a wrong answer could lead to paid requests.
 
 With `--format json` the output is `{"targets": 17, "unused": [...]}`. Every entry has `key`, `reason`, and `remedy`, and where they apply `name` (the kind or rule ID) and `value` (the glob, prefix, or rule selector). `unchecked` is a list of the same shape for the entries that could not be judged, and is absent when there are none.
 
