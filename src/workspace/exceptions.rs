@@ -84,7 +84,7 @@ impl fmt::Display for Defect {
             Self::SemanticRule(id) => {
                 write!(
                     f,
-                    "`{id}` is a semantic rule, which only a baseline can accept"
+                    "`{id}` is a semantic rule, which no comment can excuse; change the text or the rule"
                 )
             }
             Self::NewTextRule(id) => {

@@ -6,12 +6,12 @@ use std::path::Path;
 use crate::config::{CompiledPolicy, ConfigError, MountTarget, Settings};
 use crate::diagnostic::RepoPath;
 use crate::workspace::{DiffScope, PathIndex, PathKind, Selection, WorkspaceError};
-use crate::{Baseline, CheckError, CheckReport, Collected, deterministic};
+use crate::{CheckError, CheckReport, Collected, deterministic};
 
 /// Entire current tree. Omit a previously present file to delete it.
 #[derive(Debug, Default, Clone)]
 pub struct MemorySnapshot {
-    /// Repository-relative paths and UTF-8 contents, including required extras and baselines.
+    /// Repository-relative paths and UTF-8 contents, including required extras.
     pub documents: BTreeMap<String, String>,
     /// Paths available for existence checks only. Selected or required text must be in documents.
     pub assets: Vec<String>,
@@ -22,8 +22,6 @@ pub struct MemorySnapshot {
 pub struct MemoryCheckOptions {
     /// Configuration text. Empty uses defaults. No config file is discovered.
     pub config_toml: String,
-    /// Explicit baseline contents, even if empty, override the configured snapshot path.
-    pub baseline: Option<String>,
 }
 
 /// Check one complete snapshot without disk, Git, or Tier 3 access.
@@ -42,11 +40,6 @@ pub fn check_memory(
         }
     }
     let files = MemoryFiles::new(snapshot)?;
-    let accepted = match (&options.baseline, &policy.settings.baseline) {
-        (Some(text), _) => Some(Baseline::from_text(Path::new("<memory>"), text)?),
-        (None, Some(path)) => Some(Baseline::from_text(path.as_path(), files.text(path)?)?),
-        (None, None) => None,
-    };
     let mut selection = Selection::from_inventory(
         &policy,
         files.inventory(&policy.settings),
@@ -69,7 +62,7 @@ pub fn check_memory(
         semantic: None,
     }
     .sorted()
-    .into_report(accepted, Some(&policy)))
+    .into_report())
 }
 
 #[derive(Debug, Clone)]

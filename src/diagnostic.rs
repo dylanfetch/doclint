@@ -13,8 +13,10 @@ use std::process::ExitCode;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
-use crate::config::{SemanticMode, Severity};
-#[cfg(feature = "semantic")]
+#[cfg(any(feature = "semantic", test))]
+use crate::config::SemanticMode;
+use crate::config::Severity;
+#[cfg(any(feature = "semantic", test))]
 use crate::rules::CustomRuleId;
 use crate::rules::custom::excerpt;
 use crate::rules::{BuiltinRule, RuleId};
@@ -283,42 +285,7 @@ impl Serialize for Position {
     }
 }
 
-/// Error returned when decoding a canonical [`FindingIdentity`] string.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IdentityParseError {
-    /// Identity prefix tag was not recognized.
-    UnknownTag(String),
-    /// Variant received the wrong number of colon-delimited fields.
-    WrongArity,
-    /// A component contained an unescaped reserved delimiter (`:`, `|`, `\r`, `\n`, `\0`).
-    UnescapedDelimiter,
-    /// A percent-escape sequence was truncated, non-canonical, or outside the emitted set.
-    InvalidEscape,
-    /// Semantic identity carried an unrecognized [`SemanticMode`] spelling.
-    UnknownSemanticMode(String),
-}
-
-impl fmt::Display for IdentityParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownTag(tag) => write!(f, "unknown finding identity tag `{tag}`"),
-            Self::WrongArity => f.write_str("unexpected number of fields in finding identity"),
-            Self::UnescapedDelimiter => {
-                f.write_str("unescaped delimiter character in finding identity")
-            }
-            Self::InvalidEscape => {
-                f.write_str("invalid or non-canonical percent-escape in finding identity")
-            }
-            Self::UnknownSemanticMode(mode) => {
-                write!(f, "unknown semantic mode `{mode}` in finding identity")
-            }
-        }
-    }
-}
-
-impl Error for IdentityParseError {}
-
-/// Typed baseline item identity for a [`Finding`].
+/// What a [`Finding`] is about inside its file, for reports, their order, and comparing runs.
 ///
 /// Encodes into a collision-free canonical string (`<tag>:<encoded-fields>`)
 /// that never embeds raw `:`, `|`, `\r`, `\n`, or `\0` inside field values.
@@ -335,7 +302,7 @@ pub enum FindingIdentity {
     /// Frontmatter date field compared with the date a file name starts with (`FMT005`).
     ///
     /// Kept apart from [`FindingIdentity::FrontmatterField`], which the directory date
-    /// check uses, so a baseline that accepts one never hides the other.
+    /// check uses, so the two findings about one field stay distinct.
     FilenameDate(String),
     /// Matched text for pattern, vocabulary, phrase, or raw-HTML rules.
     TextMatch(String),
@@ -358,6 +325,7 @@ pub enum FindingIdentity {
         target: String,
     },
     /// Tier 3 semantic check item (`semantic`).
+    #[cfg(any(feature = "semantic", test))]
     SemanticItem {
         /// Semantic context assembly mode.
         mode: SemanticMode,
@@ -367,7 +335,7 @@ pub enum FindingIdentity {
 }
 
 impl FindingIdentity {
-    /// Returns the collision-free canonical string representation used in JSON and baselines.
+    /// Returns the collision-free canonical string representation used in JSON.
     pub fn canonical(&self) -> String {
         match self {
             Self::Document => "doc".to_owned(),
@@ -394,61 +362,17 @@ impl FindingIdentity {
                 encode_component(relation),
                 encode_component(target)
             ),
+            #[cfg(any(feature = "semantic", test))]
             Self::SemanticItem { mode, subject } => {
                 format!("semantic:{}:{}", mode.as_str(), encode_component(subject))
             }
         }
     }
-
-    /// Parses a canonical identity string produced by [`FindingIdentity::canonical`].
-    pub fn parse_canonical(raw: &str) -> Result<Self, IdentityParseError> {
-        let mut parts = raw.split(':');
-        let tag = parts.next().unwrap_or("");
-        let rest: Vec<&str> = parts.collect();
-
-        match (tag, rest.as_slice()) {
-            ("doc", []) => Ok(Self::Document),
-            ("link", [target]) => Ok(Self::LinkTarget(decode_component(target)?)),
-            ("heading", [heading]) => Ok(Self::Heading(decode_component(heading)?)),
-            ("frontmatter", [field]) => Ok(Self::FrontmatterField(decode_component(field)?)),
-            ("filename_date", [field]) => Ok(Self::FilenameDate(decode_component(field)?)),
-            ("match", [text]) => Ok(Self::TextMatch(decode_component(text)?)),
-            ("path_ref", [path]) => Ok(Self::PathRef(decode_component(path)?)),
-            ("registry", [entry]) => Ok(Self::RegistryEntry(decode_component(entry)?)),
-            ("generated", [marker]) => Ok(Self::GeneratedBlock {
-                marker: decode_component(marker)?,
-                item: None,
-            }),
-            ("generated", [marker, item]) => Ok(Self::GeneratedBlock {
-                marker: decode_component(marker)?,
-                item: Some(decode_component(item)?),
-            }),
-            ("fact", [relation, target]) => Ok(Self::FactEdge {
-                relation: decode_component(relation)?,
-                target: decode_component(target)?,
-            }),
-            ("semantic", [mode_str, subject]) => {
-                let mode = SemanticMode::parse_str(mode_str).ok_or_else(|| {
-                    IdentityParseError::UnknownSemanticMode((*mode_str).to_owned())
-                })?;
-                Ok(Self::SemanticItem {
-                    mode,
-                    subject: decode_component(subject)?,
-                })
-            }
-            (
-                "doc" | "link" | "heading" | "frontmatter" | "filename_date" | "match" | "path_ref"
-                | "registry" | "generated" | "fact" | "semantic",
-                _,
-            ) => Err(IdentityParseError::WrongArity),
-            (unknown, _) => Err(IdentityParseError::UnknownTag(unknown.to_owned())),
-        }
-    }
 }
 
-/// Percent-escapes the delimiters of baseline records and identities (`%`, `:`, `|`,
-/// CR, LF, NUL) so an encoded component never contains one of them raw.
-pub(crate) fn encode_component(raw: &str) -> String {
+/// Percent-escapes the reserved characters of identities (`%`, `:`, `|`, CR, LF, NUL)
+/// so an encoded component never contains one of them raw.
+fn encode_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -462,42 +386,6 @@ pub(crate) fn encode_component(raw: &str) -> String {
         }
     }
     out
-}
-
-/// Inverse of [`encode_component`]; accepts only the exact spelling it emits.
-pub(crate) fn decode_component(encoded: &str) -> Result<String, IdentityParseError> {
-    let mut out = String::with_capacity(encoded.len());
-    let mut rest = encoded;
-
-    while let Some(ch) = rest.chars().next() {
-        match ch {
-            ':' | '|' | '\r' | '\n' | '\0' => {
-                return Err(IdentityParseError::UnescapedDelimiter);
-            }
-            '%' => {
-                let Some((seq, tail)) = rest.split_at_checked(3) else {
-                    return Err(IdentityParseError::InvalidEscape);
-                };
-                let decoded = match seq {
-                    "%25" => '%',
-                    "%3A" => ':',
-                    "%7C" => '|',
-                    "%0D" => '\r',
-                    "%0A" => '\n',
-                    "%00" => '\0',
-                    _ => return Err(IdentityParseError::InvalidEscape),
-                };
-                out.push(decoded);
-                rest = tail;
-            }
-            other => {
-                out.push(other);
-                rest = &rest[other.len_utf8()..];
-            }
-        }
-    }
-
-    Ok(out)
 }
 
 impl fmt::Display for FindingIdentity {
@@ -517,7 +405,7 @@ impl Serialize for FindingIdentity {
 
 /// What made a rule report a finding, shown beside its message whatever the message says.
 ///
-/// No part of the [`FindingIdentity`], so it never decides what a baseline accepts.
+/// No part of the [`FindingIdentity`], so it never decides whether two runs report the same item.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Evidence {
@@ -554,7 +442,7 @@ pub struct Finding {
     pub(crate) message: String,
     /// Concrete one-line fix or candidate suggestion.
     pub(crate) remedy: String,
-    /// Stable baseline item identity (never derived from line numbers).
+    /// Stable item identity (never derived from line numbers).
     pub(crate) identity: FindingIdentity,
     /// The matched text or the decision score, as its own JSON field when there is one.
     #[serde(flatten)]
@@ -586,7 +474,7 @@ impl Finding {
     pub fn remedy(&self) -> &str {
         &self.remedy
     }
-    /// Canonical item identity used in baselines.
+    /// Canonical item identity, which stays the same when text moves to another line.
     pub fn identity(&self) -> String {
         self.identity.canonical()
     }
@@ -635,7 +523,7 @@ impl Finding {
         }
     }
 
-    /// Sorts findings in the single deterministic order shared by reports and baselines.
+    /// Sorts findings in the single deterministic order of a report.
     pub(crate) fn sort(findings: &mut [Self]) {
         findings.sort();
     }
@@ -877,7 +765,7 @@ pub enum SemanticOutcome {
     },
 }
 
-#[cfg(feature = "semantic")]
+#[cfg(all(feature = "semantic", test))]
 impl SemanticOutcome {
     /// Returns `true` when all semantic checks completed.
     pub const fn is_complete(&self) -> bool {
@@ -1038,7 +926,7 @@ fn format_semantic_stop(
 ///
 /// The counts and the verdict are derived from the findings and the Tier 3 outcome at
 /// construction, so a report can never disagree with what it lists. Findings an inline
-/// exception or a baseline hid and links a setting skipped are only counted: they are
+/// exception hid and links a setting skipped are only counted: they are
 /// not listed and never change the verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
@@ -1057,10 +945,6 @@ pub struct CheckReport {
 pub(crate) struct HiddenCounts {
     /// Findings hidden by inline exceptions.
     pub excused: usize,
-    /// Occurrences hidden by a baseline, or `None` when the run read no baseline.
-    pub baselined: Option<usize>,
-    /// Baseline entries that hid nothing although the run could have matched them.
-    pub stale: usize,
     /// Links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
     pub skipped_links: usize,
     /// Semantic rules that would have run on some document with `--semantic` alone.
@@ -1068,8 +952,7 @@ pub(crate) struct HiddenCounts {
 }
 
 /// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, `excused` is
-/// present only when an inline exception hid something, `baselined` only when a baseline was read,
-/// `stale` only when an entry of it is stale, `skipped_links` only when a link was skipped,
+/// present only when an inline exception hid something, `skipped_links` only when a link was skipped,
 /// `skipped_semantic_rules` only when a rule was, and `semantic` only when Tier 3 was requested.
 #[derive(Serialize)]
 struct CheckReportWire<'a> {
@@ -1079,10 +962,6 @@ struct CheckReportWire<'a> {
     warnings: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     excused: Option<NonZeroUsize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    baselined: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stale: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_links: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1107,18 +986,9 @@ impl CheckReport {
     pub const fn warnings(&self) -> usize {
         self.warnings
     }
-    /// Findings hidden by inline exceptions. These never reach a baseline.
+    /// Findings hidden by inline exceptions.
     pub const fn excused(&self) -> usize {
         self.hidden.excused
-    }
-    /// Occurrences hidden by a baseline, or `None` when the check read no baseline.
-    pub const fn baselined(&self) -> Option<usize> {
-        self.hidden.baselined
-    }
-    /// Baseline entries that hid nothing. Zero when the check read no baseline or was
-    /// limited to some files; entries of `FRZ001` and of semantic rules never count.
-    pub const fn stale(&self) -> usize {
-        self.hidden.stale
     }
     /// Links that `settings.ignore_unmounted_file_urls` kept from an `LNK003` finding.
     pub const fn skipped_links(&self) -> usize {
@@ -1174,9 +1044,8 @@ impl CheckReport {
 
     /// Renders every finding, the Tier 3 lines of a semantic run, and the verdict line;
     /// `summary` leaves the findings out. Findings hidden by inline exceptions are
-    /// counted when there are any, those hidden by a baseline whenever one was read, and
-    /// stale baseline entries, skipped links, and skipped semantic rules when there are any,
-    /// as in `verdict: pass (17 files, 0 errors, 0 warnings, 2 excused, 12 baselined, 3 stale,
+    /// counted when there are any, and so are skipped links and skipped semantic rules,
+    /// as in `verdict: pass (17 files, 0 errors, 0 warnings, 2 excused,
     /// 84 links skipped, 2 semantic rules skipped)`.
     pub fn to_text(&self, summary: bool) -> String {
         let mut out = String::new();
@@ -1193,12 +1062,6 @@ impl CheckReport {
         let plural = |count: usize| if count == 1 { "" } else { "s" };
         let excused = NonZeroUsize::new(self.hidden.excused)
             .map_or_else(String::new, |hidden| format!(", {hidden} excused"));
-        let baselined = self
-            .hidden
-            .baselined
-            .map_or_else(String::new, |hidden| format!(", {hidden} baselined"));
-        let stale = NonZeroUsize::new(self.hidden.stale)
-            .map_or_else(String::new, |entries| format!(", {entries} stale"));
         let skipped = NonZeroUsize::new(self.hidden.skipped_links)
             .map_or_else(String::new, |links| {
                 format!(", {links} link{} skipped", plural(links.get()))
@@ -1210,7 +1073,7 @@ impl CheckReport {
         // Writing to a `String` cannot fail.
         let _ = writeln!(
             out,
-            "verdict: {} ({} file{}, {} error{}, {} warning{}{excused}{baselined}{stale}{skipped}{unexecuted})",
+            "verdict: {} ({} file{}, {} error{}, {} warning{}{excused}{skipped}{unexecuted})",
             self.verdict,
             self.files,
             plural(self.files),
@@ -1230,8 +1093,6 @@ impl CheckReport {
             errors: self.errors,
             warnings: self.warnings,
             excused: NonZeroUsize::new(self.hidden.excused),
-            baselined: self.hidden.baselined,
-            stale: NonZeroUsize::new(self.hidden.stale),
             skipped_links: NonZeroUsize::new(self.hidden.skipped_links),
             skipped_semantic_rules: NonZeroUsize::new(self.hidden.skipped_semantic_rules),
             #[cfg(feature = "semantic")]
@@ -1716,7 +1577,9 @@ mod tests {
         );
 
         // Custom rule builder with severity override.
-        let custom_id = RuleId::parse("no-todo").expect("custom rule id");
+        let custom_id = CustomRuleId::parse("no-todo")
+            .map(RuleId::Custom)
+            .expect("custom rule id");
         let custom_finding = Finding::builder(
             custom_id,
             Severity::Error,
@@ -1732,7 +1595,7 @@ mod tests {
     }
 
     #[test]
-    fn finding_identity_canonical_encoding_is_collision_free_and_roundtrips() {
+    fn finding_identity_canonical_encoding_is_collision_free() {
         let samples = vec![
             FindingIdentity::Document,
             FindingIdentity::LinkTarget("docs/a.md".to_owned()),
@@ -1795,74 +1658,11 @@ mod tests {
             assert!(!encoded.contains('\r'), "raw CR in `{encoded}`");
             assert!(!encoded.contains('\0'), "raw NUL in `{encoded}`");
 
-            let decoded = FindingIdentity::parse_canonical(&encoded).expect("decode canonical");
-            assert_eq!(&decoded, identity);
-
             assert_eq!(
                 serde_json::to_value(identity).expect("serialize identity"),
                 serde_json::Value::String(encoded)
             );
         }
-    }
-
-    #[test]
-    fn finding_identity_rejects_malformed_canonical_strings() {
-        assert_eq!(
-            FindingIdentity::parse_canonical("doc:"),
-            Err(IdentityParseError::WrongArity)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("link:a:b"),
-            Err(IdentityParseError::WrongArity)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("fact:only_one"),
-            Err(IdentityParseError::WrongArity)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("filename_date:a:b"),
-            Err(IdentityParseError::WrongArity)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("generated:a:b:c"),
-            Err(IdentityParseError::WrongArity)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("unknown:x"),
-            Err(IdentityParseError::UnknownTag("unknown".to_owned()))
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("link:bad|pipe"),
-            Err(IdentityParseError::UnescapedDelimiter)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("link:bad%2"),
-            Err(IdentityParseError::InvalidEscape)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("link:bad%ZZ"),
-            Err(IdentityParseError::InvalidEscape)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("link:notes%20draft.md"),
-            Err(IdentityParseError::InvalidEscape)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("link:a%3ab"),
-            Err(IdentityParseError::InvalidEscape)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("link:%FF"),
-            Err(IdentityParseError::InvalidEscape)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("link:%é"),
-            Err(IdentityParseError::InvalidEscape)
-        );
-        assert_eq!(
-            FindingIdentity::parse_canonical("semantic:bogus:subj"),
-            Err(IdentityParseError::UnknownSemanticMode("bogus".to_owned()))
-        );
     }
 
     #[test]
@@ -1901,7 +1701,7 @@ mod tests {
 
     #[test]
     fn hidden_counts_follow_the_warnings_in_text_and_json() {
-        let report = |excused, baselined, stale, skipped_links, skipped_semantic_rules| {
+        let report = |excused, skipped_links, skipped_semantic_rules| {
             CheckReport::build(
                 17,
                 Vec::new(),
@@ -1909,29 +1709,27 @@ mod tests {
                 None,
                 HiddenCounts {
                     excused,
-                    baselined,
-                    stale,
                     skipped_links,
                     skipped_semantic_rules,
                 },
             )
         };
         for (report, text, json) in [
-            (report(0, None, 0, 0, 0), "", ""),
+            (report(0, 0, 0), "", ""),
             (
-                report(0, None, 0, 1, 0),
+                report(0, 1, 0),
                 ", 1 link skipped",
                 ",\n  \"skipped_links\": 1",
             ),
             (
-                report(0, Some(12), 3, 0, 1),
-                ", 12 baselined, 3 stale, 1 semantic rule skipped",
-                ",\n  \"baselined\": 12,\n  \"stale\": 3,\n  \"skipped_semantic_rules\": 1",
+                report(0, 0, 1),
+                ", 1 semantic rule skipped",
+                ",\n  \"skipped_semantic_rules\": 1",
             ),
             (
-                report(2, Some(0), 1, 84, 2),
-                ", 2 excused, 0 baselined, 1 stale, 84 links skipped, 2 semantic rules skipped",
-                ",\n  \"excused\": 2,\n  \"baselined\": 0,\n  \"stale\": 1,\n  \"skipped_links\": 84,\n  \"skipped_semantic_rules\": 2",
+                report(2, 84, 2),
+                ", 2 excused, 84 links skipped, 2 semantic rules skipped",
+                ",\n  \"excused\": 2,\n  \"skipped_links\": 84,\n  \"skipped_semantic_rules\": 2",
             ),
         ] {
             for (summary, findings) in [(true, ""), (false, ",\n  \"findings\": []")] {

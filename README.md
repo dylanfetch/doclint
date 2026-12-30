@@ -14,7 +14,7 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | **Tier 2** | Whole-corpus relative links, `#heading`/`#anchor` candidates, Obsidian `[[wikilinks]]`/`![[embeds]]`/`#^block-ids`, mapped `file://` roots, backticked repo paths, registries, generated blocks, typed cross-doc facts, frozen scopes | Milliseconds, `$0`, offline | On |
 | **Tier 3** | Opt-in calibrated binary (`noul`) decision models (`--semantic`, `lint-rubric`) with split `inference_sha256` caching, hard `--max-cost` caps, non-subscription guardrails, and 5 context modes | Cached `$0` on replay; local loopback or OpenRouter | Opt-in |
 
-The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config, reads mixed baselines, and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `3` in this build.
+The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `3` in this build.
 
 ## Install
 
@@ -45,7 +45,7 @@ assert_eq!(report.findings()[0].code(), "LNK002");
 ```
 
 - Supply UTF-8 text for lint targets and required extras such as glossaries and Markdown fragment targets. Use `assets` for existence-only paths. All paths must normalize to distinct files below the root. Direct links can reach ignored files.
-- Set `config_toml` explicitly or leave it empty for defaults. Explicit `baseline` text (including an empty string) overrides `settings.baseline`, which reads only from the text map.
+- Set `config_toml` explicitly or leave it empty for defaults.
 - The check runs Tiers 1 and 2 without disk, Git, writes or network access. There is no diff evidence, and `respect_gitignore` has no effect. A tree in which `settings.include` selects no document is an error. Mount targets must be `.` or repository-relative directories. Absolute or escaping targets fail even if unused.
 
 ### Standalone WebAssembly
@@ -55,7 +55,7 @@ Install the target with `rustup target add wasm32-unknown-unknown` and build the
 The UTF-8 request requires `documents`. The other fields below show their defaults. Unknown fields and duplicate document keys are errors.
 
 ```json
-{"documents":{"index.md":"[Guide](guide.md#setup)","guide.md":"# Install"},"assets":[],"config_toml":"","baseline":null}
+{"documents":{"index.md":"[Guide](guide.md#setup)","guide.md":"# Install"},"assets":[],"config_toml":""}
 ```
 
 A [Worker static import](https://developers.cloudflare.com/workers/runtime-apis/webassembly/) supplies the compiled module. This example creates one instance per request, so a trap discards its state.
@@ -103,7 +103,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | `doclint --version` | Prints the package version, followed by the short commit when the binary was built from a Git checkout of this repository, such as `doclint 0.2.0 (9c6d5d1e)` |
 | `doclint auth <login\|status\|logout>` | Authenticates with OpenRouter via OAuth PKCE, shows credential source, or removes stored credentials |
 
-**Config file:** `check` and `lint-rubric` read `<ROOT>/doclint.toml`; `rules` and `models` read `./doclint.toml`. Without that file, a command uses zero-config defaults. `--config PATH` on any of the four reads another file instead and moves nothing else: globs, `--file`, the configured baseline, and the Tier 3 cache still belong to `ROOT`. A relative `PATH` starts at the working directory, and a named file that is missing or invalid is an error.
+**Config file:** `check` and `lint-rubric` read `<ROOT>/doclint.toml`; `rules` and `models` read `./doclint.toml`. Without that file, a command uses zero-config defaults. `--config PATH` on any of the four reads another file instead and moves nothing else: globs, `--file`, and the Tier 3 cache still belong to `ROOT`. A relative `PATH` starts at the working directory, and a named file that is missing or invalid is an error.
 
 **Failures and pipes:** a command that could not run, such as one with an invalid config, an unreadable file, or a bad flag, exits `3` and reports the reason on stderr. Under `--format json`, stdout then holds one object with the same message, `{"error": "..."}`, unless stdout itself cannot be written. When the reader of stdout closes early, as in `doclint check . --format json | head -n 1`, the command ends quietly with the exit status it computed.
 
@@ -119,8 +119,6 @@ The result is the full check report even for warnings or failures. Errors have t
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
 | `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on an unchanged index when a file or directory that index must list changed. With `--semantic`, `linked_pair` and `claim_citation` rules also [judge unchanged files that link to a changed one](#tier-3-semantic-checks). `[[rules.pattern]]` rules with `only_new_text` run only with this flag |
-| `--write-baseline PATH` | Record every current finding in `PATH` and exit `0`; no baseline is read |
-| `--baseline PATH` | Hide the findings recorded in `PATH`, instead of the configured `[settings] baseline`; only new findings are reported and decide the verdict |
 | `--list-files` | Print the files that would be linted, without parsing them; an unchanged file that `--diff-base` adds for a single rule is shown by `--explain` instead |
 | `--explain` | Show the selected files per kind and what every rule runs on; add `--list-files` to expand the counts into paths |
 | `--unused-config` | List the config entries that have no effect, instead of findings; see [Unused config](#unused-config) |
@@ -137,18 +135,12 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`), `2` warnings only, `3` the command could not run, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
 
-**Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
+**Old findings:** when old documents have findings you will not fix now, choose how much to leave out:
 
-- **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files`, `--explain`, and `--unused-config` never open a baseline.
-- **After adding an [inline exception](#inline-exceptions)** for a finding the baseline already records, delete its line from the baseline. The spare record would otherwise hide the next identical finding.
-- **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (17 files, 0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. Without a baseline the count is absent.
-- **Stale entries:** `3 stale` after that count (`"stale": 3` in JSON) means that three lines of the baseline hid nothing, because the finding was fixed, its file is gone, or its rule is off. It never changes the verdict. Only a check without `--file` and `--diff-base` counts them, and it leaves out lines of `FRZ001`, of `[[rules.semantic]]` rules, and of pattern rules with `only_new_text`, which it may not have evaluated.
-- **To remove stale entries,** write a second baseline to another path and list the lines that only the current one has. Delete those lines from the current baseline, but keep the ones of those rules. Do not write over the current file: that drops the lines you should keep and accepts every new finding.
-
-  ```bash
-  fresh=$(mktemp) && doclint check --write-baseline "$fresh" &&
-    comm -23 <(tr -d '\r' < doclint-baseline.txt | sort) <(sort "$fresh")
-  ```
+- **Old folders everywhere:** `extend_ignore = ["archive/**"]` in `[settings]`, or an `include` that names only the folders to lint. Those files are not linted, and direct links to them still work.
+- **Old folders for one kind or custom rule:** `exclude` on that `[[kinds]]` or `[[rules.*]]` table. On a `[[rules.registry]]` table it names sources that no index has to link.
+- **Unchanged files:** `--diff-base REV` lints only the files that changed. It works per file, so a changed file also reports its old problems.
+- **One line:** an [inline exception](#inline-exceptions).
 
 ### Unused config
 
@@ -163,7 +155,7 @@ It reports:
 - an `ignore_paths` glob that matches no reference its rule would check
 - an `ignore_rules` entry, in `[settings]` or on a kind, whose rules would report nothing
 
-To judge `ignore_rules`, `doclint` checks the documents without the entries. Inline exceptions apply, but the baseline does not, so an entry that hides only accepted findings is still needed. The rules can depend on each other, so remove the reported `ignore_rules` entries together. Then run `--unused-config` again, because a rule that is on again can make another entry needed.
+To judge `ignore_rules`, `doclint` checks the documents without the entries. Inline exceptions apply. The rules can depend on each other, so remove the reported `ignore_rules` entries together. Then run `--unused-config` again, because a rule that is on again can make another entry needed.
 
 An `ignore_paths` glob is needed as long as a document the rule checks has a reference it matches, even if the path exists or another glob matches it too. A matching file that no document names does not count.
 
@@ -192,7 +184,7 @@ See the [changelog](CHANGELOG.md).
 - **`EXC001` warns** about an exception that is malformed or excuses nothing. It cannot be excused itself.
 - **Not document content:** no rule reads a valid exception, so its reason may contain any text and `STR003` does not report it. The one exception is a `[[rules.semantic]]` rule with `mode = "diff"`, which sends the Git hunks as they are.
 - **IDs stay last:** a heading's `{#id}` and a block's `^id` count only at the end of their line, for renderers too. Put the comment on its own line there.
-- **Limits:** findings without a line and findings in frontmatter cannot be excused, nor can `[[rules.semantic]]` rules, pattern rules with `only_new_text`, or the first body row of a table. Use `exclude`, `ignore_rules`, or a baseline there.
+- **Limits:** findings without a line and findings in frontmatter cannot be excused, nor can `[[rules.semantic]]` rules, pattern rules with `only_new_text`, or the first body row of a table. Use `exclude` or `ignore_rules` there.
 
 ### Custom rule text
 
@@ -230,10 +222,10 @@ source_dir_glob = "packages/*"
 - **Missing-file remedies:** `LNK001`, `LNK004`, and `[[rules.path_refs]]` share one candidate pool to name where a missing target may have moved: files of the same name first (ranked by shared trailing directories), then similar stems whose file extension matches the target (or extensionless and `.md` files for extensionless Markdown links and wikilinks). For ordinary links, `LNK001` also considers the configured source extensions and phrases possible moves as suggestions. A file below `.git` or `node_modules` at any depth is never suggested, and a path reference also leaves out files Git ignores.
 - **Directory references:** with `check_dirs = true`, a backticked path with a trailing `/`, a leading `./`, or a `prefix_roots` shorthand is always checked. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not findings.
 - **Other names spelled like paths:** a suffix without a letter is no file extension, so a versioned ID such as `org/model-1.2` is treated like `origin/main`. A leading `./` or a `prefix_roots` shorthand still makes it a file. `ignore_paths = ["artifacts/**", "tools/list"]` exempts references by their written text, such as names in a remote bucket. Prefer it to turning `check_dirs` off.
-- **Line numbers and anchors:** `src/main.rs:12`, `src/main.rs:12-20`, `src/main.rs:12:5`, and `docs/architecture.md#module-map` are checked as the file alone, and a finding, a baseline record, and `ignore_paths` name the path without the suffix. This needs a file name with an extension, so `org/image:12` is no reference, and neither is an issue number such as `org/project.js#123`.
+- **Line numbers and anchors:** `src/main.rs:12`, `src/main.rs:12-20`, `src/main.rs:12:5`, and `docs/architecture.md#module-map` are checked as the file alone, and a finding and `ignore_paths` name the path without the suffix. This needs a file name with an extension, so `org/image:12` is no reference, and neither is an issue number such as `org/project.js#123`.
 - **Paths beside a document:** `doc_relative = true` also accepts a path that exists relative to its document's directory, for package READMEs that name their own files. A path that exists in neither place is still a finding.
 - **Link labels:** a backticked link label that names its own link's target is not reported a second time when `LNK001` already reports it.
-- **Frontmatter dates and severity:** `filename_date_matches = "date"` requires the `YYYY-MM-DD` prefix of the file name to equal that field, as `dir_date_matches` does for the parent directory; the two baseline separately. `severity = "warning"` on `[kinds.frontmatter.fields.<name>]` applies to every `FMT002`, `FMT004`, and `FMT005` date finding about that field, so a schema can be adopted one field at a time.
+- **Frontmatter dates and severity:** `filename_date_matches = "date"` requires the `YYYY-MM-DD` prefix of the file name to equal that field, as `dir_date_matches` does for the parent directory; the two are separate findings. `severity = "warning"` on `[kinds.frontmatter.fields.<name>]` applies to every `FMT002`, `FMT004`, and `FMT005` date finding about that field, so a schema can be adopted one field at a time.
 - **Link allowlists:** `allow_links_to = ["notes/**"]` in `[[rules.facts]]` reports every link to another file outside the globs. It requires no link, and ignores external URLs and broken links.
 - **Patterns in frontmatter:** `[[rules.pattern]]` searches the body only. `include_frontmatter = true` also searches the raw YAML between the `---` lines, including keys and comments, on its own: `^` matches at the start of each part, and no match spans both.
 - **Vocabulary:** an avoided spelling is not flagged inside a URL, with or without a scheme (`example.com/org/repo`), nor as one hyphen-joined part of an identifier (`tool-5-upgrade`). A spelling with a hyphen of its own, such as `e-mail`, is matched whole.
@@ -288,7 +280,7 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 
 ### Checks for new text
 
-`only_new_text = true` on a `[[rules.pattern]]` table reports only sentences added since `--diff-base`, such as the ones a branch adds. The rule can then look for words that are common in the older text, without a baseline. The finding quotes the sentence, also after a `message` of your own, and shows the first text in it that matched as `matched`, which is left out when that is only whitespace or a line break, the `>` of a quoted next line included. A sentence over 200 characters is quoted around the match.
+`only_new_text = true` on a `[[rules.pattern]]` table reports only sentences added since `--diff-base`, such as the ones a branch adds. The rule can then look for words that are common in the older text. The finding quotes the sentence, also after a `message` of your own, and shows the first text in it that matched as `matched`, which is left out when that is only whitespace or a line break, the `>` of a quoted next line included. A sentence over 200 characters is quoted around the match.
 
 - **New** means that no linted document changed since the diff base had the sentence before, deleted and renamed documents included. Editing, rewrapping, or moving the text around a sentence does not report it. Rewording it does.
 - **Without `--diff-base`** the rule does not run. The [in-memory check](#checking-a-draft-in-memory) has no diff, so it never runs there.
@@ -366,7 +358,7 @@ false = "The added lines describe how things work now. They may describe a progr
 
 ## Tier 3 semantic checks
 
-`doclint check --semantic --model ID` also evaluates every `[[rules.semantic]]` rule. Each rule asks a decision model one yes/no question, given by its contrastive `criteria = { true = "...", false = "..." }`, about one input at a time. A score of at least `0.5` is the defect and becomes a finding under the rule's `id` and `severity`, in the same report and baseline flow as every other finding. The finding shows its `score`: one near `0.5` is a close call, but a score is not the probability that the finding is right. Without `--semantic` nothing is sent and no key is read.
+`doclint check --semantic --model ID` also evaluates every `[[rules.semantic]]` rule. Each rule asks a decision model one yes/no question, given by its contrastive `criteria = { true = "...", false = "..." }`, about one input at a time. A score of at least `0.5` is the defect and becomes a finding under the rule's `id` and `severity`, in the same report as every other finding. The finding shows its `score`: one near `0.5` is a close call, but a score is not the probability that the finding is right. Without `--semantic` nothing is sent and no key is read.
 
 | Mode | One request holds | Finding |
 | --- | --- | --- |
@@ -381,7 +373,7 @@ false = "The added lines describe how things work now. They may describe a progr
 - **Endpoint:** OpenRouter by default, which uses `OPENROUTER_API_KEY` or credentials stored by `doclint auth login`. `--endpoint` accepts a loopback origin only (`127.0.0.1`, `localhost`, `[::1]`), which gets no key and must serve both the catalog (`GET /api/v1/models`) and the decisions (`POST /api/v1/decisions`).
 - **Budget:** before a request is sent, its worst case at catalog prices is reserved against `--max-cost`: the model's whole context length as input and again as output, plus the request fee. A request that does not fit is not sent. The default cap of `0` therefore fits only cache replays and models without any charge; a per-token model without a stated context length cannot be used. Nothing is estimated from text length. After the answer, the greater of its catalog cost and the cost the provider reported is charged and the rest of the reservation is released.
 - **Cache replay:** a decision already in `.doclint/cache/decisions.jsonl` is replayed without a key, a catalog read, a reservation, or a request, so a repeated run costs nothing. `.doclint/**` is ignored by default; add `.doclint/` to `.gitignore` in repositories that use Tier 3.
-- **Incomplete runs:** a run that cannot finish (budget exhausted, missing key or price, unusable cache, failed request) stops at the first such item, prints what it finished, and exits `75`; it never writes a baseline, and no baseline or `--deny-warnings` turns it into another exit code. The report's `semantic` lines (a `semantic` object in JSON) state the reason, whether a sent request may have been billed, the redacted failing rule/file/item and remaining item count (`semantic stopped:` in text; `failed_item` and `remaining_items` in JSON), and the cost evidence: requests answered and replayed, catalog cost, reported cost, and any amount still reserved.
+- **Incomplete runs:** a run that cannot finish (budget exhausted, missing key or price, unusable cache, failed request) stops at the first such item, prints what it finished, and exits `75`; `--deny-warnings` does not turn it into another exit code. The report's `semantic` lines (a `semantic` object in JSON) state the reason, whether a sent request may have been billed, the redacted failing rule/file/item and remaining item count (`semantic stopped:` in text; `failed_item` and `remaining_items` in JSON), and the cost evidence: requests answered and replayed, catalog cost, reported cost, and any amount still reserved.
 
 ### Semantic rules in CI
 

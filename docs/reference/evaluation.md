@@ -39,7 +39,7 @@ Pass `--mutations mutations.json` to supply custom defect (`"expect_fail": true`
 
 ### 3. Compare Before/After Snapshots
 
-Diffs two `audit.json` snapshots (e.g., `v0.1.0` vs a candidate branch on the same pinned repo) while preserving `n/a` for absent fields such as `baselined`:
+Diffs two `audit.json` snapshots (e.g., `v0.1.0` vs a candidate branch on the same pinned repo) while preserving `n/a` for absent fields such as `excused`:
 
 ```bash
 python3 scripts/eval/doclint_eval.py compare before-audit.json after-audit.json

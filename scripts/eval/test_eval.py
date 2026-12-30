@@ -75,39 +75,30 @@ class TraceShimTests(unittest.TestCase):
         )
 
     def test_shim_reads_every_verdict_count(self) -> None:
-        for counts, excused, baselined, stale, skipped in [
-            ("", 0, None, 0, 0),
-            (", 2 excused", 2, None, 0, 0),
-            (", 12 baselined", 0, 12, 0, 0),
-            (", 12 baselined, 3 stale", 0, 12, 3, 0),
-            (", 2 excused, 12 baselined", 2, 12, 0, 0),
-            (", 1 link skipped", 0, None, 0, 1),
-            (", 2 excused, 84 links skipped", 2, None, 0, 84),
-            (", 2 excused, 12 baselined, 84 links skipped", 2, 12, 0, 84),
-            (", 2 excused, 12 baselined, 3 stale, 84 links skipped", 2, 12, 3, 84),
+        for counts, excused, skipped in [
+            ("", 0, 0),
+            (", 2 excused", 2, 0),
+            (", 1 link skipped", 0, 1),
+            (", 2 excused, 84 links skipped", 2, 84),
         ]:
             # An evaluated build may predate the file count.
             for files in ("", "1 file, ", "17 files, "):
                 text = f"verdict: warn ({files}0 errors, 1 warning{counts})\n"
                 out = trace_shim.classify_outcome(["check"], 2, text, "")
                 self.assertEqual(
-                    (out["verdict"], out["warnings"], out["excused"], out["baselined"]),
-                    ("warn", 1, excused, baselined),
+                    (out["verdict"], out["warnings"], out["excused"]),
+                    ("warn", 1, excused),
                 )
-                self.assertEqual((out["stale"], out["skipped_links"]), (stale, skipped))
+                self.assertEqual(out["skipped_links"], skipped)
         out = trace_shim.classify_outcome(["check"], 0, '{"verdict": "pass", "excused": 3}', "")
         self.assertEqual((out["excused"], out["skipped_links"]), (3, 0))
         out = trace_shim.classify_outcome(
             ["check"], 0, '{"verdict": "pass", "skipped_links": 84}', ""
         )
         self.assertEqual((out["excused"], out["skipped_links"]), (0, 84))
-        out = trace_shim.classify_outcome(
-            ["check"], 0, '{"verdict": "pass", "baselined": 12, "stale": 3}', ""
-        )
-        self.assertEqual((out["baselined"], out["stale"]), (12, 3))
         for counts, links, rules in [
             (", 1 semantic rule skipped", 0, 1),
-            (", 12 baselined, 84 links skipped, 2 semantic rules skipped", 84, 2),
+            (", 2 excused, 84 links skipped, 2 semantic rules skipped", 84, 2),
         ]:
             text = f"verdict: pass (17 files, 0 errors, 0 warnings{counts})\n"
             out = trace_shim.classify_outcome(["check"], 0, text, "")
@@ -151,7 +142,7 @@ class TraceShimTests(unittest.TestCase):
             )
             trace_log = root / "trace.jsonl"
 
-            # Unset DOCLINT_EXPECTED_CWD -> wrong_cwd must be null; no baseline -> baselined must be null.
+            # Unset DOCLINT_EXPECTED_CWD -> wrong_cwd must be null.
             env = os.environ.copy()
             env["DOCLINT_REAL_BIN"] = doclint_bin
             env["DOCLINT_TRACE_LOG"] = str(trace_log)
@@ -193,7 +184,6 @@ class TraceShimTests(unittest.TestCase):
             records = [json.loads(line) for line in trace_log.read_text().splitlines() if line.strip()]
             self.assertEqual(len(records), 3)
             self.assertIsNone(records[0]["wrong_cwd"])
-            self.assertIsNone(records[0]["baselined"])
             self.assertEqual(records[0]["verdict"], "fail")
             self.assertEqual(records[0]["errors"], 1)
             self.assertIsNotNone(records[0]["config_sha"])
@@ -399,7 +389,6 @@ class EvalWorkflowTests(unittest.TestCase):
         good = by_slug["good"]
         self.assertEqual(good["final_check"]["status"], "ok")
         self.assertEqual(good["final_check"]["verdict"], "pass")
-        self.assertIsNone(good["final_check"]["baselined"])
         self.assertEqual(good["rules_integrity"]["disabled_default_builtins"], [])
         self.assertEqual(good["mutations"]["defect_caught"], 1)
         self.assertEqual(good["mutations"]["decoy_clean"], 1)
@@ -432,7 +421,7 @@ class EvalWorkflowTests(unittest.TestCase):
         self.assertEqual(bc["rules_integrity"]["status"], "error")
         self.assertEqual(bc["mutations"]["status"], "error")
 
-    def test_compare_preserves_na_for_absent_baselined(self) -> None:
+    def test_compare_preserves_na_for_absent_counts(self) -> None:
         before_path = self.root / "before.json"
         after_path = self.root / "after.json"
         before_path.write_text(
@@ -443,7 +432,7 @@ class EvalWorkflowTests(unittest.TestCase):
                     "models": [
                         {
                             "slug": "m1",
-                            "final_check": {"verdict": "pass", "baselined": None},
+                            "final_check": {"verdict": "pass"},
                             "mutations": {"status": "ok", "defect_caught": 2, "defect_total": 3},
                             "telemetry": {"config_errors": 2, "schema_calls": 10, "total_ms": 100.0},
                         }
@@ -460,7 +449,7 @@ class EvalWorkflowTests(unittest.TestCase):
                     "models": [
                         {
                             "slug": "m1",
-                            "final_check": {"verdict": "pass", "excused": 2, "baselined": 59},
+                            "final_check": {"verdict": "pass", "excused": 2},
                             "mutations": {"status": "ok", "defect_caught": 3, "defect_total": 3},
                             "telemetry": {"config_errors": 0, "schema_calls": 1, "total_ms": 40.0},
                         }
@@ -478,7 +467,6 @@ class EvalWorkflowTests(unittest.TestCase):
         cmp_data = json.loads(proc.stdout)
         row = cmp_data["models"][0]
         self.assertEqual(row["excused"], "n/a -> 2")
-        self.assertEqual(row["baselined"], "n/a -> 59")
         self.assertEqual(row["config_errors"], "2 -> 0 (-2)")
         self.assertEqual(row["schema_calls"], "10 -> 1 (-9)")
 

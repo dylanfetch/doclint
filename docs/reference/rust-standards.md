@@ -26,5 +26,5 @@ Enforced by `Cargo.toml` `[lints]` + `clippy.toml` on every `python3 scripts/che
 
 ## 4. Test Discipline
 
-- **Test each invariant once at the lowest layer that proves it:** Pure parsing, slugging, path math, git helpers, baseline encoding, and HTTP/budget accounting belong in focused unit tests. End-to-end rule behavior, CLI flags, exit codes, and JSON output belong in concise integration tests.
+- **Test each invariant once at the lowest layer that proves it:** Pure parsing, slugging, path math, git helpers, identity encoding, and HTTP/budget accounting belong in focused unit tests. End-to-end rule behavior, CLI flags, exit codes, and JSON output belong in concise integration tests.
 - **No kitchen-sink regression dumps:** Add regression cases to the cohesive test for that rule or module — never append 300-line `roundN_regressions_*` functions or re-test the same unit matrix a second time through the CLI.

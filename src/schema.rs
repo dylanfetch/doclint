@@ -333,7 +333,7 @@ fn root_section() -> Section {
         header: "doclint.toml",
         summary: "Whole file. A missing file means zero-config defaults.",
         fields: vec![
-            optional("settings", Type::Table("settings"), "", "Global file selection, rule selection, link settings, and the default baseline."),
+            optional("settings", Type::Table("settings"), "", "Global file selection, rule selection, and link settings."),
             optional("kinds", Type::Tables("kinds"), "", "Document kinds; the first kind that matches a document classifies it."),
             optional("rules", Type::Table("rules"), "", "Custom rules by family."),
         ],
@@ -351,7 +351,7 @@ fn settings_section() -> Section {
     Section {
         name: "settings",
         header: "[settings]",
-        summary: "Global file selection, rule selection, link settings, and the default baseline. Globs and paths are relative to the lint root; `*` stays within one directory and `**` crosses directories.",
+        summary: "Global file selection, rule selection, and link settings. Globs and paths are relative to the lint root; `*` stays within one directory and `**` crosses directories.",
         fields: vec![
             optional("min_version", Type::Text, "", "Oldest `doclint` release this config works with, as `MAJOR.MINOR.PATCH`. An older one stops and says to upgrade, before it judges the rest of the file. Releases that predate this key report it as unknown."),
             optional("include", Type::Globs, &toml_list(DEFAULT_INCLUDE), "Files to lint."),
@@ -374,7 +374,6 @@ fn settings_section() -> Section {
             optional("link_extension_aliases", Type::TextListMap, "{}", "Replace a missing Markdown link's final published extension with each source extension in order, once. Use dotted alphanumeric extensions and nonempty lists without duplicates or self-aliases."),
             optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL prefix to a directory, relative to the lint root or absolute, so links below it are checked. A key is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL, which may name a host (`file://host/share`). Hosts and drive letters match in any case, the rest of the path exactly; the longest prefix wins. A relative, root-only, `.`/`..`, or `//host/share` key is rejected."),
             optional("ignore_unmounted_file_urls", Type::Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`, and the verdict counts them where `LNK003` is on. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
-            optional("baseline", Type::RepoPath, "", "Baseline file that `doclint check` reads when neither `--baseline` nor `--write-baseline` is given; the findings it records are hidden and counted as `baselined`, and a check without `--file` and `--diff-base` counts entries that match nothing as `stale`, except those of `FRZ001`, of `[[rules.semantic]]` rules, and of pattern rules with `only_new_text`. The file must exist: create it with `doclint check --write-baseline PATH`. It holds one `code|file|identity` line per accepted finding. `--baseline` with an empty file bypasses it for one run."),
         ],
         example: r#"[settings]
 min_version = "0.3.1"
@@ -387,8 +386,6 @@ extend_ignore = ["vendor/**"]
 # respect_gitignore = true
 select = ["ALL"]
 ignore_rules = ["STR003"]
-# Read by every `doclint check`, so create it first with `--write-baseline`.
-# baseline = "doclint-baseline.txt"
 # Links such as `app://open` are external, like `https://`.
 extend_external_schemes = ["app", "ui"]
 generated_targets = ["docs/reference/*.md"]
@@ -840,9 +837,6 @@ mod tests {
         assert!(settings.contains("  select  (list of rule selectors; optional)"));
         assert!(settings.contains("\nExample:\n\n  [settings]\n"));
 
-        assert!(settings.contains("  baseline  (repo path; optional)"));
-        assert!(settings.contains("  # baseline = \"doclint-baseline.txt\"\n"));
-
         // Replacement and extension are told apart, and the example covers Windows/WSL.
         assert!(settings.contains("Setting it replaces the defaults; `[]` leaves none."));
         assert!(settings.contains("  extend_external_schemes  (list of strings; default [])"));
@@ -1005,7 +999,6 @@ mod tests {
             assert_eq!(globs["type"], "array", "{family}.{key}");
             assert_eq!(globs["items"]["type"], "string", "{family}.{key}");
         }
-        assert_eq!(settings["baseline"]["type"], "string");
         let semantic = &rules["semantic"]["items"];
         assert_eq!(
             semantic["properties"]["mode"]["enum"],

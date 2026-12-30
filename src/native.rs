@@ -15,7 +15,7 @@ use crate::config::{CompiledPolicy, CustomRule, DocScope, RuleInfo};
 use crate::config::{SemanticMode, SemanticRule};
 use crate::diagnostic::RepoPath;
 #[cfg(feature = "semantic")]
-use crate::diagnostic::{RubricReport, SemanticReport};
+use crate::diagnostic::RubricReport;
 use crate::git::GitContext;
 use crate::rules::{BuiltinRule, RuleId};
 #[cfg(feature = "semantic")]
@@ -29,7 +29,7 @@ use crate::workspace::LoadedDocs;
 use crate::workspace::{
     BaseTexts, DiffScope, PathIndex, Selection, SelectionRequest, WorkspaceError,
 };
-use crate::{Baseline, CheckError, CheckFailure, Collected, OutputFormat, deterministic};
+use crate::{CheckError, CheckFailure, Collected, OutputFormat, deterministic};
 
 /// Keeps `text` on one output line.
 pub(crate) fn single_line(text: &str) -> String {
@@ -95,21 +95,6 @@ pub fn rules_json(root: &Path, config: Option<&Path>) -> Result<String, RulesErr
         .map_err(|err| RulesError(Box::new(err)))
 }
 
-/// What `doclint check --baseline` / `--write-baseline` asked for.
-///
-/// The paths are used as given, relative to the working directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BaselineAction {
-    /// Neither flag: read the `[settings] baseline` of the config when it names one, and
-    /// otherwise report every finding.
-    None,
-    /// Hide the findings the baseline at this path accepts, whatever the config names.
-    Read(PathBuf),
-    /// Record every finding as the baseline at this path instead of reporting them; a
-    /// configured baseline is not read.
-    Write(PathBuf),
-}
-
 /// What one `doclint check` run produces; flag combinations that make no sense together
 /// cannot be expressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,8 +118,6 @@ pub enum CheckMode {
         summary: bool,
         /// `--deny-warnings`: a warnings-only run exits `1` instead of `2`.
         deny_warnings: bool,
-        /// Baseline to read or write.
-        baseline: BaselineAction,
     },
 }
 
@@ -297,26 +280,9 @@ fn require_directory(root: &Path, flags: &str) -> Result<(), CheckError> {
     Ok(())
 }
 
-/// The baseline a run reads or writes once the policy is known.
-///
-/// A flag wins with its path as given; without one, a lint reads the `[settings] baseline`
-/// of the config below `root`. Inspection never touches a baseline.
-fn effective_baseline(mode: &CheckMode, policy: &CompiledPolicy, root: &Path) -> BaselineAction {
-    match mode {
-        CheckMode::ListFiles | CheckMode::Explain { .. } | CheckMode::UnusedConfig => {
-            BaselineAction::None
-        }
-        CheckMode::Lint { baseline, .. } => match (baseline, &policy.settings.baseline) {
-            (BaselineAction::None, Some(path)) => BaselineAction::Read(root.join(path.as_path())),
-            (action, _) => action.clone(),
-        },
-    }
-}
-
 /// Runs `doclint check`.
 ///
-/// The policy is loaded once, and the input baseline (`--baseline`, or else the config's
-/// `[settings] baseline`) is validated before anything is selected, parsed, or sent.
+/// The policy is loaded once, before anything is selected, parsed, or sent.
 /// `--file`, include/ignore, and `--diff-base` scoping all belong to
 /// `Selection::select`. The Git comparisons and the file reads are separate
 /// observations of a live work tree, not one snapshot.
@@ -334,11 +300,6 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     require_whole_tree(options)?;
     require_directory(root, "`--file PATH`")?;
     let policy = CompiledPolicy::load(root, options.config.as_deref())?;
-    let baseline = effective_baseline(&options.mode, &policy, root);
-    let accepted = match &baseline {
-        BaselineAction::Read(path) => Some(Baseline::read(path)?),
-        BaselineAction::None | BaselineAction::Write(_) => None,
-    };
     let diff_base = options.diff_base.as_deref();
     let request = SelectionRequest {
         files: &options.files,
@@ -377,7 +338,6 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         CheckMode::Lint {
             summary,
             deny_warnings,
-            ..
         } => (*summary, *deny_warnings),
     };
 
@@ -407,18 +367,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         )?
     };
 
-    // An incomplete run never becomes a baseline: it reports what it has and exits 75.
-    #[cfg(feature = "semantic")]
-    let complete = collected
-        .semantic
-        .as_ref()
-        .is_none_or(|run| run.outcome.is_complete());
-    #[cfg(not(feature = "semantic"))]
-    let complete = true;
-    if let (BaselineAction::Write(path), true) = (&baseline, complete) {
-        return Ok(success(collected.write_baseline(path, json)?));
-    }
-    let report = collected.into_report(accepted, whole_tree.then_some(&policy));
+    let report = collected.into_report();
     Ok(CheckOutput {
         stdout: if json {
             report.to_json(summary)? + "\n"
@@ -436,38 +385,6 @@ fn list_files(targets: &[RepoPath], json: bool) -> Result<String, serde_json::Er
     }
     let lines = targets.iter();
     Ok(lines.fold(String::new(), |out, path| out + path.as_str() + "\n"))
-}
-
-impl Collected {
-    fn write_baseline(&self, path: &Path, json: bool) -> Result<String, CheckError> {
-        Baseline::write(path, &self.findings)?;
-        let (path, count) = (path.display().to_string(), self.findings.len());
-        if json {
-            return Ok(to_json(&BaselineWritten {
-                baseline: &path,
-                findings: count,
-                #[cfg(feature = "semantic")]
-                semantic: self.semantic.as_ref(),
-            })?);
-        }
-        let written = format!("Wrote baseline `{path}` accepting {count} finding(s).\n");
-        #[cfg(feature = "semantic")]
-        let written = written
-            + &self
-                .semantic
-                .as_ref()
-                .map_or_else(String::new, SemanticReport::to_text);
-        Ok(written)
-    }
-}
-/// JSON printed after `--write-baseline`; `semantic` is present for a Tier 3 run.
-#[derive(Serialize)]
-struct BaselineWritten<'a> {
-    baseline: &'a str,
-    findings: usize,
-    #[cfg(feature = "semantic")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    semantic: Option<&'a SemanticReport>,
 }
 
 #[cfg(feature = "semantic")]

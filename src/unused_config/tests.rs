@@ -628,18 +628,6 @@ fn ignored_rules_that_depend_on_each_other_are_judged_together() {
 }
 
 #[test]
-fn a_finding_accepted_by_the_baseline_keeps_its_ignored_rule() {
-    let tree = TempTree::new("unused-ignored-baseline");
-    tree.write("a.md", "[gone](gone.md)\n");
-    let on = CompiledPolicy::compile("", tree.path()).expect("compile");
-    let accepted = findings(tree.path(), &on).expect("check");
-    assert_eq!(accepted.len(), 1);
-    crate::Baseline::write(&tree.path().join("base.txt"), &accepted).expect("write baseline");
-    let config = "settings.baseline = 'base.txt'\nsettings.ignore_rules = ['LNK001']";
-    assert_ignored(&tree, &[(config, &[], &[])]);
-}
-
-#[test]
 fn an_ignored_registry_rule_is_judged_by_its_indexes() {
     let tree = tree("unused-ignored-registry", &["docs/index.md", "docs/a.md"]);
     let rule = |index: &str| {

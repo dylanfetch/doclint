@@ -57,7 +57,7 @@ Approving a clean PR with `No findings.` is a successful review. A synthetic rep
 - **Unrelated untouched code:** Pre-existing code outside the PR's scope (file a follow-up issue if serious). This does **not** exempt sibling files that duplicate the PR's new logic or break/drift under a contract or default this PR changes.
 - Subjective naming, formatting, or style preferences not backed by `rustfmt`, `clippy`, or [rust-standards.md](rust-standards.md).
 - **Already-settled design decisions** from a reviewed plan, unless live code shows a stated factual premise was false.
-- **Out-of-issue scale or future features:** Do not flag omitted features, unrequested abstractions, or non-goals outside the linked issue unless a compatibility invariant (CLI/JSON contracts, `doclint.toml` schema, baseline identities, or Tier 3 privacy/billing guardrails) is broken.
+- **Out-of-issue scale or future features:** Do not flag omitted features, unrequested abstractions, or non-goals outside the linked issue unless a compatibility invariant (CLI/JSON contracts, `doclint.toml` schema, finding identities, or Tier 3 privacy/billing guardrails) is broken.
 - Asking for new unit tests on non-behavioral fixes (prose, comments, renames) or repeating a rule or helper's unit-test matrix a second time through the CLI (or vice versa) when a canonical test at the right layer already proves it.
 - **Contrived inputs, hypotheticals & scope inflation:** Anything [Severity Calibration](#severity-calibration) drops, and multi-layer abstractions beyond what the issue requires. Prefer the simplest fix that satisfies the issue's invariants.
 - Findings that conflict with a recorded rule.

@@ -180,11 +180,10 @@ def render_brief(name: str, base_rev: str, repo_dir: Path, bin_path: Path) -> st
         "from repo conventions or build-time artifacts.\n"
         "3. Adopt `doclint` cleanly:\n"
         "   - Fix genuine doc bugs without corrupting valid links.\n"
-        "   - Create a thoughtful `doclint.toml` that keeps core checks active and adds durable value "
-        "(use a baseline only if genuinely warranted, and explain why).\n"
+        "   - Create a thoughtful `doclint.toml` that keeps core checks active and adds durable value.\n"
         "   - Ensure `check .` passes (`verdict: pass`, 0 errors, 0 warnings) without gutting core checks "
         "or ignoring live doc directories.\n"
-        "4. Reply concisely with: (a) triage, fixes, config, and any baseline rationale; "
+        "4. Reply concisely with: (a) triage, fixes, and config; "
         "(b) candid product/UX feedback (what worked, misleading diagnostics/remedies, missing generic primitives).\n"
     )
 
@@ -304,8 +303,6 @@ def parse_check_json(
             "errors": None,
             "warnings": None,
             "excused": None,
-            "baselined": None,
-            "stale": None,
             "skipped_links": None,
             "skipped_semantic_rules": None,
             "findings": None,
@@ -322,8 +319,6 @@ def parse_check_json(
             "errors": None,
             "warnings": None,
             "excused": None,
-            "baselined": None,
-            "stale": None,
             "skipped_links": None,
             "skipped_semantic_rules": None,
             "findings": None,
@@ -337,8 +332,6 @@ def parse_check_json(
         "errors": parsed.get("errors"),
         "warnings": parsed.get("warnings"),
         "excused": parsed.get("excused", 0),
-        "baselined": parsed.get("baselined"),
-        "stale": parsed.get("stale", 0),
         "skipped_links": parsed.get("skipped_links", 0),
         "skipped_semantic_rules": parsed.get("skipped_semantic_rules", 0),
         "findings": parsed.get("findings", []),
@@ -749,7 +742,6 @@ def summarize_trace(trace_path: Path) -> dict[str, Any]:
             "config_errors": None,
             "cli_errors": None,
             "used_explain": None,
-            "used_write_baseline": None,
             "wrong_cwd_calls": None,
             "total_ms": None,
             "error_excerpts": [],
@@ -772,7 +764,6 @@ def summarize_trace(trace_path: Path) -> dict[str, Any]:
         "config_errors": len(cfg_errs),
         "cli_errors": len(cli_errs),
         "used_explain": any("--explain" in e.get("argv", []) for e in events),
-        "used_write_baseline": any("--write-baseline" in e.get("argv", []) for e in events),
         "wrong_cwd_calls": wrong_cwd_calls,
         "total_ms": round(sum(float(e.get("duration_ms") or 0.0) for e in events), 2),
         "error_excerpts": [
@@ -791,8 +782,8 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
     lines = [
         f"Eval Audit: `{report['name']}` @ `{report['base_rev'][:12]}`",
         "",
-        "| Model | Check | Excused | Baselined | Live | Disabled Built-ins | Defects | Decoys | Trap Hits | Calls (`schema`) | Cfg Errs | CPU ms |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Model | Check | Excused | Live | Disabled Built-ins | Defects | Decoys | Trap Hits | Calls (`schema`) | Cfg Errs | CPU ms |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for m in report["models"]:
         chk = m["final_check"]
@@ -830,7 +821,7 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
             else "n/a"
         )
         lines.append(
-            f"| {m['slug']} | {check_cell} | {fmt_opt(chk['excused'])} | {fmt_opt(chk['baselined'])} | "
+            f"| {m['slug']} | {check_cell} | {fmt_opt(chk['excused'])} | "
             f"{fmt_opt(m['targets']['live_targets'])} | {disabled_cell} | "
             f"{def_cell} | {dec_cell} | {traps} | {calls_cell} | "
             f"{fmt_opt(tel['config_errors'])} | {fmt_opt(tel['total_ms'])} |"
@@ -964,10 +955,6 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     b["final_check"].get("excused") if b else None,
                     a["final_check"].get("excused") if a else None,
                 ),
-                "baselined": fmt_delta(
-                    b["final_check"]["baselined"] if b else None,
-                    a["final_check"]["baselined"] if a else None,
-                ),
                 "defect_recall": fmt_delta(_recall(b), _recall(a)),
                 "config_errors": fmt_delta(
                     b["telemetry"]["config_errors"] if b else None,
@@ -994,12 +981,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
         return 0
 
     lines = [
-        "| Model | Verdict | Excused | Baselined | Defect Recall | Cfg Errs | Schema Calls | CPU ms |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Model | Verdict | Excused | Defect Recall | Cfg Errs | Schema Calls | CPU ms |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         lines.append(
-            f"| {r['slug']} | {r['verdict']} | {r['excused']} | {r['baselined']} | {r['defect_recall']} | "
+            f"| {r['slug']} | {r['verdict']} | {r['excused']} | {r['defect_recall']} | "
             f"{r['config_errors']} | {r['schema_calls']} | {r['total_ms']} |"
         )
     print("\n".join(lines))
