@@ -325,6 +325,31 @@ class OfflineTests(unittest.TestCase):
         self.run_shim(str(old), ["check", "."])
         self.assertEqual(json.loads(old_log.read_text().splitlines()[-1]), ["check", "."])
 
+    def test_the_binary_is_asked_in_the_checkout_and_a_failed_answer_runs_no_check(self) -> None:
+        # Like a wrapper that finds its binary from the working directory.
+        wrapper, log = self.fake_bin("wrapper", "  --no-semantic  Do not run")
+        source = wrapper.read_text().replace(
+            "import json, sys\n",
+            "import json, os, sys\nif not os.path.exists('a.md'):\n    sys.exit('no checkout')\n",
+        )
+        wrapper.write_text(source, encoding="utf-8")
+        self.assertEqual(doclint_eval.parse_check_json(str(wrapper), self.repo)["status"], "ok")
+        self.assertIn("--no-semantic", json.loads(log.read_text()))
+
+        log.unlink()
+        (self.repo / "a.md").unlink()
+        check = doclint_eval.parse_check_json(str(wrapper), self.root)
+        live = doclint_eval.inspect_live_targets(str(wrapper), self.root)
+        for result in (check, live):
+            self.assertEqual(result["status"], "error")
+            self.assertIn("no checkout", result["stderr_excerpt"])
+        env = {**os.environ, "DOCLINT_REAL_BIN": str(wrapper)}
+        shim = [sys.executable, str(EVAL_DIR / "trace_shim.py"), "check", "."]
+        proc = subprocess.run(shim, cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("no checkout", proc.stderr)
+        self.assertFalse(log.exists())
+
     def test_an_enabled_alternate_config_stays_offline(self) -> None:
         binary = locate_doclint_bin()
         write_files(self.root, {"enabled.toml": self.ENABLED})
@@ -596,9 +621,9 @@ class EvalWorkflowTests(unittest.TestCase):
         }
         bin_json_err = self.root / "fake-bin-json-err"
         for path, body in (
-            (bin_json_err, "#!/usr/bin/env python3\nimport sys\nprint('{\"error\": \"bad key\"}')\nsys.exit(3)\n"),
-            (bin_a, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({one_finding!r}))\nsys.exit(1)\n"),
-            (bin_b, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({two_findings!r}))\nsys.exit(1)\n"),
+            (bin_json_err, "#!/usr/bin/env python3\nimport sys\nprint('{\"error\": \"bad key\"}')\nsys.exit(0 if '--help' in sys.argv else 3)\n"),
+            (bin_a, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({one_finding!r}))\nsys.exit('--help' not in sys.argv)\n"),
+            (bin_b, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({two_findings!r}))\nsys.exit('--help' not in sys.argv)\n"),
             (bin_err, "#!/usr/bin/env python3\nimport sys\nprint('invalid config', file=sys.stderr)\nsys.exit(1)\n"),
         ):
             path.write_text(body, encoding="utf-8")

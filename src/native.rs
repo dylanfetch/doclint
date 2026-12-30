@@ -266,8 +266,8 @@ fn tier3_plan<'a>(
     }
 }
 
-/// Semantic rules this run evaluates, each with its model. Every semantic rule must have
-/// one, also a `diff` rule that a run without `--diff-base` leaves out.
+/// Semantic rules this run evaluates, each with its model. A `diff` rule that a run without
+/// `--diff-base` leaves out needs none.
 #[cfg(feature = "semantic")]
 pub(crate) fn active_rules<'a>(
     policy: &'a CompiledPolicy,
@@ -279,8 +279,8 @@ pub(crate) fn active_rules<'a>(
         let CustomRule::Semantic(rule) = custom else {
             continue;
         };
-        let model = require_model("--semantic", policy, execution, rule)?;
         if semantic_execution(rule, true, has_diff_base) == Execution::Runs {
+            let model = require_model("--semantic", policy, execution, rule)?;
             rules.extend(ActiveRule::new(custom, model));
         }
     }

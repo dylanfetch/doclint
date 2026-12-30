@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from trace_shim import offline_flags
+from trace_shim import ProbeError, offline_flags
 
 COPY_SKIP_DIRS = frozenset(
     {
@@ -291,9 +291,13 @@ def parse_check_json(
     cwd: Path,
     extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
-    offline = offline_flags(doclint_bin)
-    cmd = [doclint_bin, "check", *offline, ".", "--format", "json", *(extra_args or [])]
-    proc, elapsed_ms = run_cmd(cmd, cwd=cwd)
+    try:
+        offline = offline_flags(doclint_bin, cwd)
+    except ProbeError as exc:
+        proc, elapsed_ms = subprocess.CompletedProcess([], 3, "", str(exc)), 0.0
+    else:
+        cmd = [doclint_bin, "check", *offline, ".", "--format", "json", *(extra_args or [])]
+        proc, elapsed_ms = run_cmd(cmd, cwd=cwd)
     try:
         parsed = json.loads(proc.stdout)
     except json.JSONDecodeError:
@@ -422,7 +426,12 @@ def inspect_rules_integrity(
 
 def inspect_live_targets(doclint_bin: str, repo_dir: Path) -> dict[str, Any]:
     inspect = [".", "--explain", "--list-files", "--format", "json"]
-    proc, _ = run_cmd([doclint_bin, "check", *offline_flags(doclint_bin), *inspect], cwd=repo_dir)
+    try:
+        offline = offline_flags(doclint_bin, repo_dir)
+    except ProbeError as exc:
+        proc = subprocess.CompletedProcess([], 3, "", str(exc))
+    else:
+        proc, _ = run_cmd([doclint_bin, "check", *offline, *inspect], cwd=repo_dir)
     if proc.returncode != 0:
         return {
             "status": "error",

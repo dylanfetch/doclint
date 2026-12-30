@@ -335,7 +335,7 @@ The `new-standing-rule` recipe leaves out `SKILL.md`, because skills that docume
 
 The removal patterns also match ordinary sentences, such as "the lock was removed by the job". On public repositories, about half of the hits were real notes, and in some repositories almost none, so expect to dismiss some. Leave out documents that describe the past, such as decision records, with `exclude`.
 
-Some additions have no telling word: "Commit related changes together." is a new rule, and "There is no rival city." may be a removal note. A [semantic](#tier-3-semantic-checks) `diff` rule can judge those. It needs `--semantic`, a `--model`, and a budget, and its finding quotes the first lines the change adds.
+Some additions have no telling word: "Commit related changes together." is a new rule, and "There is no rival city." may be a removal note. A [semantic](#tier-3-semantic-checks) `diff` rule can judge those. It needs [semantic rules turned on](#semantic-rules-in-the-config), a model, and a budget, and its finding quotes the first lines the change adds.
 
 ```toml
 [[rules.semantic]]
@@ -399,10 +399,10 @@ max_cost = "0.50"
 
 ### Semantic rules in CI
 
-Keep the ordinary check as a step of its own. It is free, needs no key, and fails on its own findings before anything is sent:
+Keep the ordinary check as a step of its own. It is free, needs no key, and fails on its own findings before anything is sent. `--no-semantic` keeps it that way if the config sets `enabled = true`:
 
 ```sh
-doclint check . --config doclint.toml --deny-warnings
+doclint check . --config doclint.toml --deny-warnings --no-semantic
 ```
 
 Then run the semantic rules in a second step, with the key in `OPENROUTER_API_KEY`, and `model` and `max_cost` in `[settings.semantic]`:
@@ -419,7 +419,6 @@ exit "$status"
 
 - **Exit `75`** gets its own message and still fails the step. Every other status passes through, so findings and command failures stay as they are. The findings made before the run stopped are in the output, so read them before you decide to go on without the rest.
 - **Warnings that only inform:** `--deny-warnings` makes a semantic warning fail the step. For rules you are still calibrating, leave that flag out of this step and put `[ "$status" -ne 2 ] || status=0` before the `exit` line. Errors and `75` still fail it, and the first step still denies the warnings of rules that run without `--diff-base`. Warnings of rules that need that flag, such as patterns with `only_new_text`, then pass as well.
-- **`enabled = true`** would make the first step run them too. If the config sets it, add `--no-semantic` there.
 - **`model`** names one model, so scores stay comparable between runs. Calibrate again before you change it.
 - **`max_cost`** must cover the worst case of at least one request, which `doclint models` lets you work out from the context length and prices. See **Budget** above.
 - **`--diff-base`** is the branch the change merges into. It limits the run to what the change touches, and `diff` rules need it. Fetch enough history for the merge base: a shallow clone may not have it.

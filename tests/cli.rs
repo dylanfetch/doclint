@@ -1916,6 +1916,13 @@ fn unavailable_commands_and_flags_are_hidden_and_rejected_before_io() {
         explained.contains("matches 1 file(s); not run by a build without Tier 3"),
         "{explained}"
     );
+    let rules = stdout(&doclint(&dir, &["rules"]));
+    for condition in [
+        "conditional (requires a build with Tier 3) ",
+        "conditional (requires a build with Tier 3 and --diff-base) ",
+    ] {
+        assert!(rules.contains(condition), "{rules}");
+    }
     fs::remove_file(dir.join("a.md")).expect("remove document");
 
     let path = dir.join("--semantic");

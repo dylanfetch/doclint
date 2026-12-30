@@ -1094,6 +1094,14 @@ fn a_flag_wins_over_the_rule_which_wins_over_the_settings() {
     assert_eq!(models(&config, Some(PAID)), [PAID, PAID]);
     assert_eq!(models(&rules, Some(PAID)), [PAID, PAID]);
 
+    // Only a rule that runs needs a model: this `diff` rule gets one with `--diff-base`.
+    let dormant = rule("own", "model = 'local/own'") + &rule("change", "mode = 'diff'");
+    assert_eq!(models(&dormant, None), ["local/own"]);
+    let policy = crate::config::compile_for_test(&dormant).expect("config");
+    let flags = ExecutionFlags::parse(None, None, None).expect("flags");
+    let missing = active_rules(&policy, &flags, true).expect_err("no model");
+    assert!(missing.to_string().contains("rule `change`"), "{missing}");
+
     let setup = |config: &str, cap, endpoint| {
         let policy = crate::config::compile_for_test(config).expect("config");
         let flags = ExecutionFlags::parse(None, cap, endpoint).expect("flags");

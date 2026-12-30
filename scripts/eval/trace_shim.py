@@ -56,28 +56,35 @@ TEXT_VERDICT_RE = re.compile(
 )
 
 
-@functools.lru_cache(maxsize=None)
-def offline_flags(doclint_bin: str) -> tuple[str, ...]:
-    """Flags that keep `check` offline whatever its config enables.
+class ProbeError(Exception):
+    """`check --help` failed, so it is unknown whether the binary can be kept offline."""
 
-    Asks the binary, never the config: a call can name another `--config`, and a build
-    without the flag rejects it.
+
+@functools.lru_cache(maxsize=None)
+def offline_flags(doclint_bin: str, cwd: Path) -> tuple[str, ...]:
+    """Flags that keep `check` in `cwd` offline whatever its config enables.
+
+    Asks the binary, never the config: a call can name another `--config`, and an older
+    build rejects the flag. Asks in `cwd`, because a wrapper may pick its binary there.
     """
+    cmd = [doclint_bin, "check", "--help"]
     try:
-        proc = subprocess.run([doclint_bin, "check", "--help"], capture_output=True, text=True)
-    except OSError:
-        return ()
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    except OSError as exc:
+        raise ProbeError(f"cannot run `{doclint_bin}`: {exc}") from exc
+    if proc.returncode != 0:
+        raise ProbeError(f"`check --help` failed, so no check was run: {proc.stderr.strip()}")
     return ("--no-semantic",) if "--no-semantic" in proc.stdout else ()
 
 
-def offline_argv(doclint_bin: str, argv: list[str]) -> list[str]:
+def offline_argv(doclint_bin: str, cwd: Path, argv: list[str]) -> list[str]:
     """`argv` with the offline flag, unless it is no check or has a Tier 3 flag itself."""
     if not argv or argv[0] != "check":
         return argv
     own = argv[1 : argv.index("--")] if "--" in argv else argv[1:]
     if any(arg.split("=", 1)[0] in TIER3_FLAGS for arg in own):
         return argv
-    return ["check", *offline_flags(doclint_bin), *argv[1:]]
+    return ["check", *offline_flags(doclint_bin, cwd), *argv[1:]]
 
 
 def resolve_config_path(cwd: Path, argv: list[str]) -> Path | None:
@@ -265,7 +272,12 @@ def main(argv: list[str] | None = None) -> int:
     cwd = Path.cwd()
     cfg_path = resolve_config_path(cwd, args)
 
-    real_args = offline_argv(real_bin, args)
+    try:
+        real_args = offline_argv(real_bin, cwd, args)
+    except ProbeError as exc:
+        # The call could start Tier 3, so it is refused.
+        print(f"doclint trace shim: {exc}", file=sys.stderr)
+        return 3
 
     t0 = time.monotonic()
     proc = subprocess.Popen(

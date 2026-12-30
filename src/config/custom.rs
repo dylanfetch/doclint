@@ -759,9 +759,15 @@ impl CustomRule {
             Self::Semantic(rule) => {
                 let needs_diff_base = rule.context.mode() == SemanticMode::Diff;
                 let condition = match (semantic_enabled, needs_diff_base) {
+                    #[cfg(not(feature = "semantic"))]
+                    (true, true) => Some("requires a build with Tier 3 and --diff-base"),
+                    #[cfg(not(feature = "semantic"))]
+                    (true, false) => Some("requires a build with Tier 3"),
                     (false, true) => Some("requires --semantic and --diff-base"),
                     (false, false) => Some("requires --semantic"),
+                    #[cfg(feature = "semantic")]
                     (true, true) => Some("requires --diff-base"),
+                    #[cfg(feature = "semantic")]
                     (true, false) => None,
                 };
                 conditions.extend(condition.map(str::to_owned));
