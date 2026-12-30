@@ -2,7 +2,7 @@
 
 What each version changes for users of `doclint`. The 0.2.0 section lists only config you can simplify; for everything else before 0.3.0, see the [GitHub releases](https://github.com/dylanfetch/doclint/releases).
 
-## 0.3.1 (unreleased)
+## 0.3.1 (2026-12-30)
 
 ### Changed behavior
 
