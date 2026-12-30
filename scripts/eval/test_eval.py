@@ -107,6 +107,20 @@ class TraceShimTests(unittest.TestCase):
             ["check"], 0, '{"verdict": "pass", "skipped_semantic_rules": 2}', ""
         )
         self.assertEqual((out["skipped_links"], out["skipped_semantic_rules"]), (0, 2))
+        for counts, links, paths, rules in [
+            (", 1 path exempted", 0, 1, 0),
+            (", 84 links skipped, 3 paths exempted, 2 semantic rules skipped", 84, 3, 2),
+        ]:
+            text = f"verdict: pass (17 files, 0 errors, 0 warnings{counts})\n"
+            out = trace_shim.classify_outcome(["check"], 0, text, "")
+            self.assertEqual(
+                (out["skipped_links"], out["exempted_paths"], out["skipped_semantic_rules"]),
+                (links, paths, rules),
+            )
+        out = trace_shim.classify_outcome(
+            ["check"], 0, '{"verdict": "pass", "exempted_paths": 3}', ""
+        )
+        self.assertEqual((out["exempted_paths"], out["skipped_links"]), (3, 0))
         # An inspection prints no verdict of its own, even when a config value looks like one.
         for flag in ("--explain", "--list-files", "--unused-config"):
             text = "verdict: warn (1 file, 0 errors, 1 warning)\n"
