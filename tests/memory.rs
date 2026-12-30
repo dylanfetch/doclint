@@ -202,6 +202,19 @@ ignore_unmounted_file_urls = ['file://skip']
 }
 
 #[test]
+fn a_snapshot_counts_the_paths_ignore_paths_hides() {
+    let config = "[[rules.path_refs]]\nid = 'paths'\nignore_paths = ['src/**']";
+    let tree = snapshot(&[("a.md", "`src/a.rs` `src/gone.rs`")], &["src/a.rs"]);
+    let report = check_memory(tree, &options(config)).expect("check");
+    assert_eq!(
+        (report.verdict(), report.exempted_paths()),
+        (Verdict::Pass, 1)
+    );
+    let json = report.to_json(true).expect("JSON");
+    assert!(json.contains("\"exempted_paths\": 1"), "{json}");
+}
+
+#[test]
 fn a_tree_without_lint_targets_is_an_error() {
     let tree = snapshot(&[("a.md", "# A"), ("b.md", "# B")], &["c.md.png"]);
     let report = check_memory(tree.clone(), &options("")).expect("check");

@@ -29,10 +29,11 @@ mod sentences;
 mod vocabulary;
 
 /// Findings of one document, and its path references, which are settled in one batch.
-type DocResult<'a> = (Vec<Finding>, Vec<path_refs::Site<'a>>);
+type DocResult<'a> = (Vec<Finding>, path_refs::Gathered<'a>);
 
 /// Runs every applicable custom rule over the loaded targets, and every registry rule
-/// on each loaded index `selection` selected for it, returning the findings unsorted.
+/// on each loaded index `selection` selected for it. Returns the findings unsorted, and
+/// how many more a `path_refs` rule would report without its `ignore_paths`.
 ///
 /// A registry rule is no document rule: the selection decides where it runs, so an
 /// index is checked once even when it is no lint target. An index that is no target
@@ -49,9 +50,9 @@ pub(crate) fn check(
     index: &PathIndex,
     docs: &LoadedDocs,
     base: Option<&BaseTexts>,
-) -> Result<Vec<Finding>, CheckError> {
+) -> Result<(Vec<Finding>, usize), CheckError> {
     if policy.custom_rules.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let targets: Vec<(&RepoPath, &LoadedDoc)> = docs.targets().collect();
     let mut shared = Shared::prepare(policy, docs, &targets)?;
@@ -59,7 +60,7 @@ pub(crate) fn check(
     let per_doc: Vec<Result<DocResult<'_>, WorkspaceError>> =
         index.map_ordered(&targets, |&target| {
             let ctx = DocContext::new(policy, index, docs, target);
-            let (mut findings, mut sites) = (Vec::new(), Vec::new());
+            let (mut findings, mut gathered) = (Vec::new(), path_refs::Gathered::default());
             let rules = policy.custom_rules.iter();
             for rule in rules.filter(|rule| ctx.policy.custom_applies(rule)) {
                 match rule {
@@ -72,7 +73,7 @@ pub(crate) fn check(
                         }
                     }
                     CustomRule::PathRefs(rule) => {
-                        path_refs::collect(&ctx, rule, &mut sites, &mut findings);
+                        path_refs::collect(&ctx, rule, &mut gathered, &mut findings);
                     }
                     CustomRule::Generated(rule) => generated::check(&ctx, rule, &mut findings)?,
                     CustomRule::Facts(rule) => {
@@ -81,16 +82,16 @@ pub(crate) fn check(
                     CustomRule::Registry(_) | CustomRule::Semantic(_) => {}
                 }
             }
-            Ok((findings, sites))
+            Ok((findings, gathered))
         });
 
-    let (mut findings, mut sites) = (Vec::new(), Vec::new());
+    let (mut findings, mut gathered) = (Vec::new(), path_refs::Gathered::default());
     for checked in per_doc {
-        let (doc_findings, doc_sites) = checked?;
+        let (doc_findings, doc_gathered) = checked?;
         findings.extend(doc_findings);
-        sites.extend(doc_sites);
+        gathered.append(doc_gathered);
     }
-    path_refs::settle(policy, index, &sites, &mut findings)?;
+    let exempted_paths = path_refs::settle(policy, index, &gathered, &mut findings)?;
 
     for custom in &policy.custom_rules {
         let CustomRule::Registry(rule) = custom else {
@@ -108,7 +109,7 @@ pub(crate) fn check(
             registry::check(&ctx, rule, &mut findings)?;
         }
     }
-    Ok(findings)
+    Ok((findings, exempted_paths))
 }
 
 /// What active rules share across documents, prepared once per run.

@@ -475,6 +475,31 @@ fn published_and_malformed_links_keep_written_identities() {
 
 #[cfg(unix)]
 #[test]
+fn exempted_paths_that_exist_start_no_git_process() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = workdir("exempted-paths-git");
+    let git = dir.join("git");
+    fs::write(&git, "#!/bin/sh\necho \"$*\" >> calls\nexit 128\n").expect("git shim");
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).expect("executable");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nrespect_gitignore = false\n\n[[rules.path_refs]]\nid = 'paths'\n\
+         check_dirs = true\nignore_paths = ['ops/**']\n",
+    )
+    .expect("config");
+    fs::create_dir(dir.join("ops")).expect("create directory");
+    fs::write(dir.join("ops/run.sh"), "").expect("write file");
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").expect("PATH"));
+    let calls = dir.join("calls");
+    for (text, asks) in [("`ops/run.sh` `ops/`", false), ("`ops/gone.sh`", true)] {
+        fs::write(dir.join("a.md"), text).expect("write document");
+        stdout(&doclint_env(&dir, &["check"], &[("PATH", &path)]));
+        assert_eq!(calls.exists(), asks, "{text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn link_ignore_evidence_is_optional_and_batched_once_across_targets() {
     use std::os::unix::fs::PermissionsExt;
     let dir = workdir("link-git-batch");
@@ -1181,7 +1206,9 @@ fn check_lists_and_explains_without_linting() {
     fs::write(
         dir.join("doclint.toml"),
         "[[kinds]]\nname = 'legal'\nfiles = ['legal/**']\nscope = 'frozen'\n\n\
-         [[rules.pattern]]\nid = 'no-todo'\npattern = 'TODO'\n",
+         [[rules.pattern]]\nid = 'no-todo'\npattern = 'TODO'\n\n\
+         [[rules.path_refs]]\nid = 'paths'\n\n\
+         [[rules.path_refs]]\nid = 'exempt'\nignore_paths = ['ops/**']\n",
     )
     .expect("write config");
     fs::create_dir(dir.join("legal")).expect("create directory");
@@ -1214,6 +1241,8 @@ fn check_lists_and_explains_without_linting() {
         "  KND001   off (no kind declares `required_headings`)            runs on 0 file(s)",
         "  FRZ001   conditional (kinds: legal)                            not run without --diff-base",
         "  no-todo  on                                                    runs on 2 file(s)",
+        "  paths    on                                                    runs on 2 file(s)",
+        "  exempt   on                                                    runs on 2 file(s); a check counts what `ignore_paths` hides",
     ] {
         assert!(
             compact.lines().any(|row| row == line),

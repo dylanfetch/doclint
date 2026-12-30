@@ -2,7 +2,8 @@
 //!
 //! [`collect`] gathers the references of one document; [`settle`] then answers all of
 //! them with one existence check per distinct path and batched Git ignore queries only
-//! when a referenced path is missing, mismatched, or unreadable.
+//! when a referenced path is missing, mismatched, or unreadable. References that
+//! `ignore_paths` exempts are settled apart from the others, and only counted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -43,6 +44,25 @@ pub(super) struct Site<'a> {
     /// and from the `--flag=` or `@` before it in a command.
     written: &'a str,
     path: NamedPath,
+}
+
+/// What [`collect`] gathers for [`settle`].
+#[derive(Default)]
+pub(super) struct Gathered<'a> {
+    /// References to report when they name nothing.
+    sites: Vec<Site<'a>>,
+    /// References `ignore_paths` exempts, apart from those an inline exception covers.
+    exempted: Vec<Site<'a>>,
+    /// Further such references that climb out of their root, which no lookup can excuse.
+    exempted_escapes: usize,
+}
+
+impl Gathered<'_> {
+    pub(super) fn append(&mut self, mut other: Self) {
+        self.sites.append(&mut other.sites);
+        self.exempted.append(&mut other.exempted);
+        self.exempted_escapes += other.exempted_escapes;
+    }
 }
 
 /// A path inside the lint root that a reference names.
@@ -178,31 +198,42 @@ fn references<'a>(ctx: &DocContext<'a>, rule: &'a PathRefsRule) -> Vec<Written<'
     references.collect()
 }
 
-/// Gathers the references of one document that `ignore_paths` does not exempt.
+/// Gathers the references of one document, those `ignore_paths` exempts apart from the
+/// others.
 ///
-/// A reference that climbs out of its root is reported here, before any Git or disk
-/// query; every other reference becomes a [`Site`].
+/// A reference that climbs out of its root is reported or counted here, before any Git or
+/// disk query; every other reference becomes a [`Site`]. An exempted reference is dropped
+/// when an inline exception would hide its finding anyway.
 pub(super) fn collect<'a>(
     ctx: &DocContext<'a>,
     rule: &'a PathRefsRule,
-    sites: &mut Vec<Site<'a>>,
+    gathered: &mut Gathered<'a>,
     findings: &mut Vec<Finding>,
 ) {
     let (source, parsed) = (ctx.doc.source.as_str(), &ctx.doc.parsed);
     for found in references(ctx, rule) {
-        if rule.ignore_paths.is_match_str(exemptible(found.text)) {
-            continue;
-        }
         let written = found.text;
         let position = parsed.line_index.position(source, found.offset);
+        let is_exempted = rule.ignore_paths.is_match_str(exemptible(written));
+        if is_exempted && ctx.doc.excuses(rule.header.id.as_str(), position) {
+            continue;
+        }
         match found.reference {
-            Reference::Path(path) => sites.push(Site {
-                rule,
-                file: ctx.path,
-                position,
-                written,
-                path,
-            }),
+            Reference::Path(path) => {
+                let sites = if is_exempted {
+                    &mut gathered.exempted
+                } else {
+                    &mut gathered.sites
+                };
+                sites.push(Site {
+                    rule,
+                    file: ctx.path,
+                    position,
+                    written,
+                    path,
+                });
+            }
+            Reference::Escapes(_) if is_exempted => gathered.exempted_escapes += 1,
             Reference::Escapes(root) => {
                 let (out_of, stay) = match root {
                     Some(root) => (format!("`{root}`"), format!("inside `{root}`")),
@@ -488,8 +519,59 @@ fn starts_at_lint_root(path: &str) -> bool {
     !(rooted_elsewhere || host_like || path.starts_with("path/to/"))
 }
 
-/// Reports the gathered references that name nothing, or a file where a directory is
-/// spelled.
+/// Reports the gathered references that are defective, and returns how many more would be
+/// reported if `ignore_paths` did not exempt them.
+///
+/// The two are looked up apart, so an exempted reference never fails a run.
+pub(super) fn settle(
+    policy: &CompiledPolicy,
+    index: &PathIndex,
+    gathered: &Gathered<'_>,
+    findings: &mut Vec<Finding>,
+) -> Result<usize, WorkspaceError> {
+    report(policy, index, &gathered.sites, findings)?;
+    Ok(gathered.exempted_escapes + count_exempted(index, &gathered.exempted))
+}
+
+/// How many of the `exempted` sites name nothing, or a file where a directory is spelled.
+///
+/// A site the disk or Git cannot answer for is not counted. Git is asked only about paths
+/// that are missing or mismatched.
+fn count_exempted<'a>(index: &'a PathIndex, exempted: &'a [Site<'a>]) -> usize {
+    let mut first_dirs = FirstDirs::default();
+    let is_reference =
+        |site: &&'a Site<'a>| matches!(first_dirs.is_reference(index, &site.path), Ok(true));
+    let mut lookup = Lookup::new(index, exempted.iter().filter(is_reference).collect());
+    // One unreadable path would fail the Git query for all.
+    let unknown = &lookup.unknown;
+    let is_known = |site: &&Site<'_>| !site.places().any(|place| unknown.contains_key(place));
+    lookup.sites.retain(is_known);
+
+    #[cfg(feature = "native")]
+    if let Some(root) = index.disk_root() {
+        let queries: Vec<IgnoreQuery> = lookup.queries().into_iter().collect();
+        if queries.is_empty() {
+            return 0;
+        }
+        let Ok(git) = GitContext::discover(root) else {
+            return 0;
+        };
+        let mut checker = git.as_ref().map(GitContext::ignore_checker);
+        if let Some(checker) = &mut checker
+            && checker.classify(&queries).is_err()
+        {
+            return 0;
+        }
+        return lookup.count_defects(|path, as_dir| {
+            checker
+                .as_ref()
+                .is_some_and(|checker| checker.is_ignored(path, as_dir))
+        });
+    }
+    lookup.count_defects(|_, _| false)
+}
+
+/// Reports the `sites` that name nothing, or a file where a directory is spelled.
 ///
 /// Distinct failing, mismatched, or unreadable targets — plus trailing-slash directory
 /// spellings where a reference may name a directory, and a bounded initial slice of moved
@@ -500,7 +582,7 @@ fn starts_at_lint_root(path: &str) -> bool {
 /// reuse the same `gitlinks` snapshot until every remedy is complete. Outside a Git work
 /// tree every path is checked and every candidate stands. Only a confirmed absence is a
 /// finding; a failed Git or disk query is an error.
-pub(super) fn settle(
+fn report(
     policy: &CompiledPolicy,
     index: &PathIndex,
     sites: &[Site<'_>],
@@ -554,43 +636,31 @@ fn report_sites(
     offered: impl Fn(&RepoPath) -> bool + Copy,
 ) -> Result<(), WorkspaceError> {
     let nowhere = MovedCandidates::default();
-    for site in &survey.sites {
-        let (written, target, spelling) = (site.written, &site.path.target, site.path.spelling);
-        let kind = survey.kinds.get(target).copied();
-        if kind.is_some_and(|kind| spelling.accepts(kind)) {
-            continue;
-        }
-        if site.places().any(|place| {
-            is_ignored(place, false) || (site.may_be_directory() && is_ignored(place, true))
-        }) {
-            continue;
-        }
-        if let Some(unknown) = site.places().find_map(|place| survey.unknown.remove(place)) {
-            return Err(unknown);
-        }
-        // A file beside the document, spelled as a directory, is what the text means.
-        let beside = site.path.beside.as_ref();
-        let file_beside = beside.filter(|place| survey.kinds.get(place) == Some(&PathKind::File));
-        let (target, kind) = match (kind, file_beside) {
-            (Some(PathKind::Missing), Some(place)) => (place, Some(PathKind::File)),
-            _ => (target, kind),
+    for site in &survey.lookup.sites {
+        let written = site.written;
+        let (defect, target) = match survey.lookup.defect(site, &is_ignored) {
+            Answer::Fine => continue,
+            Answer::Defective(defect, target) => (defect, target),
+            Answer::Unknown(place) => match survey.lookup.unknown.remove(place) {
+                Some(err) => return Err(err),
+                None => continue,
+            },
         };
-        let (problem, mut remedy) = match (kind, spelling) {
-            (Some(PathKind::Missing), Spelling::Directory) => (
+        let (problem, mut remedy) = match defect {
+            Defect::Missing if site.path.spelling == Spelling::Directory => (
                 "does not exist",
                 format!("fix the path, or create the directory `{target}`"),
             ),
-            (Some(PathKind::Missing), _) => {
+            Defect::Missing => {
                 let moved = survey.moved.get(target).unwrap_or(&nowhere);
                 ("does not exist", moved.path_ref_remedy(target, offered))
             }
-            (Some(PathKind::File), Spelling::Directory) => (
+            Defect::NotADirectory => (
                 "is a file, not a directory",
                 "drop the trailing `/`, or name the directory".to_owned(),
             ),
-            _ => continue,
         };
-        if kind == Some(PathKind::Missing)
+        if defect == Defect::Missing
             && let Some(entry) = mappings.entry_for(site)
         {
             let or = if remedy.ends_with('?') { " Or" } else { ", or" };
@@ -668,38 +738,38 @@ impl FirstDirs {
     }
 }
 
-/// What the index and the disk say about the gathered sites: everything [`settle`]
-/// learns before it asks Git.
-struct Survey<'a> {
-    /// The sites that are references: all but those that need an existing first
-    /// directory and have none.
+/// Why a reference is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Defect {
+    /// It names nothing.
+    Missing,
+    /// It names a file and is spelled as a directory.
+    NotADirectory,
+}
+
+/// Whether a reference is reported.
+enum Answer<'a> {
+    Fine,
+    /// The defect, and the place the reference means.
+    Defective(Defect, &'a RepoPath),
+    /// The disk could not say what this place names.
+    Unknown(&'a RepoPath),
+}
+
+/// What the index and the disk say about some sites, before Git is asked.
+struct Lookup<'a> {
+    /// The sites, except those that fit beside their document.
     sites: Vec<&'a Site<'a>>,
     /// What each distinct target names.
     kinds: BTreeMap<&'a RepoPath, PathKind>,
-    /// Targets whose existence could not be determined. One fails the run unless Git
-    /// ignores it.
+    /// Targets whose existence could not be determined.
     unknown: BTreeMap<&'a RepoPath, WorkspaceError>,
-    /// Where each missing target that may be a file could have moved to.
-    moved: BTreeMap<&'a RepoPath, MovedCandidates<'a>>,
 }
 
-impl<'a> Survey<'a> {
-    /// Looks up each distinct first directory and each distinct target once, and gathers
-    /// the candidates of every missing file.
-    ///
-    /// Fails when the disk cannot say whether a first directory exists, and no other place
-    /// the reference may start from has one.
-    fn new(index: &'a PathIndex, gathered: &'a [Site<'a>]) -> Result<Self, WorkspaceError> {
-        let mut first_dirs = FirstDirs::default();
-        let mut sites = Vec::with_capacity(gathered.len());
-        for site in gathered {
-            if first_dirs.is_reference(index, &site.path)? {
-                sites.push(site);
-            }
-        }
-
+impl<'a> Lookup<'a> {
+    /// Looks up each distinct target of `sites`, which must all be references, once.
+    fn new(index: &PathIndex, mut sites: Vec<&'a Site<'a>>) -> Self {
         let (mut kinds, mut unknown) = (BTreeMap::new(), BTreeMap::new());
-        let mut missing_files: BTreeSet<&'a RepoPath> = BTreeSet::new();
         for site in &sites {
             for place in site.places() {
                 if !kinds.contains_key(place) && !unknown.contains_key(place) {
@@ -719,11 +789,112 @@ impl<'a> Survey<'a> {
             let beside = site.path.beside.as_ref().and_then(|place| kinds.get(place));
             !beside.is_some_and(|&kind| site.path.spelling.accepts(kind))
         });
-        for site in &sites {
+        Self {
+            sites,
+            kinds,
+            unknown,
+        }
+    }
+
+    /// Whether `site` is reported, given what Git ignores: a path, or with `true` the same
+    /// path as a directory.
+    fn defect<'s>(
+        &self,
+        site: &'s Site<'_>,
+        is_ignored: &impl Fn(&RepoPath, bool) -> bool,
+    ) -> Answer<'s> {
+        let (target, spelling) = (&site.path.target, site.path.spelling);
+        let kind = self.kinds.get(target).copied();
+        if kind.is_some_and(|kind| spelling.accepts(kind)) {
+            return Answer::Fine;
+        }
+        if site.places().any(|place| {
+            is_ignored(place, false) || (site.may_be_directory() && is_ignored(place, true))
+        }) {
+            return Answer::Fine;
+        }
+        let mut places = site.places();
+        if let Some(place) = places.find(|place| self.unknown.contains_key(place)) {
+            return Answer::Unknown(place);
+        }
+        // A file beside the document, spelled as a directory, is what the text means.
+        let beside = site.path.beside.as_ref();
+        let file_beside = beside.filter(|place| self.kinds.get(place) == Some(&PathKind::File));
+        match (kind, file_beside) {
+            (Some(PathKind::Missing), Some(place)) => {
+                Answer::Defective(Defect::NotADirectory, place)
+            }
+            (Some(PathKind::Missing), None) => Answer::Defective(Defect::Missing, target),
+            _ => Answer::Defective(Defect::NotADirectory, target),
+        }
+    }
+
+    fn count_defects(&self, is_ignored: impl Fn(&RepoPath, bool) -> bool) -> usize {
+        let is_defective =
+            |site: &&&Site<'_>| matches!(self.defect(site, &is_ignored), Answer::Defective(..));
+        self.sites.iter().filter(is_defective).count()
+    }
+
+    /// `true` when Git ignore status can change whether `site` emits a finding or error.
+    #[cfg(feature = "native")]
+    fn site_needs_git(&self, site: &Site<'_>) -> bool {
+        let kind = self.kinds.get(&site.path.target);
+        kind.is_none_or(|&kind| !site.path.spelling.accepts(kind))
+    }
+
+    /// Every failing, mismatched, or unreadable target, with its trailing-slash spelling
+    /// where it may be a directory.
+    #[cfg(feature = "native")]
+    fn queries(&self) -> BTreeSet<IgnoreQuery> {
+        let mut asked = BTreeSet::new();
+        for site in &self.sites {
+            if !self.site_needs_git(site) {
+                continue;
+            }
+            for place in site.places() {
+                asked.insert(IgnoreQuery::path(place.clone()));
+                if site.may_be_directory() {
+                    asked.insert(IgnoreQuery::dir(place.clone()));
+                }
+            }
+        }
+        asked
+    }
+}
+
+/// Everything [`report`] learns about its sites before it asks Git.
+struct Survey<'a> {
+    /// The sites that are references: all but those that need an existing first
+    /// directory and have none. An unknown target fails the run unless Git ignores it.
+    lookup: Lookup<'a>,
+    /// Where each missing target that may be a file could have moved to.
+    moved: BTreeMap<&'a RepoPath, MovedCandidates<'a>>,
+}
+
+impl<'a> Survey<'a> {
+    /// Looks up each distinct first directory and each distinct target once, and gathers
+    /// the candidates of every missing file.
+    ///
+    /// Fails when the disk cannot say whether a first directory exists, and no other place
+    /// the reference may start from has one.
+    fn new(index: &'a PathIndex, gathered: &'a [Site<'a>]) -> Result<Self, WorkspaceError> {
+        let mut first_dirs = FirstDirs::default();
+        let mut sites = Vec::with_capacity(gathered.len());
+        for site in gathered {
+            if first_dirs.is_reference(index, &site.path)? {
+                sites.push(site);
+            }
+        }
+
+        let lookup = Lookup::new(index, sites);
+        let mut missing_files: BTreeSet<&'a RepoPath> = BTreeSet::new();
+        for site in &lookup.sites {
             let NamedPath {
                 target, spelling, ..
             } = &site.path;
-            if kinds.get(target) == Some(&PathKind::Missing) && *spelling != Spelling::Directory {
+            if lookup.kinds.get(target) == Some(&PathKind::Missing)
+                && *spelling != Spelling::Directory
+            {
                 missing_files.insert(target);
             }
         }
@@ -738,19 +909,7 @@ impl<'a> Survey<'a> {
             })
             .into_iter()
             .collect();
-        Ok(Self {
-            sites,
-            kinds,
-            unknown,
-            moved,
-        })
-    }
-
-    /// `true` when Git ignore status can change whether `site` emits a finding or error.
-    #[cfg(feature = "native")]
-    fn site_needs_git(&self, site: &Site<'_>) -> bool {
-        let kind = self.kinds.get(&site.path.target);
-        kind.is_none_or(|&kind| !site.path.spelling.accepts(kind))
+        Ok(Self { lookup, moved })
     }
 
     /// The initial deduplicated ignore batch: every failing, mismatched, or unreadable
@@ -758,18 +917,7 @@ impl<'a> Survey<'a> {
     /// [`INITIAL_CANDIDATE_BATCH`] candidates for each missing file.
     #[cfg(feature = "native")]
     fn initial_queries(&self) -> Vec<IgnoreQuery> {
-        let mut asked: BTreeSet<IgnoreQuery> = BTreeSet::new();
-        for site in &self.sites {
-            if !self.site_needs_git(site) {
-                continue;
-            }
-            for place in site.places() {
-                asked.insert(IgnoreQuery::path(place.clone()));
-                if site.may_be_directory() {
-                    asked.insert(IgnoreQuery::dir(place.clone()));
-                }
-            }
-        }
+        let mut asked = self.lookup.queries();
         for candidates in self.moved.values() {
             let initial = if candidates.same_name().is_empty() {
                 candidates.similar_stem().unwrap_or(&[])
@@ -795,9 +943,9 @@ impl<'a> Survey<'a> {
         checker: &IgnoreChecker<'_>,
     ) -> Vec<IgnoreQuery> {
         let mut active_missing: BTreeSet<&'a RepoPath> = BTreeSet::new();
-        for site in &self.sites {
+        for site in &self.lookup.sites {
             if site.path.spelling == Spelling::Directory
-                || self.kinds.get(&site.path.target) != Some(&PathKind::Missing)
+                || self.lookup.kinds.get(&site.path.target) != Some(&PathKind::Missing)
             {
                 continue;
             }
@@ -1028,7 +1176,7 @@ mod tests {
         let Some(CustomRule::PathRefs(rule)) = policy.custom_rules.first() else {
             panic!("expected a path_refs rule");
         };
-        // Whether `collect` keeps `written` as a site or reports it as an escape.
+        // Whether `collect` gathers `written` to report it, or only to count it.
         let collected = |written: &str| {
             let tree = TempTree::new("path-refs-ignored");
             tree.write("a.md", format!("`{written}`\n"));
@@ -1038,13 +1186,14 @@ mod tests {
             let index = PathIndex::new(tree.path(), inventory, BTreeSet::new());
             let docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
             let target = docs.targets().next().expect("one document");
-            let (mut sites, mut findings) = (Vec::new(), Vec::new());
+            let (mut gathered, mut findings) = (Gathered::default(), Vec::new());
             let ctx = DocContext::new(&policy, &index, &docs, target);
-            collect(&ctx, rule, &mut sites, &mut findings);
-            match (sites.as_slice(), findings.len()) {
-                ([], 0) => "-".to_owned(),
-                ([], 1) => "escapes".to_owned(),
-                ([site], 0) => site.path.target.to_string(),
+            collect(&ctx, rule, &mut gathered, &mut findings);
+            let exempted = gathered.exempted.len() + gathered.exempted_escapes;
+            match (gathered.sites.as_slice(), findings.len(), exempted) {
+                ([], 0, 1) => "-".to_owned(),
+                ([], 1, 0) => "escapes".to_owned(),
+                ([site], 0, 0) => site.path.target.to_string(),
                 _ => panic!("one reference gives one result: `{written}`"),
             }
         };
@@ -1093,7 +1242,11 @@ mod tests {
             })
             .collect();
         let survey = Survey::new(&index, &sites).expect("survey");
-        let kept = survey.sites.iter().map(|site| site.written.to_owned());
+        let kept = survey
+            .lookup
+            .sites
+            .iter()
+            .map(|site| site.written.to_owned());
         let asked = survey.initial_queries().into_iter().map(|query| {
             let slash = if query.as_dir { "/" } else { "" };
             format!("{}{slash}", query.path)

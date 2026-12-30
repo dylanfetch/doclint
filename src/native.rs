@@ -749,6 +749,7 @@ pub(crate) fn collect_findings(
         findings,
         excused: checked.excused,
         skipped_links: checked.skipped_links,
+        exempted_paths: checked.exempted_paths,
         // Only `run` knows whether the caller opted in.
         skipped_semantic_rules: 0,
         #[cfg(feature = "semantic")]
@@ -846,6 +847,9 @@ struct RuleRow<'a> {
     /// changed frozen paths; for a registry rule, the indexes this run evaluates it on;
     /// for a semantic rule that follows links, also the unchanged documents it reads.
     files: usize,
+    /// Whether the rule has `ignore_paths`, whose effect only a check can count.
+    #[serde(skip)]
+    exempts_paths: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     paths: Option<Vec<&'a RepoPath>>,
 }
@@ -957,6 +961,8 @@ impl<'a> Explanation<'a> {
                 info,
                 execution,
                 files,
+                exempts_paths: matches!(custom, Some(CustomRule::PathRefs(rule))
+                    if !rule.ignore_paths.patterns().is_empty()),
                 paths,
             }
         });
@@ -1039,7 +1045,15 @@ impl<'a> Explanation<'a> {
                 }
             };
             let id = row.info.id.as_str();
-            let _ = writeln!(out, "  {id:<id_width$}  {state:<state_width$}  {execution}");
+            let hint = if row.exempts_paths {
+                "; a check counts what `ignore_paths` hides"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  {id:<id_width$}  {state:<state_width$}  {execution}{hint}"
+            );
             listed(&mut out, row.paths.as_ref());
         }
         out

@@ -19,6 +19,15 @@ fn try_lint(
     config: &str,
     diff_base: Option<&str>,
 ) -> Result<Vec<String>, CheckError> {
+    try_count(tree, config, diff_base).map(|(findings, _)| findings)
+}
+
+/// The findings, and how many references only `ignore_paths` kept from being reported.
+fn try_count(
+    tree: &TempTree,
+    config: &str,
+    diff_base: Option<&str>,
+) -> Result<(Vec<String>, usize), CheckError> {
     let policy = CompiledPolicy::compile(config, tree.path()).expect("valid config");
     let request = SelectionRequest {
         files: &[],
@@ -45,7 +54,8 @@ fn try_lint(
             (&finding.code, finding.location_display(), &finding.identity);
         format!("{code} {location} {identity} => {}", finding.remedy)
     };
-    Ok(collected.findings.iter().map(line).collect())
+    let findings = collected.findings.iter().map(line).collect();
+    Ok((findings, collected.exempted_paths))
 }
 
 fn custom_severity(policy: &CompiledPolicy, id: &str) -> Severity {

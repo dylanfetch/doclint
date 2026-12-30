@@ -52,6 +52,7 @@ TEXT_VERDICT_RE = re.compile(
     r"verdict:\s+(\w+)\s+\((?:\d+\s+files?,\s+)?(\d+)\s+errors?,\s+(\d+)\s+warnings?"
     r"(?:,\s+(\d+)\s+excused)?"
     r"(?:,\s+(\d+)\s+links?\s+skipped)?"
+    r"(?:,\s+(\d+)\s+paths?\s+exempted)?"
     r"(?:,\s+(\d+)\s+semantic\s+rules?\s+skipped)?\)"
 )
 
@@ -172,6 +173,7 @@ def classify_outcome(
         "warnings": None,
         "excused": None,
         "skipped_links": None,
+        "exempted_paths": None,
         "skipped_semantic_rules": None,
     }
 
@@ -192,6 +194,7 @@ def classify_outcome(
                     # doclint leaves these counts out at zero.
                     out["excused"] = parsed.get("excused", 0)
                     out["skipped_links"] = parsed.get("skipped_links", 0)
+                    out["exempted_paths"] = parsed.get("exempted_paths", 0)
                     out["skipped_semantic_rules"] = parsed.get("skipped_semantic_rules", 0)
                     return out
             except json.JSONDecodeError:
@@ -204,7 +207,8 @@ def classify_outcome(
             out["warnings"] = int(match.group(3))
             out["excused"] = int(match.group(4) or 0)
             out["skipped_links"] = int(match.group(5) or 0)
-            out["skipped_semantic_rules"] = int(match.group(6) or 0)
+            out["exempted_paths"] = int(match.group(6) or 0)
+            out["skipped_semantic_rules"] = int(match.group(7) or 0)
             return out
 
     if returncode != 0 and stderr_text.strip():

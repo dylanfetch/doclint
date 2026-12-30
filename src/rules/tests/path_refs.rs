@@ -1,7 +1,7 @@
 //! `[[rules.path_refs]]`: words of a command line, and remedies that name a
 //! `prefix_roots` entry.
 
-use super::{NONE, lint, memory_report};
+use super::{NONE, lint, memory_report, try_count, try_lint};
 use crate::testutil::TempTree;
 
 /// `line:column path` of every finding, for a tree with one document `docs/a.md`.
@@ -240,4 +240,115 @@ fn a_snapshot_names_the_entry_too() {
         remedies[0].ends_with("`\"guide\" = \"docs/guide\"`"),
         "{remedies:?}"
     );
+}
+
+/// The findings, and how many references only `ignore_paths` kept from being reported.
+fn counted(tree: &TempTree, config: &str) -> (Vec<String>, usize) {
+    try_count(tree, config, None).expect("check")
+}
+
+/// A `path_refs` rule that exempts `glob`, then `keys`.
+fn exempting(glob: &str, keys: &str) -> String {
+    format!(
+        "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\nignore_paths = ['{glob}']\n{keys}\n"
+    )
+}
+
+#[test]
+fn exempted_references_are_counted_when_the_rule_would_report_them() {
+    let tree = TempTree::repo("rules-path-refs-exempted");
+    tree.write(".gitignore", "/scripts/out/\n/scripts/cache\n");
+    for file in ["scripts/real.sh", "scripts/cache", "docs/scripts/beside.sh"] {
+        tree.write(file, "");
+    }
+    let all = exempting("**", "fenced_flags = ['bash']\ndoc_relative = true");
+    for (text, expected) in [
+        ("`scripts/gone0.sh`", 1),
+        ("`scripts/gone.sh:12` and `scripts/gone.sh`", 2),
+        // A file spelled as a directory, from the root and beside the document.
+        ("`scripts/real.sh/`", 1),
+        ("`scripts/beside.sh/`", 1),
+        ("`../../out/x.sh`", 1),
+        (
+            "```bash\nrun scripts/a.sh --in=scripts/b.sh @scripts/c.sh\n```",
+            3,
+        ),
+        // What the rule would not report either.
+        ("`scripts/real.sh` `scripts/` `scripts/beside.sh`", 0),
+        ("`scripts/out/x.sh` `scripts/cache/`", 0),
+        ("`origin/main`", 0),
+        ("[`scripts/gone.sh`](../scripts/gone.sh)", 0),
+    ] {
+        tree.write("docs/a.md", format!("{text}\n"));
+        let (findings, exempted) = counted(&tree, &all);
+        assert_eq!(exempted, expected, "{text}");
+        // The same rule without the exemption reports exactly these.
+        let bare = all.replace("ignore_paths = ['**']\n", "");
+        let reported = lint(&tree, &bare).len() - findings.len();
+        assert_eq!(reported, expected, "{text}");
+    }
+
+    tree.write("docs/a.md", "`scripts/gone.sh` `docs/gone.md`\n");
+    let one = exempting("scripts/**", "");
+    let (findings, exempted) = counted(&tree, &one);
+    assert_eq!((findings.len(), exempted), (1, 1), "{findings:?}");
+    // Each rule that would report the reference counts it.
+    let two = format!("{one}{}", one.replace("'paths'", "'more'"));
+    assert_eq!(counted(&tree, &two).1, 2);
+}
+
+#[test]
+fn an_exempted_reference_under_an_inline_exception_is_not_counted() {
+    let tree = TempTree::new("rules-path-refs-exempted-excused");
+    let config = exempting("**", "");
+    for written in ["scripts/gone.sh", "../out/x.sh"] {
+        let write = |rule: &str| {
+            tree.write("scripts/real.sh", "");
+            let comment = format!("<!-- doclint-disable-next-line {rule} -- moved -->");
+            tree.write("a.md", format!("{comment}\n`{written}`\n"));
+        };
+        write("paths");
+        let (findings, exempted) = counted(&tree, &config);
+        assert_eq!(exempted, 0, "`{written}`");
+        // The exemption already hides the finding, so the exception stays unused.
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].starts_with("EXC001 a.md:1:1 "), "{findings:?}");
+        // An exception for another rule covers nothing here.
+        write("LNK001");
+        assert_eq!(counted(&tree, &config).1, 1, "`{written}`");
+    }
+}
+
+#[test]
+fn a_failed_git_query_leaves_only_the_lookups_uncounted() {
+    // Git finds no repository behind the pointer.
+    let lost = TempTree::new("rules-path-refs-exempted-lost-git");
+    lost.write(".git", "gitdir: nowhere\n");
+    // Git finds the repository, and then cannot classify any path.
+    let corrupt = TempTree::repo("rules-path-refs-exempted-corrupt-index");
+    corrupt.write(".git/index", "corrupt");
+    let settings = "[settings]\nrespect_gitignore = false\n";
+    let config = format!("{settings}{}", exempting("**", ""));
+    for tree in [lost, corrupt] {
+        tree.write("scripts/real.sh", "");
+        tree.write("a.md", "`scripts/gone.sh` `../out/x.sh`\n");
+        assert_eq!(counted(&tree, &config), (Vec::new(), 1));
+        // The same failure still stops a run for a reference that is not exempt.
+        let bare = config.replace("ignore_paths = ['**']\n", "");
+        assert!(try_lint(&tree, &bare, None).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exempted_path_that_cannot_be_read_is_not_counted() {
+    let tree = TempTree::repo("rules-path-refs-exempted-unreadable");
+    // A symbolic link to itself cannot be followed, whoever runs the test.
+    std::os::unix::fs::symlink("loop", tree.path().join("loop")).expect("symlink");
+    tree.write("scripts/real.sh", "");
+    tree.write("a.md", "`loop/x.sh` `loop/x` `scripts/gone.sh`\n");
+    let config = exempting("**", "");
+    assert_eq!(counted(&tree, &config), (Vec::new(), 1));
+    let bare = config.replace("ignore_paths = ['**']\n", "");
+    assert!(try_lint(&tree, &bare, None).is_err());
 }

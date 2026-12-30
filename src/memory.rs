@@ -56,6 +56,7 @@ pub fn check_memory(
         findings: checked.findings,
         excused: checked.excused,
         skipped_links: checked.skipped_links,
+        exempted_paths: checked.exempted_paths,
         // A snapshot check has no Tier 3 to opt into.
         skipped_semantic_rules: 0,
         #[cfg(feature = "semantic")]
