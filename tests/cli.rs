@@ -2540,8 +2540,12 @@ fn a_semantic_run_never_uses_a_cache_behind_a_link() {
 
     const CACHE: &str = ".doclint/cache/decisions.jsonl";
     let outside = workdir("semantic-cache-target");
-    // The second text would be cut as a torn record if the cache were written.
-    for (name, text) in [("whole", "{}\n"), ("torn", "first\nno final newline")] {
+    // A usable cache without these decisions: a run that opened it would send, then append
+    // to it, and would first cut the torn record.
+    let digest = "a".repeat(64);
+    let whole = format!("{{\"v\":1,\"inference_sha256\":\"{digest}\",\"noul\":0.5}}\n");
+    let torn = format!("{whole}no final newline");
+    for (name, text) in [("whole", &whole), ("torn", &torn)] {
         for link in [".doclint", ".doclint/cache", CACHE] {
             let slug = format!("semantic-cache-{name}-{}", link.matches('/').count());
             let dir = semantic_dir(&slug, &enabled_config());
@@ -2557,7 +2561,9 @@ fn a_semantic_run_never_uses_a_cache_behind_a_link() {
             fs::write(&file, text).expect("write outside file");
             symlink(&target, &link).expect("create link");
 
-            let (idle, origin) = listener();
+            let answers = [Reply::json(DECIDERS), verdict("0.9"), verdict("0.1")];
+            let server = MockServer::start(answers.into());
+            let origin = server.origin();
             let rubric = ["lint-rubric", "--rule", "tone", "--pass", "good.md"];
             let rubric = [&rubric[..], &["--fail", "bad.md", "--endpoint", &origin]].concat();
             for run in [
@@ -2568,8 +2574,8 @@ fn a_semantic_run_never_uses_a_cache_behind_a_link() {
                 let err = failure(&run);
                 assert!(err.contains("is a symbolic link"), "{slug} → {err}");
             }
-            assert_untouched(&idle);
-            assert_eq!(fs::read_to_string(&file).expect("outside file"), text);
+            assert_eq!(server.requests().len(), 0);
+            assert_eq!(&fs::read_to_string(&file).expect("outside file"), text);
         }
     }
 }

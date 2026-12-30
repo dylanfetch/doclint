@@ -281,11 +281,7 @@ pub(crate) fn active_rules<'a>(
         };
         let model = require_model("--semantic", policy, execution, rule)?;
         if semantic_execution(rule, true, has_diff_base) == Execution::Runs {
-            rules.push(ActiveRule {
-                custom,
-                rule,
-                model,
-            });
+            rules.extend(ActiveRule::new(custom, model));
         }
     }
     Ok(rules)
@@ -498,11 +494,7 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
     require_directory(root, "`--pass PATH` or `--fail PATH`")?;
     let policy = CompiledPolicy::load(root, options.config.as_deref())?;
     let (custom, rule) = rubric::find_rule(&policy, &options.rule)?;
-    let active = ActiveRule {
-        custom,
-        rule,
-        model: require_model("lint-rubric", &policy, &execution, rule)?,
-    };
+    let model = require_model("lint-rubric", &policy, &execution, rule)?;
     let setup = execution.setup(&policy.semantic);
     let cases = rubric::labels(&options.pass, &options.fail)?;
     let diff_base = options.diff_base.as_deref();
@@ -527,7 +519,7 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
         std::mem::take(&mut selection.unresolved),
     );
     let mut docs = LoadedDocs::load(&selection, &index, &policy)?;
-    let rules = vec![active];
+    let rules = ActiveRule::new(custom, model).into_iter().collect();
     let context = Context::load(
         root, &policy, &selection, &index, &mut docs, rules, diff_base,
     )?;

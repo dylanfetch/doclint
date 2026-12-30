@@ -116,10 +116,30 @@ impl Input<'_> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ActiveRule<'a> {
     /// The rule as rule selection sees it.
-    pub custom: &'a CustomRule,
-    /// The same rule, as the semantic rule it is.
-    pub rule: &'a SemanticRule,
-    pub model: &'a ModelId,
+    custom: &'a CustomRule,
+    /// The semantic rule inside `custom`.
+    rule: &'a SemanticRule,
+    model: &'a ModelId,
+}
+
+impl<'a> ActiveRule<'a> {
+    /// Pairs `custom` with its model; `None` for a rule of another family.
+    pub(crate) const fn new(custom: &'a CustomRule, model: &'a ModelId) -> Option<Self> {
+        match custom {
+            CustomRule::Semantic(rule) => Some(Self {
+                custom,
+                rule,
+                model,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Model that judges the items of the rule.
+    #[cfg(test)]
+    pub(crate) const fn model(&self) -> &'a ModelId {
+        self.model
+    }
 }
 
 /// One unit of Tier 3 work: an input for the model and where its finding lands.

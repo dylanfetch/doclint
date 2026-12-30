@@ -14,12 +14,15 @@ use crate::testutil::{MockServer, Reply, TempTree};
 use crate::workspace::{Selection, SelectionRequest};
 
 /// Free without a context length; priced per token with a 1000-token window, so one
-/// request reserves 1000 × 0.000001 + 1000 × 0.000002 + 0.0001 = 0.0031 USD; and three
+/// request reserves 1000 × 0.000001 + 1000 × 0.000002 + 0.0001 = 0.0031 USD, under two IDs; and three
 /// models whose prices cannot bound a request.
 const CATALOG: &str = r#"{"data":[
     {"id":"local/free","architecture":{"output_modalities":["decisions"]},
      "pricing":{"prompt":"0","completion":"0"}},
     {"id":"local/paid","context_length":1000,"architecture":{"output_modalities":["decisions"]},
+     "pricing":{"prompt":"0.000001","completion":"0.000002","request":"0.0001"}},
+    {"id":"local/paid-too","context_length":1000,
+     "architecture":{"output_modalities":["decisions"]},
      "pricing":{"prompt":"0.000001","completion":"0.000002","request":"0.0001"}},
     {"id":"local/unbounded","architecture":{"output_modalities":["decisions"]},
      "pricing":{"prompt":"0.000001","completion":"0"}},
@@ -1084,7 +1087,7 @@ fn a_flag_wins_over_the_rule_which_wins_over_the_settings() {
         let policy = crate::config::compile_for_test(config).expect("config");
         let flags = ExecutionFlags::parse(flag, None, None).expect("flags");
         let active = active_rules(&policy, &flags, false).expect("models");
-        active.iter().map(|it| it.model.to_string()).collect()
+        active.iter().map(|it| it.model().to_string()).collect()
     };
     let config = settings.to_owned() + &rules;
     assert_eq!(models(&config, None), ["local/own", "local/default"]);
@@ -1112,13 +1115,13 @@ fn a_flag_wins_over_the_rule_which_wins_over_the_settings() {
 #[test]
 fn rules_with_different_models_share_one_catalog_read_and_one_cap() {
     // One paid request costs 0.000112 and reserves 0.0031, so 0.0032 covers one of them
-    // and leaves too little for another, whichever model asks.
+    // and leaves too little for the first request of the other paid model.
     let tree = TempTree::new("sem-two-models");
     tree.write("a.md", "One.\n");
     let config = "[settings.semantic]\nmodel = 'local/paid'\nmax_cost = '0.0032'\n\n".to_owned()
         + &rule("first", "")
         + &rule("free", "model = 'local/free'")
-        + &rule("last", "mode = 'linked_pair'");
+        + &rule("last", "mode = 'linked_pair'\nmodel = 'local/paid-too'");
     tree.write("b.md", "[a](a.md)\n");
     let server = server(vec![answer(0.1, None), answer(0.1, None)]);
     let execution = ExecutionFlags::parse(None, None, Some(&server.origin())).expect("flags");
