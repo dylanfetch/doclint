@@ -317,7 +317,7 @@ exclude = [
 pattern = '''(?imx)
   \b(?:was|were|has\ been|have\ been)\s+(?:\w+ly\s+)?(?:removed|retired|deleted|dropped|reverted|discontinued)\b
 | \b(?:is|are)\s+(?:now\s+)?(?:retired|discontinued)\b
-| \([^()\n]*\b(?:removed|retired|deleted|dropped|reverted|discontinued)\b[^()\n]*\)
+| \((?:removed|retired|deleted|dropped|reverted|discontinued)(?:\)|\s+(?:in|on|by|since|(?:\d{1,2}\s+)?(?:20\d\d|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?))\b)
 | ^[^.\n]{0,60}\bremoved\.?[ \t]*\|?$
 | \bno\ longer\s+(?:used|supported|needed|available|read|runs?)\b
 | \b(?:it|they|we|this|that|which|there)\s+used\ to\b
@@ -329,7 +329,7 @@ message = "this change says that something is gone"
 remedy = "Delete the sentence, so the page describes only what exists now; Git keeps the history. Keep it only if the user's message asks for a note about the removal, or the page is a changelog or upgrade notes."
 ```
 
-The removal patterns also match ordinary sentences, such as "the lock was removed by the job". On public repositories, about one hit in four was a real note, so expect to dismiss some. Leave out documents that describe the past, such as decision records, with `exclude`.
+The removal patterns also match ordinary sentences, such as "the lock was removed by the job". On public repositories, about half of the hits were real notes, and in some repositories almost none, so expect to dismiss some. Leave out documents that describe the past, such as decision records, with `exclude`.
 
 Some additions have no telling word: "Commit related changes together." is a new rule, and "There is no rival city." may be a removal note. A [semantic](#tier-3-semantic-checks) `diff` rule can judge those. It needs `--semantic`, a `--model`, and a budget, and its finding quotes the first lines the change adds.
 

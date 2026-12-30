@@ -247,3 +247,48 @@ fn the_readme_recipes_flag_seeded_text_and_pass_ordinary_text() {
     );
     CompiledPolicy::compile(recipes[1], tree.path()).expect("semantic recipes");
 }
+
+#[test]
+fn the_removal_recipe_reads_a_parenthesis_only_when_it_is_about_the_removal() {
+    let notes = [
+        "Export (retired)",
+        "Export (retired in May)",
+        "Export (removed in #28)",
+        "Export (removed in [#28](a.md))",
+        "Export (retired February 19, 2026)",
+        "Export (retired Feb. 19, 2026)",
+        "Export (retired 19 February 2026)",
+        "Export (removed 2026-02-19)",
+    ];
+    let ordinary = [
+        "Redirects (retired routes)",
+        "Checks (removed-page rule)",
+        "Uploads (dropped/pasted files)",
+        "Inputs (pages, redirect sources, retired routes)",
+        "Logo (metadata dropped; SVG refused)",
+        "Checks (links, anchors, and retired-term guards)",
+        "Field (deletedAt must be on or after 2026-01-01)",
+        "Checks (removed-page rule for the 2026 export)",
+        "File (dropped packets 2026-06-01.csv)",
+        "Code (removed decorators)",
+    ];
+    let tree = repo("new-text-removals", &[("a.md", "# Status\n")]);
+    let items: Vec<String> = notes
+        .iter()
+        .chain(&ordinary)
+        .map(|item| format!("- {item}\n"))
+        .collect();
+    tree.write("a.md", format!("# Status\n\n{}", items.concat()));
+    let expected: Vec<String> = notes
+        .iter()
+        .zip(3..)
+        .map(|(note, line)| {
+            let column = note.find('(').expect("parenthesis") + 3;
+            // A sentence ends after `Feb.`, and the note is still one finding.
+            let abbreviated = note.find("Feb.").map(|at| &note[..at + 4]);
+            let quoted = abbreviated.unwrap_or(note);
+            format!("removal-note a.md:{line}:{column} match:{quoted}")
+        })
+        .collect();
+    assert_eq!(found(&tree, recipes()[0]), expected);
+}
