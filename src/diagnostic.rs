@@ -591,6 +591,7 @@ impl Finding {
         self.identity.canonical()
     }
     /// Text that matched in the reported sentence, for a pattern rule with `only_new_text`.
+    /// `None` when only whitespace matched.
     pub fn matched(&self) -> Option<&str> {
         match &self.evidence {
             Some(Evidence::Matched(text)) => Some(text),
@@ -598,12 +599,12 @@ impl Finding {
         }
     }
     /// Decision score of a semantic finding, from `0.5` to `1`.
-    #[cfg(feature = "semantic")]
     pub fn score(&self) -> Option<f64> {
-        match &self.evidence {
-            Some(Evidence::Score(score)) => Some(score.get()),
-            _ => None,
+        #[cfg(feature = "semantic")]
+        if let Some(Evidence::Score(score)) = &self.evidence {
+            return Some(score.get());
         }
+        None
     }
 
     /// Starts a typed builder for a built-in rule, taking its code and default

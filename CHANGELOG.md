@@ -6,7 +6,7 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 
 ### New
 
-- **Findings about new text show what matched.** A finding of a `[[rules.pattern]]` rule with `only_new_text` has a `matched` line in text and a `matched` field in JSON, also with your own `message`. A sentence over 200 characters is quoted around the match instead of from its start.
+- **Findings about new text show what matched.** A finding of a `[[rules.pattern]]` rule with `only_new_text` has a `matched` line in text and a `matched` field in JSON, also with your own `message`, unless only whitespace matched. A sentence over 200 characters is quoted around the match instead of from its start.
 - **Semantic findings show their score**, as a `score` line in text and a number in JSON. A score near `0.5` is a close call. Verdicts and baselines do not change.
 - **Rust API:** `Finding::matched` and `Finding::score`.
 

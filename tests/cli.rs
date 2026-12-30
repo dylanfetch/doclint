@@ -1105,6 +1105,52 @@ fn a_rule_for_new_text_runs_only_with_a_diff_base() {
 }
 
 #[test]
+fn a_long_match_across_sentences_is_shortened_in_text_and_whole_in_json() {
+    let dir = workdir("check-new-text-long");
+    let config = "[[rules.pattern]]\nid = 'span'\npattern = 'begin.*finish'\n\
+                  only_new_text = true\nmessage = 'Mine.'\nremedy = 'Fix.'\n";
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    fs::write(dir.join("a.md"), "Text.\n").expect("write document");
+    git(&dir, &["init", "--quiet"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    let ends = format!("begin{}.", " one".repeat(20));
+    let starts = format!("{}finish", "Two ".repeat(20));
+    let first = format!("{}{ends}", "word ".repeat(52));
+    let second = format!("{starts}{}.", " tail".repeat(50));
+    fs::write(dir.join("a.md"), format!("{first} {second}\n")).expect("write document");
+
+    let since = ["check", "--diff-base", "HEAD"];
+    let quotes = [
+        format!("Mine: \"…{}\"", &first[first.len() - 200..]),
+        format!("Mine: \"{}…\"", &second[..200]),
+    ];
+    assert_eq!(
+        report(&doclint(&dir, &since), 1),
+        format!(
+            "error[span] a.md:1:261: {}\n  matched: {}…\n  remedy: Fix.\n\n\
+             error[span] a.md:1:{}: {}\n  matched: {}…\n  remedy: Fix.\n\n\
+             verdict: fail (1 file, 2 errors, 0 warnings)\n",
+            quotes[0],
+            &ends[..60],
+            first.len() + 2,
+            quotes[1],
+            &starts[..60],
+        )
+    );
+    let output = doclint(&dir, &[&since[..], &["--format", "json"]].concat());
+    let json: Value = serde_json::from_str(&report(&output, 1)).expect("report JSON");
+    for (finding, (quote, matched)) in [(&quotes[0], ends), (&quotes[1], starts)]
+        .into_iter()
+        .enumerate()
+        .map(|(at, expected)| (&json["findings"][at], expected))
+    {
+        assert_eq!(finding["message"], *quote);
+        assert_eq!(finding["matched"], matched);
+    }
+}
+
+#[test]
 fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     let dir = workdir("check-settings-baseline");
     let config = "[settings]\nbaseline = 'lint/accepted.txt'\n";
