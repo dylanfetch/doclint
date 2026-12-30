@@ -583,9 +583,6 @@ impl Calibration<'_> {
             }
         };
         rubric::check_targets(policy, &selection, self.custom, &mut cases, &mut problems);
-        if cases.is_empty() {
-            return Err(unusable(problems));
-        }
         let index = PathIndex::new(
             root,
             std::mem::take(&mut selection.inventory),
@@ -608,6 +605,7 @@ impl Calibration<'_> {
 
     /// Judges the cases of the case file at `path`.
     fn file(&self, path: &Path) -> Result<CheckOutput, CheckError> {
+        Selection::require_root(self.root)?;
         let mode = self.rule.context.mode();
         cases::check_mode(mode)?;
         let labeled = cases::load(path, mode)?;

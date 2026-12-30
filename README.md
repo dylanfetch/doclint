@@ -433,7 +433,7 @@ exit "$status"
 - `--pass PATH` (repeatable) labels a document every input of which must be judged clean; `--fail PATH` (repeatable) labels one with at least one input judged defective. At least one of each is required, and labels are never sent.
 - `--cases PATH` reads labeled texts from a [case file](#case-files) instead, for a `diff` or `linked_pair` rule. It cannot be combined with `--pass`, `--fail`, or `--diff-base`.
 - `--repeat N` (2 or more) judges every input `N` times to show [how far its score varies](#repeated-runs).
-- `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`, and so do `model` and `max_cost` of the config. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
+- `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`, and so do `model` and `max_cost` of the config. With `--pass` and `--fail`, `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
 - Every case is validated before anything is sent: a document must be a lint target the rule applies to, be given once, and yield at least one input. One error names every case that cannot be used.
 - **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity), `3` the command could not run, `75` the run could not finish; unfinished cases are reported as such, never as passes.
 
@@ -476,7 +476,8 @@ text = '''Requests time out after 60 s.'''
 
 - **Every key is required.** An empty `old` is a new file, and an empty `new` a deleted one. `name` is unique and on one line, and stands in the report where a document has its path. A relative `--cases` path starts at the working directory.
 - **Paths are only text for the model.** They must be valid paths relative to `ROOT`, but they need not exist, nothing is read from them, and the rule's `files`, `exclude`, and `targets` do not apply. Names and labels are never sent.
-- **The model sees what `check` sends.** Git makes the hunks of a `diff` case, as for a committed change, so one case can give several inputs. Valid inline exceptions of a `linked_pair` case are blanked. In a repository, Git attributes for a file name or an extension apply, such as `*.md diff=markdown`, but not patterns that name a directory.
+- **The model sees what `check` sends**, with the two exceptions below. Git makes the hunks of a `diff` case, as for a committed change, so one case can give several inputs. Valid inline exceptions of a `linked_pair` case are blanked. In a repository, Git attributes for a file name or an extension apply, such as `*.md diff=markdown`, but not patterns that name a directory or a `.gitattributes` file in a directory below the root. A case can then differ from `check` in the heading text after `@@`.
+- **A deletion is only a test input.** `check` never sends the hunk of a deleted document, because it judges the documents that exist.
 - **Nothing to judge** is an error: a `diff` case whose texts Git finds equal, or a `linked_pair` case with a blank text.
 
 #### Repeated runs

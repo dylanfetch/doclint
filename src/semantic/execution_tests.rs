@@ -1709,7 +1709,8 @@ fn one_error_names_every_unusable_case_and_nothing_is_sent() {
             && message.contains("\n  - case `docs/good.md` gives a `linked_pair` rule nothing"),
         "{message}"
     );
-    // Without a case left, the whole tree must not stand in for them.
+    // Without a case left, the whole tree must not stand in for them: reading it would fail.
+    tree.write("docs/binary.md", [0xff_u8]);
     let message = refused("tone", documents(&["y.md"], &["z.md"]));
     assert!(
         message.starts_with("2 problems with the cases:"),
@@ -1839,16 +1840,19 @@ fn repeated_rounds_bypass_the_cache_and_show_the_spread() {
     assert!(!tree.path().join(".doclint").exists());
 
     // Decisions already cached are neither replayed nor replaced.
-    let once = answers(&[0.1, 0.9]);
-    let (exit, _) = rubric_report(&rubric_options(&tree, "tone", cases(), &once));
+    // One server for both runs, because its origin is part of the replay key.
+    let once = [answer(0.1, None), answer(0.9, None), Reply::json(CATALOG)];
+    let repeated = [0.6, 0.9, 0.4, 0.9].map(|noul| answer(noul, None));
+    let mixed = server(once.into_iter().chain(repeated).collect());
+    let (exit, _) = rubric_report(&rubric_options(&tree, "tone", cases(), &mixed));
     assert_eq!(exit, ExitCode::SUCCESS);
     let cache = std::fs::read(tree.path().join(CACHE_FILE)).expect("cache");
-    let mixed = answers(&[0.6, 0.9, 0.4, 0.9]);
     let (exit, report) = run(2, None, &mixed);
     assert_eq!(exit, ExitCode::from(1));
     assert_eq!(report["cases"][0]["observed"], "mixed");
     assert_eq!(report["mismatched"], 1);
-    assert_eq!(states(&mixed).len(), 4);
+    assert_eq!(report["semantic"]["cost"]["fresh"], 4);
+    assert_eq!(states(&mixed).len(), 6);
     let same = std::fs::read(tree.path().join(CACHE_FILE)).expect("cache");
     assert_eq!(same, cache);
 
@@ -1882,6 +1886,25 @@ fn repeated_rounds_bypass_the_cache_and_show_the_spread() {
     assert_eq!(report["semantic"]["reason"], "budget_exhausted");
     assert_eq!(report["semantic"]["cost"]["fresh"], 3);
     assert_eq!(states(&capped).len(), 3);
+}
+
+#[test]
+fn a_case_file_run_needs_an_existing_root() {
+    let tree = TempTree::new("rubric-case-root");
+    tree.write("shared.toml", rule("pairs", "mode = 'linked_pair'"));
+    let case = "[[cases]]\nname = 'one'\nexpect = 'pass'\n\
+                source = { path = 'a.md', text = 'A' }\nlinked = { path = 'b.md', text = 'B' }\n";
+    let text = case.to_owned() + &case.replace("one", "two").replace("pass", "fail");
+    let idle = server(Vec::new());
+    let options = crate::RubricOptions {
+        root: tree.path().join("gone"),
+        config: Some(tree.path().join("shared.toml")),
+        ..rubric_options(&tree, "pairs", case_file(&tree, &text), &idle)
+    };
+    let error = crate::run_rubric(&options).expect_err("missing root");
+    assert!(error.to_string().starts_with("cannot lint `"), "{error}");
+    assert_eq!(idle.requests().len(), 0);
+    assert!(!tree.path().join("gone").exists());
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Case files of `doclint lint-rubric --cases`: labeled texts for one `diff` or
-//! `linked_pair` rule, with inputs assembled exactly as `check` assembles them.
+//! `linked_pair` rule, with inputs assembled as `check` assembles them, except that
+//! Git attributes tied to a directory do not apply.
 //!
 //! Every problem of the shape of a file is collected, so one run names them all. Names and
 //! labels never leave the machine, and the paths are only text for the model: nothing is

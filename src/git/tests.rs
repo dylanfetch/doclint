@@ -660,6 +660,24 @@ fn text_hunks_need_no_repository_but_a_working_git() {
     assert_eq!(hunks[1], []);
     assert_eq!(text_hunks(plain.path(), &[]).expect("nothing"), [[]; 0]);
 
+    // On Windows, `C:a.md` is refused the same way.
+    for name in ["../a.md", "/a.md", "b/a.md", "a.md/", "..", ""] {
+        let outside = TextPair {
+            name,
+            ..pair("a\n", "b\n")
+        };
+        let err = text_hunks(plain.path(), &[outside]).expect_err("not a file name");
+        assert!(err.to_string().contains("not a plain file name"), "{err}");
+    }
+    #[cfg(windows)]
+    {
+        let drive = TextPair {
+            name: "C:a.md",
+            ..pair("a\n", "b\n")
+        };
+        assert!(text_hunks(plain.path(), &[drive]).is_err());
+    }
+
     let broken = TempTree::repo("git-text-broken");
     broken.write(".git/config", "[broken\n");
     let err = text_hunks(broken.path(), &[pair("a\n", "b\n")]).expect_err("broken config");

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
 
 use super::{Comparison, GitContext, GitError, collect, failed, malformed};
 use crate::diagnostic::RepoPath;
@@ -146,8 +146,9 @@ pub(crate) fn text_hunks(root: &Path, pairs: &[TextPair<'_>]) -> Result<Vec<Vec<
     for (number, pair) in pairs.iter().enumerate() {
         for (side, text) in [("a", pair.old), ("b", pair.new)] {
             let parent = dir.0.join(side).join(number.to_string());
-            let written =
-                fs::create_dir_all(&parent).and_then(|()| fs::write(parent.join(pair.name), text));
+            let written = fs::create_dir_all(&parent)
+                .and_then(|()| staged_file(&parent, pair.name))
+                .and_then(|mut file| file.write_all(text.as_bytes()));
             written.map_err(|source| GitError::Io {
                 context: format!("cannot write `{}` to `{}`", pair.name, parent.display()),
                 source,
@@ -189,6 +190,21 @@ pub(crate) fn text_hunks(root: &Path, pairs: &[TextPair<'_>]) -> Result<Vec<Vec<
     Ok(numbers
         .map(|number| hunks.remove(&number).unwrap_or_default())
         .collect())
+}
+
+/// Creates the file `name` in `parent`. A name that is more than a file name on this host,
+/// such as `C:a.md` on Windows, would leave `parent` and is refused.
+fn staged_file(parent: &Path, name: &str) -> io::Result<fs::File> {
+    let mut parts = Path::new(name).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(part)), None) if part == name => {
+            fs::File::create_new(parent.join(name))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it is not a plain file name on this system",
+        )),
+    }
 }
 
 /// New directory below the system's temporary one that only this user can read; removed

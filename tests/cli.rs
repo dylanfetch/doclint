@@ -2969,6 +2969,27 @@ fn lint_rubric_judges_a_case_file_in_repeated_rounds() {
         let err = failure(&run(args));
         assert!(err.contains(needle), "{args:?} → {err}");
     }
+    let config = dir.join("doclint.toml");
+    let config = config.to_str().expect("UTF-8 path");
+    let gone = [
+        "lint-rubric",
+        "gone",
+        "--rule",
+        "churn",
+        "--model",
+        "local/free",
+    ];
+    let cases = [
+        "--config",
+        config,
+        "--cases",
+        "churn.toml",
+        "--endpoint",
+        &origin,
+    ];
+    let err = failure(&doclint(&below, &[gone, cases].concat()));
+    assert!(err.contains("cannot lint `gone`"), "{err}");
+    assert!(!below.join("gone").exists());
     // Git fails after the texts were written; they are gone all the same.
     git(&dir, &["init", "--quiet"]);
     fs::write(dir.join(".git/config"), "[broken\n").expect("break the repository");
