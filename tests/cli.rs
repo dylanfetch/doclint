@@ -296,6 +296,19 @@ fn init_creates_a_usable_config_and_never_overwrites() {
         "# edited by hand\n"
     );
 
+    // Printing needs no free path and changes nothing.
+    assert_eq!(
+        stdout(&doclint(&dir, &["init", "--stdout"])),
+        doclint::STARTER_CONFIG
+    );
+    assert_eq!(
+        fs::read_to_string(&config).expect("read config"),
+        "# edited by hand\n"
+    );
+    let both = ["init", "--stdout", "--path", "custom.toml"];
+    assert!(failure(&doclint(&dir, &both)).contains("cannot be used with"));
+    assert!(!dir.join("custom.toml").exists());
+
     stdout(&doclint(&dir, &["init", "--path", "custom.toml"]));
     assert!(dir.join("custom.toml").is_file());
 }
@@ -854,7 +867,8 @@ fn check_writes_and_reads_occurrence_counted_baselines() {
     ));
     assert_eq!(
         written,
-        "Wrote baseline `accepted.txt` accepting 1 finding(s).\n"
+        "Wrote baseline `accepted.txt` accepting 1 finding(s).\n  LNK001  1\n\
+         entries: 1 added, 0 removed, 1 in total\n"
     );
     let records = fs::read_to_string(dir.join("accepted.txt")).expect("read baseline");
     assert_eq!(records, "LNK001|a.md|link:gone.md\n");
@@ -943,7 +957,8 @@ fn inline_exceptions_are_counted_and_apply_before_the_baseline() {
     fs::write(dir.join("a.md"), &both).expect("edit document");
     assert_eq!(
         stdout(&check(&["--write-baseline", "accepted.txt"])),
-        "Wrote baseline `accepted.txt` accepting 1 finding(s).\n"
+        "Wrote baseline `accepted.txt` accepting 1 finding(s).\n  LNK001  1\n\
+         entries: 1 added, 0 removed, 1 in total\n"
     );
     let baseline = ["--baseline", "accepted.txt"];
     assert_eq!(
@@ -1005,6 +1020,106 @@ fn only_entries_a_whole_tree_check_could_match_are_stale() {
         check(&["--diff-base", "HEAD"]),
         "verdict: pass (0 files, 0 errors, 0 warnings, 0 baselined)\n"
     );
+}
+
+#[test]
+fn writing_a_baseline_keeps_comments_and_entries_the_run_cannot_judge() {
+    let dir = workdir("update-baseline");
+    let config = "[[kinds]]\nname = 'legal'\nfiles = ['legal/**']\nscope = 'frozen'\n\n\
+                  [[rules.pattern]]\nid = 'no-todo'\npattern = 'TODO'\n\n\
+                  [[rules.pattern]]\nid = 'strict'\npattern = 'never'\nonly_new_text = true\n\n\
+                  [[rules.semantic]]\nid = 'tone'\n\
+                  criteria = { true = 'DEFECT', false = 'CLEAN' }\n";
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    fs::write(dir.join("a.md"), "TODO\n\n[gone](gone.md)\n").expect("write document");
+    fs::write(dir.join("b.md"), "[new](new.md)\n").expect("write document");
+    git(&dir, &["init", "--quiet"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    fs::write(dir.join("b.md"), "[new](new.md) changed\n").expect("edit document");
+
+    let path = dir.join("accepted.txt");
+    let write = |extra: &[&str]| {
+        let args = [&["check", "--write-baseline", "accepted.txt"][..], extra].concat();
+        stdout(&doclint(&dir, &args))
+    };
+    let read = || fs::read_to_string(&path).expect("read baseline");
+    let unjudged = "# Accepted in the last review\n\n# Only a run with other flags reports these\n\
+                    FRZ001|legal/terms.md|doc\nstrict|a.md|match:never\ntone|a.md|semantic:doc:document\n\n";
+    let stale = "# Fixed long ago\nLNK001|a.md|link:old.md\nremoved-rule|a.md|doc\n\n";
+    let known = "# Published by the release job\nLNK001|a.md|link:gone.md\n";
+    let before = format!("{unjudged}{stale}{known}");
+    let new = "\nLNK001|b.md|link:new.md\n";
+
+    // A run limited to some files only adds.
+    for scope in [["--file", "b.md"], ["--diff-base", "HEAD"]] {
+        fs::write(&path, &before).expect("write baseline");
+        assert_eq!(
+            write(&scope),
+            "Wrote baseline `accepted.txt` accepting 1 finding(s).\n  LNK001  1\n\
+             entries: 1 added, 0 removed, 7 in total\n"
+        );
+        assert_eq!(read(), format!("{before}{new}"), "{scope:?}");
+    }
+
+    // With `--baseline-rule`, entries of other rules stay, stale or not.
+    fs::write(&path, &before).expect("write baseline");
+    for selector in ["no-todo", "no-"] {
+        let only = ["--baseline-rule", selector, "--format", "json"];
+        let summary: Value = serde_json::from_str(&write(&only)).expect("summary JSON");
+        let added = usize::from(selector == "no-todo");
+        assert_eq!(
+            summary,
+            serde_json::json!({
+                "baseline": "accepted.txt", "findings": 2,
+                "rules": { "LNK001": 1, "no-todo": 1 },
+                "added": added, "removed": 0, "entries": 7, "not_accepted": 1,
+            })
+        );
+    }
+    let todo = "\nno-todo|a.md|match:TODO\n";
+    assert_eq!(read(), format!("{before}{todo}"));
+
+    // A run of the whole tree removes what it settles, and a second one changes nothing.
+    assert_eq!(
+        write(&["--baseline-rule", "LNK"]),
+        "Wrote baseline `accepted.txt` accepting 3 finding(s).\n  LNK001   2\n  no-todo  1\n\
+         entries: 1 added, 1 removed, 7 in total\nnot accepted: 0 finding(s) of other rules\n"
+    );
+    let added = "LNK001|b.md|link:new.md\n";
+    let removed_rule = "# Fixed long ago\nremoved-rule|a.md|doc\n\n";
+    assert_eq!(
+        read(),
+        format!("{unjudged}{removed_rule}{known}{todo}{added}")
+    );
+    assert!(write(&[]).contains("\nentries: 0 added, 1 removed, 6 in total\n"));
+    let settled = format!("{unjudged}\n{known}{todo}{added}");
+    assert_eq!(read(), settled);
+    assert!(write(&[]).contains("\nentries: 0 added, 0 removed, 6 in total\n"));
+    assert_eq!(read(), settled);
+    assert_eq!(
+        report(&doclint(&dir, &["check", "--baseline", "accepted.txt"]), 0),
+        "verdict: pass (2 files, 0 errors, 0 warnings, 3 baselined)\n"
+    );
+
+    // A run that fails leaves the file alone.
+    let unknown = ["--write-baseline", "accepted.txt", "--baseline-rule", "LKN"];
+    let rejected = failure(&doclint(&dir, &[&["check"][..], &unknown].concat()));
+    assert!(
+        rejected.contains("invalid `--baseline-rule`: selector `LKN` matches no"),
+        "{rejected}"
+    );
+    let alone = failure(&doclint(&dir, &["check", "--baseline-rule", "LNK"]));
+    assert!(alone.contains("--write-baseline <PATH>"), "{alone}");
+    assert_eq!(read(), settled);
+    let malformed = format!("{settled}LNK001|a.md\n");
+    fs::write(&path, &malformed).expect("corrupt baseline");
+    let rejected = failure(&doclint(
+        &dir,
+        &["check", "--write-baseline", "accepted.txt"],
+    ));
+    assert!(rejected.contains("fix or delete that line"), "{rejected}");
+    assert_eq!(read(), malformed);
 }
 
 #[test]
@@ -1099,9 +1214,9 @@ fn a_configured_baseline_is_the_default_and_every_read_reports_what_it_hid() {
     );
     assert_eq!(stdout(&check(&["--list-files"])), "a.md\nb.md\n");
     assert!(stdout(&check(&["--explain"])).starts_with("targets: 2 file(s)\n"));
-    assert_eq!(
-        stdout(&check(&["--write-baseline", "lint/accepted.txt"])),
-        "Wrote baseline `lint/accepted.txt` accepting 2 finding(s).\n"
+    let written = stdout(&check(&["--write-baseline", "lint/accepted.txt"]));
+    assert!(
+        written.ends_with("  LNK001  1\n  STR002  1\nentries: 2 added, 0 removed, 2 in total\n")
     );
 
     // Everything is accepted: the count appears in full, summary, and JSON output.
@@ -2233,7 +2348,10 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
     );
     assert_eq!(
         stdout(&run(&["--write-baseline", "accepted.txt"])),
-        format!("Wrote baseline `accepted.txt` accepting 1 finding(s).\n{replayed}")
+        format!(
+            "Wrote baseline `accepted.txt` accepting 1 finding(s).\n  tone  1\n\
+             entries: 1 added, 0 removed, 1 in total\n{replayed}"
+        )
     );
     let records = fs::read_to_string(dir.join("accepted.txt")).expect("read baseline");
     assert_eq!(records, "tone|bad.md|semantic:doc:document\n");
@@ -2245,8 +2363,10 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
     // A new document would need a request, but a malformed baseline fails first.
     fs::write(dir.join("new.md"), "Unjudged.\n").expect("write document");
     fs::write(dir.join("broken.txt"), "not a record\n").expect("write baseline");
-    let err = failure(&run(&["--baseline", "broken.txt"]));
-    assert!(err.contains("broken.txt"), "{err}");
+    for flag in ["--baseline", "--write-baseline"] {
+        let err = failure(&run(&[flag, "broken.txt"]));
+        assert!(err.contains("broken.txt"), "{err}");
+    }
 
     // Inspection describes the run without a model, a budget, or a request.
     let explain = |extra: &[&str]| {
@@ -2275,6 +2395,32 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
         serde_json::json!(["bad.md", "good.md", "new.md"])
     );
     assert_eq!(server.requests().len(), 3);
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn a_semantic_run_removes_only_the_entries_it_judged() {
+    let twins = "\n[[rules.semantic]]\nid = 'twins'\nmode = 'shared_entity_pair'\n\
+                 entity_field = 'entity'\ncriteria = { true = 'DEFECT', false = 'CLEAN' }\n";
+    let dir = semantic_dir("semantic-update", &format!("{TONE_RULE}{twins}"));
+    let server = MockServer::start(vec![Reply::json(DECIDERS), verdict("0.9"), verdict("0.1")]);
+    // `churn` needs a diff base, and the record of a pair names the document that the run
+    // which wrote it checked first.
+    let unjudged = "# Reviewed\nchurn|bad.md|semantic:diff:0123456789abcdef\n\
+                    twins|good.md|semantic:shared_entity_pair:bad.md\n\n";
+    let kept = format!("{unjudged}# Known\ntone|bad.md|semantic:doc:document\n");
+    let stale = "# Fixed\ntone|good.md|semantic:doc:document\n";
+    fs::write(dir.join("accepted.txt"), format!("{kept}{stale}")).expect("write baseline");
+    let write = ["check", "--write-baseline", "accepted.txt"];
+    let model = ["--semantic", "--model", "local/free", "--endpoint"];
+    let origin = server.origin();
+    let updated = stdout(&doclint(
+        &dir,
+        &[&write[..], &model, &[origin.as_str()]].concat(),
+    ));
+    assert!(updated.contains("\nentries: 0 added, 1 removed, 3 in total\nsemantic: complete\n"));
+    let records = fs::read_to_string(dir.join("accepted.txt")).expect("read baseline");
+    assert_eq!(records, kept);
 }
 
 #[cfg(feature = "semantic")]
@@ -2370,6 +2516,8 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
 
     // The second request is dropped: sent once, possibly billed, and the run stops with
     // its first finding. An incomplete run is never written as a baseline.
+    let existing = "# Known\ntone|gone.md|semantic:doc:document\n";
+    fs::write(dir.join("accepted.txt"), existing).expect("write baseline");
     let dropped = run(&["--max-cost", "1", "--write-baseline", "accepted.txt"]);
     assert_eq!(
         report(&dropped, 75),
@@ -2384,7 +2532,8 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
          reserved for a request that may have been billed\n\
          verdict: incomplete (2 files, 1 error, 0 warnings)\n"
     );
-    assert!(!dir.join("accepted.txt").exists());
+    let records = fs::read_to_string(dir.join("accepted.txt")).expect("read baseline");
+    assert_eq!(records, existing);
     assert_eq!(server.requests().len(), 3);
 
     // Under the default zero cap the cached verdict replays and the other document is

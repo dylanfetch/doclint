@@ -24,7 +24,7 @@ use super::custom::{RegistryIndex, RegistryRule};
 use super::kinds::Kind;
 use super::raw::RawConfig;
 #[cfg(feature = "native")]
-use super::selector::IgnoreEntry;
+use super::selector::{IgnoreEntry, RuleSet};
 use super::selector::{OffReason, RuleSelection, SelectorResolver, enablement};
 use super::settings::Settings;
 use super::{ConfigError, DocScope};
@@ -106,6 +106,13 @@ impl CompiledPolicy {
             kinds,
             custom_rules,
         })
+    }
+
+    /// Resolves rule `selectors` of the command-line `flag` like those of `select`.
+    #[cfg(feature = "native")]
+    pub fn resolve_rules(&self, selectors: &[String], flag: &str) -> Result<RuleSet, ConfigError> {
+        let custom = self.custom_rules.iter().map(|rule| &rule.header().id);
+        SelectorResolver::new(custom).union(selectors, flag)
     }
 
     /// Classifies `path` once so each rule can be queried without re-matching kinds.

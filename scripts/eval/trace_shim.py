@@ -32,6 +32,7 @@ VALUE_FLAGS = frozenset(
         "--file",
         "--baseline",
         "--write-baseline",
+        "--baseline-rule",
         "--model",
         "--max-cost",
         "--endpoint",

@@ -3,7 +3,8 @@
 //! A baseline file holds one `code|file|identity` record per accepted finding. Line
 //! numbers, messages, and severities are deliberately absent, so moving text around
 //! never changes what a baseline covers. The same record may repeat: each repetition
-//! hides one occurrence, and further occurrences are reported.
+//! hides one occurrence, and further occurrences are reported. Lines that start with `#`
+//! are comments, and blank lines are allowed.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -16,6 +17,12 @@ use std::path::{Path, PathBuf};
 
 use crate::diagnostic::{Finding, FindingIdentity, RepoPath, decode_component, encode_component};
 use crate::rules::RuleId;
+
+#[cfg(feature = "native")]
+mod update;
+
+#[cfg(feature = "native")]
+pub use update::{Scope, Update, update};
 
 /// What one baseline record names: a rule, a file, and the item inside it.
 type Key = (RuleId, RepoPath, FindingIdentity);
@@ -78,7 +85,7 @@ impl fmt::Display for BaselineError {
                 #[cfg(feature = "native")]
                 BaselineOrigin::Disk => write!(
                     f,
-                    "malformed baseline `{}`, record {record}: {detail}; regenerate it with `--write-baseline`",
+                    "malformed baseline `{}`, record {record}: {detail}; fix or delete that line, or delete the file and write it again with `--write-baseline`",
                     path.display()
                 ),
                 BaselineOrigin::Memory => write!(
@@ -122,61 +129,56 @@ impl Baseline {
         Self::parse_for(path, BaselineOrigin::Disk, &text)
     }
 
+    /// Validates the baseline at `path` that a write will update; it need not exist yet.
+    #[cfg(feature = "native")]
+    pub fn check_existing(path: &Path) -> Result<(), BaselineError> {
+        Self::parse_for(path, BaselineOrigin::Disk, &existing_text(path)?).map(drop)
+    }
+
     pub(crate) fn from_text(path: &Path, text: &str) -> Result<Self, BaselineError> {
         Self::parse_for(path, BaselineOrigin::Memory, text)
     }
 
     fn parse_for(path: &Path, origin: BaselineOrigin, text: &str) -> Result<Self, BaselineError> {
-        Self::parse(text).map_err(|(record, detail)| BaselineError::Malformed {
-            path: path.to_path_buf(),
-            origin,
-            record,
-            detail,
-        })
+        Self::parse(text).map_err(|defect| malformed(path, origin, defect))
     }
 
     /// Parses baseline text, naming the 1-based record and defect of the first bad line.
     fn parse(text: &str) -> Result<Self, (usize, String)> {
         let mut accepted: BTreeMap<Key, usize> = BTreeMap::new();
         for (index, line) in text.lines().enumerate() {
-            let key = parse_record(line).map_err(|detail| (index + 1, detail))?;
-            *accepted.entry(key).or_default() += 1;
+            if let Line::Record(key) = parse_line(line).map_err(|detail| (index + 1, detail))? {
+                *accepted.entry(key).or_default() += 1;
+            }
         }
         Ok(Self { accepted })
     }
 
-    /// Renders one record per finding, in the order given.
-    #[cfg(any(feature = "native", test))]
-    pub fn render(findings: &[Finding]) -> String {
-        let mut out = String::new();
-        for finding in findings {
-            out.push_str(finding.code.as_str());
-            out.push('|');
-            out.push_str(&encode_component(finding.file.as_str()));
-            out.push('|');
-            out.push_str(&finding.identity.canonical());
-            out.push('\n');
-        }
-        out
-    }
-
-    /// Publishes the baseline for `findings` at `path`.
+    /// Updates the baseline at `path` with the `findings` of a run, creating a missing file.
     ///
-    /// The records are staged in a sibling file and renamed over `path`, so a failed
-    /// write never leaves a truncated baseline behind.
+    /// The file is read again here, so an edit made while the run was busy is kept. The
+    /// new text is staged in a sibling file and renamed over `path`, so a failed write
+    /// never leaves a truncated baseline behind.
     #[cfg(feature = "native")]
-    pub fn write(path: &Path, findings: &[Finding]) -> Result<(), BaselineError> {
+    pub fn write(
+        path: &Path,
+        findings: &[Finding],
+        scope: &Scope<'_>,
+    ) -> Result<Update, BaselineError> {
+        let updated = update(&existing_text(path)?, findings, scope)
+            .map_err(|defect| malformed(path, BaselineOrigin::Disk, defect))?;
         let mut staged = path.as_os_str().to_owned();
         staged.push(format!(".tmp-{}", std::process::id()));
         let staged = PathBuf::from(staged);
         let publish = |from: &Path| -> Result<(), (PathBuf, io::Error)> {
-            fs::write(from, Self::render(findings)).map_err(|err| (from.to_path_buf(), err))?;
+            fs::write(from, &updated.text).map_err(|err| (from.to_path_buf(), err))?;
             fs::rename(from, path).map_err(|err| (path.to_path_buf(), err))
         };
         publish(&staged).map_err(|(path, source)| {
             let _ = fs::remove_file(&staged);
             BaselineError::Write { path, source }
-        })
+        })?;
+        Ok(updated)
     }
 
     /// Drops the findings this baseline accepts, keeping the order of the rest.
@@ -190,19 +192,12 @@ impl Baseline {
         judged: impl Fn(&RuleId) -> bool,
     ) -> Suppressed {
         let reported = findings.len();
-        let is_new = |finding: &Finding| {
-            let key = (
-                finding.code.clone(),
-                finding.file.clone(),
-                finding.identity.clone(),
-            );
-            match self.accepted.get_mut(&key) {
-                Some(left) if *left > 0 => {
-                    *left -= 1;
-                    false
-                }
-                _ => true,
+        let is_new = |finding: &Finding| match self.accepted.get_mut(&key(finding)) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
             }
+            _ => true,
         };
         let remaining: Vec<Finding> = findings.into_iter().filter(is_new).collect();
         Suppressed {
@@ -227,6 +222,67 @@ pub struct Suppressed {
     pub hidden: usize,
     /// Judged records that hid nothing, counting each repetition.
     pub stale: usize,
+}
+
+fn malformed(
+    path: &Path,
+    origin: BaselineOrigin,
+    (record, detail): (usize, String),
+) -> BaselineError {
+    BaselineError::Malformed {
+        path: path.to_path_buf(),
+        origin,
+        record,
+        detail,
+    }
+}
+
+/// Text of the baseline at `path`, empty when there is no such file.
+#[cfg(feature = "native")]
+fn existing_text(path: &Path) -> Result<String, BaselineError> {
+    match fs::read_to_string(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        result => result.map_err(|source| BaselineError::Read {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// The record key that accepts `finding`.
+fn key(finding: &Finding) -> Key {
+    (
+        finding.code.clone(),
+        finding.file.clone(),
+        finding.identity.clone(),
+    )
+}
+
+/// The record line that accepts `finding`, without a line break.
+#[cfg(any(feature = "native", test))]
+fn render_record(finding: &Finding) -> String {
+    let (code, file) = (finding.code.as_str(), finding.file.as_str());
+    let (file, identity) = (encode_component(file), finding.identity.canonical());
+    format!("{code}|{file}|{identity}")
+}
+
+/// One line of a baseline.
+enum Line {
+    /// Empty or only whitespace.
+    Blank,
+    /// Starts with `#`, which no rule ID does.
+    Comment,
+    Record(Key),
+}
+
+fn parse_line(line: &str) -> Result<Line, String> {
+    if line.trim().is_empty() {
+        Ok(Line::Blank)
+    } else if line.starts_with('#') {
+        Ok(Line::Comment)
+    } else {
+        parse_record(line).map(Line::Record)
+    }
 }
 
 /// Parses one `code|file|identity` record, accepting only the canonical spelling.
@@ -260,7 +316,7 @@ mod tests {
     #[cfg(feature = "native")]
     use crate::testutil::TempTree;
 
-    fn finding(file: &str, line: usize, identity: FindingIdentity) -> Finding {
+    pub(super) fn finding(file: &str, line: usize, identity: FindingIdentity) -> Finding {
         let file = RepoPath::parse(file).expect("valid repo path");
         let line = NonZeroUsize::new(line).expect("1-based line");
         Finding::builder(BuiltinRule::Lnk001, Severity::Error, file)
@@ -271,8 +327,13 @@ mod tests {
             .build()
     }
 
-    fn link(target: &str) -> FindingIdentity {
+    pub(super) fn link(target: &str) -> FindingIdentity {
         FindingIdentity::LinkTarget(target.to_owned())
+    }
+
+    fn render(findings: &[Finding]) -> String {
+        let records = findings.iter().map(render_record);
+        records.fold(String::new(), |text, record| text + &record + "\n")
     }
 
     #[test]
@@ -285,7 +346,7 @@ mod tests {
             finding("docs/c%3Ad.md", 1, link("p%3Aq")),
             finding("docs/line\nbreak\r.md", 1, link("Ünï 100%")),
         ];
-        let text = Baseline::render(&findings);
+        let text = render(&findings);
         assert_eq!(
             text.lines().collect::<Vec<_>>(),
             [
@@ -306,7 +367,7 @@ mod tests {
     #[test]
     fn each_record_hides_one_occurrence_wherever_it_moved() {
         let saved = [finding("a.md", 3, link("gone.md"))];
-        let baseline = Baseline::parse(&Baseline::render(&saved)).expect("baseline");
+        let baseline = Baseline::parse(&render(&saved)).expect("baseline");
         let other_rule = Finding {
             code: BuiltinRule::Lnk002.into(),
             ..finding("a.md", 3, link("gone.md"))
@@ -356,7 +417,8 @@ mod tests {
         for (text, expected) in [
             ("LNK001|a.md", "found 2 field(s)"),
             ("LNK001|a.md|doc|extra", "found 4 field(s)"),
-            ("LNK001|a.md|doc\n\n", "found 1 field(s)"),
+            ("LNK001|a.md|doc\n # indented", "found 1 field(s)"),
+            ("# why\n\nLNK001|a.md", "found 2 field(s)"),
             ("ALL|a.md|doc", "reserved"),
             ("LNK001||doc", "must not be empty"),
             ("LNK001|../a.md|doc", "escapes the repository root"),
@@ -375,8 +437,8 @@ mod tests {
         let err = Baseline::parse("LNK001|a.md|doc\nLNK001|a.md").expect_err("second record");
         assert_eq!(err.0, 2);
         assert_eq!(
-            Baseline::parse("LNK001|a.md|doc\r\nno-todo|a.md|match:TODO\r\n")
-                .expect("CRLF line endings")
+            Baseline::parse("# Why\r\nLNK001|a.md|doc\r\n\r\nno-todo|a.md|match:#1 TODO\r\n")
+                .expect("CRLF line endings, a comment, and a blank line")
                 .accepted
                 .len(),
             2
@@ -389,29 +451,35 @@ mod tests {
         let tree = TempTree::new("baseline-write");
         let path = tree.path().join("baseline.txt");
         let findings = [finding("a.md", 1, link("x")), finding("a.md", 2, link("x"))];
-        Baseline::write(&path, &findings).expect("publish");
-        Baseline::write(&path, &findings).expect("replace");
+        let scope = Scope {
+            accepts: &|_| true,
+            settles: &|_| true,
+        };
+        let write = |path: &Path| Baseline::write(path, &findings, &scope);
+        assert_eq!(write(&path).expect("publish").added, 2);
+        assert_eq!(write(&path).expect("replace").added, 0);
         let read = Baseline::read(&path).expect("read back");
         assert_eq!(read.accepted.values().copied().collect::<Vec<_>>(), [2]);
         let entries = fs::read_dir(tree.path()).expect("list").count();
         assert_eq!(entries, 1, "no staging file is left behind");
 
-        // A directory at the destination makes the final rename fail.
         let blocked = tree.path().join("dir");
         fs::create_dir_all(blocked.join("child")).expect("blocking directory");
-        let err = Baseline::write(&blocked, &findings).expect_err("rename onto a directory");
-        assert!(matches!(&err, BaselineError::Write { path, .. } if *path == blocked));
+        let err = write(&blocked).expect_err("a directory is no baseline");
+        assert!(matches!(&err, BaselineError::Read { path, .. } if *path == blocked));
         assert_eq!(fs::read_dir(tree.path()).expect("list").count(), 2);
         let missing = tree.path().join("missing/baseline.txt");
-        assert!(matches!(
-            Baseline::write(&missing, &findings),
-            Err(BaselineError::Write { .. })
-        ));
+        assert!(matches!(write(&missing), Err(BaselineError::Write { .. })));
 
         tree.write("bad.txt", "LNK001|a.md\n");
         let err = Baseline::read(&tree.path().join("bad.txt")).expect_err("malformed");
         assert!(err.to_string().contains("bad.txt`, record 1: expected"));
         assert!(err.to_string().contains("--write-baseline"));
+        assert!(write(&tree.path().join("bad.txt")).is_err());
+        assert_eq!(
+            fs::read_to_string(tree.path().join("bad.txt")).expect("untouched"),
+            "LNK001|a.md\n"
+        );
         assert!(matches!(
             Baseline::read(&missing),
             Err(BaselineError::Read { .. })

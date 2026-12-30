@@ -122,14 +122,7 @@ impl SelectorResolver {
         ignore_rules: &[String],
         context: &str,
     ) -> Result<RuleSelection, ConfigError> {
-        let select = select.map(|selectors| {
-            let context = format!("{context}.select");
-            let mut resolved = BTreeSet::new();
-            for selector in selectors {
-                resolved.extend(self.resolve(selector, &context)?.0);
-            }
-            Ok(RuleSet(resolved))
-        });
+        let select = select.map(|selectors| self.union(selectors, &format!("{context}.select")));
         let context = format!("{context}.ignore_rules");
         let ignore = ignore_rules.iter().map(|selector| {
             Ok(IgnoreEntry {
@@ -142,6 +135,19 @@ impl SelectorResolver {
             select: select.transpose()?,
             ignore: ignore.collect::<Result<_, ConfigError>>()?,
         })
+    }
+
+    /// Every rule that at least one of `selectors` names.
+    pub(super) fn union(
+        &self,
+        selectors: &[String],
+        context: &str,
+    ) -> Result<RuleSet, ConfigError> {
+        let mut resolved = BTreeSet::new();
+        for selector in selectors {
+            resolved.extend(self.resolve(selector, context)?.0);
+        }
+        Ok(RuleSet(resolved))
     }
 
     /// Resolves `selector` as `ALL`, then an exact rule ID, then an ID prefix.

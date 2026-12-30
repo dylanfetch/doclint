@@ -52,6 +52,9 @@ enum Command {
         /// Where to create the config.
         #[arg(long, value_name = "PATH", default_value = CONFIG_FILE_NAME)]
         path: PathBuf,
+        /// Print the starter config instead of creating a file.
+        #[arg(long, conflicts_with = "path")]
+        stdout: bool,
     },
     /// Lint the Markdown documents below ROOT with the active built-in and custom rules.
     Check(Box<CheckArgs>),
@@ -121,7 +124,13 @@ struct ConfigArgs {
 }
 
 /// Flags that only shape a lint report, so they contradict the flags of [`InspectArgs`].
-const REPORT_FLAGS: [&str; 4] = ["summary", "deny_warnings", "baseline", "write_baseline"];
+const REPORT_FLAGS: [&str; 5] = [
+    "summary",
+    "deny_warnings",
+    "baseline",
+    "write_baseline",
+    "baseline_rules",
+];
 
 #[derive(Debug, clap::Args)]
 struct CheckArgs {
@@ -209,9 +218,19 @@ struct ReportArgs {
     /// Hide the findings this baseline file accepts, instead of the `[settings] baseline`.
     #[arg(long, value_name = "PATH", conflicts_with = "write_baseline")]
     baseline: Option<PathBuf>,
-    /// Record every current finding in this baseline file and exit 0.
+    /// Record every current finding in this baseline file and exit 0. An existing file
+    /// keeps its comments and the entries this run could not judge; only a run without
+    /// `--file` and `--diff-base` removes entries.
     #[arg(long, value_name = "PATH")]
     write_baseline: Option<PathBuf>,
+    /// Change only the entries of this rule: an ID, an ID prefix, or `ALL`; repeatable.
+    /// Every rule still runs.
+    #[arg(
+        long = "baseline-rule",
+        value_name = "SELECTOR",
+        requires = "write_baseline"
+    )]
+    baseline_rules: Vec<String>,
 }
 
 /// Flags that describe a run instead of linting.
@@ -251,7 +270,10 @@ impl CheckArgs {
                 deny_warnings: report.deny_warnings,
                 baseline: match (report.baseline, report.write_baseline) {
                     (Some(path), _) => BaselineAction::Read(path),
-                    (None, Some(path)) => BaselineAction::Write(path),
+                    (None, Some(path)) => BaselineAction::Write {
+                        path,
+                        rules: report.baseline_rules,
+                    },
                     (None, None) => BaselineAction::None,
                 },
             }
@@ -439,7 +461,8 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
             }
             .map_err(|err| err.to_string())
         }
-        Command::Init { path } => {
+        Command::Init { stdout: true, .. } => Ok(doclint::STARTER_CONFIG.to_owned()),
+        Command::Init { path, .. } => {
             init(&path).map_err(|err| err.to_string())?;
             Ok(format!(
                 "Created {}. Run `doclint schema` to see every section.\n",

@@ -40,6 +40,8 @@ pub use matchers::GlobList;
 pub use policy::{CONFIG_FILE_NAME, PlacedIgnore, RuleInfo};
 pub use policy::{CompiledPolicy, DocPolicy};
 #[cfg(feature = "native")]
+pub use selector::RuleSet;
+#[cfg(feature = "native")]
 pub use semantic::SemanticRule;
 #[cfg(feature = "semantic")]
 pub use semantic::{Criteria, SemanticContext};

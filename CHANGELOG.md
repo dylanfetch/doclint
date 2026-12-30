@@ -4,6 +4,18 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 
 ## 0.3.1 (unreleased)
 
+### Changed behavior
+
+- **`doclint check --write-baseline` updates an existing file instead of replacing it.** It keeps comments, the order of the lines, and every line that the run could not check, such as those of other files under `--file`. A malformed file is now an error; to start over, delete the file first. The [README](README.md#doclint-check) describes what is removed.
+- **`--write-baseline` prints a summary:** the accepted findings by rule, and how many entries were added, removed, and are in the file. The first line did not change. JSON has the new keys `rules`, `added`, `removed`, and `entries`.
+- **Rust API:** `BaselineAction::Write` has the named fields `path` and `rules`.
+
+### New
+
+- **Comments in a baseline:** lines that start with `#` and blank lines are allowed. `doclint` 0.3.0 and older reject a file that has them.
+- **`--baseline-rule`** limits `--write-baseline` to the rules you name, such as `--baseline-rule LNK001`.
+- **`doclint init --stdout`** prints the starter config instead of creating a file. The Rust API has it as `STARTER_CONFIG`.
+
 ### Fixed
 
 - **`check --semantic --diff-base` judges links to changed documents.** `linked_pair` and `claim_citation` rules used to skip a document that did not change itself, even when a document it links to did. They now judge those links and report in the unchanged document. A run may send more requests than before, under the same `--max-cost`; if that cap is too low, it exits `75`.

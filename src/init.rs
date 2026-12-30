@@ -1,4 +1,5 @@
-//! `doclint init`: writes a starter `doclint.toml` without ever replacing an existing file.
+//! `doclint init`: writes a starter `doclint.toml` without ever replacing an existing file,
+//! or prints it with `--stdout`.
 
 use std::error::Error;
 use std::fmt;
@@ -6,7 +7,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-/// Starter config written by `doclint init`; it compiles to the zero-config defaults.
+/// Starter config that `doclint init` writes or prints; it compiles to the zero-config defaults.
 pub const STARTER_CONFIG: &str = r#"# doclint configuration — https://doclint.dev
 #
 # `doclint schema` lists every section, `doclint schema <section>` shows its keys with an

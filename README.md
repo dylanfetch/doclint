@@ -96,7 +96,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | --- | --- |
 | `doclint schema [section \| --all] [--format json]` | Describes `doclint.toml`: an overview, one section's keys with an example, or every section that way with `--all`; `--format json` prints JSON Schema |
 | `doclint rules [--config PATH] [--format json]` | Lists built-in and custom rules with their effective state (`on`, `conditional`, `off`) and a one-line summary under `./doclint.toml` |
-| `doclint init [--path PATH]` | Writes a starter `doclint.toml`; never overwrites an existing file |
+| `doclint init [--path PATH \| --stdout]` | Writes a starter `doclint.toml`; never overwrites an existing file. `--stdout` prints it instead |
 | `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `<ROOT>/doclint.toml` |
 | `doclint lint-rubric [ROOT] --rule ID --pass PATH --fail PATH --model ID [flags]` | Calibrates one `[[rules.semantic]]` rule: checks that its criteria decide labeled documents as labeled |
 | `doclint models [--config PATH] [--format json]` | Lists the pay-as-you-go decision models Tier 3 can use, with context length and prices |
@@ -119,7 +119,8 @@ The result is the full check report even for warnings or failures. Errors have t
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
 | `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on an unchanged index when a file or directory that index must list changed. With `--semantic`, `linked_pair` and `claim_citation` rules also [judge unchanged files that link to a changed one](#tier-3-semantic-checks). `[[rules.pattern]]` rules with `only_new_text` run only with this flag |
-| `--write-baseline PATH` | Record every current finding in `PATH` and exit `0`; no baseline is read |
+| `--write-baseline PATH` | Record every current finding in `PATH` and exit `0`; an existing file is [updated](#doclint-check), and the configured baseline is not read |
+| `--baseline-rule SELECTOR` | With `--write-baseline`, change only the lines of this rule, given as an ID, an ID prefix, or `ALL`; repeatable |
 | `--baseline PATH` | Hide the findings recorded in `PATH`, instead of the configured `[settings] baseline`; only new findings are reported and decide the verdict |
 | `--list-files` | Print the files that would be linted, without parsing them; an unchanged file that `--diff-base` adds for a single rule is shown by `--explain` instead |
 | `--explain` | Show the selected files per kind and what every rule runs on; add `--list-files` to expand the counts into paths |
@@ -138,14 +139,19 @@ The result is the full check report even for warnings or failures. Errors have t
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
 
 - **Default baseline:** `[settings] baseline = "doclint-baseline.txt"` (relative to `ROOT`) makes every `doclint check` read that file without a flag. Create it first with `doclint check --write-baseline doclint-baseline.txt`. To see every finding again for one run, or to reuse the config on a tree without that file, pass an empty baseline: `--baseline /dev/null`, or any empty file on Windows. `--list-files`, `--explain`, and `--unused-config` never open a baseline.
-- **After adding an [inline exception](#inline-exceptions)** for a finding the baseline already records, delete its line from the baseline. The spare record would otherwise hide the next identical finding.
+- **After adding an [inline exception](#inline-exceptions)** for a finding the baseline already records, delete its line from the baseline or write the baseline again. The spare record would otherwise hide the next identical finding.
 - **Hidden count:** a run that read a baseline reports how many findings it hid, as in `verdict: pass (17 files, 0 errors, 0 warnings, 12 baselined)` and as `"baselined": 12` in JSON, also under `--summary`. Without a baseline the count is absent.
 - **Stale entries:** `3 stale` after that count (`"stale": 3` in JSON) means that three lines of the baseline hid nothing, because the finding was fixed, its file is gone, or its rule is off. It never changes the verdict. Only a check without `--file` and `--diff-base` counts them, and it leaves out lines of `FRZ001`, of `[[rules.semantic]]` rules, and of pattern rules with `only_new_text`, which it may not have evaluated.
-- **To remove stale entries,** write a second baseline to another path and list the lines that only the current one has. Delete those lines from the current baseline, but keep the ones of those rules. Do not write over the current file: that drops the lines you should keep and accepts every new finding.
+- **To remove stale entries,** run `doclint check --write-baseline doclint-baseline.txt` and review the diff of the file, because the same run also accepts every new finding. Use the same `ROOT` and config as your checks.
+- **Updating an existing file:** `--write-baseline` keeps the lines that still match a finding where they are and adds new ones at the end. It removes a line only when the run shows that the finding is gone. A run with `--file` or `--diff-base` therefore only adds lines. A check of the whole tree also keeps the lines of `FRZ001`, of pattern rules with `only_new_text`, and of `[[rules.semantic]]` rules. With `--semantic`, a run that finishes also updates the semantic rules, except those with mode `diff` or `shared_entity_pair`; delete their old lines by hand. A malformed file is an error and stays as it is.
+- **Accept some rules only:** `--baseline-rule LNK001` with `--write-baseline` leaves the lines of all other rules alone and says how many findings it did not accept. It takes a rule ID, an ID prefix, or `ALL`, and is repeatable. Every rule still runs. To limit the files, use `--file`.
+- **Comments:** a line that starts with `#` is a comment, and blank lines are allowed. A comment covers the lines below it, up to the next comment or blank line, and is removed with the last of them. Put a blank line after a comment that should always stay, such as a header.
 
-  ```bash
-  fresh=$(mktemp) && doclint check --write-baseline "$fresh" &&
-    comm -23 <(tr -d '\r' < doclint-baseline.txt | sort) <(sort "$fresh")
+  ```text
+  # Accepted findings. Ask the docs team before adding any.
+
+  # Published by the release job
+  LNK001|README.md|link:CHANGELOG.md
   ```
 
 ### Unused config

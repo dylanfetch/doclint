@@ -51,7 +51,7 @@ pub use config::CONFIG_FILE_NAME;
 pub use config::Severity;
 pub use diagnostic::{CheckReport, Finding, Position, Verdict};
 #[cfg(feature = "native")]
-pub use init::{InitError, write_starter as init};
+pub use init::{InitError, STARTER_CONFIG, write_starter as init};
 pub use memory::{MemoryCheckOptions, MemorySnapshot, check_memory};
 #[cfg(feature = "semantic")]
 pub use native::{
