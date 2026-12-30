@@ -1,10 +1,8 @@
 //! `[[rules.path_refs]]`: words of a command line, and remedies that name a
 //! `prefix_roots` entry.
 
-use super::{NONE, lint, memory_report};
-use crate::config::CompiledPolicy;
+use super::{NONE, lint, memory_report, try_count, try_lint};
 use crate::testutil::TempTree;
-use crate::workspace::{Selection, SelectionRequest};
 
 /// `line:column path` of every finding, for a tree with one document `docs/a.md`.
 fn missing(tree: &TempTree, config: &str) -> Vec<String> {
@@ -246,17 +244,7 @@ fn a_snapshot_names_the_entry_too() {
 
 /// The findings, and how many references only `ignore_paths` kept from being reported.
 fn counted(tree: &TempTree, config: &str) -> (Vec<String>, usize) {
-    let policy = CompiledPolicy::compile(config, tree.path()).expect("valid config");
-    let selection = Selection::select(tree.path(), &policy, SelectionRequest::default());
-    let collected = crate::native::collect_findings(
-        tree.path(),
-        &policy,
-        selection.expect("selection"),
-        #[cfg(feature = "semantic")]
-        None,
-    )
-    .expect("check");
-    (lint(tree, config), collected.exempted_paths)
+    try_count(tree, config, None).expect("check")
 }
 
 /// A `path_refs` rule that exempts `glob`, then `keys`.
@@ -333,17 +321,22 @@ fn an_exempted_reference_under_an_inline_exception_is_not_counted() {
 
 #[test]
 fn a_failed_git_query_leaves_only_the_lookups_uncounted() {
-    let tree = TempTree::new("rules-path-refs-exempted-git");
-    // Any Git process started here fails.
-    tree.write(".git", "gitdir: nowhere\n");
-    tree.write("scripts/real.sh", "");
+    // Git finds no repository behind the pointer.
+    let lost = TempTree::new("rules-path-refs-exempted-lost-git");
+    lost.write(".git", "gitdir: nowhere\n");
+    // Git finds the repository, and then cannot classify any path.
+    let corrupt = TempTree::repo("rules-path-refs-exempted-corrupt-index");
+    corrupt.write(".git/index", "corrupt");
     let settings = "[settings]\nrespect_gitignore = false\n";
     let config = format!("{settings}{}", exempting("**", ""));
-    tree.write("a.md", "`scripts/gone.sh` `../out/x.sh`\n");
-    assert_eq!(counted(&tree, &config), (Vec::new(), 1));
-    // The same failure still stops a run for a reference that is not exempt.
-    let bare = config.replace("ignore_paths = ['**']\n", "");
-    assert!(super::try_lint(&tree, &bare, None).is_err());
+    for tree in [lost, corrupt] {
+        tree.write("scripts/real.sh", "");
+        tree.write("a.md", "`scripts/gone.sh` `../out/x.sh`\n");
+        assert_eq!(counted(&tree, &config), (Vec::new(), 1));
+        // The same failure still stops a run for a reference that is not exempt.
+        let bare = config.replace("ignore_paths = ['**']\n", "");
+        assert!(try_lint(&tree, &bare, None).is_err());
+    }
 }
 
 #[cfg(unix)]
@@ -357,5 +350,5 @@ fn an_exempted_path_that_cannot_be_read_is_not_counted() {
     let config = exempting("**", "");
     assert_eq!(counted(&tree, &config), (Vec::new(), 1));
     let bare = config.replace("ignore_paths = ['**']\n", "");
-    assert!(super::try_lint(&tree, &bare, None).is_err());
+    assert!(try_lint(&tree, &bare, None).is_err());
 }
