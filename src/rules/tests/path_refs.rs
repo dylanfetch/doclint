@@ -118,6 +118,7 @@ fn inline_commands_are_checked_word_by_word_for_missing_files() {
         "docs/a.md",
         "`python tools/run.py:3 --config=configs/a.yaml @app/main.rs @tools/run.py`\n\n\
          `run \"tools/gone.py\" 'tools/gone.py' --config=\"configs/no.yaml\"`\n\n\
+         `echo \"see tools/gone.py#usage\" \"or tools/gone.py:12\"`\n\n\
          `cd ../other/x.py ./../x.py tools/../../x.py`\n\n\
          `ls tools/gone/ tools/gone ./gone @app/gone/ @app/gone`\n\n\
          `cp out/x.json ./out/x.json ./run.sh run.sh`\n\n\
@@ -126,6 +127,10 @@ fn inline_commands_are_checked_word_by_word_for_missing_files() {
          `npm install @scope/name @scope/socket.io @scope/name@1.2.3`\n",
     );
     assert_eq!(missing(&tree, &inline("")), NONE);
+
+    // Only a path that no shorthand maps may climb out unreported.
+    tree.write("docs/a.md", "`python @app/../x.py ../x.py`\n");
+    assert_eq!(missing(&tree, &inline("")), ["1:9 @app/../x.py"]);
 
     // A shorthand for `scope` makes no path of a package in that scope.
     tree.write("docs/a.md", "`npm install @scope/socket.io`\n");

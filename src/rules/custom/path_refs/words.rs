@@ -25,38 +25,44 @@ pub(super) fn command_words<'a>(
     line: &'a str,
     rule: &PathRefsRule,
 ) -> impl Iterator<Item = CommandWord<'a>> {
-    split_words(line).map(|(start, word)| {
-        let value = match word.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => value,
-            _ => word,
-        };
-        let path = value.strip_prefix('@').filter(|path| {
-            let is_path = path.starts_with("./") || names_file(without_location(path, rule), false);
-            is_path && shorthand(value, rule).is_none()
-        });
-        let text = path.unwrap_or(value);
-        CommandWord {
-            // Both cuts are made at the front of the word.
-            offset: start + word.len() - text.len(),
-            text,
-            // No package name starts with a dot segment.
-            needs_first_dir: path
-                .is_some_and(|path| !(path.starts_with("./") || path.starts_with("../"))),
-        }
-    })
+    split_words(line).map(|(start, word)| command_word(start, word, rule))
+}
+
+/// The part that may name a path of `word`, found at byte `start` of its line.
+fn command_word<'a>(start: usize, word: &'a str, rule: &PathRefsRule) -> CommandWord<'a> {
+    let value = match word.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => value,
+        _ => word,
+    };
+    let path = value.strip_prefix('@').filter(|path| {
+        let is_path = path.starts_with("./") || names_file(without_location(path, rule), false);
+        is_path && shorthand(value, rule).is_none()
+    });
+    let text = path.unwrap_or(value);
+    CommandWord {
+        // Both cuts are made at the front of the word.
+        offset: start + word.len() - text.len(),
+        text,
+        // No package name starts with a dot segment.
+        needs_first_dir: path
+            .is_some_and(|path| !(path.starts_with("./") || path.starts_with("../"))),
+    }
 }
 
 /// The words of the inline code span `text` that may name a file, read as a command.
 ///
 /// Prose quotes commands that run elsewhere or only show the idea, so less counts as a
 /// path than in a fence: never a directory, nor a path that climbs out of the directory
-/// the command runs in, which is unknown. Unless a word is a `prefix_roots` shorthand, its
-/// first directory must exist.
+/// the command runs in, which is unknown. A word that holds a quote is skipped whole,
+/// before an `#anchor` or a flag that holds it is cut off. Unless a word is a `prefix_roots`
+/// shorthand, its first directory must exist.
 pub(super) fn inline_words<'a>(
     text: &'a str,
     rule: &PathRefsRule,
 ) -> impl Iterator<Item = CommandWord<'a>> {
-    command_words(text, rule).filter_map(|word| {
+    let words = split_words(text).filter(|(_, word)| !word.contains(['"', '\'']));
+    words.filter_map(|(start, word)| {
+        let word = command_word(start, word, rule);
         let path = without_location(word.text, rule);
         if let Some((_, below)) = shorthand(path, rule) {
             // An `@` cut from a possible package keeps its condition.
@@ -151,6 +157,14 @@ mod tests {
             ("@app/main.rs", Some(("@app/main.rs", false))),
             ("org/main.rs", Some(("org/main.rs", false))),
             ("@org/socket.io", Some(("org/socket.io", true))),
+            // Leaving the directory of a shorthand is a defect of its own.
+            ("@app/../a.rs", Some(("@app/../a.rs", false))),
+            // A quote, also in the part that is cut off.
+            ("\"src/a.rs\"", None),
+            ("src/a.rs#usage\"", None),
+            ("src/a.rs#it's", None),
+            ("src/a.rs:12\"", None),
+            ("--\"config=src/a.yaml", None),
             // Directories, or files without an extension.
             ("src/bin/", None),
             ("src/bin/tool", None),
