@@ -44,6 +44,7 @@ id = "repo-paths"
 description = "Backticked repository file and directory paths must exist"
 check_dirs = true
 fenced_flags = ["bash", "sh"]
+inline_commands = true
 
 [[rules.pattern]]
 id = "no-placeholders"
