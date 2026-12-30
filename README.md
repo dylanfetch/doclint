@@ -133,7 +133,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Skipped semantic rules:** without `--semantic`, the verdict ends with, for example, `2 semantic rules skipped` (`"skipped_semantic_rules": 2` in JSON, also under `--summary`) when that flag alone would have run two `[[rules.semantic]]` rules on a checked document. A `diff` rule counts only with `--diff-base`, and a rule about links or pairs counts even if none turns up. The count never changes the verdict or the exit code, needs no key or request, and is absent at zero. `--explain` names the rules.
 
-**Exempted paths:** the verdict ends with, for example, `3 paths exempted` (`"exempted_paths": 3` in JSON, also under `--summary`) when `ignore_paths` alone kept three references from being reported by a `[[rules.path_refs]]` rule. A path that exists or that Git ignores is not counted, and neither is one that could not be looked up. The count never changes the verdict or the exit code, and is absent at zero.
+**Exempted paths:** the verdict includes, for example, `3 paths exempted` (`"exempted_paths": 3` in JSON, also under `--summary`) when `ignore_paths` alone kept three references from being reported by a `[[rules.path_refs]]` rule. A path that exists as it is spelled, or that Git ignores, is not counted, but a file written with a trailing `/` is. A path that could not be looked up is not counted either. The count never changes the verdict or the exit code, and is absent at zero.
 
 **Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`), `2` warnings only, `3` the command could not run, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
 
