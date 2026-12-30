@@ -3287,7 +3287,7 @@ fn lint_rubric_judges_a_case_file_in_repeated_rounds() {
     assert!(!below.join("gone").exists());
     // Git fails after the texts were written; they are gone all the same.
     git(&dir, &["init", "--quiet"]);
-    fs::write(dir.join(".git/config"), "[broken\n").expect("break the repository");
+    git(&dir, &["config", "diff.algorithm", "broken"]);
     let err = failure(&run(&["--cases", "churn.toml"]));
     assert!(err.contains("--no-index"), "{err}");
     #[cfg(unix)]

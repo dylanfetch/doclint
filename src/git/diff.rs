@@ -131,8 +131,8 @@ pub(crate) struct TextPair<'a> {
 /// Hunks between the two texts of each pair, in the order of `pairs`, as
 /// [`GitContext::diff_hunks`] would cut them for a committed change.
 ///
-/// One `git diff --no-index` in `root` compares all pairs, so it works outside a
-/// repository, and inside one the attributes for a file name or an extension apply, but
+/// One `git diff --no-index` compares all pairs, so it works outside a repository, and
+/// inside the one that holds `root` the attributes for a file name or an extension apply, but
 /// none tied to a directory, which can change or suppress the hunks of a real file. The
 /// texts are written to a private temporary directory only, which is gone on return. A
 /// pair without a textual change has no hunk; a failed comparison is an error.
@@ -165,7 +165,11 @@ pub(crate) fn text_hunks(root: &Path, pairs: &[TextPair<'_>]) -> Result<Vec<Vec<
         });
     };
     let args = [&HUNK_DIFF[..], &["--no-index", "--", old, new]].concat();
-    let (output, _) = collect(root, &args, None)?;
+    // Below the top directory, Git 2.51.1 and later finds no attributes for `--no-index`.
+    let top = GitContext::discover(root)?
+        .map(|git| git.top())
+        .transpose()?;
+    let (output, _) = collect(top.as_deref().unwrap_or(root), &args, None)?;
     match output.status.code() {
         // Git also exits 1 when it cannot read a file, and then prints no change.
         Some(1) if output.stdout.is_empty() => {
@@ -217,7 +221,7 @@ impl PrivateDir {
     /// Creates the directory exclusively, so an existing one is never used.
     pub(super) fn create() -> io::Result<Self> {
         const ATTEMPTS: u32 = 16;
-        // Git runs in the lint root, so a relative `TMPDIR` must not reach it.
+        // Git runs in another directory, so a relative `TMPDIR` must not reach it.
         let parent = std::path::absolute(std::env::temp_dir())?;
         #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
         let mut builder = fs::DirBuilder::new();
