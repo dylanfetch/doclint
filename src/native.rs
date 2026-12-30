@@ -351,16 +351,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     };
 
     let (summary, deny_warnings) = match &options.mode {
-        CheckMode::ListFiles => {
-            return Ok(success(if json {
-                to_json(&selection.targets)?
-            } else {
-                selection
-                    .targets
-                    .iter()
-                    .fold(String::new(), |out, path| out + path.as_str() + "\n")
-            }));
-        }
+        CheckMode::ListFiles => return Ok(success(list_files(&selection.targets, json)?)),
         CheckMode::Explain { list_files } => {
             let semantic = options.tier3.semantic;
             let explanation = Explanation::new(&policy, &selection, *list_files, semantic);
@@ -402,11 +393,8 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         client: DecisionClient::for_endpoint(&setup.endpoint),
         diff_base,
     });
-    let skipped_semantic_rules = if options.tier3.semantic {
-        0
-    } else {
-        skipped_semantic_rules(&policy, &selection)
-    };
+    let skipped_semantic_rules =
+        skipped_semantic_rules(&policy, &selection, options.tier3.semantic);
     let collected = Collected {
         skipped_semantic_rules,
         ..collect_findings(
@@ -438,6 +426,15 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         },
         exit: report.verdict().to_exit_code(deny_warnings),
     })
+}
+
+/// `--list-files`: one target per line, or a JSON array.
+fn list_files(targets: &[RepoPath], json: bool) -> Result<String, serde_json::Error> {
+    if json {
+        return to_json(&targets);
+    }
+    let lines = targets.iter();
+    Ok(lines.fold(String::new(), |out, path| out + path.as_str() + "\n"))
 }
 
 impl Collected {
@@ -798,11 +795,14 @@ fn semantic_execution(rule: &SemanticRule, opted_in: bool, has_diff_base: bool) 
     }
 }
 
-/// How many semantic rules a run without `--semantic` left out although that flag alone
-/// would have run them on at least one selected document.
+/// How many semantic rules a run left out although `--semantic` alone would have run them
+/// on at least one selected document; none when it was given.
 ///
 /// Counts rules, not requests, from the selection alone: a pair rule may still find no pair.
-fn skipped_semantic_rules(policy: &CompiledPolicy, selection: &Selection) -> usize {
+fn skipped_semantic_rules(policy: &CompiledPolicy, selection: &Selection, opted_in: bool) -> usize {
+    if opted_in {
+        return 0;
+    }
     let has_diff = selection.diff != DiffScope::NotRequested;
     let is_skipped = |rule: &&CustomRule| {
         matches!(rule, CustomRule::Semantic(semantic)
