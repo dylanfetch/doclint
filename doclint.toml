@@ -1,12 +1,19 @@
 # doclint configuration for the doclint repository itself (dogfood).
 #
-# `python3 scripts/check.py` runs `doclint check .` with this file on every gate run.
+# `python3 scripts/check.py` runs offline deterministic checks, `--unused-config`,
+# and Tier 3 semantic checks with this file on every gate run.
 # `doclint schema` lists every section and `doclint rules` shows every rule's state.
 
 [settings]
+min_version = "0.3.1"
 # Enable opt-in STR003 (raw HTML) alongside all default rules; keep standard H1 doc titles.
 select = ["ALL"]
 ignore_rules = ["STR004"]
+
+[settings.semantic]
+enabled = true
+model = "google/gemini-decision-2"
+max_cost = "0.25"
 
 [[kinds]]
 name = "agent-guide"
@@ -27,16 +34,29 @@ required_headings = ["Design Principles", "Three-Tier Engine", "Module Map"]
 name = "reference-doc"
 files = ["docs/reference/*.md"]
 
+[[kinds]]
+name = "changelog"
+files = ["CHANGELOG.md"]
+
 [[rules.path_refs]]
 id = "repo-paths"
 description = "Backticked repository file and directory paths must exist"
 check_dirs = true
+fenced_flags = ["bash", "sh"]
 
 [[rules.pattern]]
 id = "no-placeholders"
 description = "Ban leftover TODO/FIXME/TBD/XXX placeholders in docs"
 pattern = '\b(TODO|FIXME|TBD|XXX)\b'
 remedy = "Resolve the placeholder or track it in a GitHub issue."
+
+[[rules.pattern]]
+id = "signed-rule"
+description = "Ban person-and-date approval credits in new doc text"
+pattern = '''(?i)\([^()\n]*\b(?:owner|operator|user|maintainer)\b[^()\n]*\b\d{4}-\d{2}-\d{2}\b[^()\n]*\)'''
+only_new_text = true
+message = "this change credits a person and a date, which makes the text look approved"
+remedy = "Delete the credit; Git records who changed the text and when. Keep it only if the user's message asks for it."
 
 [[rules.vocabulary]]
 id = "terminology"
@@ -63,12 +83,24 @@ files = ["docs/**/*.md"]
 allow_links_to = ["docs/**/*.md", "AGENTS.md", "CHANGELOG.md", "README.md"]
 
 [[rules.facts]]
+id = "docs-reachable"
+description = "Every doc under docs/ is linked from AGENTS.md, README.md, or another doc"
+files = ["docs/**/*.md"]
+require_inbound_from = ["AGENTS.md", "README.md", "docs/**/*.md"]
+
+[[rules.facts]]
 id = "readme-links"
 description = "README.md links only to LICENSE, AGENTS.md, CHANGELOG.md, and docs/"
 files = ["README.md"]
 allow_links_to = ["LICENSE", "AGENTS.md", "CHANGELOG.md", "docs/**/*.md"]
 
-# Opt-in Tier 3 semantic rules (run only when `--semantic --model <ID>` is passed).
+[[rules.facts]]
+id = "changelog-links"
+description = "CHANGELOG.md links only to user-facing docs and LICENSE"
+files = ["CHANGELOG.md"]
+allow_links_to = ["README.md", "LICENSE", "docs/**/*.md"]
+
+# Tier 3 semantic rules (enabled via `[settings.semantic]`; pass `--no-semantic` for offline checks).
 [[rules.semantic]]
 id = "readme-arch-sync"
 description = "README and linked architecture/guide docs agree on commands, flags, defaults, and exit codes"
@@ -87,6 +119,12 @@ criteria = { true = "The document contains a changelog, release history, or past
 [[rules.semantic]]
 id = "doc-diff-sanity"
 description = "Documentation diffs do not introduce placeholders or self-contradictions"
-files = ["*.md", "docs/**/*.md"]
 mode = "diff"
 criteria = { true = "The diff hunk introduces a broken placeholder, unfinished TODO, or self-contradictory documentation claim.", false = "The diff hunk is coherent, complete documentation." }
+
+[[rules.semantic]]
+id = "adds-removal-note"
+description = "Documentation diffs describe current contracts rather than notes about removed behavior"
+exclude = ["CHANGELOG.md"]
+mode = "diff"
+criteria = { true = "The added lines tell the reader about something this project removed, reverted, or decided against: that it is gone, retired, no longer done, or must not come back. A reader who never saw the old version gains nothing from them.", false = "The added lines describe how things work now. They may describe a program that deletes or removes things, list a removal in a changelog, or warn users about something deprecated that still works. Lines that only disappear are also fine." }

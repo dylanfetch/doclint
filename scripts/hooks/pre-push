@@ -33,7 +33,7 @@ from pathlib import Path
 root, stamp_path, tree_sha, local_sha = sys.argv[1:5]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(root) / "scripts"))
-from check import required_mode_for_commit
+from check import required_mode_for_commit, resolve_merge_base
 
 try:
     stamp = json.loads(Path(stamp_path).read_text(encoding="utf-8"))
@@ -45,6 +45,17 @@ except (OSError, ValueError) as exc:
     sys.exit(1)
 if stamp.get("tree") != tree_sha:
     print(f"pre-push: stamp tree {stamp.get('tree', '')[:12]} does not match pushed tree {tree_sha[:12]}.", file=sys.stderr)
+    print("  remedy: run 'python3 scripts/check.py' on the committed tree, then push again.", file=sys.stderr)
+    sys.exit(1)
+
+expected_base = resolve_merge_base(Path(root), local_sha) or "UNKNOWN"
+stamp_base = stamp.get("merge_base")
+if stamp_base != expected_base:
+    print(
+        f"pre-push: stamp merge base {str(stamp_base or '')[:12]} does not match "
+        f"pushed commit merge base {expected_base[:12]}.",
+        file=sys.stderr,
+    )
     print("  remedy: run 'python3 scripts/check.py' on the committed tree, then push again.", file=sys.stderr)
     sys.exit(1)
 
