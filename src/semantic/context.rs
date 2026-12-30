@@ -328,6 +328,19 @@ impl<'a> Context<'a> {
         })
     }
 
+    /// Path and parse of both documents of a `linked_pair` item, the linking one first;
+    /// `None` for any other item.
+    pub(crate) fn linked_docs<'s>(
+        &'s self,
+        item: &Item<'s>,
+    ) -> Option<[(&'s RepoPath, &'s LoadedDoc); 2]> {
+        let Input::LinkedPair { source, linked } = &item.input else {
+            return None;
+        };
+        let loaded = |path| Some((path, self.docs.get(path)?));
+        Some([loaded(source.path)?, loaded(linked.path)?])
+    }
+
     /// Every item of the loaded rules, in rule declaration order.
     pub(crate) fn items(&'a self) -> Result<Vec<Item<'a>>, WorkspaceError> {
         let mut items = Vec::new();

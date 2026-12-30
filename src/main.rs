@@ -238,7 +238,7 @@ struct RubricArgs {
 /// Flags of a lint report.
 #[derive(Debug, clap::Args)]
 struct ReportArgs {
-    /// Report only the counts and the verdict.
+    /// Leave out the findings; report the counts, the verdict, and any semantic run.
     #[arg(long)]
     summary: bool,
     /// Exit 1 instead of 2 when warnings are the only findings.

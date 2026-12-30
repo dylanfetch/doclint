@@ -15,7 +15,7 @@ use crate::config::{CompiledPolicy, CustomRule, DocScope, RuleInfo};
 use crate::config::{SemanticMode, SemanticRule};
 use crate::diagnostic::RepoPath;
 #[cfg(feature = "semantic")]
-use crate::diagnostic::RubricReport;
+use crate::diagnostic::{Finding, RubricReport};
 use crate::git::GitContext;
 use crate::rules::{BuiltinRule, RuleId};
 #[cfg(feature = "semantic")]
@@ -819,12 +819,13 @@ pub(crate) fn collect_findings(
             let items = context.items()?;
             confine::require_documents_inside(root, &items)?;
             confine::require_own_cache(root)?;
-            let run = semantic::execute(root, &tier3.setup, &tier3.client, &items, Rounds::Once);
-            let defective = items
-                .iter()
-                .zip(&run.scores)
-                .filter(|(_, score)| score.is_defect());
-            findings.extend(defective.map(|(item, &score)| item.finding(score)));
+            let mut run = semantic::check(root, &tier3.setup, &tier3.client, &context, &items);
+            let decided = items.iter().zip(&run.scores).enumerate();
+            let defective = decided.filter(|(_, (_, score))| score.is_defect());
+            findings.extend(defective.map(|(index, (item, &score))| Finding {
+                sections: run.sections.remove(&index).map(Box::new),
+                ..item.finding(score)
+            }));
             Some(run.report)
         }
         None => None,
