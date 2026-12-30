@@ -591,7 +591,7 @@ impl Finding {
         self.identity.canonical()
     }
     /// Text that matched in the reported sentence, for a pattern rule with `only_new_text`.
-    /// `None` when only whitespace matched.
+    /// `None` when only whitespace or a line break matched, with the quote marker after it.
     pub fn matched(&self) -> Option<&str> {
         match &self.evidence {
             Some(Evidence::Matched(text)) => Some(text),

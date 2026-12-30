@@ -486,7 +486,7 @@ fn new_sentences(
             };
             let (matched, at) = sentence.touched(text.text(), &found.range());
             let detail = format!(": \"{}\"", quote_around(&sentence.normalized, &at));
-            // A match on whitespace alone has nothing to show.
+            // A match on whitespace or a line break alone has nothing to show.
             let evidence = (!matched.is_empty()).then_some(Evidence::Matched(matched));
             let header = &rule.header;
             findings.push(finding_with_detail(
