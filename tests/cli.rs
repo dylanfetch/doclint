@@ -1288,7 +1288,10 @@ fn unused_config_is_reported_with_its_own_exit_status() {
         #[cfg(feature = "semantic")]
         (&["--max-cost", "1"], "`--max-cost` cannot be combined"),
         #[cfg(feature = "semantic")]
-        (&["--endpoint", "x"], "`--endpoint` cannot be combined"),
+        (
+            &["--endpoint", "http://localhost"],
+            "`--endpoint` cannot be combined",
+        ),
     ] {
         let err = failure(&doclint(&dir, &[&check[..], extra].concat()));
         assert!(err.contains(needle), "{extra:?}: {err}");
@@ -1727,7 +1730,6 @@ fn a_rule_description_summarizes_a_rule_without_replacing_finding_details() {
     );
 }
 
-#[cfg(feature = "semantic")]
 const TONE_RULE: &str = "[[rules.semantic]]\nid = 'tone'\n\
      criteria = { true = 'The tone is hostile.', false = 'The tone is neutral.' }\n\n\
      [[rules.semantic]]\nid = 'churn'\nmode = 'diff'\n\
@@ -1895,6 +1897,26 @@ fn unavailable_commands_and_flags_are_hidden_and_rejected_before_io() {
         assert_eq!(failure(&output), failure(&doclint(&dir, &["auth"])));
     }
     assert!(!dir.join(".doclint").exists());
+
+    // A config that enables the rules is refused, not checked without them.
+    let config = "[settings.semantic]\nenabled = true\nmodel = 'acme/judge'\nmax_cost = '1'\n\n";
+    fs::write(dir.join("doclint.toml"), config.to_owned() + TONE_RULE).expect("write config");
+    fs::write(dir.join("a.md"), "Fine.\n").expect("write document");
+    let error = failure(&doclint(&dir, &["check"]));
+    assert!(
+        error.contains("Tier 3 is unavailable") && error.contains("`--no-semantic`"),
+        "{error}"
+    );
+    assert_eq!(
+        stdout(&doclint(&dir, &["check", "--no-semantic"])),
+        "verdict: pass (1 file, 0 errors, 0 warnings, 1 semantic rule skipped)\n"
+    );
+    let explained = stdout(&doclint(&dir, &["check", "--explain"]));
+    assert!(
+        explained.contains("matches 1 file(s); not run by a build without Tier 3"),
+        "{explained}"
+    );
+    fs::remove_file(dir.join("a.md")).expect("remove document");
 
     let path = dir.join("--semantic");
     fs::create_dir(&path).expect("create root named like a flag");
@@ -2241,7 +2263,7 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
 
 #[cfg(feature = "semantic")]
 #[test]
-fn tier3_flags_are_validated_before_anything_is_read_or_sent() {
+fn tier3_flags_are_validated_before_anything_is_sent() {
     let dir = semantic_dir("semantic-flags", TONE_RULE);
     let rubric = ["lint-rubric", "--rule", "tone", "--pass", "good.md"];
     let rubric = [&rubric[..], &["--fail", "bad.md"]].concat();
@@ -2257,8 +2279,12 @@ fn tier3_flags_are_validated_before_anything_is_read_or_sent() {
             "`--max-cost` needs `--semantic`",
         ),
         (
-            vec!["check", "--endpoint", secret],
+            vec!["check", "--endpoint", "http://localhost"],
             "`--endpoint` needs `--semantic`",
+        ),
+        (
+            vec!["check", "--endpoint", secret],
+            "invalid `--endpoint`: the origin must not embed a user name or password",
         ),
         (
             vec!["check", "--semantic"],
@@ -2310,7 +2336,242 @@ fn tier3_flags_are_validated_before_anything_is_read_or_sent() {
         let json = [&args[..], &["--format", "json"]].concat();
         assert_eq!(json_failure(&doclint(&dir, &json)), err);
     }
+    for flags in [
+        &["--semantic"][..],
+        &["--model", "local/free"],
+        &["--max-cost", "1"],
+        &["--endpoint", secret],
+    ] {
+        let err = failure(&doclint(
+            &dir,
+            &[&["check", "--no-semantic"], flags].concat(),
+        ));
+        assert!(
+            err.contains("cannot be used with") && !err.contains("SECRETSENTINEL"),
+            "{err}"
+        );
+    }
     assert!(!dir.join(".doclint").exists());
+}
+
+/// [`TONE_RULE`] in a config that turns the semantic rules on.
+#[cfg(feature = "semantic")]
+fn enabled_config() -> String {
+    "[settings.semantic]\nenabled = true\nmodel = 'local/free'\nmax_cost = '0.5'\n\n".to_owned()
+        + TONE_RULE
+}
+
+/// Runs `check` against the loopback `origin`, away from the real login of the machine.
+#[cfg(feature = "semantic")]
+fn check_at(dir: &Path, origin: &str, extra: &[&str]) -> Output {
+    let args = [&["check", "--endpoint", origin][..], extra].concat();
+    doclint_auth(dir, &workdir("no-login"), &args, &[])
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn an_enabled_config_makes_a_plain_check_run_the_semantic_rules() {
+    let dir = semantic_dir("semantic-enabled", &enabled_config());
+    let login = workdir("semantic-enabled-login");
+    let plain = |extra: &[&str]| {
+        let args = [&["check"][..], extra].concat();
+        doclint_auth(&dir, &login, &args, &[])
+    };
+
+    // Without a key or login the run starts, sends nothing, and is no pass.
+    let text = report(&plain(&[]), 75);
+    assert!(
+        text.contains("OpenRouter inference needs an API key"),
+        "{text}"
+    );
+    assert!(text.contains("of --max-cost 0.5 USD"), "{text}");
+    assert!(!dir.join(".doclint").exists());
+
+    // `--no-semantic` and the inspections need neither, and send nothing.
+    assert_eq!(
+        report(&plain(&["--no-semantic"]), 0),
+        "verdict: pass (2 files, 0 errors, 0 warnings, 1 semantic rule skipped)\n"
+    );
+    assert_eq!(stdout(&plain(&["--list-files"])), "bad.md\ngood.md\n");
+    assert_eq!(
+        stdout(&plain(&["--unused-config"])),
+        "unused config: 0 entries (2 files)\n"
+    );
+    let rows = |extra: &[&str]| -> Vec<String> {
+        let text = stdout(&plain(&[&["--explain"][..], extra].concat()));
+        let rows = text.lines().filter(|row| {
+            let id = row.split_whitespace().next();
+            matches!(id, Some("tone" | "churn"))
+        });
+        rows.map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    assert_eq!(
+        rows(&[]),
+        [
+            "tone on runs on 2 file(s)",
+            "churn conditional (requires --diff-base) matches 2 file(s); not run without \
+             --diff-base",
+        ]
+    );
+    assert_eq!(
+        rows(&["--no-semantic"]),
+        [
+            "tone on matches 2 file(s); not run with --no-semantic",
+            "churn conditional (requires --diff-base) matches 2 file(s); not run with \
+             --no-semantic",
+        ]
+    );
+    assert!(!dir.join(".doclint").exists());
+
+    let server = MockServer::start(vec![
+        Reply::json(DECIDERS),
+        verdict("0.9"),
+        verdict("0.1"),
+        Reply::json(DECIDERS),
+        verdict("0.9"),
+        verdict("0.1"),
+    ]);
+    let origin = server.origin();
+    let text = report(&check_at(&dir, &origin, &[]), 1);
+    assert!(
+        text.contains("2 fresh, 0 replayed")
+            && text.ends_with("verdict: fail (2 files, 1 error, 0 warnings)\n"),
+        "{text}"
+    );
+    assert_eq!(server.requests().len(), 3);
+
+    // Flags win over the config: another model is another inference, under another cap.
+    let paid = check_at(&dir, &origin, &["--model", "local/paid", "--max-cost", "1"]);
+    let text = report(&paid, 1);
+    assert!(
+        text.contains("2 fresh, 0 replayed") && text.contains("of --max-cost 1 USD"),
+        "{text}"
+    );
+    assert_eq!(server.requests().len(), 6);
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn lint_rubric_takes_its_model_and_cap_from_the_config() {
+    let config = "[settings.semantic]\nmodel = 'local/free'\nmax_cost = '0.5'\n\n".to_owned()
+        + &TONE_RULE.replacen("id = 'tone'", "id = 'tone'\nmodel = 'local/paid'", 1);
+    let dir = semantic_dir("rubric-config", &config);
+    let server = MockServer::start(vec![Reply::json(DECIDERS), verdict("0.9"), verdict("0.1")]);
+    let origin = server.origin();
+    let cases = ["lint-rubric", "--rule", "tone", "--pass", "good.md"];
+    let cases = [&cases[..], &["--fail", "bad.md", "--endpoint", &origin]].concat();
+    let text = stdout(&doclint(&dir, &cases));
+    assert!(
+        text.contains("settled 0.000224 USD of --max-cost 0.5 USD"),
+        "{text}"
+    );
+    let posts = server.requests();
+    assert!(posts[1].contains(r#""model":"local/paid""#), "{}", posts[1]);
+
+    let capped = doclint(&dir, &[&cases[..], &["--model", "local/free"]].concat());
+    // The free model has no cached decision, and the server has no answer left.
+    assert!(report(&capped, 75).contains("0 fresh, 0 replayed"));
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn a_decision_cached_by_an_earlier_release_is_replayed() {
+    let dir = semantic_dir("semantic-old-cache", &enabled_config());
+    fs::create_dir_all(dir.join(".doclint/cache")).expect("create cache directory");
+    // Written by the release before models could come from the config, for `bad.md`.
+    let digest = "22c5a01fa258895c0fc156c12275a3d6165d9f9be85eca9c4694dcbe029281b2";
+    fs::write(
+        dir.join(".doclint/cache/decisions.jsonl"),
+        format!("{{\"v\":1,\"inference_sha256\":\"{digest}\",\"noul\":0.9}}\n"),
+    )
+    .expect("write cache");
+    let run = check_at(&dir, "http://127.0.0.1:9", &["--file", "bad.md"]);
+    let text = report(&run, 1);
+    assert!(text.contains("0 fresh, 1 replayed"), "{text}");
+}
+
+#[cfg(all(feature = "semantic", unix))]
+#[test]
+fn a_semantic_run_never_sends_a_file_from_outside_the_lint_root() {
+    use std::os::unix::fs::symlink;
+
+    let linked = "\n[[rules.semantic]]\nid = 'pair'\nfiles = ['from.md']\nmode = 'linked_pair'\n\
+                  criteria = { true = 'x', false = 'y' }\n";
+    let dir = semantic_dir("semantic-outside", &(enabled_config() + linked));
+    let outside = workdir("semantic-outside-target");
+    fs::write(outside.join("secret.md"), "SECRETSENTINEL\n").expect("write outside file");
+    fs::write(dir.join("from.md"), "[peer](peer.md)\n").expect("write document");
+    symlink(outside.join("secret.md"), dir.join("peer.md")).expect("create link");
+
+    let (idle, origin) = listener();
+    // As a selected document and as a linked peer, for the opt-in and for the flag.
+    for extra in [
+        &["--file", "peer.md"][..],
+        &["--file", "peer.md", "--semantic"],
+        &["--file", "from.md"],
+    ] {
+        let err = failure(&check_at(&dir, &origin, extra));
+        assert!(
+            err.contains("nothing was sent: `peer.md` leads to a file outside the lint root"),
+            "{extra:?} → {err}"
+        );
+    }
+    assert_untouched(&idle);
+    assert!(!dir.join(".doclint").exists());
+    let offline = report(&doclint(&dir, &["check", "--no-semantic"]), 0);
+    assert!(offline.contains("4 files"), "{offline}");
+
+    // A link to a file inside the root is a document like any other, also when the root
+    // itself is reached through a link.
+    fs::remove_file(dir.join("peer.md")).expect("remove link");
+    symlink("bad.md", dir.join("peer.md")).expect("create link");
+    let root = outside.join("root");
+    symlink(&dir, &root).expect("link the root");
+    let server = MockServer::start(vec![Reply::json(DECIDERS), verdict("0.9")]);
+    let sent = check_at(&root, &server.origin(), &["--file", "peer.md"]);
+    assert!(report(&sent, 1).contains("1 fresh"));
+}
+
+#[cfg(all(feature = "semantic", unix))]
+#[test]
+fn a_semantic_run_never_uses_a_cache_behind_a_link() {
+    use std::os::unix::fs::symlink;
+
+    const CACHE: &str = ".doclint/cache/decisions.jsonl";
+    let outside = workdir("semantic-cache-target");
+    // The second text would be cut as a torn record if the cache were written.
+    for (name, text) in [("whole", "{}\n"), ("torn", "first\nno final newline")] {
+        for link in [".doclint", ".doclint/cache", CACHE] {
+            let slug = format!("semantic-cache-{name}-{}", link.matches('/').count());
+            let dir = semantic_dir(&slug, &enabled_config());
+            let target = outside.join(&slug);
+            let file = if link == CACHE {
+                target.clone()
+            } else {
+                target.join(Path::new(CACHE).strip_prefix(link).expect("below link"))
+            };
+            fs::create_dir_all(file.parent().expect("parent")).expect("create target");
+            let link = dir.join(link);
+            fs::create_dir_all(link.parent().expect("parent")).expect("create link directory");
+            fs::write(&file, text).expect("write outside file");
+            symlink(&target, &link).expect("create link");
+
+            let (idle, origin) = listener();
+            let rubric = ["lint-rubric", "--rule", "tone", "--pass", "good.md"];
+            let rubric = [&rubric[..], &["--fail", "bad.md", "--endpoint", &origin]].concat();
+            for run in [
+                check_at(&dir, &origin, &[]),
+                check_at(&dir, &origin, &["--semantic"]),
+                doclint(&dir, &rubric),
+            ] {
+                let err = failure(&run);
+                assert!(err.contains("is a symbolic link"), "{slug} → {err}");
+            }
+            assert_untouched(&idle);
+            assert_eq!(fs::read_to_string(&file).expect("outside file"), text);
+        }
+    }
 }
 
 #[cfg(feature = "semantic")]
@@ -2379,7 +2640,7 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     assert_eq!(
         semantic["detail"],
         "the next request may cost up to 0.0031 USD, but 0 USD of `--max-cost 0` is left; raise \
-         `--max-cost` to finish"
+         `--max-cost`, or `max_cost` in `[settings.semantic]`, to finish"
     );
     assert_eq!(
         (&semantic["cost"]["replayed"], &semantic["cost"]["fresh"]),

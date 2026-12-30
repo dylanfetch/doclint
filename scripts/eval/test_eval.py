@@ -236,6 +236,106 @@ class TraceShimTests(unittest.TestCase):
             self.assertGreater(records[0]["stdout_bytes"], 0)
 
 
+class OfflineTests(unittest.TestCase):
+    """No check of an evaluated checkout may start Tier 3 through its config."""
+
+    ENABLED = (
+        "[settings.semantic]\nenabled = true\nmodel = 'acme/judge'\nmax_cost = '1'\n\n"
+        "[[rules.semantic]]\nid = 'tone'\ncriteria = { true = 'x', false = 'y' }\n"
+    )
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="doclint-offline-test-")
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        write_files(self.repo, {"a.md": "Fine.\n"})
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def fake_bin(self, name: str, help_text: str) -> tuple[Path, Path]:
+        """A binary that logs the arguments of every call but `check --help`."""
+        path, log = self.root / name, self.root / f"{name}.log"
+        report = {"verdict": "pass", "findings": [], "targets": 1}
+        report["kinds"] = [{"scope": "live", "paths": ["a.md"]}]
+        path.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"if '--help' in sys.argv:\n    print({help_text!r})\n    sys.exit()\n"
+            f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"print(json.dumps({report!r}))\n",
+            encoding="utf-8",
+        )
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path, log
+
+    def run_shim(self, binary: str, argv: list[str]) -> tuple[subprocess.CompletedProcess, dict]:
+        trace_log = self.root / "trace.jsonl"
+        env = {
+            **os.environ,
+            "DOCLINT_REAL_BIN": binary,
+            "DOCLINT_TRACE_LOG": str(trace_log),
+            "HOME": str(self.root),
+            "XDG_CONFIG_HOME": str(self.root),
+        }
+        env.pop("OPENROUTER_API_KEY", None)
+        proc = subprocess.run(
+            [sys.executable, str(EVAL_DIR / "trace_shim.py"), *argv],
+            cwd=self.repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        return proc, json.loads(trace_log.read_text().splitlines()[-1])
+
+    def test_every_own_check_is_offline_when_the_binary_has_the_flag(self) -> None:
+        for name, help_text, offline in (
+            ("new", "  --no-semantic  Do not run", True),
+            ("old", "  --semantic  Also run", False),
+        ):
+            binary, log = self.fake_bin(name, help_text)
+            doclint_eval.parse_check_json(str(binary), self.repo)
+            live = doclint_eval.inspect_live_targets(str(binary), self.repo)
+            mutation = {"id": "m", "file": "a.md", "append": "x", "args": ["--config", "alt.toml"]}
+            doclint_eval.evaluate_mutations(str(binary), self.repo, live, [mutation])
+            sweep = ["sweep", "--bin-a", str(binary), "--bin-b", str(binary)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                doclint_eval.main([*sweep, "--repo", str(self.repo)])
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            # Audit, live targets, the check before and after a mutation, and both sweep sides.
+            self.assertEqual(len(calls), 6)
+            for call in calls:
+                self.assertEqual(call[0], "check")
+                self.assertEqual("--no-semantic" in call, offline, call)
+
+    def test_shim_adds_the_flag_to_checks_without_a_tier3_flag(self) -> None:
+        new, new_log = self.fake_bin("new", "  --no-semantic  Do not run")
+        old, old_log = self.fake_bin("old", "  --semantic  Also run")
+        for argv, expected in (
+            (["check", "."], ["check", "--no-semantic", "."]),
+            (["check", "--", "--semantic"], ["check", "--no-semantic", "--", "--semantic"]),
+            (["check", "--semantic", "--model", "m"], None),
+            (["check", "--max-cost=1"], None),
+            (["check", "--no-semantic"], None),
+            (["rules"], None),
+        ):
+            _, record = self.run_shim(str(new), argv)
+            self.assertEqual(json.loads(new_log.read_text().splitlines()[-1]), expected or argv)
+            # The trace shows what the agent wrote.
+            self.assertEqual(record["argv"], argv)
+        self.run_shim(str(old), ["check", "."])
+        self.assertEqual(json.loads(old_log.read_text().splitlines()[-1]), ["check", "."])
+
+    def test_an_enabled_alternate_config_stays_offline(self) -> None:
+        binary = locate_doclint_bin()
+        write_files(self.root, {"enabled.toml": self.ENABLED})
+        proc, record = self.run_shim(binary, ["check", ".", "--config", "../enabled.toml"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((record["verdict"], record["skipped_semantic_rules"]), ("pass", 1))
+        write_files(self.repo, {"doclint.toml": self.ENABLED})
+        check = doclint_eval.parse_check_json(binary, self.repo)
+        self.assertEqual((check["verdict"], check["skipped_semantic_rules"]), ("pass", 1))
+
+
 class EvalWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.doclint_bin = locate_doclint_bin()

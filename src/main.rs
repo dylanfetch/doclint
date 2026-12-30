@@ -142,9 +142,12 @@ struct CheckArgs {
     report: ReportArgs,
     #[command(flatten)]
     inspect: InspectArgs,
-    /// Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`.
+    /// Also run the `[[rules.semantic]]` rules with a decision model.
     #[arg(long, hide = !cfg!(feature = "semantic"))]
     semantic: bool,
+    /// Do not run the `[[rules.semantic]]` rules, even when the config enables them.
+    #[arg(long, conflicts_with_all = ["semantic", "model", "max_cost", "endpoint"])]
+    no_semantic: bool,
     #[command(flatten)]
     execution: ExecutionArgs,
 }
@@ -155,11 +158,11 @@ struct CheckArgs {
 /// endpoint may embed credentials, is never echoed by the argument parser.
 #[derive(Debug, clap::Args)]
 struct ExecutionArgs {
-    /// Decision model ID, as listed by `doclint models`.
+    /// Decision model ID, as listed by `doclint models`; overrides the config.
     #[arg(long, value_name = "ID", hide = !cfg!(feature = "semantic"))]
     model: Option<String>,
-    /// Hard spending cap of this run in USD [default: 0, which only free models and
-    /// cache replays fit].
+    /// Hard spending cap of this run in USD; overrides the config [default: 0, which only
+    /// free models and cache replays fit].
     #[arg(long, value_name = "USD", hide = !cfg!(feature = "semantic"))]
     max_cost: Option<String>,
     /// Loopback decision server to use instead of OpenRouter, such as `http://127.0.0.1:8080`.
@@ -250,7 +253,11 @@ impl CheckArgs {
             format: self.format.into(),
             mode,
             tier3: Tier3Flags {
-                semantic: self.semantic,
+                semantic: match (self.semantic, self.no_semantic) {
+                    (true, _) => Some(true),
+                    (_, true) => Some(false),
+                    _ => None,
+                },
                 model: self.execution.model,
                 max_cost: self.execution.max_cost,
                 endpoint: self.execution.endpoint,
@@ -403,20 +410,13 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
         }
         #[cfg(feature = "semantic")]
         Command::LintRubric(args) => {
-            let Some(model) = args.execution.model else {
-                return Err(
-                    "`lint-rubric` needs `--model ID`; `doclint models` lists the \
-                            decision models"
-                        .to_owned(),
-                );
-            };
             let options = RubricOptions {
                 root: args.root,
                 config: args.config.config,
                 rule: args.rule,
                 pass: args.pass,
                 fail: args.fail,
-                model,
+                model: args.execution.model,
                 max_cost: args.execution.max_cost,
                 endpoint: args.execution.endpoint,
                 diff_base: args.diff_base,

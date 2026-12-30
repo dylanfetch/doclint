@@ -45,6 +45,15 @@ pub(super) struct RawSettings {
     pub link_extension_aliases: BTreeMap<String, Vec<String>>,
     pub file_url_roots: BTreeMap<String, String>,
     pub ignore_unmounted_file_urls: Vec<String>,
+    pub semantic: RawSemanticSettings,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct RawSemanticSettings {
+    pub enabled: bool,
+    pub model: Option<String>,
+    pub max_cost: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,6 +305,8 @@ rule_table!(RawSemantic {
     exclude: Vec<String>,
     #[serde(default)]
     mode: Option<SemanticMode>,
+    #[serde(default)]
+    model: Option<String>,
     criteria: RawCriteria,
     #[serde(default)]
     targets: Option<Vec<String>>,
@@ -333,6 +344,7 @@ pub(super) fn accepted_keys(section: &str) -> Vec<String> {
     match section {
         "doclint.toml" => probe::<RawConfig>(),
         "settings" => probe::<RawSettings>(),
+        "settings.semantic" => probe::<RawSemanticSettings>(),
         "kinds" => probe::<RawKind>(),
         "kinds.frontmatter" => probe::<RawFrontmatter>(),
         "kinds.frontmatter.fields" => probe::<RawField>(),

@@ -21,7 +21,9 @@ use crate::rules::{BuiltinRule, RuleId};
 #[cfg(feature = "semantic")]
 use crate::semantic::{
     self, AuthLoginOptions, AuthStatusOptions, ClientError, DecisionClient, Endpoint,
-    EndpointError, RubricError, SemanticSetup, context::Context, rubric,
+    EndpointError, ExecutionFlags, ModelId, RubricError, SemanticSetup, confine,
+    context::{ActiveRule, Context},
+    rubric,
 };
 use crate::unused_config::UnusedConfig;
 #[cfg(feature = "semantic")]
@@ -121,17 +123,19 @@ pub enum CheckMode {
     },
 }
 
-/// Raw Tier 3 flags of `doclint check`, validated by [`run`] before any I/O.
+/// Raw Tier 3 flags of `doclint check`.
 ///
-/// The values stay unparsed strings up to that point so that a rejected `--endpoint`,
+/// [`run`] parses the values before any I/O. Whether they fit together depends on the
+/// config, so that is checked once it is loaded, before anything is selected. The values stay unparsed strings up to that point so that a rejected `--endpoint`,
 /// which may embed credentials, is never echoed by an argument parser.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Tier3Flags {
-    /// `--semantic`: opt into the `[[rules.semantic]]` rules.
-    pub semantic: bool,
-    /// `--model`: decision model ID; required to execute.
+    /// `--semantic` (`true`) or `--no-semantic` (`false`): whether the `[[rules.semantic]]`
+    /// rules run; without either, `settings.semantic.enabled` decides.
+    pub semantic: Option<bool>,
+    /// `--model`: decision model ID; overrides the models of the config.
     pub model: Option<String>,
-    /// `--max-cost`: hard spending cap in USD; zero when absent.
+    /// `--max-cost`: hard spending cap in USD; overrides the one of the config.
     pub max_cost: Option<String>,
     /// `--endpoint`: loopback decision server used instead of OpenRouter.
     pub endpoint: Option<String>,
@@ -170,9 +174,9 @@ pub struct RubricOptions {
     pub pass: Vec<String>,
     /// Repeatable `--fail` cases: documents the rule must judge defective.
     pub fail: Vec<String>,
-    /// `--model`: decision model ID.
-    pub model: String,
-    /// `--max-cost`: hard spending cap in USD; zero when absent.
+    /// `--model`: decision model ID; overrides the models of the config.
+    pub model: Option<String>,
+    /// `--max-cost`: hard spending cap in USD; overrides the one of the config.
     pub max_cost: Option<String>,
     /// `--endpoint`: loopback decision server used instead of OpenRouter.
     pub endpoint: Option<String>,
@@ -192,13 +196,33 @@ pub struct CheckOutput {
     pub exit: ExitCode,
 }
 
+/// Whether a check of this config runs the semantic rules: the flag, then
+/// `settings.semantic.enabled`. The run, the count of skipped rules, and `--explain` all
+/// follow this answer; `--list-files` and `--unused-config` never run a rule.
+fn semantic_requested(flags: &Tier3Flags, policy: &CompiledPolicy) -> bool {
+    flags.semantic.unwrap_or(policy.semantic.enabled)
+}
+
+/// What a Tier 3 run needs beside its documents, settled before anything is selected.
 #[cfg(feature = "semantic")]
-/// Decides what the Tier 3 flags mean for `mode`, without any I/O.
+#[derive(Debug)]
+struct Tier3Plan<'a> {
+    setup: SemanticSetup,
+    rules: Vec<ActiveRule<'a>>,
+}
+
+/// Decides what the Tier 3 flags mean for this check, without any I/O.
 ///
-/// `Some` is a validated execution: a lint with `--semantic`. Inspection sends and costs
-/// nothing, so it accepts `--semantic` only to describe a run (with `--explain`) and
-/// never an execution flag; an ordinary lint accepts none of them.
-fn tier3_setup(mode: &CheckMode, flags: &Tier3Flags) -> Result<Option<SemanticSetup>, CheckError> {
+/// `Some` is a run of the semantic rules. Inspection sends and costs nothing, so it accepts
+/// `--semantic` only to describe a run (with `--explain`) and never an execution flag; a
+/// lint accepts one only when the semantic rules run.
+#[cfg(feature = "semantic")]
+fn tier3_plan<'a>(
+    options: &CheckOptions,
+    execution: &'a ExecutionFlags,
+    policy: &'a CompiledPolicy,
+) -> Result<Option<Tier3Plan<'a>>, CheckError> {
+    let flags = &options.tier3;
     let given = [
         ("--model", &flags.model),
         ("--max-cost", &flags.max_cost),
@@ -207,45 +231,109 @@ fn tier3_setup(mode: &CheckMode, flags: &Tier3Flags) -> Result<Option<SemanticSe
     let execution_flag = given
         .iter()
         .find_map(|(flag, value)| value.as_ref().and(Some(*flag)));
+    let asked = flags.semantic == Some(true);
     let usage = |message: String| Err(CheckError(CheckFailure::Usage(message)));
-    match (mode, flags.semantic, execution_flag) {
-        (CheckMode::UnusedConfig, semantic, flag) if semantic || flag.is_some() => usage(format!(
+    match (&options.mode, execution_flag) {
+        (CheckMode::UnusedConfig, flag) if asked || flag.is_some() => usage(format!(
             "`{}` cannot be combined with `--unused-config`: it judges the semantic rules \
              by the documents they would run on, and sends nothing",
             flag.unwrap_or("--semantic")
         )),
-        (CheckMode::ListFiles | CheckMode::Explain { .. }, _, Some(flag)) => usage(format!(
+        (CheckMode::ListFiles | CheckMode::Explain { .. }, Some(flag)) => usage(format!(
             "`{flag}` cannot be combined with `--list-files` or `--explain`: inspection \
              sends nothing and costs nothing"
         )),
-        (CheckMode::ListFiles, true, None) => usage(
+        (CheckMode::ListFiles, None) if asked => usage(
             "`--semantic` cannot be combined with `--list-files` alone; add `--explain` to \
              see what the semantic rules would run on"
                 .to_owned(),
         ),
-        (CheckMode::Lint { .. }, false, Some(flag)) => usage(format!(
-            "`{flag}` needs `--semantic`: an ordinary check stays offline"
-        )),
-        (CheckMode::Lint { .. }, true, _) => {
-            let Some(model) = &flags.model else {
-                return usage(
-                    "`--semantic` needs `--model ID`; `doclint models` lists the decision models"
-                        .to_owned(),
-                );
-            };
-            let (max_cost, endpoint) = (flags.max_cost.as_deref(), flags.endpoint.as_deref());
-            Ok(Some(SemanticSetup::from_flags(model, max_cost, endpoint)?))
-        }
+        (CheckMode::Lint { .. }, flag) => match (semantic_requested(flags, policy), flag) {
+            (true, _) => {
+                let has_diff = options.diff_base.is_some();
+                Ok(Some(Tier3Plan {
+                    setup: execution.setup(&policy.semantic),
+                    rules: active_rules(policy, execution, has_diff)?,
+                }))
+            }
+            (false, Some(flag)) => usage(format!(
+                "`{flag}` needs `--semantic`: without it, or `enabled = true` in \
+                 `[settings.semantic]`, a check stays offline"
+            )),
+            (false, None) => Ok(None),
+        },
         _ => Ok(None),
     }
 }
 
+/// Semantic rules this run evaluates, each with its model. Every semantic rule must have
+/// one, also a `diff` rule that a run without `--diff-base` leaves out.
+#[cfg(feature = "semantic")]
+pub(crate) fn active_rules<'a>(
+    policy: &'a CompiledPolicy,
+    execution: &'a ExecutionFlags,
+    has_diff_base: bool,
+) -> Result<Vec<ActiveRule<'a>>, CheckError> {
+    let mut rules = Vec::new();
+    for custom in &policy.custom_rules {
+        let CustomRule::Semantic(rule) = custom else {
+            continue;
+        };
+        let model = require_model("--semantic", policy, execution, rule)?;
+        if semantic_execution(rule, true, has_diff_base) == Execution::Runs {
+            rules.push(ActiveRule {
+                custom,
+                rule,
+                model,
+            });
+        }
+    }
+    Ok(rules)
+}
+
+/// Model that judges the items of `rule`, or a usage error that names `needed_by`.
+#[cfg(feature = "semantic")]
+fn require_model<'a>(
+    needed_by: &str,
+    policy: &'a CompiledPolicy,
+    execution: &'a ExecutionFlags,
+    rule: &'a SemanticRule,
+) -> Result<&'a ModelId, CheckError> {
+    let model = execution.model_for(rule, &policy.semantic);
+    model.ok_or_else(|| {
+        CheckError(CheckFailure::Usage(format!(
+            "`{needed_by}` needs `--model ID`, or a `model` in `[settings.semantic]` or in the \
+             rule `{}`; `doclint models` lists the decision models",
+            rule.header.id
+        )))
+    })
+}
+
+/// Rejects the flags that only a build with Tier 3 has; no value is echoed.
 #[cfg(not(feature = "semantic"))]
-fn tier3_setup(flags: &Tier3Flags) -> Result<(), CheckError> {
-    if flags != &Tier3Flags::default() {
+fn reject_tier3_flags(flags: &Tier3Flags) -> Result<(), CheckError> {
+    let asked = flags.semantic == Some(true);
+    if asked || flags.model.is_some() || flags.max_cost.is_some() || flags.endpoint.is_some() {
         return Err(CheckError(CheckFailure::Usage(
             crate::unavailable::SEMANTIC_UNAVAILABLE.to_owned(),
         )));
+    }
+    Ok(())
+}
+
+/// Refuses a lint whose config asks for semantic rules that this build cannot run.
+#[cfg(not(feature = "semantic"))]
+fn refuse_enabled_semantic(
+    options: &CheckOptions,
+    policy: &CompiledPolicy,
+) -> Result<(), CheckError> {
+    let lints = matches!(options.mode, CheckMode::Lint { .. });
+    if lints && semantic_requested(&options.tier3, policy) {
+        return Err(CheckError(CheckFailure::Usage(format!(
+            "the config sets `enabled = true` in `[settings.semantic]`. {} Or pass \
+             `--no-semantic` to check without the semantic rules.",
+            crate::unavailable::SEMANTIC_UNAVAILABLE
+        ))));
     }
     Ok(())
 }
@@ -294,12 +382,20 @@ fn require_directory(root: &Path, flags: &str) -> Result<(), CheckError> {
 pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
     #[cfg(feature = "semantic")]
-    let setup = tier3_setup(&options.mode, &options.tier3)?;
+    let execution = {
+        let flags = &options.tier3;
+        let (max_cost, endpoint) = (flags.max_cost.as_deref(), flags.endpoint.as_deref());
+        ExecutionFlags::parse(flags.model.as_deref(), max_cost, endpoint)?
+    };
     #[cfg(not(feature = "semantic"))]
-    tier3_setup(&options.tier3)?;
+    reject_tier3_flags(&options.tier3)?;
     require_whole_tree(options)?;
     require_directory(root, "`--file PATH`")?;
     let policy = CompiledPolicy::load(root, options.config.as_deref())?;
+    #[cfg(feature = "semantic")]
+    let plan = tier3_plan(options, &execution, &policy)?;
+    #[cfg(not(feature = "semantic"))]
+    refuse_enabled_semantic(options, &policy)?;
     let diff_base = options.diff_base.as_deref();
     let request = SelectionRequest {
         files: &options.files,
@@ -315,8 +411,8 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     let (summary, deny_warnings) = match &options.mode {
         CheckMode::ListFiles => return Ok(success(list_files(&selection.targets, json)?)),
         CheckMode::Explain { list_files } => {
-            let semantic = options.tier3.semantic;
-            let explanation = Explanation::new(&policy, &selection, *list_files, semantic);
+            let gate = SemanticGate::of(&options.tier3, &policy);
+            let explanation = Explanation::new(&policy, &selection, *list_files, gate);
             return Ok(success(if json {
                 to_json(&explanation)?
             } else {
@@ -349,13 +445,14 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
 
     // OpenRouter credentials are read only by a Tier 3 run targeting OpenRouter.
     #[cfg(feature = "semantic")]
-    let tier3 = setup.as_ref().map(|setup| Tier3 {
-        setup,
-        client: DecisionClient::for_endpoint(&setup.endpoint),
+    let tier3 = plan.map(|plan| Tier3 {
+        client: DecisionClient::for_endpoint(&plan.setup.endpoint),
+        setup: plan.setup,
+        rules: plan.rules,
         diff_base,
     });
-    let skipped_semantic_rules =
-        skipped_semantic_rules(&policy, &selection, options.tier3.semantic);
+    let runs_semantic = semantic_requested(&options.tier3, &policy);
+    let skipped_semantic_rules = skipped_semantic_rules(&policy, &selection, runs_semantic);
     let collected = Collected {
         skipped_semantic_rules,
         ..collect_findings(
@@ -397,10 +494,16 @@ fn list_files(targets: &[RepoPath], json: bool) -> Result<String, serde_json::Er
 pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
     let (max_cost, endpoint) = (options.max_cost.as_deref(), options.endpoint.as_deref());
-    let setup = SemanticSetup::from_flags(&options.model, max_cost, endpoint)?;
+    let execution = ExecutionFlags::parse(options.model.as_deref(), max_cost, endpoint)?;
     require_directory(root, "`--pass PATH` or `--fail PATH`")?;
     let policy = CompiledPolicy::load(root, options.config.as_deref())?;
     let (custom, rule) = rubric::find_rule(&policy, &options.rule)?;
+    let active = ActiveRule {
+        custom,
+        rule,
+        model: require_model("lint-rubric", &policy, &execution, rule)?,
+    };
+    let setup = execution.setup(&policy.semantic);
     let cases = rubric::labels(&options.pass, &options.fail)?;
     let diff_base = options.diff_base.as_deref();
     rubric::check_diff_base(rule, diff_base)?;
@@ -424,12 +527,13 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
         std::mem::take(&mut selection.unresolved),
     );
     let mut docs = LoadedDocs::load(&selection, &index, &policy)?;
-    let rules = [custom];
+    let rules = vec![active];
     let context = Context::load(
-        root, &policy, &selection, &index, &mut docs, &rules, diff_base,
+        root, &policy, &selection, &index, &mut docs, rules, diff_base,
     )?;
     let items = context.items();
     rubric::check_items(rule, &cases, &items)?;
+    confine::require_own_cache(root)?;
 
     let client = DecisionClient::for_endpoint(&setup.endpoint);
     let run = semantic::execute(root, &setup, &client, &items);
@@ -586,7 +690,9 @@ pub fn run_auth_logout() -> Result<String, AuthError> {
 #[cfg(feature = "semantic")]
 /// What a lint needs to evaluate the semantic rules as well.
 pub(crate) struct Tier3<'a> {
-    pub(crate) setup: &'a SemanticSetup,
+    pub(crate) setup: SemanticSetup,
+    /// The semantic rules this run evaluates.
+    pub(crate) rules: Vec<ActiveRule<'a>>,
     pub(crate) client: DecisionClient,
     pub(crate) diff_base: Option<&'a str>,
 }
@@ -599,7 +705,8 @@ pub(crate) struct Tier3<'a> {
 /// loaded beside the targets, and only the targets receive findings, except that a registry
 /// rule reports on every index `selection` selected for it either way, and a link-following
 /// semantic rule on the unchanged documents it added. The semantic rules run last, so nothing
-/// is sent when a deterministic rule cannot be evaluated; a run that stops incomplete keeps
+/// is sent when a deterministic rule cannot be evaluated or a document to send lies outside
+/// the lint root; a run that stops incomplete keeps
 /// the findings of the items it finished.
 pub(crate) fn collect_findings(
     root: &Path,
@@ -622,23 +729,19 @@ pub(crate) fn collect_findings(
     #[cfg(feature = "semantic")]
     let semantic = match tier3 {
         Some(tier3) => {
-            let has_diff = tier3.diff_base.is_some();
-            let active = |rule: &&CustomRule| {
-                matches!(rule, CustomRule::Semantic(rule)
-                    if semantic_execution(rule, true, has_diff) == Execution::Runs)
-            };
-            let rules: Vec<&CustomRule> = policy.custom_rules.iter().filter(active).collect();
             let context = Context::load(
                 root,
                 policy,
                 &selection,
                 &index,
                 &mut docs,
-                &rules,
+                tier3.rules.clone(),
                 tier3.diff_base,
             )?;
             let items = context.items();
-            let run = semantic::execute(root, tier3.setup, &tier3.client, &items);
+            confine::require_documents_inside(root, &items)?;
+            confine::require_own_cache(root)?;
+            let run = semantic::execute(root, &tier3.setup, &tier3.client, &items);
             let defective = items
                 .iter()
                 .zip(&run.scores)
@@ -692,17 +795,17 @@ enum Execution {
     /// `FRZ001`, semantic `diff` rules, and pattern rules limited to new text have no
     /// change evidence to judge without `--diff-base`.
     NeedsDiffBase,
-    /// A `[[rules.semantic]]` rule is matched against files but not evaluated without
-    /// `--semantic`.
+    /// A `[[rules.semantic]]` rule is matched against files but not evaluated while Tier 3
+    /// is off.
     NotExecuted,
-    /// A semantic `diff` rule in a run with neither `--semantic` nor `--diff-base`. JSON
+    /// A semantic `diff` rule in a run with neither Tier 3 nor `--diff-base`. JSON
     /// names only the first gate.
     #[serde(rename = "not_executed")]
     NotExecutedNorDiffBase,
 }
 
 /// How a run treats the semantic `rule`: the one invocation gate that `--explain`
-/// describes and `check --semantic` executes.
+/// describes and a Tier 3 run executes. `opted_in` is [`semantic_requested`].
 fn semantic_execution(rule: &SemanticRule, opted_in: bool, has_diff_base: bool) -> Execution {
     let lacks_diff_base = rule.context.mode() == SemanticMode::Diff && !has_diff_base;
     match (opted_in, lacks_diff_base) {
@@ -713,8 +816,8 @@ fn semantic_execution(rule: &SemanticRule, opted_in: bool, has_diff_base: bool) 
     }
 }
 
-/// How many semantic rules a run left out although `--semantic` alone would have run them
-/// on at least one selected document; none when it was given.
+/// How many semantic rules a run left out only because Tier 3 was off, although they apply
+/// to at least one selected document; none when it was on.
 ///
 /// Counts rules, not requests, from the selection alone: a pair rule may still find no pair.
 fn skipped_semantic_rules(policy: &CompiledPolicy, selection: &Selection, opted_in: bool) -> usize {
@@ -755,6 +858,42 @@ struct RuleRow<'a> {
     paths: Option<Vec<&'a RepoPath>>,
 }
 
+/// Whether a run evaluates the semantic rules, as `--explain` words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SemanticGate {
+    On,
+    /// Neither a flag nor the config turns them on.
+    NotRequested,
+    /// `--no-semantic` turns them off.
+    TurnedOff,
+    /// The config turns them on, but this build has no Tier 3.
+    #[cfg(not(feature = "semantic"))]
+    Unavailable,
+}
+
+impl SemanticGate {
+    fn of(flags: &Tier3Flags, policy: &CompiledPolicy) -> Self {
+        match (semantic_requested(flags, policy), flags.semantic) {
+            #[cfg(feature = "semantic")]
+            (true, _) => Self::On,
+            #[cfg(not(feature = "semantic"))]
+            (true, _) => Self::Unavailable,
+            (false, Some(_)) => Self::TurnedOff,
+            (false, None) => Self::NotRequested,
+        }
+    }
+
+    /// Why a semantic rule did not run, for a row whose execution says so.
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::On | Self::NotRequested => "without --semantic",
+            Self::TurnedOff => "with --no-semantic",
+            #[cfg(not(feature = "semantic"))]
+            Self::Unavailable => "by a build without Tier 3",
+        }
+    }
+}
+
 /// `--explain`: which files a run selects, how kinds classify them, and what every rule
 /// does with them.
 #[derive(Debug, Serialize)]
@@ -764,16 +903,17 @@ struct Explanation<'a> {
     changed: Option<usize>,
     kinds: Vec<KindRow<'a>>,
     rules: Vec<RuleRow<'a>>,
+    #[serde(skip)]
+    semantic: SemanticGate,
 }
 
 impl<'a> Explanation<'a> {
-    /// `semantic` is whether `--semantic` was given; the files counted for a semantic
-    /// rule are the eligible source documents, not the requests a run would send.
+    /// The files counted for a semantic rule are the eligible source documents, not the requests a run would send.
     fn new(
         policy: &'a CompiledPolicy,
         selection: &'a Selection,
         list_files: bool,
-        semantic: bool,
+        semantic: SemanticGate,
     ) -> Self {
         let targets = &selection.targets;
         // A count, and the counted paths themselves under `--list-files`.
@@ -813,7 +953,9 @@ impl<'a> Explanation<'a> {
                 (None, None) => Vec::new(),
             });
             let execution = match custom {
-                Some(CustomRule::Semantic(rule)) => semantic_execution(rule, semantic, has_diff),
+                Some(CustomRule::Semantic(rule)) => {
+                    semantic_execution(rule, semantic == SemanticGate::On, has_diff)
+                }
                 _ if has_diff => Execution::Runs,
                 Some(rule) if rule.checks_only_new_text() => Execution::NeedsDiffBase,
                 None if frozen => Execution::NeedsDiffBase,
@@ -835,6 +977,7 @@ impl<'a> Explanation<'a> {
             },
             kinds: kinds.collect(),
             rules: rules.collect(),
+            semantic,
         }
     }
 
@@ -892,15 +1035,16 @@ impl<'a> Explanation<'a> {
                     row.files
                 ),
                 (Execution::NotExecuted, _) => {
-                    format!(
-                        "matches {} {subject}; not run without --semantic",
-                        row.files
-                    )
+                    let reason = self.semantic.reason();
+                    format!("matches {} {subject}; not run {reason}", row.files)
                 }
-                (Execution::NotExecutedNorDiffBase, _) => format!(
-                    "matches {} {subject}; not run without --semantic and --diff-base",
-                    row.files
-                ),
+                (Execution::NotExecutedNorDiffBase, _) => {
+                    let reason = match self.semantic {
+                        SemanticGate::NotRequested => "without --semantic and --diff-base",
+                        other => other.reason(),
+                    };
+                    format!("matches {} {subject}; not run {reason}", row.files)
+                }
             };
             let id = row.info.id.as_str();
             let _ = writeln!(out, "  {id:<id_width$}  {state:<state_width$}  {execution}");

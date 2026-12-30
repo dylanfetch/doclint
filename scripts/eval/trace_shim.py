@@ -11,6 +11,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -43,6 +44,9 @@ VALUE_FLAGS = frozenset(
 # `check` flags whose output is no lint result, whatever a config value in it looks like.
 INSPECT_FLAGS = frozenset({"--explain", "--list-files", "--unused-config"})
 
+# `check` flags with which a call decides about Tier 3 itself.
+TIER3_FLAGS = frozenset({"--semantic", "--no-semantic", "--model", "--max-cost", "--endpoint"})
+
 TEXT_VERDICT_RE = re.compile(
     # Builds before 0.3.0 print no file count.
     r"verdict:\s+(\w+)\s+\((?:\d+\s+files?,\s+)?(\d+)\s+errors?,\s+(\d+)\s+warnings?"
@@ -50,6 +54,30 @@ TEXT_VERDICT_RE = re.compile(
     r"(?:,\s+(\d+)\s+links?\s+skipped)?"
     r"(?:,\s+(\d+)\s+semantic\s+rules?\s+skipped)?\)"
 )
+
+
+@functools.lru_cache(maxsize=None)
+def offline_flags(doclint_bin: str) -> tuple[str, ...]:
+    """Flags that keep `check` offline whatever its config enables.
+
+    Asks the binary, never the config: a call can name another `--config`, and a build
+    without the flag rejects it.
+    """
+    try:
+        proc = subprocess.run([doclint_bin, "check", "--help"], capture_output=True, text=True)
+    except OSError:
+        return ()
+    return ("--no-semantic",) if "--no-semantic" in proc.stdout else ()
+
+
+def offline_argv(doclint_bin: str, argv: list[str]) -> list[str]:
+    """`argv` with the offline flag, unless it is no check or has a Tier 3 flag itself."""
+    if not argv or argv[0] != "check":
+        return argv
+    own = argv[1 : argv.index("--")] if "--" in argv else argv[1:]
+    if any(arg.split("=", 1)[0] in TIER3_FLAGS for arg in own):
+        return argv
+    return ["check", *offline_flags(doclint_bin), *argv[1:]]
 
 
 def resolve_config_path(cwd: Path, argv: list[str]) -> Path | None:
@@ -237,9 +265,11 @@ def main(argv: list[str] | None = None) -> int:
     cwd = Path.cwd()
     cfg_path = resolve_config_path(cwd, args)
 
+    real_args = offline_argv(real_bin, args)
+
     t0 = time.monotonic()
     proc = subprocess.Popen(
-        [real_bin, *args],
+        [real_bin, *real_args],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )

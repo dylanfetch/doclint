@@ -751,14 +751,21 @@ impl CustomRule {
     }
 
     /// Conditions beyond rule selection under which the rule runs, for rule summaries.
+    /// `semantic_enabled` is `settings.semantic.enabled`.
     #[cfg(any(feature = "native", test))]
-    pub(super) fn conditions(&self) -> Vec<String> {
+    pub(super) fn conditions(&self, semantic_enabled: bool) -> Vec<String> {
         let mut conditions = Vec::new();
         match self {
-            Self::Semantic(rule) if rule.context.mode() == SemanticMode::Diff => {
-                conditions.push("requires --semantic and --diff-base".to_owned());
+            Self::Semantic(rule) => {
+                let needs_diff_base = rule.context.mode() == SemanticMode::Diff;
+                let condition = match (semantic_enabled, needs_diff_base) {
+                    (false, true) => Some("requires --semantic and --diff-base"),
+                    (false, false) => Some("requires --semantic"),
+                    (true, true) => Some("requires --diff-base"),
+                    (true, false) => None,
+                };
+                conditions.extend(condition.map(str::to_owned));
             }
-            Self::Semantic(_) => conditions.push("requires --semantic".to_owned()),
             Self::Pattern(_) if self.checks_only_new_text() => {
                 conditions.push("requires --diff-base".to_owned());
             }
@@ -920,7 +927,7 @@ mod tests {
         );
         assert!(rule.checks_only_new_text());
         assert_eq!(rule.summary(), "Forbidden pattern `must` in new text");
-        assert_eq!(rule.conditions()[0], "requires --diff-base");
+        assert_eq!(rule.conditions(false)[0], "requires --diff-base");
 
         let required = compile_error(
             "[[rules.pattern]]\nid = 'p'\npattern = 'x'\nrequire = true\nonly_new_text = true",

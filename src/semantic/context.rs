@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::{Score, digest};
+use super::{ModelId, Score, digest};
 use crate::config::{CompiledPolicy, CustomRule, SemanticContext, SemanticMode, SemanticRule};
 use crate::diagnostic::{
     Evidence, Finding, FindingIdentity, Position, RepoPath, SemanticFailureSite,
@@ -62,6 +62,21 @@ pub(crate) enum Input<'a> {
 }
 
 impl Input<'_> {
+    /// Documents whose text or path the request holds.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &RepoPath> {
+        let (first, second) = match self {
+            Self::Doc { document } => (document.path, None),
+            Self::Diff { path, .. } => (*path, None),
+            Self::LinkedPair { source, linked } => (source.path, Some(linked.path)),
+            Self::SharedEntityPair { documents, .. } => {
+                let [left, right] = documents;
+                (left.path, Some(right.path))
+            }
+            Self::ClaimCitation { path, cited, .. } => (*path, Some(cited.path)),
+        };
+        std::iter::once(first).chain(second)
+    }
+
     /// Deterministic JSON sent as the request state.
     pub(crate) fn state(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
@@ -97,11 +112,23 @@ impl Input<'_> {
     }
 }
 
+/// A semantic rule that a run evaluates, with the model that judges its items.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveRule<'a> {
+    /// The rule as rule selection sees it.
+    pub custom: &'a CustomRule,
+    /// The same rule, as the semantic rule it is.
+    pub rule: &'a SemanticRule,
+    pub model: &'a ModelId,
+}
+
 /// One unit of Tier 3 work: an input for the model and where its finding lands.
 #[derive(Debug, Clone)]
 pub(crate) struct Item<'a> {
     /// Rule whose criteria judge the input.
     pub rule: &'a SemanticRule,
+    /// Model that judges the input.
+    pub model: &'a ModelId,
     /// Document a defect is reported in: a lint target, or an unchanged document that
     /// links to a changed one.
     pub file: &'a RepoPath,
@@ -214,7 +241,7 @@ pub(crate) struct Context<'a> {
     index: &'a PathIndex,
     docs: &'a LoadedDocs,
     /// Rules the workspace was loaded for; items are assembled for exactly these.
-    rules: Vec<&'a CustomRule>,
+    rules: Vec<ActiveRule<'a>>,
     hunks: BTreeMap<RepoPath, Vec<Hunk>>,
 }
 
@@ -231,22 +258,23 @@ impl<'a> Context<'a> {
         selection: &'a Selection,
         index: &'a PathIndex,
         docs: &'a mut LoadedDocs,
-        rules: &[&'a CustomRule],
+        rules: Vec<ActiveRule<'a>>,
         diff_base: Option<&str>,
     ) -> Result<Self, WorkspaceError> {
-        let linking = rules.iter();
+        let customs: Vec<&CustomRule> = rules.iter().map(|active| active.custom).collect();
+        let linking = customs.iter();
         let linking = linking.filter_map(|rule| selection.linking.get(&rule.header().id));
         docs.load_extras(linking.flatten().cloned(), index, policy)?;
-        let extras = docs.rubric_extras(selection, index, policy, rules);
+        let extras = docs.rubric_extras(selection, index, policy, &customs);
         docs.load_extras(extras, index, policy)?;
         let docs: &'a LoadedDocs = docs;
-        let is_diff = |rule: &SemanticRule| rule.context.mode() == SemanticMode::Diff;
-        let diffed =
-            |rule: &&CustomRule| matches!(rule, CustomRule::Semantic(rule) if is_diff(rule));
-        let diff_rules: Vec<&CustomRule> = rules.iter().copied().filter(diffed).collect();
+        let diffed = |active: &&ActiveRule<'_>| active.rule.context.mode() == SemanticMode::Diff;
+        let diff_rules: Vec<_> = rules.iter().filter(diffed).collect();
         let applies = |path: &&RepoPath| {
             let doc = policy.for_doc(path);
-            diff_rules.iter().any(|rule| doc.custom_applies(rule))
+            diff_rules
+                .iter()
+                .any(|active| doc.custom_applies(active.custom))
         };
         let targets = docs.targets().map(|(path, _)| path);
         let changed: Vec<RepoPath> = targets.filter(applies).cloned().collect();
@@ -261,7 +289,7 @@ impl<'a> Context<'a> {
             selection,
             index,
             docs,
-            rules: rules.to_vec(),
+            rules,
             hunks,
         })
     }
@@ -269,34 +297,33 @@ impl<'a> Context<'a> {
     /// Every item of the loaded rules, in rule declaration order.
     pub(crate) fn items(&'a self) -> Vec<Item<'a>> {
         let mut items = Vec::new();
-        for &custom in &self.rules {
-            let CustomRule::Semantic(rule) = custom else {
-                continue;
-            };
-            if let SemanticContext::SharedEntityPair { entity_field } = &rule.context {
-                self.entity_pairs(custom, rule, entity_field, &mut items);
+        for &active in &self.rules {
+            if let SemanticContext::SharedEntityPair { entity_field } = &active.rule.context {
+                self.entity_pairs(active, entity_field, &mut items);
                 continue;
             }
-            for path in self.selection.documents_of(self.policy, custom) {
+            for path in self.selection.documents_of(self.policy, active.custom) {
                 // `load` read every document selected for these same rules.
                 if let Some(doc) = self.docs.get(path) {
-                    self.target_items(rule, path, doc, &mut items);
+                    self.target_items(active, path, doc, &mut items);
                 }
             }
         }
         items
     }
 
-    /// Items of a per-document `rule` for the selected document `doc` at `path`.
+    /// Items of the per-document rule `active` for the selected document `doc` at `path`.
     fn target_items(
         &'a self,
-        rule: &'a SemanticRule,
+        active: ActiveRule<'a>,
         path: &'a RepoPath,
         doc: &'a LoadedDoc,
         items: &mut Vec<Item<'a>>,
     ) {
+        let ActiveRule { rule, model, .. } = active;
         let item = |position, subject, input| Item {
             rule,
+            model,
             file: path,
             also: None,
             position,
@@ -378,13 +405,12 @@ impl<'a> Context<'a> {
     /// member as the subject, and is sent in path order whichever member that is.
     fn entity_pairs(
         &'a self,
-        custom: &'a CustomRule,
-        rule: &'a SemanticRule,
+        active: ActiveRule<'a>,
         entity_field: &'a str,
         items: &mut Vec<Item<'a>>,
     ) {
         let mut groups: BTreeMap<Entity<'a>, Vec<Document<'a>>> = BTreeMap::new();
-        for path in entity_members(self.index, self.policy, custom) {
+        for path in entity_members(self.index, self.policy, active.custom) {
             let Some(doc) = self.docs.get(path) else {
                 continue;
             };
@@ -408,7 +434,8 @@ impl<'a> Context<'a> {
                         [false, false] => continue,
                     };
                     pairs.push(Item {
-                        rule,
+                        rule: active.rule,
+                        model: active.model,
                         file,
                         also,
                         position: Position::Document,

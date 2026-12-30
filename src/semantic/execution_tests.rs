@@ -9,7 +9,7 @@ use super::{budget::ReportedCost, cache::CACHE_FILE};
 use crate::config::{CompiledPolicy, Severity};
 use crate::diagnostic::{Finding, Position, RepoPath};
 use crate::git::GitContext;
-use crate::native::{Tier3, collect_findings};
+use crate::native::{Tier3, active_rules, collect_findings};
 use crate::testutil::{MockServer, Reply, TempTree};
 use crate::workspace::{Selection, SelectionRequest};
 
@@ -135,15 +135,21 @@ fn paid(cap: &str) -> Flags<'_> {
 /// Lints `tree` under `config` through the pipeline of `doclint check --semantic`.
 fn lint(tree: &TempTree, config: &str, server: &MockServer, flags: &Flags<'_>) -> Lint {
     let origin = server.origin();
-    let setup = SemanticSetup::from_flags(flags.model, Some(flags.cap), Some(&origin));
-    lint_with(tree, config, flags, &setup.expect("setup"), Some(server))
+    let execution = ExecutionFlags::parse(Some(flags.model), Some(flags.cap), Some(&origin));
+    lint_with(
+        tree,
+        config,
+        flags,
+        &execution.expect("flags"),
+        Some(server),
+    )
 }
 
 fn lint_with(
     tree: &TempTree,
     config: &str,
     flags: &Flags<'_>,
-    setup: &SemanticSetup,
+    execution: &ExecutionFlags,
     server: Option<&MockServer>,
 ) -> Lint {
     let policy = CompiledPolicy::compile(config, tree.path()).expect("valid config");
@@ -154,7 +160,8 @@ fn lint_with(
     };
     let selection = Selection::select(tree.path(), &policy, request).expect("selection");
     let tier3 = Tier3 {
-        setup,
+        setup: execution.setup(&policy.semantic),
+        rules: active_rules(&policy, execution, flags.diff_base.is_some()).expect("models"),
         client: DecisionClient::new(None),
         diff_base: flags.diff_base,
     };
@@ -743,7 +750,8 @@ fn a_request_is_reserved_at_the_catalog_worst_case_before_it_is_sent() {
     let run = lint(&tree, &config, &server(vec![]), &paid("0.003099999999"));
     assert_eq!((run.requests, run.posts.len()), (1, 0));
     let detail = "the next request may cost up to 0.0031 USD, but 0.003099999999 USD of \
-                  `--max-cost 0.003099999999` is left; raise `--max-cost` to finish";
+                  `--max-cost 0.003099999999` is left; raise `--max-cost`, \
+                  or `max_cost` in `[settings.semantic]`, to finish";
     assert_eq!(
         run.stop(),
         (IncompleteReason::BudgetExhausted, detail, false)
@@ -894,11 +902,7 @@ fn a_model_without_a_cost_bound_or_a_credential_stops_before_any_request() {
 
     // OpenRouter inference needs a key, which is checked before the catalog is read.
     let (tree, config) = documents("sem-budget-keyless", 1);
-    let openrouter = SemanticSetup::from_flags(FREE, None, None).expect("setup");
-    assert_eq!(
-        (&openrouter.endpoint, openrouter.cap),
-        (&Endpoint::openrouter(), usd("0"))
-    );
+    let openrouter = ExecutionFlags::parse(Some(FREE), None, None).expect("flags");
     let run = lint_with(&tree, &config, &FREE_RUN, &openrouter, None);
     let detail = "decision request not sent: OpenRouter inference needs an API key; run \
                   `doclint auth login` or set `OPENROUTER_API_KEY`";
@@ -1051,12 +1055,9 @@ fn a_decision_that_cannot_be_cached_is_kept_and_ends_the_run_without_resending()
 
 #[test]
 fn execution_flags_are_validated_without_echoing_them() {
-    let setup = |model, cap, endpoint| SemanticSetup::from_flags(model, cap, endpoint);
-    let local = setup(PAID, Some("0.01"), Some("http://LOCALHOST:8080/")).expect("setup");
-    assert_eq!(local.endpoint.origin(), "http://localhost:8080");
-    assert_eq!((local.model.as_str(), local.cap), (PAID, usd("0.01")));
-
-    let rejected = |model, cap, endpoint| setup(model, cap, endpoint).expect_err("rejected");
+    let rejected = |model, cap, endpoint| {
+        ExecutionFlags::parse(Some(model), cap, endpoint).expect_err("rejected")
+    };
     assert!(matches!(
         rejected("claude-max/judge", None, None),
         SetupError::Model(_)
@@ -1073,6 +1074,69 @@ fn execution_flags_are_validated_without_echoing_them() {
         assert!(shown.starts_with("invalid `--endpoint`: "), "{shown}");
         assert!(!shown.contains("SECRETSENTINEL") && !shown.contains("example.com"));
     }
+}
+
+#[test]
+fn a_flag_wins_over_the_rule_which_wins_over_the_settings() {
+    let settings = "[settings.semantic]\nmodel = 'local/default'\nmax_cost = '0.25'\n\n";
+    let rules = rule("own", "model = 'local/own'") + &rule("plain", "");
+    let models = |config: &str, flag: Option<&str>| -> Vec<String> {
+        let policy = crate::config::compile_for_test(config).expect("config");
+        let flags = ExecutionFlags::parse(flag, None, None).expect("flags");
+        let active = active_rules(&policy, &flags, false).expect("models");
+        active.iter().map(|it| it.model.to_string()).collect()
+    };
+    let config = settings.to_owned() + &rules;
+    assert_eq!(models(&config, None), ["local/own", "local/default"]);
+    assert_eq!(models(&config, Some(PAID)), [PAID, PAID]);
+    assert_eq!(models(&rules, Some(PAID)), [PAID, PAID]);
+
+    let setup = |config: &str, cap, endpoint| {
+        let policy = crate::config::compile_for_test(config).expect("config");
+        let flags = ExecutionFlags::parse(None, cap, endpoint).expect("flags");
+        flags.setup(&policy.semantic)
+    };
+    let default = setup("", None, None);
+    assert_eq!(
+        (default.cap, default.endpoint),
+        (usd("0"), Endpoint::openrouter())
+    );
+    assert_eq!(setup(settings, None, None).cap, usd("0.25"));
+    let local = setup(settings, Some("0.01"), Some("http://LOCALHOST:8080/"));
+    assert_eq!(
+        (local.cap, local.endpoint.origin()),
+        (usd("0.01"), "http://localhost:8080")
+    );
+}
+
+#[test]
+fn rules_with_different_models_share_one_catalog_read_and_one_cap() {
+    // One paid request costs 0.000112 and reserves 0.0031, so 0.0032 covers one of them
+    // and leaves too little for another, whichever model asks.
+    let tree = TempTree::new("sem-two-models");
+    tree.write("a.md", "One.\n");
+    let config = "[settings.semantic]\nmodel = 'local/paid'\nmax_cost = '0.0032'\n\n".to_owned()
+        + &rule("first", "")
+        + &rule("free", "model = 'local/free'")
+        + &rule("last", "mode = 'linked_pair'");
+    tree.write("b.md", "[a](a.md)\n");
+    let server = server(vec![answer(0.1, None), answer(0.1, None)]);
+    let execution = ExecutionFlags::parse(None, None, Some(&server.origin())).expect("flags");
+    let only_b = Flags {
+        files: &["b.md"],
+        ..FREE_RUN
+    };
+    let run = lint_with(&tree, &config, &only_b, &execution, Some(&server));
+    let models: Vec<&str> = run
+        .posts
+        .iter()
+        .map(|post| post["model"].as_str().expect("model"))
+        .collect();
+    assert_eq!(models, [PAID, FREE]);
+    // One catalog read and the two decisions; the third request does not fit the cap.
+    assert_eq!(run.requests, 3);
+    assert_eq!(run.stop().0, IncompleteReason::BudgetExhausted);
+    assert_eq!(run.report.cost.settled_usd, usd(METERED));
 }
 
 #[test]
@@ -1127,9 +1191,11 @@ fn rubric_labels_are_one_per_file_and_a_defect_settles_a_case() {
 
     // Three one-item cases with the run stopped after the second: the third is
     // unfinished, not passed.
+    let model = ModelId::parse(FREE).expect("model");
     let paths = ["a.md", "b.md", "c.md"].map(|path| RepoPath::parse(path).expect("path"));
     let item = |file| context::Item {
         rule: tone,
+        model: &model,
         file,
         also: None,
         position: Position::Document,
@@ -1171,7 +1237,7 @@ fn run_rubric_json(
         rule: rule_id.to_owned(),
         pass: pass.iter().map(|&path| path.to_owned()).collect(),
         fail: fail.iter().map(|&path| path.to_owned()).collect(),
-        model: FREE.to_owned(),
+        model: Some(FREE.to_owned()),
         max_cost: None,
         endpoint: Some(server.origin()),
         diff_base: None,

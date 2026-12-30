@@ -26,6 +26,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from trace_shim import offline_flags
+
 COPY_SKIP_DIRS = frozenset(
     {
         "target",
@@ -289,7 +291,8 @@ def parse_check_json(
     cwd: Path,
     extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
-    cmd = [doclint_bin, "check", ".", "--format", "json", *(extra_args or [])]
+    offline = offline_flags(doclint_bin)
+    cmd = [doclint_bin, "check", *offline, ".", "--format", "json", *(extra_args or [])]
     proc, elapsed_ms = run_cmd(cmd, cwd=cwd)
     try:
         parsed = json.loads(proc.stdout)
@@ -418,10 +421,8 @@ def inspect_rules_integrity(
 
 
 def inspect_live_targets(doclint_bin: str, repo_dir: Path) -> dict[str, Any]:
-    proc, _ = run_cmd(
-        [doclint_bin, "check", ".", "--explain", "--list-files", "--format", "json"],
-        cwd=repo_dir,
-    )
+    inspect = [".", "--explain", "--list-files", "--format", "json"]
+    proc, _ = run_cmd([doclint_bin, "check", *offline_flags(doclint_bin), *inspect], cwd=repo_dir)
     if proc.returncode != 0:
         return {
             "status": "error",

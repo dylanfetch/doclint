@@ -92,7 +92,7 @@ impl fmt::Display for Reason {
             Self::RuleNotEvaluated(rule) => {
                 return write!(
                     f,
-                    "it turns off `{rule}`, which runs only with `--diff-base` or `--semantic`"
+                    "it turns off `{rule}`, which runs only with `--diff-base` or in a Tier 3 run"
                 );
             }
             Self::CheckFailed(error) => {

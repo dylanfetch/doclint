@@ -1,17 +1,19 @@
-//! Hard `--max-cost` cap: the worst-case price of a request is reserved before it is
+//! Hard spending cap (`--max-cost`): the worst-case price of a request is reserved before it is
 //! dispatched and settled against what the answer metered.
 //!
 //! Nothing is estimated from text length. A request is priced from the catalog alone: the
 //! model's whole context window for input and again for output, plus the request fee. A
 //! reservation that does not fit the remaining budget stops the run before any `POST`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 
 use serde::Serialize;
 
+use super::catalog::Catalog;
 use super::{
-    ClientError, Decision, DecisionClient, DecisionRequest, Picodollars, QuoteError, Rates,
+    ClientError, Decision, DecisionClient, DecisionRequest, ModelId, Picodollars, QuoteError, Rates,
 };
 use super::{ModelPricing, SemanticSetup, Stop, Usage};
 use crate::diagnostic::IncompleteReason;
@@ -39,7 +41,7 @@ pub enum ReportedCost {
 /// Cost evidence of one Tier 3 run, in exact decimal USD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Accounting {
-    /// The `--max-cost` cap.
+    /// The spending cap: `--max-cost`, or `max_cost` in `[settings.semantic]`.
     pub max_cost_usd: Picodollars,
     /// Decisions replayed from the cache, which cost nothing.
     pub replayed: u64,
@@ -99,7 +101,7 @@ impl fmt::Display for Accounting {
     }
 }
 
-/// Catalog facts that bound one request to the run's model.
+/// Catalog facts that bound one request to a model.
 #[derive(Debug, Clone, Copy)]
 struct Price {
     rates: Rates,
@@ -111,11 +113,10 @@ struct Price {
 
 impl Price {
     /// Bounds a request from the catalog entry, or says why no bound exists.
-    fn of(setup: &SemanticSetup) -> Result<Self, Stop> {
-        let catalog = DecisionClient::catalog(&setup.endpoint).map_err(ClientError::stop)?;
+    fn of(catalog: &Catalog, model: &ModelId) -> Result<Self, Stop> {
         let unpriced =
             |error: QuoteError| Stop::precondition(format!("decision request not sent: {error}"));
-        let model = catalog.find(&setup.model).map_err(unpriced)?;
+        let model = catalog.find(model).map_err(unpriced)?;
         let rates = match &model.pricing {
             ModelPricing::Quotable(rates) => *rates,
             ModelPricing::Unavailable { reason } => {
@@ -161,7 +162,9 @@ impl Price {
 pub(crate) struct Budget<'a> {
     client: &'a DecisionClient,
     setup: &'a SemanticSetup,
-    price: Option<Price>,
+    /// Read once per run, whatever models it uses.
+    catalog: Option<Catalog>,
+    prices: BTreeMap<ModelId, Price>,
     remaining: Picodollars,
     accounting: Accounting,
 }
@@ -171,7 +174,8 @@ impl<'a> Budget<'a> {
         Self {
             client,
             setup,
-            price: None,
+            catalog: None,
+            prices: BTreeMap::new(),
             remaining: setup.cap,
             accounting: Accounting::new(setup.cap),
         }
@@ -187,24 +191,37 @@ impl<'a> Budget<'a> {
         self.accounting
     }
 
+    /// Price of `model`, from the catalog this run reads at the first request.
+    fn price_of(&mut self, model: &ModelId) -> Result<Price, Stop> {
+        if let Some(price) = self.prices.get(model) {
+            return Ok(*price);
+        }
+        let catalog = if let Some(catalog) = &self.catalog {
+            catalog
+        } else {
+            let endpoint = &self.setup.endpoint;
+            self.client.preflight(endpoint).map_err(ClientError::stop)?;
+            let catalog = DecisionClient::catalog(endpoint).map_err(ClientError::stop)?;
+            self.catalog.insert(catalog)
+        };
+        let price = Price::of(catalog, model)?;
+        self.prices.insert(model.clone(), price);
+        Ok(price)
+    }
+
     /// Cache-miss path: reserves the worst case, sends `request` once, and settles.
     ///
     /// A request whose reservation exceeds the remaining budget is never sent. A failure
     /// after dispatch keeps its reservation, because the provider may have billed it.
     pub(crate) fn decide(&mut self, request: &DecisionRequest<'_>) -> Result<Decision, Stop> {
-        let price = if let Some(price) = self.price {
-            price
-        } else {
-            let ready = self.client.preflight(&self.setup.endpoint);
-            ready.map_err(ClientError::stop)?;
-            *self.price.insert(Price::of(self.setup)?)
-        };
+        let price = self.price_of(request.model())?;
         let Some(left) = self.remaining.0.checked_sub(price.reserve.0) else {
             return Err(Stop {
                 reason: IncompleteReason::BudgetExhausted,
                 detail: format!(
                     "the next request may cost up to {} USD, but {} USD of `--max-cost {}` is \
-                     left; raise `--max-cost` to finish",
+                     left; raise `--max-cost`, or `max_cost` in `[settings.semantic]`, to \
+                     finish",
                     price.reserve, self.remaining, self.accounting.max_cost_usd
                 ),
                 billing_uncertain: false,

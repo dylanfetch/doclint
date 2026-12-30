@@ -17,9 +17,13 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
   - Wikilinks, suggestions, and rules that list files no longer find them. An ordinary link to one still works.
   - `--unused-config` reports an `extend_ignore` glob that repeats `.gitignore`, and exits `2`. Remove the glob, unless you set `respect_gitignore = false` or also use the config outside Git, for example in a source archive.
   - If that leaves nothing to check, the check fails and names the setting.
+- **A semantic run no longer follows symbolic links out of the tree.** `check --semantic` exits `3` before it sends anything when a document it would send is really a file outside `ROOT`; leave that document out with `extend_ignore`. `check` and `lint-rubric` also exit `3` when `.doclint` or the decision cache in it is a symbolic link.
+- **Rust API:** `Tier3Flags::semantic` is an `Option<bool>`, where `None` leaves the choice to the config, and `RubricOptions::model` is an `Option<String>`.
 
 ### New
 
+- **The config can hold the model and the cost cap of semantic rules.** `[settings.semantic]` takes `model` and `max_cost`, and a `[[rules.semantic]]` rule can name its own `model`. `--model` and `--max-cost` override them, and `lint-rubric` reads them too.
+- **`enabled = true` in `[settings.semantic]` makes a plain `doclint check` run the semantic rules.** Such a check sends documents to OpenRouter with your key or login and can spend up to `max_cost` each time, also in a repository you only cloned. `--no-semantic` turns the rules off for one run. Without `enabled`, a plain check stays offline as before. The [README](README.md#semantic-rules-in-the-config) has the details.
 - **Skipped semantic rules are counted:** without `--semantic`, the verdict ends with, for example, `2 semantic rules skipped` (`"skipped_semantic_rules": 2` in JSON) when that flag alone would have run them on a checked document. The verdict and the exit code do not change. Scripts that parse the verdict line must allow it.
 - **The README shows how to run semantic rules [in CI](README.md#semantic-rules-in-ci)**, where exit `75` means an incomplete run, and how to [calibrate a rule](README.md#calibrating-a-rule) before it blocks a change.
 - **Findings about new text show what matched.** A finding of a `[[rules.pattern]]` rule with `only_new_text` has a `matched` line in text and a `matched` field in JSON, also with your own `message`, unless only whitespace or a line break matched. A sentence over 200 characters is quoted around the match instead of from its start.
