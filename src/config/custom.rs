@@ -527,26 +527,10 @@ impl RegistryRule {
     }
 
     /// Returns `false` when the source glob of `index` can match nothing below the
-    /// directory `dir`, whose contents are not known. A segment with any glob syntax is
-    /// taken to match.
+    /// directory `dir`; see [`GlobList::may_match_below`].
     pub fn may_match_below(&self, index: &RepoPath, dir: &RepoPath) -> bool {
-        let Some(dir) = self.below_anchor(index, dir) else {
-            return false;
-        };
-        let reaches = |glob: &String| {
-            let mut segments = glob.split('/');
-            for name in dir.split('/') {
-                match segments.next() {
-                    // Either may span several directories.
-                    Some(segment) if segment == "**" || segment.contains('{') => return true,
-                    Some(segment) if segment.contains(['*', '?', '[', '\\']) => {}
-                    Some(segment) if segment == name => {}
-                    _ => return false,
-                }
-            }
-            segments.next().is_some()
-        };
-        self.sources.patterns().iter().any(reaches)
+        self.below_anchor(index, dir)
+            .is_some_and(|below| self.sources.may_match_below(below))
     }
 
     /// Returns `true` when `index` must list `path`: the source glob matches, `exclude`

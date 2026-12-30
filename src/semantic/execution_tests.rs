@@ -1725,7 +1725,7 @@ fn one_error_names_every_unusable_case_and_nothing_is_sent() {
     let mut cases = rubric::labels(&owned(&["y.md"]), &owned(&["z.md"])).expect("labels");
     let mut problems = rubric::Problems::new();
     let selected = rubric::select(tree.path(), &policy, None, &mut cases, &mut problems);
-    assert_eq!(selected.expect("selection"), None);
+    assert!(selected.expect("selection").is_none());
     assert_eq!((cases.len(), problems.len()), (0, 2));
 
     let change = |name: &str, old: &str, new: &str| {

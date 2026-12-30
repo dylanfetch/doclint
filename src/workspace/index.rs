@@ -1,14 +1,13 @@
 //! Stage 2: path lookups and wikilink resolution over the non-ignored inventory.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 #[cfg(feature = "native")]
 use std::fs;
 #[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use super::WorkspaceError;
-use crate::config::UNSUGGESTED_DIRS;
+use super::inventory::{Inventory, Listing};
 use crate::diagnostic::{RepoPath, RepoPathError};
 #[cfg(feature = "native")]
 use crate::git::is_absent;
@@ -44,63 +43,27 @@ enum Source {
     Disk(PathBuf),
 }
 
-/// Lookup tables over every non-ignored file below the lint root.
+/// Path lookups over every non-ignored file below the lint root.
 #[derive(Debug, Clone)]
 pub struct PathIndex {
     source: Source,
-    files: BTreeSet<RepoPath>,
-    /// Non-ignored symbolic links whose target the walk could not examine.
-    unresolved: BTreeSet<RepoPath>,
-    /// Directories that hold a file of `files` at any depth, gathered on first use.
-    dirs: OnceLock<BTreeSet<RepoPath>>,
-    /// File name → files and unresolved links with that name, sorted.
-    by_name: HashMap<String, Vec<RepoPath>>,
-    /// Stem → `.md` files and unresolved links with that stem, sorted. Other extensions
-    /// are left out so an extensionless wikilink never lands on an asset or a source file.
-    markdown_by_stem: HashMap<String, Vec<RepoPath>>,
+    inventory: Inventory,
 }
 
 impl PathIndex {
-    /// Indexes `inventory`, the non-ignored files below `root`, and `unresolved`, the
-    /// links there whose target could not be examined.
+    /// Indexes `inventory`, the non-ignored files below `root`.
     #[cfg(feature = "native")]
-    pub fn new(root: &Path, inventory: BTreeSet<RepoPath>, unresolved: BTreeSet<RepoPath>) -> Self {
-        Self::build(Source::Disk(root.to_path_buf()), inventory, unresolved)
-    }
-
-    pub(crate) fn memory(files: MemoryFiles, inventory: BTreeSet<RepoPath>) -> Self {
-        Self::build(Source::Memory(files), inventory, BTreeSet::new())
-    }
-
-    fn build(
-        source: Source,
-        inventory: BTreeSet<RepoPath>,
-        unresolved: BTreeSet<RepoPath>,
-    ) -> Self {
-        let mut by_name: HashMap<String, Vec<RepoPath>> = HashMap::with_capacity(inventory.len());
-        let mut markdown_by_stem: HashMap<String, Vec<RepoPath>> = HashMap::new();
-        for path in inventory.union(&unresolved) {
-            let name = path.file_name();
-            if let Some(entries) = by_name.get_mut(name) {
-                entries.push(path.clone());
-            } else {
-                by_name.insert(name.to_owned(), vec![path.clone()]);
-            }
-            if let Some(stem) = path.file_stem().filter(|_| is_markdown(path)) {
-                if let Some(entries) = markdown_by_stem.get_mut(stem) {
-                    entries.push(path.clone());
-                } else {
-                    markdown_by_stem.insert(stem.to_owned(), vec![path.clone()]);
-                }
-            }
-        }
+    pub fn new(root: &Path, inventory: Inventory) -> Self {
         Self {
-            source,
-            files: inventory,
-            unresolved,
-            dirs: OnceLock::new(),
-            by_name,
-            markdown_by_stem,
+            source: Source::Disk(root.to_path_buf()),
+            inventory,
+        }
+    }
+
+    pub(crate) const fn memory(files: MemoryFiles, inventory: Inventory) -> Self {
+        Self {
+            source: Source::Memory(files),
+            inventory,
         }
     }
 
@@ -140,16 +103,16 @@ impl PathIndex {
         }
     }
 
-    /// Every indexed file, sorted.
-    #[cfg(any(feature = "semantic", all(test, feature = "native")))]
-    pub fn files(&self) -> &BTreeSet<RepoPath> {
-        &self.files
+    /// Every indexed file, for suggestions and globs that may reach the whole tree. Walks
+    /// it first when the run has not yet; see [`Inventory::full`].
+    pub fn full(&self) -> Result<&Listing, WorkspaceError> {
+        self.inventory.full()
     }
 
-    /// Every indexed file and every unresolved link, sorted: for a caller that loads what
-    /// it selects, so that an unresolved link fails there instead of going unnoticed.
-    pub(crate) fn files_and_unresolved(&self) -> impl Iterator<Item = &RepoPath> {
-        self.files.union(&self.unresolved)
+    /// `true` for an indexed file.
+    #[cfg(feature = "semantic")]
+    pub(crate) fn contains(&self, path: &RepoPath) -> Result<bool, WorkspaceError> {
+        self.inventory.contains(path)
     }
 
     /// Indexed files `wanted` accepts, sorted. An unresolved link it accepts is examined
@@ -159,7 +122,8 @@ impl PathIndex {
         wanted: impl Fn(&RepoPath) -> bool,
     ) -> Result<Vec<&RepoPath>, WorkspaceError> {
         let mut matching = Vec::new();
-        for path in self.files_and_unresolved().filter(|path| wanted(path)) {
+        let files = self.full()?.files_and_unresolved();
+        for path in files.filter(|path| wanted(path)) {
             if self.is_indexed_file(path)? {
                 matching.push(path);
             }
@@ -175,10 +139,10 @@ impl PathIndex {
         &self,
         wanted: impl Fn(&RepoPath) -> bool,
     ) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
-        let known = self.dirs.get_or_init(|| directories_of(&self.files));
-        let mut dirs: BTreeSet<RepoPath> =
-            known.iter().filter(|dir| wanted(dir)).cloned().collect();
-        for link in &self.unresolved {
+        let listing = self.full()?;
+        let known = listing.directories().iter();
+        let mut dirs: BTreeSet<RepoPath> = known.filter(|dir| wanted(dir)).cloned().collect();
+        for link in &listing.unresolved {
             let mut uncertain = directories_of([link]);
             uncertain.retain(|dir| !dirs.contains(dir) && wanted(dir));
             if !uncertain.is_empty() && self.is_indexed_file(link)? {
@@ -188,39 +152,28 @@ impl PathIndex {
         Ok(dirs)
     }
 
+    /// See [`Inventory::full_walks`].
+    #[cfg(all(test, feature = "native"))]
+    pub(super) fn full_walks(&self) -> usize {
+        self.inventory.full_walks()
+    }
+
     /// `true` for a link whose target the walk could not examine.
-    pub(super) fn is_unresolved(&self, path: &RepoPath) -> bool {
-        self.unresolved.contains(path)
+    pub(super) fn is_unresolved(&self, path: &RepoPath) -> Result<bool, WorkspaceError> {
+        self.inventory.is_unresolved(path)
     }
 
     /// `true` for an indexed file. Only an unresolved link is looked up on disk, and one
     /// that still cannot be examined is an error.
     fn is_indexed_file(&self, path: &RepoPath) -> Result<bool, WorkspaceError> {
-        Ok(self.files.contains(path)
-            || (self.unresolved.contains(path) && self.kind(path)? == PathKind::File))
+        Ok(self.inventory.contains(path)?
+            || (self.is_unresolved(path)? && self.kind(path)? == PathKind::File))
     }
 
-    /// Indexed files a remedy may suggest, sorted: every file that is not below a
-    /// directory named in [`UNSUGGESTED_DIRS`].
-    ///
-    /// This narrows suggestions only. Such a file stays indexed, so it still exists as a
-    /// link target and still resolves a wikilink.
-    pub fn remedy_files(&self) -> impl Iterator<Item = &RepoPath> {
-        self.files.iter().filter(|path| is_suggestable(path))
-    }
-
-    /// The [`PathIndex::remedy_files`] named `name`, sorted: where a file missing at a
-    /// referenced path may have moved to.
-    pub fn remedy_files_named(&self, name: &str) -> impl Iterator<Item = &RepoPath> {
-        let named = self.by_name.get(name).map_or(&[][..], Vec::as_slice);
-        named
-            .iter()
-            .filter(|path| is_suggestable(path) && !self.unresolved.contains(path))
-    }
-
-    /// First indexed spelling in declaration order. Speculative alternatives never
-    /// probe the filesystem, even for ignored paths. The one exception is an unresolved
-    /// link that comes before every indexed spelling: whether it wins must be known.
+    /// First indexed spelling in declaration order. An ignored path is none, though it
+    /// exists. An unresolved link that comes before every indexed spelling is examined
+    /// again: whether it wins must be known. A spelling that exists in a directory the
+    /// first walk left out has the whole tree walked.
     pub(super) fn first_indexed(
         &self,
         candidates: impl Iterator<Item = Result<RepoPath, RepoPathError>>,
@@ -245,7 +198,7 @@ impl PathIndex {
         )
     )]
     pub fn kind(&self, path: &RepoPath) -> Result<PathKind, WorkspaceError> {
-        if self.files.contains(path) {
+        if self.inventory.near().files.contains(path) {
             return Ok(PathKind::File);
         }
         match &self.source {
@@ -257,6 +210,8 @@ impl PathIndex {
                     Ok(metadata) if metadata.is_dir() => Ok(PathKind::Directory),
                     Ok(_) => Ok(PathKind::File),
                     Err(err) if is_absent(&err) => Ok(PathKind::Missing),
+                    // A directory may list a file and still not let it be examined.
+                    Err(_) if self.inventory.contains(path)? => Ok(PathKind::File),
                     Err(source) => Err(WorkspaceError::Io {
                         path: on_disk,
                         source,
@@ -299,11 +254,12 @@ impl PathIndex {
         let with_extension = RepoPath::parse(&format!("{named}.md"));
         let spellings: Vec<RepoPath> = [Ok(named), with_extension].into_iter().flatten().collect();
 
-        let mut candidates: Vec<RepoPath> = spellings
-            .iter()
-            .filter(|spelling| self.files.contains(spelling) || self.unresolved.contains(spelling))
-            .cloned()
-            .collect();
+        let mut candidates = Vec::new();
+        for spelling in &spellings {
+            if self.inventory.contains(spelling)? || self.is_unresolved(spelling)? {
+                candidates.push(spelling.clone());
+            }
+        }
         if let Some(leaf) = spellings
             .first()
             .map(RepoPath::file_name)
@@ -313,10 +269,9 @@ impl PathIndex {
                 let dirs = path.as_str().strip_suffix(spelling.as_str());
                 dirs.is_some_and(|dirs| dirs.ends_with('/'))
             };
-            let mut suffixed: Vec<&RepoPath> = [&self.by_name, &self.markdown_by_stem]
-                .into_iter()
-                .filter_map(|table| table.get(leaf))
-                .flatten()
+            let mut suffixed: Vec<&RepoPath> = self
+                .full()?
+                .named_or_markdown_stem(leaf)
                 .filter(|path| spellings.iter().any(|spelling| ends_with(path, spelling)))
                 .collect();
             suffixed.sort_by_key(|&path| (distance(source, path), path));
@@ -328,7 +283,7 @@ impl PathIndex {
             let is_file = if files.is_empty() {
                 self.is_indexed_file(&path)?
             } else {
-                self.files.contains(&path)
+                self.inventory.contains(&path)?
             };
             if is_file {
                 files.push(path);
@@ -355,13 +310,6 @@ pub(crate) fn directories_of<'a>(
         }
     }
     dirs
-}
-
-/// `false` for a file below a directory that holds Git internals or installed
-/// dependencies, at any depth. A file that merely has such a name is suggestable.
-fn is_suggestable(path: &RepoPath) -> bool {
-    let mut dirs = path.as_str().rsplit('/').skip(1);
-    !dirs.any(|dir| UNSUGGESTED_DIRS.contains(&dir))
 }
 
 /// `true` for a `.md` file, the only kind an extensionless wikilink can name.

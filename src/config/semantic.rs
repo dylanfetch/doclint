@@ -143,6 +143,12 @@ impl SemanticContext {
         }
     }
 
+    /// `true` for a mode that follows links.
+    #[cfg(feature = "native")]
+    pub const fn follows_links(&self) -> bool {
+        matches!(self, Self::LinkedPair { .. } | Self::ClaimCitation { .. })
+    }
+
     /// `true` for a mode that follows links, when its `targets` accept `path` as the
     /// linked document.
     #[cfg(feature = "native")]

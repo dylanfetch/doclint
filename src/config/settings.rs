@@ -279,7 +279,7 @@ fn owned_or_default(explicit: Option<&[String]>, default: &[&str]) -> Vec<String
 }
 
 /// Directory glob for an ignore pattern that covers an entire subtree (`dir/**`).
-fn prunable_dir(pattern: &str) -> Option<&str> {
+pub(crate) fn prunable_dir(pattern: &str) -> Option<&str> {
     let dir = pattern.strip_suffix("/**")?;
     (!dir.is_empty() && dir != "**").then_some(dir)
 }
