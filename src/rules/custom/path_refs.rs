@@ -602,7 +602,7 @@ fn report(
         if let Some(checker) = &mut checker {
             checker.classify(&initial)?;
             loop {
-                let overflow = survey.overflow_queries(index, checker);
+                let overflow = survey.overflow_queries(index, checker)?;
                 if overflow.is_empty() {
                     break;
                 }
@@ -661,7 +661,7 @@ fn report_sites(
             ),
         };
         if defect == Defect::Missing
-            && let Some(entry) = mappings.entry_for(site)
+            && let Some(entry) = mappings.entry_for(site)?
         {
             let or = if remedy.ends_with('?') { " Or" } else { ", or" };
             // Writing to a `String` cannot fail.
@@ -899,11 +899,18 @@ impl<'a> Survey<'a> {
             }
         }
         let missing_list: Vec<&'a RepoPath> = missing_files.into_iter().collect();
+        if missing_list.is_empty() {
+            return Ok(Self {
+                lookup,
+                moved: BTreeMap::new(),
+            });
+        }
+        let files = index.full()?;
         let moved: BTreeMap<&'a RepoPath, MovedCandidates<'a>> = index
             .map_ordered(&missing_list, |&target| {
-                let mut candidates = MovedCandidates::same_name_only(index, target);
+                let mut candidates = MovedCandidates::same_name_only(files, target);
                 if candidates.same_name().is_empty() {
-                    candidates.ensure_similar_stems(index, target, CandidateKind::ExactType);
+                    candidates.ensure_similar_stems(files, target, CandidateKind::ExactType);
                 }
                 (target, candidates)
             })
@@ -941,7 +948,7 @@ impl<'a> Survey<'a> {
         &mut self,
         index: &'a PathIndex,
         checker: &IgnoreChecker<'_>,
-    ) -> Vec<IgnoreQuery> {
+    ) -> Result<Vec<IgnoreQuery>, WorkspaceError> {
         let mut active_missing: BTreeSet<&'a RepoPath> = BTreeSet::new();
         for site in &self.lookup.sites {
             if site.path.spelling == Spelling::Directory
@@ -982,7 +989,8 @@ impl<'a> Survey<'a> {
             }
 
             let newly_loaded = candidates.similar_stem().is_none();
-            let similar = candidates.ensure_similar_stems(index, target, CandidateKind::ExactType);
+            let files = index.full()?;
+            let similar = candidates.ensure_similar_stems(files, target, CandidateKind::ExactType);
             let similar_eligible = settled_eligible(similar, checker);
             if similar_eligible >= MAX_SUGGESTIONS {
                 continue;
@@ -998,7 +1006,7 @@ impl<'a> Survey<'a> {
                 asked.extend(unchecked.map(|path| IgnoreQuery::path(path.clone())));
             }
         }
-        asked.into_iter().collect()
+        Ok(asked.into_iter().collect())
     }
 }
 
@@ -1183,7 +1191,7 @@ mod tests {
             let selection = Selection::select(tree.path(), &policy, SelectionRequest::default());
             let mut selection = selection.expect("selection");
             let inventory = std::mem::take(&mut selection.inventory);
-            let index = PathIndex::new(tree.path(), inventory, BTreeSet::new());
+            let index = PathIndex::new(tree.path(), inventory);
             let docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
             let target = docs.targets().next().expect("one document");
             let (mut gathered, mut findings) = (Gathered::default(), Vec::new());
@@ -1226,7 +1234,7 @@ mod tests {
         let policy = compile_for_test("").expect("compile");
         let selection = Selection::select(tree.path(), &policy, SelectionRequest::default());
         let selection = selection.expect("selection");
-        let index = PathIndex::new(tree.path(), selection.inventory, selection.unresolved);
+        let index = PathIndex::new(tree.path(), selection.inventory);
         let file = RepoPath::parse("doc.md").expect("valid repo path");
         let sites: Vec<Site<'_>> = written
             .iter()

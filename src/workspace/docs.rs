@@ -6,6 +6,7 @@ use std::ops::Range;
 use super::WorkspaceError;
 use super::exceptions::{self, InlineException};
 use super::index::{PathIndex, is_markdown};
+use super::inventory::Listing;
 #[cfg(feature = "semantic")]
 use super::links::LinkOrigin;
 use super::links::{LinkOccurrence, LinkOutcome, resolve_links};
@@ -178,7 +179,7 @@ impl LoadedDocs {
         registries: &BTreeMap<CustomRuleId, Vec<RepoPath>>,
         index: &PathIndex,
         policy: &CompiledPolicy,
-    ) -> BTreeSet<RepoPath> {
+    ) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
         let mut extras = self.builtin_extras(policy);
         for rule in &policy.custom_rules {
             let CustomRule::Registry(registry) = rule else {
@@ -193,7 +194,7 @@ impl LoadedDocs {
             );
             if let RegistryIndex::One(path) = &registry.index
                 && policy.for_doc(path).custom_applies(rule)
-                && !index.is_unresolved(path)
+                && !index.is_unresolved(path)?
             {
                 extras.insert(path.clone());
             }
@@ -226,7 +227,8 @@ impl LoadedDocs {
                 CustomRule::Facts(facts) => {
                     for check in &facts.checks {
                         if let FactCheck::RequireInboundFrom { sources } = check {
-                            extras.extend(matching_documents(index, policy, sources, &self.docs));
+                            let files = index.full()?;
+                            extras.extend(matching_documents(files, policy, sources, &self.docs));
                         }
                     }
                 }
@@ -234,7 +236,7 @@ impl LoadedDocs {
             }
         }
         extras.retain(|path| !self.docs.contains_key(path));
-        extras
+        Ok(extras)
     }
 
     /// Documents not loaded yet that the Tier 3 context builders read for `rules`: the
@@ -251,7 +253,7 @@ impl LoadedDocs {
         index: &PathIndex,
         policy: &CompiledPolicy,
         rules: &[&CustomRule],
-    ) -> BTreeSet<RepoPath> {
+    ) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
         let mut extras = BTreeSet::new();
         for &rule in rules {
             let CustomRule::Semantic(semantic) = rule else {
@@ -262,17 +264,17 @@ impl LoadedDocs {
                 let Some(doc) = self.docs.get(path) else {
                     continue;
                 };
-                let peers = semantic_peers(selection, index, policy, path, doc, &semantic.context);
+                let peers = semantic_peers(selection, index, policy, path, doc, &semantic.context)?;
                 extras.extend(peers.into_iter().map(|peer| peer.peer.clone()));
             }
             if !sources.is_empty()
                 && matches!(semantic.context, SemanticContext::SharedEntityPair { .. })
             {
-                extras.extend(entity_members(index, policy, rule).cloned());
+                extras.extend(entity_members(index.full()?, policy, rule).cloned());
             }
         }
         extras.retain(|path| !self.docs.contains_key(path));
-        extras
+        Ok(extras)
     }
 }
 
@@ -318,14 +320,14 @@ pub(crate) fn semantic_peers<'a>(
     path: &'a RepoPath,
     doc: &'a LoadedDoc,
     context: &SemanticContext,
-) -> Vec<SemanticPeer<'a>> {
+) -> Result<Vec<SemanticPeer<'a>>, WorkspaceError> {
     let cited = matches!(context, SemanticContext::ClaimCitation { .. });
     let units = &doc.parsed.claim_units;
     let mut seen = BTreeSet::new();
     let mut peers = Vec::new();
     for (link, peer) in links_elsewhere(path, doc) {
         let wanted = context.follows_links_to(peer) && selection.judges_link(path, peer);
-        if !wanted || !index.files().contains(peer) || !is_document(&policy.settings, peer) {
+        if !wanted || !is_document(&policy.settings, peer) || !index.contains(peer)? {
             continue;
         }
         let unit = if cited {
@@ -349,7 +351,7 @@ pub(crate) fn semantic_peers<'a>(
             });
         }
     }
-    peers
+    Ok(peers)
 }
 
 /// Indexed documents `rule` applies to: the candidates a `shared_entity_pair` rule
@@ -357,11 +359,11 @@ pub(crate) fn semantic_peers<'a>(
 /// paired.
 #[cfg(feature = "semantic")]
 pub(crate) fn entity_members<'a>(
-    index: &'a PathIndex,
+    listing: &'a Listing,
     policy: &'a CompiledPolicy,
     rule: &'a CustomRule,
 ) -> impl Iterator<Item = &'a RepoPath> + 'a {
-    let files = index.files_and_unresolved();
+    let files = listing.files_and_unresolved();
     files.filter(move |path| {
         is_document(&policy.settings, path) && policy.for_doc(path).custom_applies(rule)
     })
@@ -427,12 +429,12 @@ fn linked_documents_matching<'a>(
 
 /// Unloaded indexed documents and unresolved links matching `globs`.
 fn matching_documents<'a>(
-    index: &'a PathIndex,
+    listing: &'a Listing,
     policy: &'a CompiledPolicy,
     globs: &'a GlobList,
     loaded: &'a BTreeMap<RepoPath, LoadedDoc>,
 ) -> impl Iterator<Item = RepoPath> + 'a {
-    let files = index.files_and_unresolved();
+    let files = listing.files_and_unresolved();
     files
         .filter(move |path| {
             !loaded.contains_key(*path)

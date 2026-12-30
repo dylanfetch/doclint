@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::{Site, shorthand};
 use crate::config::Settings;
 use crate::diagnostic::RepoPath;
-use crate::workspace::{PathIndex, PathKind, directories_of, is_document};
+use crate::workspace::{Listing, PathIndex, PathKind, WorkspaceError, directories_of, is_document};
 
 /// Finds the `prefix_roots` entries for the missing references of one run.
 ///
@@ -39,8 +39,12 @@ impl<'a> Mappings<'a> {
     ///
     /// `None` when there is no such directory or several, when the reference does not
     /// exist there either, when a lookup fails, and when the entry could redirect a
-    /// reference that resolves today.
-    pub(super) fn entry_for(&mut self, site: &Site<'_>) -> Option<String> {
+    /// reference that resolves today. Fails when the whole tree cannot be listed.
+    pub(super) fn entry_for(&mut self, site: &Site<'_>) -> Result<Option<String>, WorkspaceError> {
+        Ok(self.entry(site, self.index.full()?))
+    }
+
+    fn entry(&mut self, site: &Site<'_>, files: &Listing) -> Option<String> {
         let path = site.written.strip_prefix("./").unwrap_or(site.written);
         // Any other spelling that needs normalizing, `..` included, is no plain prefix.
         let plain = path.trim_end_matches('/') == site.path.target.as_str();
@@ -48,7 +52,7 @@ impl<'a> Mappings<'a> {
             return None;
         }
         let leading = site.path.target.parent()?;
-        let found = self.only_directory(&leading)?;
+        let found = self.only_directory(&leading, files)?;
         let mut parts = leading.as_str().match_indices('/').map(|(at, _)| at);
         let prefix = loop {
             let end = parts.next().unwrap_or(leading.as_str().len());
@@ -71,7 +75,7 @@ impl<'a> Mappings<'a> {
         // A JSON string is a TOML basic string too.
         let key = serde_json::to_string(&format!("{dot}{prefix}")).ok()?;
         let value = serde_json::to_string(root.as_str()).ok()?;
-        self.is_safe(prefix, root)
+        self.is_safe(prefix, root, files)
             .then(|| format!("{key} = {value}"))
     }
 
@@ -80,13 +84,13 @@ impl<'a> Mappings<'a> {
     /// A shorthand is never looked up beside its document, so the entry would take over
     /// link labels and `doc_relative` references that resolve there today. The disk is
     /// asked, since they may also name what the index leaves out.
-    fn is_safe(&mut self, prefix: RepoPath, root: RepoPath) -> bool {
+    fn is_safe(&mut self, prefix: RepoPath, root: RepoPath, files: &Listing) -> bool {
         let key = (prefix, root);
         if let Some(&known) = self.safe.get(&key) {
             return known;
         }
         let (prefix, root) = &key;
-        let documents = self.index.files_and_unresolved();
+        let documents = files.files_and_unresolved();
         let documents = documents.filter(|path| is_document(self.settings, path));
         let dirs: BTreeSet<&str> = documents.filter_map(RepoPath::parent_str).collect();
         let safe = dirs.into_iter().all(|dir| {
@@ -104,10 +108,10 @@ impl<'a> Mappings<'a> {
     }
 
     /// The directory that ends in the components of `path`, when there is exactly one.
-    fn only_directory(&mut self, path: &RepoPath) -> Option<RepoPath> {
+    fn only_directory(&mut self, path: &RepoPath, files: &Listing) -> Option<RepoPath> {
         let by_name = self.by_name.get_or_insert_with(|| {
             let mut by_name: HashMap<String, Vec<RepoPath>> = HashMap::new();
-            for dir in directories_of(self.index.remedy_files()) {
+            for dir in directories_of(files.remedy_files()) {
                 by_name
                     .entry(dir.file_name().to_owned())
                     .or_default()

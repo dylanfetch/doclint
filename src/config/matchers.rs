@@ -84,6 +84,27 @@ impl GlobList {
         }
     }
 
+    /// Returns `false` when no pattern can match anything below the directory `dir`, a
+    /// normalized path whose contents are not known. In doubt it returns `true`.
+    pub(crate) fn may_match_below(&self, dir: &str) -> bool {
+        let reaches = |glob: &String| {
+            let mut segments = glob.split('/');
+            for name in dir.split('/') {
+                match segments.next() {
+                    // Each may span several directories: a character class can hold a `/`.
+                    Some(segment) if segment == "**" || segment.contains(['{', '[']) => {
+                        return true;
+                    }
+                    Some(segment) if segment.contains(['*', '?', '\\']) => {}
+                    Some(segment) if segment == name => {}
+                    _ => return false,
+                }
+            }
+            segments.next().is_some()
+        };
+        self.patterns.iter().any(reaches)
+    }
+
     /// Positions of the patterns that match `path`, a normalized path or a spelling of one.
     #[cfg(feature = "native")]
     pub(crate) fn matches_str(&self, path: &str) -> Vec<usize> {
@@ -255,6 +276,60 @@ mod tests {
             assert!(GlobList::compile(&[bad], "ctx").is_err(), "`{bad}`");
         }
         assert!(GlobList::compile_non_empty::<&str>(&[], "ctx").is_err());
+    }
+
+    #[test]
+    fn no_glob_matches_below_a_directory_it_rules_out() {
+        let names = ["a", "b", "ab", "docs"];
+        let mut paths: Vec<String> = names.map(str::to_owned).to_vec();
+        let mut level = paths.clone();
+        for _ in 0..3 {
+            let deeper = level.iter().flat_map(|dir| {
+                let below = names.iter();
+                below.map(move |name| format!("{dir}/{name}"))
+            });
+            level = deeper.collect();
+            paths.extend(level.iter().cloned());
+        }
+        // The class `[!x]` also matches a `/`, and so may braces.
+        let segments = [
+            "a", "docs", "*", "?", "**", "a*", "\\a", "a[!x]b", "[!/]ocs", "{a,b/ab}", "[ab]",
+        ];
+        let mut globs: Vec<String> = segments.map(str::to_owned).to_vec();
+        let mut shorter = globs.clone();
+        for _ in 0..2 {
+            let longer = shorter.iter().flat_map(|glob| {
+                let next = segments.iter();
+                next.map(move |segment| format!("{glob}/{segment}"))
+            });
+            shorter = longer.collect();
+            globs.extend(shorter.iter().cloned());
+        }
+        for glob in globs {
+            let list = GlobList::compile(&[&glob], "ctx").expect("compile");
+            for path in paths.iter().filter(|path| list.is_match_str(path)) {
+                for (end, _) in path.match_indices('/') {
+                    let dir = &path[..end];
+                    assert!(list.may_match_below(dir), "`{glob}` {dir} {path}");
+                }
+            }
+        }
+
+        let rules_out = |glob: &str, dir: &str| {
+            let list = GlobList::compile(&[glob], "ctx").expect("compile");
+            !list.may_match_below(dir)
+        };
+        for (glob, dir) in [
+            ("*.md", "docs"),
+            ("docs/*.md", "data"),
+            ("docs/*.md", "docs/a"),
+            ("docs/**", "data/docs"),
+            ("pkg/*/README.md", "pkg/a/src"),
+        ] {
+            assert!(rules_out(glob, dir), "`{glob}` {dir}");
+        }
+        assert!(!rules_out("[!/]ocs/reference/*.md", "docs/reference"));
+        assert!(GlobList::compile::<&str>(&[], "ctx").is_ok_and(|none| !none.may_match_below("a")));
     }
 
     #[test]

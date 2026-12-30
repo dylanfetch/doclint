@@ -416,8 +416,10 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
             }));
         }
         CheckMode::UnusedConfig => {
+            // The config is judged by the whole tree, whatever else is wrong.
+            selection.inventory.full()?;
             selection.require_targets_on_disk(root, &policy)?;
-            let unused = UnusedConfig::find(root, &policy, selection);
+            let unused = UnusedConfig::find(root, &policy, selection)?;
             return Ok(CheckOutput {
                 stdout: if json {
                     to_json(&unused)?
@@ -513,17 +515,13 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
         selection => selection?,
     };
     rubric::check_targets(&policy, &selection, custom, &cases)?;
-    let index = PathIndex::new(
-        root,
-        std::mem::take(&mut selection.inventory),
-        std::mem::take(&mut selection.unresolved),
-    );
+    let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
     let mut docs = LoadedDocs::load(&selection, &index, &policy)?;
     let rules = ActiveRule::new(custom, model).into_iter().collect();
     let context = Context::load(
         root, &policy, &selection, &index, &mut docs, rules, diff_base,
     )?;
-    let items = context.items();
+    let items = context.items()?;
     rubric::check_items(rule, &cases, &items)?;
     confine::require_own_cache(root)?;
 
@@ -706,11 +704,7 @@ pub(crate) fn collect_findings(
     mut selection: Selection,
     #[cfg(feature = "semantic")] tier3: Option<&Tier3<'_>>,
 ) -> Result<Collected, CheckError> {
-    let index = PathIndex::new(
-        root,
-        std::mem::take(&mut selection.inventory),
-        std::mem::take(&mut selection.unresolved),
-    );
+    let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
     let base = base_texts(root, policy, &selection)?;
     let checked = deterministic(policy, &selection, &index, base.as_ref())?;
     #[cfg(feature = "semantic")]
@@ -730,7 +724,7 @@ pub(crate) fn collect_findings(
                 tier3.rules.clone(),
                 tier3.diff_base,
             )?;
-            let items = context.items();
+            let items = context.items()?;
             confine::require_documents_inside(root, &items)?;
             confine::require_own_cache(root)?;
             let run = semantic::execute(root, &tier3.setup, &tier3.client, &items);

@@ -1,8 +1,9 @@
 //! Staged workspace loader shared by `check`, `check_memory` and `lint-rubric`.
 //!
-//! 1. [`Selection`] selects lint targets from the non-ignored inventory and records
+//! 1. [`Selection`] selects lint targets from the non-ignored [`Inventory`] and records
 //!    changed and frozen paths under `--diff-base`. Nothing is
-//!    parsed, so `--list-files` can stop here.
+//!    parsed, so `--list-files` can stop here. Directories in which `settings.include` can
+//!    match nothing are walked later, and only when something needs every file.
 //! 2. [`PathIndex`] answers path questions over every non-ignored file: existence,
 //!    file-or-directory, and Obsidian wikilink resolution.
 //! 3. [`LoadedDocs`] loads targets in path order, resolves each document's links once
@@ -18,6 +19,8 @@ use std::fmt;
 use std::io;
 #[cfg(feature = "native")]
 use std::path::PathBuf;
+#[cfg(feature = "native")]
+use std::sync::Arc;
 
 #[cfg(not(feature = "native"))]
 use crate::config::ConfigError;
@@ -28,6 +31,7 @@ use crate::git::GitError;
 mod docs;
 mod exceptions;
 mod index;
+mod inventory;
 mod links;
 mod selection;
 
@@ -42,6 +46,7 @@ pub(crate) use docs::{entity_members, semantic_peers};
 pub use exceptions::InlineException;
 pub(crate) use index::directories_of;
 pub use index::{PathIndex, PathKind};
+pub(crate) use inventory::{Inventory, Listing};
 pub use links::{
     FileLocation, FileUrl, InvalidTarget, LinkOccurrence, LinkOrigin, LinkOutcome, OccurrenceKind,
     RepoTarget,
@@ -131,6 +136,9 @@ pub enum WorkspaceError {
     /// A Git query failed.
     #[cfg(feature = "native")]
     Git(GitError),
+    /// Listing the whole tree failed. Everything that needs the list gets this one error.
+    #[cfg(feature = "native")]
+    Deferred(Arc<WorkspaceError>),
 }
 
 impl fmt::Display for WorkspaceError {
@@ -190,6 +198,8 @@ impl fmt::Display for WorkspaceError {
             Self::Io { path, source } => write!(f, "cannot read `{}`: {source}", path.display()),
             #[cfg(feature = "native")]
             Self::Git(source) => source.fmt(f),
+            #[cfg(feature = "native")]
+            Self::Deferred(source) => source.fmt(f),
         }
     }
 }
@@ -205,6 +215,8 @@ impl Error for WorkspaceError {
             Self::UnsupportedPath { source, .. } | Self::InvalidFile { source, .. } => Some(source),
             #[cfg(feature = "native")]
             Self::Git(source) => source.source(),
+            #[cfg(feature = "native")]
+            Self::Deferred(source) => source.source(),
             #[cfg(feature = "native")]
             Self::MissingFile { .. } | Self::GitIgnoresTargets { .. } => None,
             Self::SnapshotPath { source, .. } => Some(source),

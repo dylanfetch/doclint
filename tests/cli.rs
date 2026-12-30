@@ -886,6 +886,112 @@ fn an_unresolved_link_is_selected_and_fails_only_the_runs_that_read_it() {
     unreadable(&["check", "--diff-base", "HEAD"]);
 }
 
+/// Runs `check` in `dir` while its directory `locked` cannot be read; `None` where the user
+/// can read it anyway, as root can.
+#[cfg(unix)]
+fn while_locked<T>(dir: &Path, check: impl FnOnce() -> T) -> Option<T> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let locked = dir.join("locked");
+    let set_mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode));
+    set_mode(0o000).expect("lock directory");
+    let observable = fs::read_dir(&locked).is_err();
+    let checked = check();
+    set_mode(0o755).expect("unlock directory");
+    observable.then_some(checked)
+}
+
+/// A Git repository whose `include` is `docs/**`, with `extra` config, one committed
+/// document, and an untracked file in the directory `locked`.
+#[cfg(unix)]
+fn narrow_repo(name: &str, extra: &str) -> PathBuf {
+    let dir = workdir(name);
+    git(&dir, &["init", "--quiet"]);
+    let config = format!("[settings]\ninclude = ['docs/**']\n{extra}");
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    fs::create_dir(dir.join("docs")).expect("create directory");
+    fs::write(dir.join("docs/a.md"), "Fine.\n").expect("write document");
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    fs::create_dir(dir.join("locked")).expect("create directory");
+    fs::write(dir.join("locked/new.md"), "New.\n").expect("write file");
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_outside_include_fails_only_the_runs_that_need_every_file() {
+    let dir = narrow_repo("narrow-locked", "");
+    let run = |args: &[&str]| while_locked(&dir, || doclint(&dir, args));
+    let Some(plain) = run(&["check"]) else {
+        return;
+    };
+    let pass = "verdict: pass (1 file, 0 errors, 0 warnings)\n";
+    assert_eq!(report(&plain, 0), pass);
+    let unused = failure(&run(&["check", "--unused-config"]).expect("locked"));
+    assert!(unused.contains("locked"), "{unused}");
+
+    fs::write(dir.join("docs/a.md"), BROKEN_LINK).expect("break document");
+    let broken = failure(&run(&["check"]).expect("locked"));
+    assert!(
+        broken.starts_with("doclint: error: cannot walk the lint root: "),
+        "{broken}"
+    );
+    assert!(broken.contains("locked"), "{broken}");
+
+    // Git does not name the untracked source it cannot see, so the rule must not pass.
+    let registry =
+        "\n[[rules.registry]]\nid = 'r'\nindex = 'docs/a.md'\nsource_glob = 'locked/*.md'\n";
+    let dir = narrow_repo("narrow-locked-registry", registry);
+    let diff = || doclint(&dir, &["check", "--diff-base", "HEAD"]);
+    let err = failure(&while_locked(&dir, diff).expect("locked"));
+    assert!(err.contains("locked"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_diff_needs_the_git_evidence_of_changes_outside_include() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = narrow_repo("narrow-diff-evidence", "");
+    let diff = ["check", "--diff-base", "HEAD"];
+    let pass = |files| format!("verdict: pass ({files}, 0 errors, 0 warnings)\n");
+    assert_eq!(report(&doclint(&dir, &diff), 0), pass("0 files"));
+
+    let ignore = dir.join("locked/.gitignore");
+    fs::write(&ignore, "{a\n").expect("write malformed rules");
+    assert_eq!(report(&doclint(&dir, &["check"]), 0), pass("1 file"));
+    let err = failure(&doclint(&dir, &diff));
+    assert!(err.contains(".gitignore"), "{err}");
+    fs::remove_file(ignore).expect("remove rules");
+
+    let name = dir.join("locked").join(OsStr::from_bytes(b"\xff.txt"));
+    // Some file systems reject such a name.
+    if fs::write(name, "").is_ok() {
+        assert_eq!(report(&doclint(&dir, &["check"]), 0), pass("1 file"));
+        failure(&doclint(&dir, &diff));
+    }
+}
+
+#[cfg(all(unix, feature = "semantic"))]
+#[test]
+fn a_semantic_diff_that_follows_links_sends_nothing_when_the_tree_cannot_be_listed() {
+    let rule = "\n[settings.semantic]\nenabled = true\nmodel = 'local/free'\nmax_cost = '0'\n\n\
+         [[rules.semantic]]\nid = 'pair'\nmode = 'linked_pair'\n\
+         criteria = { true = 'Contradicts.', false = 'Consistent.' }\n";
+    let dir = narrow_repo("narrow-locked-pair", rule);
+    fs::write(dir.join("docs/b.md"), "[a](a.md)\n").expect("write document");
+    let (listener, origin) = listener();
+    let diff = || check_at(&dir, &origin, &["--diff-base", "HEAD"]);
+    let Some(checked) = while_locked(&dir, diff) else {
+        return;
+    };
+    let err = failure(&checked);
+    assert!(err.contains("locked"), "{err}");
+    assert_untouched(&listener);
+}
+
 #[test]
 fn explain_lists_every_index_a_registry_rule_runs_on() {
     let dir = workdir("explain-registry-indexes");
