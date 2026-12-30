@@ -1782,8 +1782,10 @@ false = 'Consistent.'
     }
     docs.load_extras(extra, &index, &policy)
         .expect("load targets");
-    let custom_findings = crate::rules::custom::check(&policy, &selection, &index, &docs, None)
-        .expect("custom rules");
+    let (custom_findings, exempted_paths) =
+        crate::rules::custom::check(&policy, &selection, &index, &docs, None)
+            .expect("custom rules");
+    assert_eq!(exempted_paths, 0);
     // Only `require_inbound_from` fires because `guide.mdx` (outside `include`) does not
     // count as an inbound linker, and neither `forbid_target_frontmatter` nor
     // `date_within_linked` inspects `guide.mdx`'s frontmatter.

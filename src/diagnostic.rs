@@ -926,8 +926,8 @@ fn format_semantic_stop(
 ///
 /// The counts and the verdict are derived from the findings and the Tier 3 outcome at
 /// construction, so a report can never disagree with what it lists. Findings an inline
-/// exception hid and links a setting skipped are only counted: they are
-/// not listed and never change the verdict.
+/// exception hid, links a setting skipped, and paths `ignore_paths` exempts are only
+/// counted: they are not listed and never change the verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReport {
     files: usize,
@@ -947,13 +947,16 @@ pub(crate) struct HiddenCounts {
     pub excused: usize,
     /// Links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
     pub skipped_links: usize,
+    /// Path references that only `ignore_paths` kept from being reported.
+    pub exempted_paths: usize,
     /// Semantic rules that would have run on some document with `--semantic` alone.
     pub skipped_semantic_rules: usize,
 }
 
 /// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, `excused` is
 /// present only when an inline exception hid something, `skipped_links` only when a link was skipped,
-/// `skipped_semantic_rules` only when a rule was, and `semantic` only when Tier 3 was requested.
+/// `exempted_paths` only when `ignore_paths` hid a finding, `skipped_semantic_rules` only when a
+/// rule was skipped, and `semantic` only when Tier 3 was requested.
 #[derive(Serialize)]
 struct CheckReportWire<'a> {
     verdict: Verdict,
@@ -964,6 +967,8 @@ struct CheckReportWire<'a> {
     excused: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_links: Option<NonZeroUsize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exempted_paths: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_semantic_rules: Option<NonZeroUsize>,
     #[cfg(feature = "semantic")]
@@ -993,6 +998,11 @@ impl CheckReport {
     /// Links that `settings.ignore_unmounted_file_urls` kept from an `LNK003` finding.
     pub const fn skipped_links(&self) -> usize {
         self.hidden.skipped_links
+    }
+    /// Path references that a `[[rules.path_refs]]` rule would have reported without its
+    /// `ignore_paths`.
+    pub const fn exempted_paths(&self) -> usize {
+        self.hidden.exempted_paths
     }
     /// Semantic rules that apply to a checked document and that `--semantic` alone would
     /// have run. Zero in a run with `--semantic` and in a snapshot check.
@@ -1044,9 +1054,9 @@ impl CheckReport {
 
     /// Renders every finding, the Tier 3 lines of a semantic run, and the verdict line;
     /// `summary` leaves the findings out. Findings hidden by inline exceptions are
-    /// counted when there are any, and so are skipped links and skipped semantic rules,
-    /// as in `verdict: pass (17 files, 0 errors, 0 warnings, 2 excused,
-    /// 84 links skipped, 2 semantic rules skipped)`.
+    /// counted when there are any, and so are skipped links, exempted paths, and
+    /// skipped semantic rules, as in `verdict: pass (17 files, 0 errors, 0 warnings,
+    /// 2 excused, 84 links skipped, 3 paths exempted, 2 semantic rules skipped)`.
     pub fn to_text(&self, summary: bool) -> String {
         let mut out = String::new();
         if !summary {
@@ -1066,6 +1076,10 @@ impl CheckReport {
             .map_or_else(String::new, |links| {
                 format!(", {links} link{} skipped", plural(links.get()))
             });
+        let exempted = NonZeroUsize::new(self.hidden.exempted_paths)
+            .map_or_else(String::new, |paths| {
+                format!(", {paths} path{} exempted", plural(paths.get()))
+            });
         let unexecuted = NonZeroUsize::new(self.hidden.skipped_semantic_rules)
             .map_or_else(String::new, |rules| {
                 format!(", {rules} semantic rule{} skipped", plural(rules.get()))
@@ -1073,7 +1087,7 @@ impl CheckReport {
         // Writing to a `String` cannot fail.
         let _ = writeln!(
             out,
-            "verdict: {} ({} file{}, {} error{}, {} warning{}{excused}{skipped}{unexecuted})",
+            "verdict: {} ({} file{}, {} error{}, {} warning{}{excused}{skipped}{exempted}{unexecuted})",
             self.verdict,
             self.files,
             plural(self.files),
@@ -1094,6 +1108,7 @@ impl CheckReport {
             warnings: self.warnings,
             excused: NonZeroUsize::new(self.hidden.excused),
             skipped_links: NonZeroUsize::new(self.hidden.skipped_links),
+            exempted_paths: NonZeroUsize::new(self.hidden.exempted_paths),
             skipped_semantic_rules: NonZeroUsize::new(self.hidden.skipped_semantic_rules),
             #[cfg(feature = "semantic")]
             semantic: self.semantic.as_ref(),
@@ -1703,7 +1718,7 @@ mod tests {
 
     #[test]
     fn hidden_counts_follow_the_warnings_in_text_and_json() {
-        let report = |excused, skipped_links, skipped_semantic_rules| {
+        let report = |excused, skipped_links, exempted_paths, skipped_semantic_rules| {
             CheckReport::build(
                 17,
                 Vec::new(),
@@ -1712,26 +1727,32 @@ mod tests {
                 HiddenCounts {
                     excused,
                     skipped_links,
+                    exempted_paths,
                     skipped_semantic_rules,
                 },
             )
         };
         for (report, text, json) in [
-            (report(0, 0, 0), "", ""),
+            (report(0, 0, 0, 0), "", ""),
             (
-                report(0, 1, 0),
+                report(0, 1, 0, 0),
                 ", 1 link skipped",
                 ",\n  \"skipped_links\": 1",
             ),
             (
-                report(0, 0, 1),
+                report(0, 0, 1, 0),
+                ", 1 path exempted",
+                ",\n  \"exempted_paths\": 1",
+            ),
+            (
+                report(0, 0, 0, 1),
                 ", 1 semantic rule skipped",
                 ",\n  \"skipped_semantic_rules\": 1",
             ),
             (
-                report(2, 84, 2),
-                ", 2 excused, 84 links skipped, 2 semantic rules skipped",
-                ",\n  \"excused\": 2,\n  \"skipped_links\": 84,\n  \"skipped_semantic_rules\": 2",
+                report(2, 84, 3, 2),
+                ", 2 excused, 84 links skipped, 3 paths exempted, 2 semantic rules skipped",
+                ",\n  \"excused\": 2,\n  \"skipped_links\": 84,\n  \"exempted_paths\": 3,\n  \"skipped_semantic_rules\": 2",
             ),
         ] {
             for (summary, findings) in [(true, ""), (false, ",\n  \"findings\": []")] {

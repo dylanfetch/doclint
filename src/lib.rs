@@ -95,6 +95,8 @@ struct Collected {
     excused: usize,
     /// How many links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
     skipped_links: usize,
+    /// How many path references only `ignore_paths` kept from being reported.
+    exempted_paths: usize,
     /// How many semantic rules only the missing `--semantic` kept from running.
     skipped_semantic_rules: usize,
     #[cfg(feature = "semantic")]
@@ -117,6 +119,7 @@ impl Collected {
             HiddenCounts {
                 excused: self.excused,
                 skipped_links: self.skipped_links,
+                exempted_paths: self.exempted_paths,
                 skipped_semantic_rules: self.skipped_semantic_rules,
             },
         )
@@ -225,6 +228,8 @@ struct Deterministic {
     excused: usize,
     /// How many links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
     skipped_links: usize,
+    /// How many path references only `ignore_paths` kept from being reported.
+    exempted_paths: usize,
 }
 
 /// Load all required text and finish deterministic checks before any semantic request.
@@ -239,7 +244,9 @@ fn deterministic(
     let extras = docs.check_extras(&selection.registries, index, policy);
     docs.load_extras(extras, index, policy)?;
     let (mut findings, skipped_links) = rules::check_builtins(policy, selection, index, &docs)?;
-    findings.extend(rules::custom::check(policy, selection, index, &docs, base)?);
+    let (custom_findings, exempted_paths) =
+        rules::custom::check(policy, selection, index, &docs, base)?;
+    findings.extend(custom_findings);
     let excused = rules::exceptions::apply(policy, &docs, &mut findings);
 
     Ok(Deterministic {
@@ -248,5 +255,6 @@ fn deterministic(
         findings,
         excused,
         skipped_links,
+        exempted_paths,
     })
 }
