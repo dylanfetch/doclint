@@ -137,9 +137,9 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Old findings:** when old documents have findings you will not fix now, choose how much to leave out:
 
-- **Old folders everywhere:** `extend_ignore = ["archive/**"]` in `[settings]`, or an `include` that names only the folders to lint. Those files are not linted, and direct links to them still work.
+- **Old folders everywhere:** `extend_ignore = ["archive/**"]` in `[settings]`. Direct links to those files still work. A narrower `include` also stops linting them, but a `[[rules.registry]]` index must still list the ones its source glob matches.
 - **Old folders for one kind or custom rule:** `exclude` on that `[[kinds]]` or `[[rules.*]]` table. On a `[[rules.registry]]` table it names sources that no index has to link.
-- **Unchanged files:** `--diff-base REV` lints only the files that changed. It works per file, so a changed file also reports its old problems.
+- **Unchanged files:** `--diff-base REV` lints the files that changed. A changed file also reports its old problems, and so does an unchanged registry index when a file it must list changed. With `--semantic`, an unchanged file that links to a changed one can report too.
 - **One line:** an [inline exception](#inline-exceptions).
 
 ### Unused config

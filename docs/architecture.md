@@ -9,7 +9,7 @@
 3. **Compiler-grade feedback for agents:** Every diagnostic carries `(code, severity, file, position, message, remedy, identity)` with exact 1-line fixes and candidate suggestions. Collect-all in one pass (broken frontmatter never suppresses body checks).
 4. **Self-describing & introspectable:** Agents configure `doclint` from `doclint schema` (keys as text with a concise TOML example, for one section or for every section with `--all`; JSON Schema with `--format json`), `doclint rules`, `doclint init`, and `--explain` / `--list-files` / `--unused-config`.
 5. **Content rules, never line-count caps:** Enforce structural, semantic, and scoping invariants (`live` / `archive` / `frozen`), never arbitrary line-count ceilings.
-6. **Zero-ceremony adoption on legacy repos:** Zero-config defaults work out of the box; `--diff-base <merge-base>` limits a check to changed files, and `extend_ignore`, `exclude` and inline exceptions leave out old folders and single lines.
+6. **Zero-ceremony adoption on legacy repos:** Zero-config defaults work out of the box; `--diff-base <merge-base>` limits linting to changed files (registry and link-following semantic rules can also report in unchanged ones), and `extend_ignore`, `exclude` and inline exceptions leave out old folders and single lines.
 
 ## Three-Tier Engine
 

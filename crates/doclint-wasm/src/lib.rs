@@ -174,7 +174,7 @@ mod tests {
         let failed = check(br#"{"documents":{"a.md":"[b](b.md)"}}"#);
         assert_eq!(failed["verdict"], "fail");
         assert_eq!(failed["findings"][0]["code"], "LNK001");
-        let clean = check(br#"{"documents":{"a.md":"![b](b.png)"},"assets":["b.png"],"config_toml":"[settings]\nignore_rules=['STR']"}"#);
+        let clean = check(br#"{"documents":{"a.md":"![b](b.png)\n\n~~~\nopen"},"assets":["b.png"],"config_toml":"[settings]\nignore_rules=['STR005']"}"#);
         assert_eq!(clean["verdict"], "pass");
         assert!(clean.get("excused").is_none());
         let excused = check(br#"{"documents":{"a.md":"<!-- doclint-disable-next-line LNK001 -- built later -->\n[b](b.md)"}}"#);

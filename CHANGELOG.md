@@ -7,7 +7,7 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 ### Changed behavior
 
 - **Baselines are removed.** A config that still sets `[settings] baseline` fails because the key is unknown, and so does a script that passes `--baseline` or `--write-baseline`: delete the key and the flags. If you never used a baseline, a check reports the same findings with the same exit code as before.
-  - **Instead,** leave old folders out with `include` or `extend_ignore` in `[settings]`, or with `exclude` on a kind or custom rule. Use `--diff-base` to check only changed files, and an [inline exception](README.md#inline-exceptions) for one line. With `--diff-base`, a changed file reports its old problems too.
+  - **Instead,** leave old folders out with `extend_ignore` in `[settings]`, or with `exclude` on a kind or custom rule. Use `--diff-base` to check changed files, and an [inline exception](README.md#inline-exceptions) for one line. With `--diff-base`, a changed file reports its old problems too, and so can an unchanged registry index. The [README](README.md#doclint-check) has the details.
   - **Reports** no longer have the counts `baselined` and `stale`, in the verdict line or in JSON. The `identity` of a finding does not change.
   - **WebAssembly:** a request with the key `baseline` is an error.
   - **Rust API:** `BaselineAction`, `MemoryCheckOptions::baseline`, `CheckReport::baselined`, `CheckReport::stale`, and the `baseline` field of `CheckMode::Lint` are gone.

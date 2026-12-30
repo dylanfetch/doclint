@@ -1646,6 +1646,8 @@ mod tests {
             },
         ];
 
+        // Reports of different releases are compared by this exact spelling.
+        assert_eq!(samples[3].canonical(), "link:a%7Cb%3Ac%253A%2525%0A%0D%00");
         let mut canonical_set = HashSet::new();
         for identity in &samples {
             let encoded = identity.canonical();
