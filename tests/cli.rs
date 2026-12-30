@@ -1965,6 +1965,9 @@ fn an_ordinary_check_with_semantic_rules_stays_offline() {
         ("OPENROUTER_API_KEY", "sk-or-v1-SECRET"),
         ("ALL_PROXY", &origin),
         ("HTTPS_PROXY", &origin),
+        // An inherited bypass would hide a request from the listener.
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
         (MODELS_ORIGIN, &origin),
     ];
     assert_eq!(
