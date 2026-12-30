@@ -6,7 +6,7 @@ Single source of rules for local checks, pass stamps, `pre-push` enforcement, an
 
 Run `python3 scripts/check.py` before pushing or starting review.
 
-Both modes start with secret hygiene and finish with `cargo run --quiet -- check .`, which must report zero errors and zero warnings. The gate stops on the first failure unless given `--all`. Cargo runs with `CARGO_NET_OFFLINE=true`. Provision new dependencies first with `cargo fetch --locked`.
+Both modes start with secret hygiene and finish with `cargo run --quiet -- check --no-semantic .`, which must report zero errors and zero warnings and stays offline whatever `doclint.toml` enables. The gate stops on the first failure unless given `--all`. Cargo runs with `CARGO_NET_OFFLINE=true`. Provision new dependencies first with `cargo fetch --locked`.
 
 Full mode also runs these steps between hygiene and dogfood.
 

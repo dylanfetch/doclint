@@ -16,7 +16,7 @@ use diagnostic::HiddenCounts;
 #[cfg(feature = "semantic")]
 use diagnostic::SemanticReport;
 #[cfg(feature = "semantic")]
-use semantic::{RubricError, SetupError};
+use semantic::{ConfineError, RubricError, SetupError};
 use workspace::{BaseTexts, LoadedDocs, PathIndex, Selection, WorkspaceError};
 
 pub(crate) mod config;
@@ -97,7 +97,7 @@ struct Collected {
     skipped_links: usize,
     /// How many path references only `ignore_paths` kept from being reported.
     exempted_paths: usize,
-    /// How many semantic rules only the missing `--semantic` kept from running.
+    /// How many semantic rules did not run only because Tier 3 was off.
     skipped_semantic_rules: usize,
     #[cfg(feature = "semantic")]
     semantic: Option<SemanticReport>,
@@ -141,6 +141,9 @@ enum CheckFailure {
     /// The rule or the labeled cases of `lint-rubric` cannot be calibrated.
     #[cfg(feature = "semantic")]
     Rubric(RubricError),
+    /// A Tier 3 run would leave the lint root.
+    #[cfg(feature = "semantic")]
+    Confine(ConfineError),
     /// `doclint.toml` is unreadable or invalid.
     Config(ConfigError),
     /// Selecting, reading, or resolving the workspace failed.
@@ -159,6 +162,8 @@ impl fmt::Display for CheckError {
             CheckFailure::Setup(source) => source.fmt(f),
             #[cfg(feature = "semantic")]
             CheckFailure::Rubric(source) => source.fmt(f),
+            #[cfg(feature = "semantic")]
+            CheckFailure::Confine(source) => source.fmt(f),
             CheckFailure::Config(source) => source.fmt(f),
             CheckFailure::Workspace(source) => source.fmt(f),
             #[cfg(feature = "native")]
@@ -176,6 +181,8 @@ impl Error for CheckError {
             CheckFailure::Setup(source) => Some(source),
             #[cfg(feature = "semantic")]
             CheckFailure::Rubric(source) => Some(source),
+            #[cfg(feature = "semantic")]
+            CheckFailure::Confine(source) => Some(source),
             CheckFailure::Config(source) => Some(source),
             CheckFailure::Workspace(source) => Some(source),
             #[cfg(feature = "native")]
@@ -195,6 +202,13 @@ impl From<SetupError> for CheckError {
 impl From<RubricError> for CheckError {
     fn from(source: RubricError) -> Self {
         Self(CheckFailure::Rubric(source))
+    }
+}
+
+#[cfg(feature = "semantic")]
+impl From<ConfineError> for CheckError {
+    fn from(source: ConfineError) -> Self {
+        Self(CheckFailure::Confine(source))
     }
 }
 

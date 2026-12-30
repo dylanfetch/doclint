@@ -949,7 +949,7 @@ pub(crate) struct HiddenCounts {
     pub skipped_links: usize,
     /// Path references that only `ignore_paths` kept from being reported.
     pub exempted_paths: usize,
-    /// Semantic rules that would have run on some document with `--semantic` alone.
+    /// Semantic rules that would have run on some document if Tier 3 were on.
     pub skipped_semantic_rules: usize,
 }
 
@@ -1004,8 +1004,8 @@ impl CheckReport {
     pub const fn exempted_paths(&self) -> usize {
         self.hidden.exempted_paths
     }
-    /// Semantic rules that apply to a checked document and that `--semantic` alone would
-    /// have run. Zero in a run with `--semantic` and in a snapshot check.
+    /// Semantic rules that apply to a checked document and that a run with Tier 3 on would
+    /// have run. Zero in such a run and in a snapshot check.
     pub const fn skipped_semantic_rules(&self) -> usize {
         self.hidden.skipped_semantic_rules
     }

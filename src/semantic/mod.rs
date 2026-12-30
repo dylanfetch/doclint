@@ -1,6 +1,6 @@
 //! Tier 3 decision-model engine: guarded model IDs, validated endpoints, prepared
 //! requests with their replay key, the wire client, the priced catalog, the replay cache,
-//! and the budgeted run that `check --semantic` and `lint-rubric` share.
+//! and the budgeted run that `check` and `lint-rubric` share.
 //!
 //! [`execute`] drives the items [`context`] assembles: each is replayed from the
 //! [`DecisionCache`] or, on a miss, dispatched once through the [`budget`] reservation.
@@ -16,7 +16,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use ureq::http::Uri;
 
-use crate::config::Criteria;
+use crate::config::{Criteria, SemanticRule, SemanticSettings};
 use crate::diagnostic::{IncompleteReason, SemanticFailureSite, SemanticOutcome, SemanticReport};
 
 pub(crate) mod auth;
@@ -24,6 +24,7 @@ mod budget;
 mod cache;
 mod catalog;
 mod client;
+pub(crate) mod confine;
 pub(crate) mod context;
 pub(crate) mod rubric;
 
@@ -35,6 +36,7 @@ pub use budget::Accounting;
 pub use cache::{CacheError, DecisionCache};
 pub use catalog::{ModelPricing, Picodollars, QuoteError, Rates};
 pub use client::{ClientError, Decision, DecisionClient, Usage};
+pub use confine::ConfineError;
 pub use rubric::RubricError;
 
 /// Provider namespaces that bill a subscription seat or exist only inside an agent
@@ -414,6 +416,11 @@ impl<'a> DecisionRequest<'a> {
         }
     }
 
+    /// Model that answers the request.
+    pub const fn model(&self) -> &'a ModelId {
+        self.model
+    }
+
     /// Endpoint the request is dispatched to.
     pub const fn endpoint(&self) -> &'a Endpoint {
         self.endpoint
@@ -517,6 +524,10 @@ fn resolve_with<E>(
     })
 }
 
+/// What a spending cap must look like, in the errors of `--max-cost` and of the config.
+pub(crate) const MAX_COST_FORMAT: &str =
+    "a non-negative decimal USD amount with at most 12 fractional digits, such as `0.01`";
+
 /// Why a `--model`, `--endpoint`, or `--max-cost` value is rejected. No variant carries
 /// the rejected text, which may hold credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,49 +545,68 @@ impl fmt::Display for SetupError {
         match self {
             Self::Model(rejection) => write!(f, "invalid `--model`: {rejection}"),
             Self::Endpoint(error) => write!(f, "invalid `--endpoint`: {error}"),
-            Self::MaxCost => f.write_str(
-                "invalid `--max-cost`: write a non-negative decimal USD amount with at most 12 \
-                 fractional digits, such as `0.01`",
-            ),
+            Self::MaxCost => write!(f, "invalid `--max-cost`: write {MAX_COST_FORMAT}"),
         }
     }
 }
 
 impl Error for SetupError {}
 
-/// Validated execution settings of one Tier 3 run.
+/// Parsed `--model`, `--max-cost` and `--endpoint`; `None` for a flag that was not given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionFlags {
+    endpoint: Option<Endpoint>,
+    model: Option<ModelId>,
+    cap: Option<Picodollars>,
+}
+
+impl ExecutionFlags {
+    /// Validates the raw flag values without any I/O; an endpoint must be a loopback origin.
+    pub fn parse(
+        model: Option<&str>,
+        max_cost: Option<&str>,
+        endpoint: Option<&str>,
+    ) -> Result<Self, SetupError> {
+        let endpoint = endpoint.map(Endpoint::parse_loopback).transpose();
+        let model = model.map(ModelId::parse).transpose();
+        let parse_cap = |amount| Picodollars::parse_exact(amount).ok_or(SetupError::MaxCost);
+        Ok(Self {
+            endpoint: endpoint.map_err(SetupError::Endpoint)?,
+            model: model.map_err(SetupError::Model)?,
+            cap: max_cost.map(parse_cap).transpose()?,
+        })
+    }
+
+    /// Endpoint and cap of a run: the flags, then `settings`.
+    ///
+    /// Without either, the cap is zero, so paid work needs an explicit allowance, and the
+    /// endpoint is OpenRouter, which only a flag can change.
+    pub fn setup(&self, settings: &SemanticSettings) -> SemanticSetup {
+        SemanticSetup {
+            endpoint: self.endpoint.clone().unwrap_or_else(Endpoint::openrouter),
+            cap: self.cap.or(settings.max_cost).unwrap_or_default(),
+        }
+    }
+
+    /// Model that judges the items of `rule`: `--model`, then the rule's own, then the one
+    /// in `settings`.
+    pub fn model_for<'a>(
+        &'a self,
+        rule: &'a SemanticRule,
+        settings: &'a SemanticSettings,
+    ) -> Option<&'a ModelId> {
+        let configured = || rule.model.as_ref().or(settings.model.as_ref());
+        self.model.as_ref().or_else(configured)
+    }
+}
+
+/// Validated execution settings that every item of one Tier 3 run shares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticSetup {
     /// Decision server: OpenRouter, or the loopback server `--endpoint` names.
     pub endpoint: Endpoint,
-    /// Decision model every item is sent to.
-    pub model: ModelId,
-    /// Hard spending cap of the run.
+    /// Hard spending cap of the run, whatever models it uses.
     pub cap: Picodollars,
-}
-
-impl SemanticSetup {
-    /// Validates the raw flag values without any I/O.
-    ///
-    /// The cap defaults to zero, so paid work needs an explicit allowance, and the
-    /// endpoint defaults to OpenRouter; an override must be a loopback origin.
-    pub fn from_flags(
-        model: &str,
-        max_cost: Option<&str>,
-        endpoint: Option<&str>,
-    ) -> Result<Self, SetupError> {
-        Ok(Self {
-            endpoint: match endpoint {
-                Some(origin) => Endpoint::parse_loopback(origin).map_err(SetupError::Endpoint)?,
-                None => Endpoint::openrouter(),
-            },
-            model: ModelId::parse(model).map_err(SetupError::Model)?,
-            cap: match max_cost {
-                Some(amount) => Picodollars::parse_exact(amount).ok_or(SetupError::MaxCost)?,
-                None => Picodollars(0),
-            },
-        })
-    }
 }
 
 /// Fail-closed stop of a run: what [`SemanticOutcome::Incomplete`] carries.
@@ -691,7 +721,7 @@ fn drive(
         })?;
         let request = DecisionRequest::new(
             &setup.endpoint,
-            &setup.model,
+            item.model,
             item.input.instructions(),
             &item.rule.criteria,
             &state,

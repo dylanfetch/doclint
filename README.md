@@ -12,9 +12,9 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | --- | --- | --- | --- |
 | **Tier 1** | Single-doc AST, unclosed fences, heading IDs, per-field YAML frontmatter schemas, `[[kinds]]`, regex patterns, controlled vocabulary | Milliseconds, `$0`, offline | On |
 | **Tier 2** | Whole-corpus relative links, `#heading`/`#anchor` candidates, Obsidian `[[wikilinks]]`/`![[embeds]]`/`#^block-ids`, mapped `file://` roots, backticked repo paths, registries, generated blocks, typed cross-doc facts, frozen scopes | Milliseconds, `$0`, offline | On |
-| **Tier 3** | Opt-in calibrated binary (`noul`) decision models (`--semantic`, `lint-rubric`) with split `inference_sha256` caching, hard `--max-cost` caps, non-subscription guardrails, and 5 context modes | Cached `$0` on replay; local loopback or OpenRouter | Opt-in |
+| **Tier 3** | Opt-in calibrated binary (`noul`) decision models (`--semantic` or `[settings.semantic]`, `lint-rubric`) with split `inference_sha256` caching, hard `--max-cost` caps, non-subscription guardrails, and 5 context modes | Cached `$0` on replay; local loopback or OpenRouter | Opt-in |
 
-The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `3` in this build.
+The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `3` in this build, and so does a check whose config [enables semantic rules](#semantic-rules-in-the-config), unless you pass `--no-semantic`.
 
 ## Install
 
@@ -98,7 +98,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | `doclint rules [--config PATH] [--format json]` | Lists built-in and custom rules with their effective state (`on`, `conditional`, `off`) and a one-line summary under `./doclint.toml` |
 | `doclint init [--path PATH]` | Writes a starter `doclint.toml`; never overwrites an existing file |
 | `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `<ROOT>/doclint.toml` |
-| `doclint lint-rubric [ROOT] --rule ID --pass PATH --fail PATH --model ID [flags]` | Calibrates one `[[rules.semantic]]` rule: checks that its criteria decide labeled documents as labeled |
+| `doclint lint-rubric [ROOT] --rule ID --pass PATH --fail PATH [flags]` | Calibrates one `[[rules.semantic]]` rule: checks that its criteria decide labeled documents as labeled |
 | `doclint models [--config PATH] [--format json]` | Lists the pay-as-you-go decision models Tier 3 can use, with context length and prices |
 | `doclint --version` | Prints the package version, followed by the short commit when the binary was built from a Git checkout of this repository, such as `doclint 0.2.0 (9c6d5d1e)` |
 | `doclint auth <login\|status\|logout>` | Authenticates with OpenRouter via OAuth PKCE, shows credential source, or removes stored credentials |
@@ -109,7 +109,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 ## `doclint check`
 
-`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`, `EXC001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules run only with `--semantic`; see [Tier 3 semantic checks](#tier-3-semantic-checks).
+`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`, `EXC001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules run only with `--semantic` or when the config enables them; see [Tier 3 semantic checks](#tier-3-semantic-checks).
 
 | Flag | Effect |
 | --- | --- |
@@ -118,30 +118,31 @@ The result is the full check report even for warnings or failures. Errors have t
 | `--summary` | Print only the counts and the verdict |
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
-| `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on an unchanged index when a file or directory that index must list changed. With `--semantic`, `linked_pair` and `claim_citation` rules also [judge unchanged files that link to a changed one](#tier-3-semantic-checks). `[[rules.pattern]]` rules with `only_new_text` run only with this flag |
+| `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on an unchanged index when a file or directory that index must list changed. In a run with semantic rules, `linked_pair` and `claim_citation` rules also [judge unchanged files that link to a changed one](#tier-3-semantic-checks). `[[rules.pattern]]` rules with `only_new_text` run only with this flag |
 | `--list-files` | Print the files that would be linted, without parsing them; an unchanged file that `--diff-base` adds for a single rule is shown by `--explain` instead |
 | `--explain` | Show the selected files per kind and what every rule runs on; add `--list-files` to expand the counts into paths |
 | `--unused-config` | List the config entries that have no effect, instead of findings; see [Unused config](#unused-config) |
-| `--semantic` | Also run the `[[rules.semantic]]` rules with a decision model; needs `--model`. With `--explain` it only describes what they would run on |
-| `--model ID` | Decision model, as listed by `doclint models` |
-| `--max-cost USD` | Hard spending cap of the run (default `0`) |
+| `--semantic` | Also run the `[[rules.semantic]]` rules with a decision model. With `--explain` it only describes what they would run on |
+| `--no-semantic` | Do not run them, even when the config [enables them](#semantic-rules-in-the-config). Nothing is sent |
+| `--model ID` | Decision model, as listed by `doclint models`; overrides every `model` of the config |
+| `--max-cost USD` | Hard spending cap of the run; overrides `max_cost` of the config (default `0`) |
 | `--endpoint ORIGIN` | Loopback decision server to use instead of OpenRouter, such as `http://127.0.0.1:8080` |
 
 **In CI**, name the config: `doclint check . --config doclint.toml --deny-warnings`. A missing or misnamed config is then an error, where a bare `doclint check .` would fall back to zero-config defaults and could pass without your rules.
 
 **Nothing to lint:** a check without `--file` or `--diff-base` that selects no file is a command failure, so a typo in `settings.include` cannot pass. The error says so if Git's ignore rules are what left nothing. The verdict and the JSON report count the linted files, the same ones `--list-files` prints: `verdict: pass (17 files, 0 errors, 0 warnings)` and `"files": 17`.
 
-**Skipped semantic rules:** without `--semantic`, the verdict ends with, for example, `2 semantic rules skipped` (`"skipped_semantic_rules": 2` in JSON, also under `--summary`) when that flag alone would have run two `[[rules.semantic]]` rules on a checked document. A `diff` rule counts only with `--diff-base`, and a rule about links or pairs counts even if none turns up. The count never changes the verdict or the exit code, needs no key or request, and is absent at zero. `--explain` names the rules.
+**Skipped semantic rules:** when semantic rules are off, the verdict ends with, for example, `2 semantic rules skipped` (`"skipped_semantic_rules": 2` in JSON, also under `--summary`) when `--semantic` alone would have run two `[[rules.semantic]]` rules on a checked document. A `diff` rule counts only with `--diff-base`, and a rule about links or pairs counts even if none turns up. The count never changes the verdict or the exit code, needs no key or request, and is absent at zero. `--explain` names the rules.
 
 **Exempted paths:** the verdict includes, for example, `3 paths exempted` (`"exempted_paths": 3` in JSON, also under `--summary`) when `ignore_paths` alone kept three references from being reported by a `[[rules.path_refs]]` rule. A path that exists as it is spelled, or that Git ignores, is not counted, and neither is one that could not be looked up. The count never changes the verdict or the exit code, and is absent at zero.
 
-**Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`), `2` warnings only, `3` the command could not run, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
+**Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`), `2` warnings only, `3` the command could not run, `75` a run with semantic rules that could not finish. The report is printed on stdout even when the lint fails or stops.
 
 **Old findings:** when old documents have findings you will not fix now, choose how much to leave out:
 
 - **Old folders everywhere:** `extend_ignore = ["archive/**"]` in `[settings]`. Direct links to those files still work. A narrower `include` also stops linting them, but a `[[rules.registry]]` index must still list the ones its source glob matches.
 - **Old folders for one kind or custom rule:** `exclude` on that `[[kinds]]` or `[[rules.*]]` table. On a `[[rules.registry]]` table it names sources that no index has to link.
-- **Unchanged files:** `--diff-base REV` lints the files that changed. A changed file also reports its old problems, and so does an unchanged registry index when a file it must list changed. With `--semantic`, an unchanged file that links to a changed one can report too.
+- **Unchanged files:** `--diff-base REV` lints the files that changed. A changed file also reports its old problems, and so does an unchanged registry index when a file it must list changed. When semantic rules run, an unchanged file that links to a changed one can report too.
 - **One line:** an [inline exception](#inline-exceptions).
 
 ### Unused config
@@ -336,7 +337,7 @@ The `new-standing-rule` recipe leaves out `SKILL.md`, because skills that docume
 
 The removal patterns also match ordinary sentences, such as "the lock was removed by the job". On public repositories, about half of the hits were real notes, and in some repositories almost none, so expect to dismiss some. Leave out documents that describe the past, such as decision records, with `exclude`.
 
-Some additions have no telling word: "Commit related changes together." is a new rule, and "There is no rival city." may be a removal note. A [semantic](#tier-3-semantic-checks) `diff` rule can judge those. It needs `--semantic`, a `--model`, and a budget, and its finding quotes the first lines the change adds.
+Some additions have no telling word: "Commit related changes together." is a new rule, and "There is no rival city." may be a removal note. A [semantic](#tier-3-semantic-checks) `diff` rule can judge those. It needs [semantic rules turned on](#semantic-rules-in-the-config), a model, and a budget, and its finding quotes the first lines the change adds.
 
 ```toml
 [[rules.semantic]]
@@ -362,7 +363,7 @@ false = "The added lines describe how things work now. They may describe a progr
 
 ## Tier 3 semantic checks
 
-`doclint check --semantic --model ID` also evaluates every `[[rules.semantic]]` rule. Each rule asks a decision model one yes/no question, given by its contrastive `criteria = { true = "...", false = "..." }`, about one input at a time. A score of at least `0.5` is the defect and becomes a finding under the rule's `id` and `severity`, in the same report as every other finding. The finding shows its `score`: one near `0.5` is a close call, but a score is not the probability that the finding is right. Without `--semantic` nothing is sent and no key is read.
+`doclint check --semantic --model ID` also evaluates every `[[rules.semantic]]` rule; the config can [supply the model and turn them on](#semantic-rules-in-the-config). Each rule asks a decision model one yes/no question, given by its contrastive `criteria = { true = "...", false = "..." }`, about one input at a time. A score of at least `0.5` is the defect and becomes a finding under the rule's `id` and `severity`, in the same report as every other finding. The finding shows its `score`: one near `0.5` is a close call, but a score is not the probability that the finding is right. While semantic rules are off, nothing is sent and no key is read.
 
 | Mode | One request holds | Finding |
 | --- | --- | --- |
@@ -374,25 +375,44 @@ false = "The added lines describe how things work now. They may describe a progr
 
 - **Changed files only:** under `--diff-base`, `linked_pair` and `claim_citation` judge a link when the document it is in or the document it leads to changed. An unchanged document is judged only for its links to changed ones, by these rules and no others. The finding lands in it as in a full check, so `--file` must include it. An edit to a page that many documents link to can therefore send many requests, still under the same `--max-cost`. `--explain` counts the unchanged documents that may hold such a link, without reading them.
 - **Data sent:** the state of a request is JSON holding the mode, root-relative paths, and the text above, beside the rule's two criteria and a fixed instruction. Ignored files, non-document assets, and documents not reached as a matched link or shared-entity peer are never sent to a decision model (for `shared_entity_pair`, eligible candidate documents are read locally to discover matching `entity_field` values, and deterministic link checks may still read ignored fragment targets). Remote requests always carry `provider.data_collection = "deny"`.
+- **Links out of the tree:** a document that is really a file outside `ROOT`, through a symbolic link, is never sent: `check` exits `3` before the first request and names it. Leave it out with `extend_ignore`. A `.doclint` directory or cache file that is a symbolic link stops the run the same way.
 - **Endpoint:** OpenRouter by default, which uses `OPENROUTER_API_KEY` or credentials stored by `doclint auth login`. `--endpoint` accepts a loopback origin only (`127.0.0.1`, `localhost`, `[::1]`), which gets no key and must serve both the catalog (`GET /api/v1/models`) and the decisions (`POST /api/v1/decisions`).
 - **Budget:** before a request is sent, its worst case at catalog prices is reserved against `--max-cost`: the model's whole context length as input and again as output, plus the request fee. A request that does not fit is not sent. The default cap of `0` therefore fits only cache replays and models without any charge; a per-token model without a stated context length cannot be used. Nothing is estimated from text length. After the answer, the greater of its catalog cost and the cost the provider reported is charged and the rest of the reservation is released.
 - **Cache replay:** a decision already in `.doclint/cache/decisions.jsonl` is replayed without a key, a catalog read, a reservation, or a request, so a repeated run costs nothing. `.doclint/**` is ignored by default; add `.doclint/` to `.gitignore` in repositories that use Tier 3.
 - **Incomplete runs:** a run that cannot finish (budget exhausted, missing key or price, unusable cache, failed request) stops at the first such item, prints what it finished, and exits `75`; `--deny-warnings` does not turn it into another exit code. The report's `semantic` lines (a `semantic` object in JSON) state the reason, whether a sent request may have been billed, the redacted failing rule/file/item and remaining item count (`semantic stopped:` in text; `failed_item` and `remaining_items` in JSON), and the cost evidence: requests answered and replayed, catalog cost, reported cost, and any amount still reserved.
 
-### Semantic rules in CI
+### Semantic rules in the config
 
-Keep the ordinary check as a step of its own. It is free, needs no key, and fails on its own findings before anything is sent:
+`[settings.semantic]` keeps the model beside the criteria that were calibrated on it:
 
-```sh
-doclint check . --config doclint.toml --deny-warnings
+```toml
+[settings.semantic]
+enabled = true
+model = "google/gemini-decision-2"
+max_cost = "0.50"
 ```
 
-Then run the semantic rules in a second step, with the key in `OPENROUTER_API_KEY`:
+- **`enabled = true`** makes a plain `doclint check` run the semantic rules. It needs `max_cost` and a model for every semantic rule. Without it, the other two keys only stand in for the flags of a run with `--semantic`.
+- **`model`** is for every rule without a `model` of its own in `[[rules.semantic]]`. `--model` overrides both.
+- **`max_cost`** is the cap of one run in USD, whatever models it uses, as a string because the amount is exact. `--max-cost` overrides it.
+- The endpoint and the credentials have no key, so a config cannot redirect requests.
+
+**Before you check a repository you do not know:** if its config has `enabled = true`, a plain `doclint check` sends its documents to OpenRouter with your key or login, and can spend up to `max_cost` each time. `--no-semantic` prevents that. Without a key or login nothing is sent, and the run exits `75`.
+
+### Semantic rules in CI
+
+Keep the ordinary check as a step of its own. It is free, needs no key, and fails on its own findings before anything is sent. `--no-semantic` keeps it that way if the config sets `enabled = true`:
+
+```sh
+doclint check . --config doclint.toml --deny-warnings --no-semantic
+```
+
+Then run the semantic rules in a second step, with the key in `OPENROUTER_API_KEY`, and `model` and `max_cost` in `[settings.semantic]`:
 
 ```sh
 status=0
 doclint check . --config doclint.toml --deny-warnings --diff-base origin/main \
-  --semantic --model google/gemini-decision-2 --max-cost 0.50 || status=$?
+  --semantic || status=$?
 if [ "$status" -eq 75 ]; then
   echo "Semantic check incomplete: not a pass, and not a finding. See the reason above." >&2
 fi
@@ -401,8 +421,8 @@ exit "$status"
 
 - **Exit `75`** gets its own message and still fails the step. Every other status passes through, so findings and command failures stay as they are. The findings made before the run stopped are in the output, so read them before you decide to go on without the rest.
 - **Warnings that only inform:** `--deny-warnings` makes a semantic warning fail the step. For rules you are still calibrating, leave that flag out of this step and put `[ "$status" -ne 2 ] || status=0` before the `exit` line. Errors and `75` still fail it, and the first step still denies the warnings of rules that run without `--diff-base`. Warnings of rules that need that flag, such as patterns with `only_new_text`, then pass as well.
-- **`--model`** names one model, so scores stay comparable between runs. Calibrate again before you change it.
-- **`--max-cost`** must cover the worst case of at least one request, which `doclint models` lets you work out from the context length and prices. See **Budget** above.
+- **`model`** names one model, so scores stay comparable between runs. Calibrate again before you change it.
+- **`max_cost`** must cover the worst case of at least one request, which `doclint models` lets you work out from the context length and prices. See **Budget** above.
 - **`--diff-base`** is the branch the change merges into. It limits the run to what the change touches, and `diff` rules need it. Fetch enough history for the merge base: a shallow clone may not have it.
 - **Cache:** a fresh checkout has no `.doclint/cache/`, so every run pays again unless CI keeps that directory between runs.
 
@@ -411,13 +431,13 @@ exit "$status"
 `lint-rubric` runs one semantic rule on documents you labeled, with the same inputs, criteria, and `0.5` boundary as `check --semantic`, to show whether the criteria separate them.
 
 - `--pass PATH` (repeatable) labels a document every input of which must be judged clean; `--fail PATH` (repeatable) labels one with at least one input judged defective. At least one of each is required, and labels are never sent.
-- `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
+- `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`, and so do `model` and `max_cost` of the config. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
 - Every case is validated before anything is sent: it must be a lint target the rule applies to, be given once, and yield at least one input.
 - **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity), `3` the command could not run, `75` the run could not finish; unfinished cases are reported as such, never as passes.
 
 ### Calibrating a rule
 
-Calibrate a rule with the model CI will use before it can block a change. Until its scores are clear, give it `severity = "warning"` and [let warnings pass](#semantic-rules-in-ci) in the semantic step.
+Calibrate a rule with the model it will use before it can block a change. Until its scores are clear, give it `severity = "warning"` and [let warnings pass](#semantic-rules-in-ci) in the semantic step.
 
 - **Representative documents:** use real pages of the kind the rule will read, several for `--pass` and several for `--fail`. A page written to be obviously wrong shows little.
 - **One defect per rule:** a rule that asks about two defects cannot say which one it found, and its criteria are harder to separate. Write two rules.
@@ -435,7 +455,7 @@ Calibrate a rule with the model CI will use before it can block a change. Until 
 - **Units:** `prompt` and `completion` are exact decimal USD per token and `request` is USD per request; `--format json` prints them as the strings `prompt_usd_per_token`, `completion_usd_per_token`, and `request_usd`. A context length the catalog does not state is `unknown` (`null` in JSON). A model whose prices cannot bound the cost of a request is listed as `pricing=unavailable` with the reason.
 - **Local catalogs:** `DOCLINT_MODELS_ORIGIN=http://127.0.0.1:8080` reads the catalog from a loopback server instead (`127.0.0.1`, `localhost`, or `[::1]` only) and bypasses any configured proxy.
 
-**Tier 3 privacy and billing guardrails**, enforced by the decision client behind `--semantic` and `lint-rubric`:
+**Tier 3 privacy and billing guardrails**, enforced by the decision client behind semantic checks and `lint-rubric`:
 
 - Remote endpoints must be HTTPS and every remote request sends `provider.data_collection = "deny"`; plain HTTP is accepted for loopback servers only.
 - OpenRouter credentials (`OPENROUTER_API_KEY` or stored `auth.json`) are sent only with inference requests to `https://openrouter.ai`: never to the catalog, a loopback server, or any other origin.

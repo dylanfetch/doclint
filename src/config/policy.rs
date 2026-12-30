@@ -26,6 +26,7 @@ use super::raw::RawConfig;
 #[cfg(feature = "native")]
 use super::selector::IgnoreEntry;
 use super::selector::{OffReason, RuleSelection, SelectorResolver, enablement};
+use super::semantic::SemanticSettings;
 use super::settings::Settings;
 use super::version;
 use super::{ConfigError, DocScope};
@@ -45,6 +46,9 @@ pub const CONFIG_FILE_NAME: &str = "doclint.toml";
 pub struct CompiledPolicy {
     /// Compiled `[settings]`.
     pub settings: Settings,
+    /// Compiled `[settings.semantic]`.
+    #[cfg(any(feature = "native", test))]
+    pub semantic: SemanticSettings,
     /// Global `select` / `ignore_rules`.
     pub selection: RuleSelection,
     /// Document kinds in declaration order.
@@ -84,6 +88,9 @@ impl CompiledPolicy {
             message: err.to_string(),
         })?;
         let custom_rules = compile_rules(&raw.rules)?;
+        let semantic = SemanticSettings::compile(&raw.settings.semantic, &raw.rules.semantic)?;
+        #[cfg(not(any(feature = "native", test)))]
+        let _ = semantic;
         let resolver = SelectorResolver::new(custom_rules.iter().map(|rule| &rule.header().id));
 
         let mut kinds: Vec<Kind> = Vec::with_capacity(raw.kinds.len());
@@ -100,6 +107,8 @@ impl CompiledPolicy {
 
         Ok(Self {
             settings: Settings::compile(&raw.settings, lint_root)?,
+            #[cfg(any(feature = "native", test))]
+            semantic,
             selection: resolver.selection(
                 raw.settings.select.as_deref(),
                 &raw.settings.ignore_rules,
@@ -134,7 +143,10 @@ impl CompiledPolicy {
             tier: rule.tier(),
             severity: rule.header().severity,
             summary: rule.summary(),
-            state: self.summarize(Subject::Custom(rule), rule.conditions()),
+            state: self.summarize(
+                Subject::Custom(rule),
+                rule.conditions(self.semantic.enabled),
+            ),
         });
         builtins.chain(custom).collect()
     }
@@ -173,7 +185,7 @@ impl CompiledPolicy {
     /// report: an `ignore_rules` entry that hides nothing from it is then unneeded.
     ///
     /// `FRZ001` and a pattern rule with `only_new_text` report only under `--diff-base`,
-    /// and a semantic rule runs only under `--semantic`, for some modes also only under
+    /// and a semantic rule runs only in a Tier 3 run, for some modes also only under
     /// `--diff-base`, and may stop early.
     /// A rule that is off or no longer configured reports nothing, which settles it.
     #[cfg(feature = "native")]

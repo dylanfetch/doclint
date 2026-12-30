@@ -315,7 +315,11 @@ impl Section {
 }
 
 fn sections() -> Vec<Section> {
-    let mut sections = vec![root_section(), settings_section()];
+    let mut sections = vec![
+        root_section(),
+        settings_section(),
+        semantic_settings_section(),
+    ];
     sections.extend(kind_sections());
     sections.extend(text_rule_sections());
     sections.extend(corpus_rule_sections());
@@ -374,6 +378,7 @@ fn settings_section() -> Section {
             optional("link_extension_aliases", Type::TextListMap, "{}", "Replace a missing Markdown link's final published extension with each source extension in order, once. Use dotted alphanumeric extensions and nonempty lists without duplicates or self-aliases."),
             optional("file_url_roots", Type::TextMap, "{}", "Maps a `file:` URL prefix to a directory, relative to the lint root or absolute, so links below it are checked. A key is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL, which may name a host (`file://host/share`). Hosts and drive letters match in any case, the rest of the path exactly; the longest prefix wins. A relative, root-only, `.`/`..`, or `//host/share` key is rejected."),
             optional("ignore_unmounted_file_urls", Type::Texts, "[]", "`file:` URL prefixes that are not mounted on this machine: links below one are skipped instead of `LNK003`, and the verdict counts them where `LNK003` is on. Same syntax as a `file_url_roots` key, plus a whole host as `file://host`. A `file_url_roots` prefix always wins, so an entry at or below one is rejected."),
+            optional("semantic", Type::Table("settings.semantic"), "", "How `[[rules.semantic]]` rules run."),
         ],
         example: r#"[settings]
 min_version = "0.3.1"
@@ -716,6 +721,28 @@ allow_links_to = ["docs/adr/*.md", "people/*.md"]"#;
 }
 
 #[rustfmt::skip]
+fn semantic_settings_section() -> Section {
+    Section {
+        name: "settings.semantic",
+        header: "[settings.semantic]",
+        summary: "How `[[rules.semantic]]` rules run. Flags override it. The endpoint and the credentials have no key here.",
+        fields: vec![
+            optional("enabled", Type::Bool, "false", "Makes a plain `doclint check` run the semantic rules: it sends documents to the decision model and can spend up to `max_cost` each time. Needs `max_cost` and a model for every semantic rule. `--no-semantic` turns them off for one run."),
+            optional("model", Type::Text, "", "Decision model of every semantic rule without its own `model`, as listed by `doclint models`. `--model` overrides both."),
+            optional("max_cost", Type::Text, "", "Hard spending cap of one run in USD, as a string because the amount is exact. Unset means `0`. `--max-cost` overrides it."),
+        ],
+        example: r#"[settings.semantic]
+enabled = true
+model = "google/gemini-decision-2"
+max_cost = "0.50"
+
+[[rules.semantic]]
+id = "tone"
+criteria = { true = "The tone is hostile.", false = "The tone is neutral." }"#,
+    }
+}
+
+#[rustfmt::skip]
 fn semantic_sections() -> Vec<Section> {
     const EXAMPLE: &str = r#"[[rules.semantic]]
 id = "spec-drift"
@@ -726,9 +753,10 @@ criteria = { true = "The document contradicts the linked spec.", false = "The do
         Section {
             name: "rules.semantic",
             header: "[[rules.semantic]]",
-            summary: "Binary decision-model check, run only by `doclint check --semantic` and calibrated with `doclint lint-rubric`. A score of at least 0.5 is a finding. Keys of another mode are rejected.",
+            summary: "Binary decision-model check, run by `doclint check --semantic`, or by every check with `enabled` in `[settings.semantic]`, and calibrated with `doclint lint-rubric`. A score of at least 0.5 is a finding. Keys of another mode are rejected.",
             fields: doc_rule_fields(vec![
                 optional("mode", vocabulary(SemanticMode::VARIANTS, SemanticMode::json_schema()), "\"doc\"", "What one request holds: a document, a changed hunk (needs `--diff-base`), or a pair."),
+                optional("model", Type::Text, "", "Decision model of this rule; overrides the one in `[settings.semantic]`."),
                 required("criteria", Type::Table("rules.semantic.criteria"), "Contrastive description of the defect."),
                 optional("targets", Type::Globs, "", "Restricts the linked or cited documents that are read and sent. Only for `linked_pair` and `claim_citation`."),
                 optional("entity_field", Type::Text, "", "Frontmatter field whose equal scalar value, of the same YAML type, pairs documents. Required for, and only for, `shared_entity_pair`."),

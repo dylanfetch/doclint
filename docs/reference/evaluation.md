@@ -6,6 +6,7 @@ Repeatable, zero-dependency CLI in `scripts/eval/doclint_eval.py` for evaluating
 
 - Run blind agent evaluations in a directory **outside** the `doclint` repository (default `/tmp/doclint-evals/<name>-<timestamp>`) so parent directories never leak `doclint`'s own `AGENTS.md` or `doclint.toml`.
 - Invoke the per-model trace launcher (`<run-dir>/bin/doclint-<model>`) rather than bare `doclint` so every CLI call is logged without altering stdout, stderr, or exit codes.
+- A checkout's config cannot start Tier 3: every check the harness runs, and every agent `check` without a Tier 3 flag of its own, gets `--no-semantic` when the binary has that flag. The trace keeps the arguments as the agent wrote them.
 
 ## Commands
 

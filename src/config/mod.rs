@@ -43,7 +43,7 @@ pub use policy::{CompiledPolicy, DocPolicy};
 #[cfg(feature = "native")]
 pub use semantic::SemanticRule;
 #[cfg(feature = "semantic")]
-pub use semantic::{Criteria, SemanticContext};
+pub use semantic::{Criteria, SemanticContext, SemanticSettings};
 pub use settings::{
     DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, FileUrlMount, LinkFallbacks,
     MountTarget, Settings, UNSUGGESTED_DIRS,
