@@ -8,7 +8,7 @@ use doclint::CONFIG_FILE_NAME;
 #[cfg(not(feature = "semantic"))]
 mod unavailable;
 #[cfg(feature = "semantic")]
-use doclint::{AuthLoginOptions, AuthStatusOptions, ModelsOptions, RubricOptions};
+use doclint::{AuthLoginOptions, AuthStatusOptions, ModelsOptions, RubricCases, RubricOptions};
 use doclint::{CheckMode, CheckOptions, OutputFormat, SchemaView, Tier3Flags, init, schema};
 
 /// Fast, agent-first Markdown linter and typechecker.
@@ -53,8 +53,8 @@ enum Command {
     /// Lint the Markdown documents below ROOT with the active built-in and custom rules.
     Check(Box<CheckArgs>),
     #[cfg(feature = "semantic")]
-    /// Calibrate one semantic rule: check that its criteria decide labeled documents as labeled.
-    LintRubric(RubricArgs),
+    /// Calibrate one semantic rule: check that its criteria decide labeled cases as labeled.
+    LintRubric(Box<RubricArgs>),
     #[cfg(feature = "semantic")]
     /// List the pay-as-you-go decision models of the catalog with context length and prices.
     Models {
@@ -170,6 +170,31 @@ struct ExecutionArgs {
     endpoint: Option<String>,
 }
 
+/// Long help of `lint-rubric --cases`: the one place besides the README that shows the format.
+#[cfg(feature = "semantic")]
+const CASES_HELP: &str = r#"TOML file with labeled cases for a `diff` or `linked_pair` rule, instead of documents; a relative PATH starts at the working directory.
+
+Every key is required. A case of a `diff` rule:
+
+  [[cases]]
+  name = "names a retired command"   # unique, on one line
+  expect = "fail"                    # or "pass"
+  path = "docs/cli.md"               # shown to the model, never read
+  old = '''
+  Run `tool sync` to update.
+  '''
+  new = '''
+  Run `tool sync` to update. `tool pull` is gone.
+  '''
+
+An empty `old` is a new file, an empty `new` a deleted one. A case of a `linked_pair` rule has two documents instead of `path`, `old`, and `new`:
+
+  [[cases]]
+  name = "timeouts differ"
+  expect = "fail"
+  source = { path = "guide.md", text = "See the [spec](spec.md). Time out after 30 s." }
+  linked = { path = "spec.md", text = "Requests time out after 60 s." }"#;
+
 #[cfg(feature = "semantic")]
 #[derive(Debug, clap::Args)]
 struct RubricArgs {
@@ -182,14 +207,27 @@ struct RubricArgs {
     #[arg(long, value_name = "ID")]
     rule: String,
     /// Document the rule must judge free of the defect, relative to ROOT; repeatable.
-    #[arg(long = "pass", value_name = "PATH", required = true)]
+    #[arg(long = "pass", value_name = "PATH", required_unless_present = "cases")]
     pass: Vec<String>,
     /// Document the rule must judge defective, relative to ROOT; repeatable.
-    #[arg(long = "fail", value_name = "PATH", required = true)]
+    #[arg(long = "fail", value_name = "PATH", required_unless_present = "cases")]
     fail: Vec<String>,
     /// Changed hunks since the merge base with this revision; for a `diff` rule only.
     #[arg(long, value_name = "REV")]
     diff_base: Option<String>,
+    /// TOML file with labeled cases for a `diff` or `linked_pair` rule, instead of documents;
+    /// a relative PATH starts at the working directory.
+    #[arg(
+        long,
+        value_name = "PATH",
+        long_help = CASES_HELP,
+        conflicts_with_all = ["pass", "fail", "diff_base"]
+    )]
+    cases: Option<PathBuf>,
+    /// Judge every input N times (2 or more) without the decision cache, to show how far its
+    /// score varies; every request is paid for.
+    #[arg(long, value_name = "N")]
+    repeat: Option<u32>,
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
@@ -410,16 +448,23 @@ fn run(command: Command) -> Result<(String, ExitCode), String> {
         }
         #[cfg(feature = "semantic")]
         Command::LintRubric(args) => {
+            let cases = match args.cases {
+                Some(path) => RubricCases::File(path),
+                None => RubricCases::Documents {
+                    pass: args.pass,
+                    fail: args.fail,
+                    diff_base: args.diff_base,
+                },
+            };
             let options = RubricOptions {
                 root: args.root,
                 config: args.config.config,
                 rule: args.rule,
-                pass: args.pass,
-                fail: args.fail,
+                cases,
+                repeat: args.repeat,
                 model: args.execution.model,
                 max_cost: args.execution.max_cost,
                 endpoint: args.execution.endpoint,
-                diff_base: args.diff_base,
                 format: args.format.into(),
             };
             let output = doclint::run_rubric(&options).map_err(|err| err.to_string())?;

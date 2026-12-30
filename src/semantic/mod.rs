@@ -2,13 +2,15 @@
 //! requests with their replay key, the wire client, the priced catalog, the replay cache,
 //! and the budgeted run that `check` and `lint-rubric` share.
 //!
-//! [`execute`] drives the items [`context`] assembles: each is replayed from the
+//! A [`Session`] makes the decisions of one run: each is replayed from the
 //! [`DecisionCache`] or, on a miss, dispatched once through the [`budget`] reservation.
-//! The first item that cannot finish stops the run fail-closed.
+//! [`execute`] drives the items [`context`] assembles through one, and the first item that
+//! cannot finish stops the run fail-closed.
 
 use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use serde::Serialize;
@@ -22,6 +24,7 @@ use crate::diagnostic::{IncompleteReason, SemanticFailureSite, SemanticOutcome, 
 pub(crate) mod auth;
 mod budget;
 mod cache;
+pub(crate) mod cases;
 mod catalog;
 mod client;
 pub(crate) mod confine;
@@ -666,78 +669,175 @@ impl From<Stop> for SemanticOutcome {
 /// one half is the defect.
 const DEFECT_THRESHOLD: f64 = 0.5;
 
+/// One Tier 3 run: its setup, its budget, and the replay cache it uses, if any.
+///
+/// Every decision of a run goes through one session, so one cap bounds them all and one
+/// report accounts for them.
+#[derive(Debug)]
+pub(crate) struct Session<'a> {
+    setup: &'a SemanticSetup,
+    budget: budget::Budget<'a>,
+    cache: Option<DecisionCache>,
+}
+
+/// A decision that was obtained, by replay or by a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Decided {
+    /// The score, valid even when `stop` is set.
+    pub score: Score,
+    /// Why the caller must not decide anything more: the answer was settled but could not
+    /// be cached, so sending more would pay for answers that cannot be replayed.
+    pub stop: Option<Stop>,
+}
+
+impl<'a> Session<'a> {
+    /// A session without a cache: until [`Self::open_cache`], every decision is requested
+    /// and none is recorded.
+    pub(crate) fn new(setup: &'a SemanticSetup, client: &'a DecisionClient) -> Self {
+        Self {
+            setup,
+            budget: budget::Budget::new(client, setup),
+            cache: None,
+        }
+    }
+
+    /// Reads the cache below the lint root `root`, which later decisions replay and extend.
+    /// Nothing is written before the first decision.
+    pub(crate) fn open_cache(&mut self, root: &Path) -> Result<(), Stop> {
+        let opened = DecisionCache::open(root);
+        self.cache = Some(opened.map_err(|error| Stop::precondition(error.to_string()))?);
+        Ok(())
+    }
+
+    /// Endpoint every request of the session must name.
+    pub(crate) const fn endpoint(&self) -> &'a Endpoint {
+        &self.setup.endpoint
+    }
+
+    /// Decides `request`: replays it, or reserves its worst case, sends it once, settles
+    /// it, and records the score.
+    ///
+    /// An error means there is no decision; whether it may have been billed is in the
+    /// [`Stop`]. The caller must send nothing more after an error or a [`Decided::stop`].
+    pub(crate) fn decide(&mut self, request: &DecisionRequest<'_>) -> Result<Decided, Stop> {
+        let Self { budget, cache, .. } = self;
+        let Some(cache) = cache else {
+            let score = budget.decide(request)?.score;
+            return Ok(Decided { score, stop: None });
+        };
+        let resolution = resolve_with(cache, request, || budget.decide(request))?;
+        let score = resolution.score();
+        let stop = match resolution {
+            Resolution::Replayed(_) => {
+                budget.replayed();
+                None
+            }
+            Resolution::Fresh { cache_write, .. } => cache_write.err().map(|error| {
+                Stop::precondition(format!(
+                    "{error}; the decision was kept, and nothing more was sent because it \
+                     could not be replayed"
+                ))
+            }),
+        };
+        Ok(Decided { score, stop })
+    }
+
+    /// Report of a run that ended as `ended`, with the cost of every decision so far.
+    pub(crate) fn report(&self, ended: Result<(), Stop>) -> SemanticReport {
+        SemanticReport {
+            outcome: ended.map_or_else(Stop::into, |()| SemanticOutcome::Complete),
+            cost: self.budget.accounting(),
+        }
+    }
+}
+
+/// How often a run decides its items, and with that whether it uses the replay cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rounds {
+    /// Once, through the cache.
+    Once,
+    /// This many times, one whole round after the other. The cache is neither read nor
+    /// written: a replay shows no variation, and a recorded score would be a random pick
+    /// that `check` then replays.
+    Repeated(NonZeroU32),
+}
+
+impl Rounds {
+    /// Number of rounds.
+    pub(crate) fn count(self) -> usize {
+        match self {
+            Self::Once => 1,
+            Self::Repeated(times) => usize::try_from(times.get()).unwrap_or(usize::MAX),
+        }
+    }
+}
+
 /// What a run finished before it completed or stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Run {
-    /// Validated decision score for each finished item. Items finish in order, so this is
-    /// a prefix of the items given to [`execute`], and all of them when the run completed.
+    /// Validated score of each finished decision, in dispatch order: with `n` items, the
+    /// one of item `i` in round `r` is at `r * n + i`. A completed run has them all.
     pub scores: Vec<Score>,
     /// Completion and cost evidence.
     pub report: SemanticReport,
 }
 
-/// Decides `items` in order, replaying the cache under `root` and dispatching each miss
-/// once within the budget of `setup`.
+/// Decides `items` in order, `rounds` times, in one [`Session`] with the budget of `setup`.
 ///
-/// The cache is opened only when there is work, and credentials, the catalog, and a
-/// reservation only on a miss. The first item that cannot finish stops the run; a
-/// decision that was obtained but could not be cached is kept and stops it as well, so
+/// The cache under `root` is opened only when there is work, and credentials, the catalog,
+/// and a reservation are needed only on a miss. The first decision that cannot finish stops
+/// the run; one that was obtained but could not be cached is kept and stops it as well, so
 /// nothing is ever sent twice.
 pub(crate) fn execute(
     root: &Path,
     setup: &SemanticSetup,
     client: &DecisionClient,
     items: &[context::Item<'_>],
+    rounds: Rounds,
 ) -> Run {
-    let mut budget = budget::Budget::new(client, setup);
+    let mut session = Session::new(setup, client);
     let mut scores = Vec::with_capacity(items.len());
-    let stopped = drive(root, setup, items, &mut budget, &mut scores);
+    let ended = drive(root, &mut session, items, rounds, &mut scores);
     Run {
         scores,
-        report: SemanticReport {
-            outcome: stopped.map_or_else(Stop::into, |()| SemanticOutcome::Complete),
-            cost: budget.accounting(),
-        },
+        report: session.report(ended),
     }
 }
 
-/// Body of [`execute`]: pushes one validated score per finished item until one cannot finish.
+/// Body of [`execute`]: pushes one score per finished decision until one cannot finish.
 fn drive(
     root: &Path,
-    setup: &SemanticSetup,
+    session: &mut Session<'_>,
     items: &[context::Item<'_>],
-    budget: &mut budget::Budget<'_>,
+    rounds: Rounds,
     scores: &mut Vec<Score>,
 ) -> Result<(), Stop> {
     if items.is_empty() {
         return Ok(());
     }
-    let mut cache = DecisionCache::open(root)
-        .map_err(|error| Stop::precondition(error.to_string()).with_remaining(items.len()))?;
-    for item in items {
+    let scheduled = items.len().saturating_mul(rounds.count());
+    if rounds == Rounds::Once {
+        let opened = session.open_cache(root);
+        opened.map_err(|stop| stop.with_remaining(scheduled))?;
+    }
+    for item in (0..rounds.count()).flat_map(|_| items) {
         let state = item.input.state().map_err(|_| {
             Stop::precondition("cannot encode the request state as JSON".to_owned())
-                .at_item(item.failure_site(), items.len() - scores.len())
+                .at_item(item.failure_site(), scheduled - scores.len())
         })?;
         let request = DecisionRequest::new(
-            &setup.endpoint,
+            session.endpoint(),
             item.model,
             item.input.instructions(),
             &item.rule.criteria,
             &state,
         );
-        let resolution = resolve_with(&mut cache, &request, || budget.decide(&request))
-            .map_err(|stop| stop.at_item(item.failure_site(), items.len() - scores.len()))?;
-        scores.push(resolution.score());
-        match resolution {
-            Resolution::Replayed(_) => budget.replayed(),
-            Resolution::Fresh { cache_write, .. } => cache_write.map_err(|error| {
-                Stop::precondition(format!(
-                    "{error}; the decision was kept, and nothing more was sent because it \
-                     could not be replayed"
-                ))
-                .at_item(item.failure_site(), items.len() - scores.len())
-            })?,
+        let decided = session
+            .decide(&request)
+            .map_err(|stop| stop.at_item(item.failure_site(), scheduled - scores.len()))?;
+        scores.push(decided.score);
+        if let Some(stop) = decided.stop {
+            return Err(stop.at_item(item.failure_site(), scheduled - scores.len()));
         }
     }
     Ok(())

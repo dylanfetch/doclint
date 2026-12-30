@@ -1,18 +1,23 @@
 //! `doclint lint-rubric`: validates labeled cases before anything is sent and compares
 //! what a rule's criteria decide with what each case was labeled.
 //!
-//! A case is one lint target. It is observed as `fail` when at least one of its items is
-//! judged defective and as `pass` when all of them are judged clean. Labels never leave
-//! the machine: they are not part of any request.
+//! A case is one lint target, or one entry of a case file ([`super::cases`]). A round
+//! observes it as `fail` when at least one of its items is judged defective and as `pass`
+//! when all of them are judged clean. Labels never leave the machine: they are not part of
+//! any request.
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 
-use super::Score;
 use super::context::Item;
+use super::{Rounds, Score};
 use crate::config::{CompiledPolicy, CustomRule, SemanticMode, SemanticRule};
-use crate::diagnostic::{RepoPath, RepoPathError, RubricCase, RubricLabel, RubricObserved};
+use crate::diagnostic::{
+    RepoPath, RepoPathError, RubricCase, RubricLabel, RubricObserved, RubricSubject,
+};
 use crate::workspace::Selection;
 
 /// Why `lint-rubric` cannot calibrate the requested rule on the given cases.
@@ -22,21 +27,49 @@ pub enum RubricError {
     UnknownRule(String),
     /// The ID names a built-in rule or a custom rule of another family.
     NotSemantic(String),
-    /// A label is missing: both a `--pass` and a `--fail` case are needed.
-    MissingLabel,
+    /// `--repeat` names fewer than two rounds.
+    TooFewRounds,
+    /// A label is missing: both a `pass` and a `fail` case are needed.
+    MissingLabel {
+        /// Case file, when the labels come from one.
+        file: Option<PathBuf>,
+    },
+    /// A `diff` rule was calibrated without `--diff-base`.
+    NeedsDiffBase,
+    /// `--diff-base` was given for a rule of another mode, which reads no change state.
+    UnexpectedDiffBase(SemanticMode),
+    /// `--cases` was given for a rule of a mode without a case file format.
+    NoCaseFile(SemanticMode),
+    /// The case file cannot be read or is not TOML of the expected keys and types.
+    CaseFile {
+        /// The file as given.
+        path: PathBuf,
+        /// Why, with the position when the parser knows it.
+        detail: String,
+    },
+    /// Cases that cannot be judged, all of those found at the same stage of validation.
+    Unusable {
+        /// Case file, when the cases come from one.
+        file: Option<PathBuf>,
+        /// What is wrong with the first one.
+        first: CaseError,
+        /// What is wrong with the others.
+        rest: Vec<CaseError>,
+    },
+}
+
+/// Why one labeled case cannot be judged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaseError {
     /// A `--pass` or `--fail` value is not a path inside the lint root.
-    InvalidCase {
+    InvalidPath {
         /// Value as given.
         input: String,
         /// Why it is rejected.
         source: RepoPathError,
     },
     /// The same file was given more than once, under one label or both.
-    DuplicateCase(RepoPath),
-    /// A `diff` rule was calibrated without `--diff-base`.
-    NeedsDiffBase,
-    /// `--diff-base` was given for a rule of another mode, which reads no change state.
-    UnexpectedDiffBase(SemanticMode),
+    Duplicate(RepoPath),
     /// The case is not a lint target: missing, ignored, not included, or unchanged under a
     /// diff base.
     NotATarget(RepoPath),
@@ -44,38 +77,25 @@ pub enum RubricError {
     Inapplicable(RepoPath),
     /// The rule applies to the case but assembles nothing to judge from it.
     NoItems(RepoPath, SemanticMode),
+    /// A case of a case file is malformed or gives nothing to judge.
+    Shape {
+        /// The case, by name or else by number.
+        case: String,
+        /// What is wrong with it.
+        detail: String,
+    },
 }
 
-impl fmt::Display for RubricError {
+impl fmt::Display for CaseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownRule(id) => write!(
-                f,
-                "no rule has the ID `{id}`; `doclint rules` lists every rule"
-            ),
-            Self::NotSemantic(id) => write!(
-                f,
-                "`{id}` is not a `[[rules.semantic]]` rule; only semantic rules have criteria \
-                 to calibrate"
-            ),
-            Self::MissingLabel => {
-                f.write_str("give at least one `--pass PATH` and one `--fail PATH` case")
-            }
-            Self::InvalidCase { input, source } => write!(f, "invalid case `{input}`: {source}"),
-            Self::DuplicateCase(path) => {
+            Self::InvalidPath { input, source } => write!(f, "invalid case `{input}`: {source}"),
+            Self::Duplicate(path) => {
                 write!(
                     f,
                     "case `{path}` is given more than once; label each file once"
                 )
             }
-            Self::NeedsDiffBase => f.write_str(
-                "a `diff` rule judges changed hunks; add `--diff-base REV` to calibrate it",
-            ),
-            Self::UnexpectedDiffBase(mode) => write!(
-                f,
-                "`--diff-base` only applies to a `diff` rule, and this rule has mode `{mode}`; \
-                 remove it"
-            ),
             Self::NotATarget(path) => write!(
                 f,
                 "case `{path}` is not a lint target: it does not exist, is ignored, is outside \
@@ -91,6 +111,80 @@ impl fmt::Display for RubricError {
                 "case `{path}` gives a `{mode}` rule nothing to judge; pick a document the mode \
                  assembles an input from"
             ),
+            Self::Shape { case, detail } => write!(f, "{case}: {detail}"),
+        }
+    }
+}
+
+impl RubricError {
+    /// One error for all `problems`, which must not be empty, of the cases in `file` or on
+    /// the command line.
+    pub(crate) fn unusable(file: Option<&Path>, problems: Vec<CaseError>) -> Self {
+        let file = file.map(Path::to_path_buf);
+        let mut problems = problems.into_iter();
+        match problems.next() {
+            Some(first) => Self::Unusable {
+                file,
+                first,
+                rest: problems.collect(),
+            },
+            None => Self::MissingLabel { file },
+        }
+    }
+}
+
+impl fmt::Display for RubricError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownRule(id) => write!(
+                f,
+                "no rule has the ID `{id}`; `doclint rules` lists every rule"
+            ),
+            Self::NotSemantic(id) => write!(
+                f,
+                "`{id}` is not a `[[rules.semantic]]` rule; only semantic rules have criteria \
+                 to calibrate"
+            ),
+            Self::TooFewRounds => f.write_str(
+                "invalid `--repeat`: write a number of at least 2; without the flag, every \
+                 input is judged once",
+            ),
+            Self::MissingLabel { file: None } => {
+                f.write_str("give at least one `--pass PATH` and one `--fail PATH` case")
+            }
+            Self::MissingLabel { file: Some(file) } => write!(
+                f,
+                "case file `{}` needs at least one case with `expect = \"pass\"` and one with \
+                 `expect = \"fail\"`",
+                file.display()
+            ),
+            Self::NeedsDiffBase => f.write_str(
+                "a `diff` rule judges changed hunks; add `--diff-base REV` to calibrate it",
+            ),
+            Self::UnexpectedDiffBase(mode) => write!(
+                f,
+                "`--diff-base` only applies to a `diff` rule, and this rule has mode `{mode}`; \
+                 remove it"
+            ),
+            Self::NoCaseFile(mode) => write!(
+                f,
+                "`--cases` only applies to a `diff` or `linked_pair` rule, and this rule has \
+                 mode `{mode}`; label documents with `--pass PATH` and `--fail PATH` instead"
+            ),
+            Self::CaseFile { path, detail } => {
+                write!(f, "invalid case file `{}`: {detail}", path.display())
+            }
+            Self::Unusable { file, first, rest } => {
+                if let Some(file) = file {
+                    write!(f, "invalid case file `{}`: ", file.display())?;
+                }
+                if rest.is_empty() {
+                    return first.fmt(f);
+                }
+                write!(f, "{} problems with the cases:", rest.len() + 1)?;
+                let mut problems = std::iter::once(first).chain(rest);
+                problems.try_for_each(|problem| write!(f, "\n  - {problem}"))
+            }
         }
     }
 }
@@ -98,9 +192,21 @@ impl fmt::Display for RubricError {
 impl Error for RubricError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidCase { source, .. } => Some(source),
+            Self::Unusable {
+                first: CaseError::InvalidPath { source, .. },
+                ..
+            } => Some(source),
             _ => None,
         }
+    }
+}
+
+/// Rounds of a run with this `--repeat` value.
+pub(crate) fn rounds(repeat: Option<u32>) -> Result<Rounds, RubricError> {
+    match repeat.map(NonZeroU32::new) {
+        None => Ok(Rounds::Once),
+        Some(Some(times)) if times.get() >= 2 => Ok(Rounds::Repeated(times)),
+        Some(_) => Err(RubricError::TooFewRounds),
     }
 }
 
@@ -127,23 +233,52 @@ pub(crate) fn find_rule<'a>(
 /// Labeled cases keyed by normalized path, so each file carries exactly one label.
 pub(crate) type Cases = BTreeMap<RepoPath, RubricLabel>;
 
+/// What is wrong with the unusable cases among [`Cases`], in the same order.
+pub(crate) type Problems = BTreeMap<RepoPath, CaseError>;
+
+/// Both labels must occur, or a rule that always gives the same answer would pass.
+pub(crate) fn require_both_labels(
+    labels: impl Iterator<Item = RubricLabel>,
+    file: Option<&Path>,
+) -> Result<(), RubricError> {
+    let (mut pass, mut fail) = (false, false);
+    for label in labels {
+        pass |= label == RubricLabel::Pass;
+        fail |= label == RubricLabel::Fail;
+    }
+    if pass && fail {
+        return Ok(());
+    }
+    Err(RubricError::MissingLabel {
+        file: file.map(Path::to_path_buf),
+    })
+}
+
 /// Normalizes the `--pass` and `--fail` values, requiring one of each and no repeats.
 pub(crate) fn labels(pass: &[String], fail: &[String]) -> Result<Cases, RubricError> {
-    if pass.is_empty() || fail.is_empty() {
-        return Err(RubricError::MissingLabel);
-    }
     let labeled = |inputs, label| std::iter::zip(inputs, std::iter::repeat(label));
+    let labeled = labeled(pass, RubricLabel::Pass).chain(labeled(fail, RubricLabel::Fail));
+    require_both_labels(labeled.clone().map(|(_, label)| label), None)?;
     let mut cases = Cases::new();
-    for (input, label) in labeled(pass, RubricLabel::Pass).chain(labeled(fail, RubricLabel::Fail)) {
-        let path = RepoPath::parse(input).map_err(|source| RubricError::InvalidCase {
-            input: input.clone(),
-            source,
-        })?;
-        if cases.insert(path.clone(), label).is_some() {
-            return Err(RubricError::DuplicateCase(path));
+    let mut problems = Vec::new();
+    for (input, label) in labeled {
+        match RepoPath::parse(input) {
+            Ok(path) => {
+                if cases.insert(path.clone(), label).is_some() {
+                    problems.push(CaseError::Duplicate(path));
+                }
+            }
+            Err(source) => problems.push(CaseError::InvalidPath {
+                input: input.clone(),
+                source,
+            }),
         }
     }
-    Ok(cases)
+    if problems.is_empty() {
+        Ok(cases)
+    } else {
+        Err(RubricError::unusable(None, problems))
+    }
 }
 
 /// A `diff` rule needs a diff base, and no other mode accepts one: forwarding it would
@@ -159,76 +294,130 @@ pub(crate) fn check_diff_base(
     }
 }
 
-/// Every case must be a lint target the rule applies to.
+/// Moves every case that is no lint target the rule applies to from `cases` to `problems`.
 pub(crate) fn check_targets(
     policy: &CompiledPolicy,
     selection: &Selection,
     rule: &CustomRule,
-    cases: &Cases,
-) -> Result<(), RubricError> {
-    for path in cases.keys() {
-        if selection.targets.binary_search(path).is_err() {
-            return Err(RubricError::NotATarget(path.clone()));
-        }
-        if !policy.for_doc(path).custom_applies(rule) {
-            return Err(RubricError::Inapplicable(path.clone()));
-        }
-    }
-    Ok(())
+    cases: &mut Cases,
+    problems: &mut Problems,
+) {
+    cases.retain(|path, _| {
+        let problem = if selection.targets.binary_search(path).is_err() {
+            CaseError::NotATarget(path.clone())
+        } else if !policy.for_doc(path).custom_applies(rule) {
+            CaseError::Inapplicable(path.clone())
+        } else {
+            return true;
+        };
+        problems.insert(path.clone(), problem);
+        false
+    });
 }
 
-/// Indexes of the items that count for the case at `path`.
-fn items_of<'a>(items: &'a [Item<'_>], path: &'a RepoPath) -> impl Iterator<Item = usize> + 'a {
-    let counts = move |item: &Item<'_>| item.file == path || item.also == Some(path);
-    let numbered = items.iter().enumerate();
-    numbered.filter_map(move |(index, item)| counts(item).then_some(index))
+/// One labeled case with the items that decide it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Group {
+    /// What the report calls the case.
+    pub subject: RubricSubject,
+    pub expected: RubricLabel,
+    /// Indexes of its items, ascending.
+    pub items: Vec<usize>,
 }
 
-/// Every case must give the rule at least one item, or its label could never be observed.
-pub(crate) fn check_items(
+/// Groups `items` by labeled document, in path order. A case without an item is added to
+/// `problems` instead, because its label could never be observed.
+pub(crate) fn groups(
     rule: &SemanticRule,
     cases: &Cases,
     items: &[Item<'_>],
-) -> Result<(), RubricError> {
-    let empty = cases
-        .keys()
-        .find(|path| items_of(items, path).next().is_none());
-    match empty {
-        Some(path) => Err(RubricError::NoItems(path.clone(), rule.context.mode())),
-        None => Ok(()),
+    problems: &mut Problems,
+) -> Vec<Group> {
+    let mut groups = Vec::with_capacity(cases.len());
+    for (path, &expected) in cases {
+        let counts = |item: &Item<'_>| item.file == path || item.also == Some(path);
+        let numbered = items.iter().enumerate();
+        let own: Vec<usize> = numbered
+            .filter_map(|(index, item)| counts(item).then_some(index))
+            .collect();
+        if own.is_empty() {
+            let problem = CaseError::NoItems(path.clone(), rule.context.mode());
+            problems.insert(path.clone(), problem);
+            continue;
+        }
+        groups.push(Group {
+            subject: RubricSubject::Path(path.clone()),
+            expected,
+            items: own,
+        });
     }
+    groups
 }
 
-/// Compares each label with what the finished items decided, in path order.
+/// Compares the label of each group with what the finished decisions say, in the order of
+/// `groups`.
 ///
-/// `scores` holds one validated score per finished item, a prefix of `items`. A defect
-/// settles a case as `fail` even in a stopped run; `pass` needs every item of the case
-/// finished.
-pub(crate) fn compare(cases: &Cases, items: &[Item<'_>], scores: &[Score]) -> Vec<RubricCase> {
-    let compared = cases.iter().map(|(path, expected)| {
-        let mut total = 0;
-        let mut defective = 0;
+/// `scores` holds the finished decisions of a run over `item_count` items, as
+/// [`super::Run::scores`] orders them. A defect settles a round as `fail` even in a stopped
+/// run; `pass` needs every item of the case finished in that round. A case is settled when
+/// all `rounds` agree, or as `mixed` as soon as two of them differ.
+pub(crate) fn compare(
+    groups: &[Group],
+    item_count: usize,
+    rounds: Rounds,
+    scores: &[Score],
+) -> Vec<RubricCase> {
+    let chunk = item_count.max(1);
+    // Rounds that never started have no chunk and leave their cases unsettled.
+    let started: Vec<&[Score]> = scores.chunks(chunk).collect();
+    let compared = groups.iter().map(|group| {
         let mut case_scores = Vec::new();
-        for index in items_of(items, path) {
-            total += 1;
-            if let Some(&score) = scores.get(index) {
-                defective += usize::from(score.is_defect());
-                case_scores.push(score);
+        let (mut passed, mut failed) = (0, 0);
+        let mut defects = 0;
+        for round in &started {
+            let own = group.items.iter().filter_map(|&item| round.get(item));
+            let before = case_scores.len();
+            case_scores.extend(own.copied());
+            let own = case_scores.get(before..).unwrap_or_default();
+            let defective = own.iter().filter(|score| score.is_defect()).count();
+            defects += defective;
+            if defective > 0 {
+                failed += 1;
+            } else if own.len() == group.items.len() {
+                passed += 1;
             }
         }
-        let finished = case_scores.len();
         RubricCase {
-            path: path.clone(),
-            expected: *expected,
-            observed: match (defective > 0, finished == total) {
-                (true, _) => RubricObserved::Fail,
-                (false, true) => RubricObserved::Pass,
-                (false, false) => RubricObserved::Unfinished,
+            subject: group.subject.clone(),
+            expected: group.expected,
+            observed: if passed > 0 && failed > 0 {
+                RubricObserved::Mixed
+            } else if failed == rounds.count() {
+                RubricObserved::Fail
+            } else if passed == rounds.count() {
+                RubricObserved::Pass
+            } else {
+                RubricObserved::Unfinished
             },
-            items: total,
-            defects: defective,
+            items: group.items.len(),
+            defects,
+            spread: spread(&group.items, &started),
             scores: case_scores,
         }
     });
     compared.collect()
+}
+
+/// Largest difference between the scores one of `items` got in the `started` rounds, to six
+/// decimals; `None` until one has two. Scores of different items are never compared.
+fn spread(items: &[usize], started: &[&[Score]]) -> Option<f64> {
+    const DECIMALS: f64 = 1e6;
+    let ranges = items.iter().filter_map(|&item| {
+        let scores = || started.iter().filter_map(|round| round.get(item));
+        let twice = scores().nth(1).is_some();
+        let (min, max) = scores().min().zip(scores().max())?;
+        twice.then_some(max.get() - min.get())
+    });
+    let widest = ranges.max_by(f64::total_cmp)?;
+    Some((widest * DECIMALS).round() / DECIMALS)
 }

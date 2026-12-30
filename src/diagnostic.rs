@@ -5,11 +5,15 @@ use std::cmp::Ordering;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
+#[cfg(feature = "semantic")]
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::path::Path;
 #[cfg(feature = "native")]
 use std::process::ExitCode;
 
+#[cfg(feature = "semantic")]
+use serde::Deserialize;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
@@ -1119,7 +1123,7 @@ impl CheckReport {
 
 #[cfg(feature = "semantic")]
 /// Label of a `lint-rubric` case: what the rule should decide about it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RubricLabel {
     /// Free of the defect: every item must be judged clean.
@@ -1148,6 +1152,9 @@ pub enum RubricObserved {
     Pass,
     /// At least one item was judged defective.
     Fail,
+    /// One round of a repeated run judged the case clean and another judged it defective.
+    /// No label matches this.
+    Mixed,
     /// The run stopped before the case was settled; this is not a pass.
     Unfinished,
 }
@@ -1159,27 +1166,51 @@ impl RubricObserved {
         match self {
             Self::Pass => "pass",
             Self::Fail => "fail",
+            Self::Mixed => "mixed",
             Self::Unfinished => "unfinished",
         }
     }
 }
 
 #[cfg(feature = "semantic")]
-/// One labeled case of a `lint-rubric` run.
+/// What a `lint-rubric` case is called in its report.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RubricSubject {
+    /// A labeled document.
+    Path(RepoPath),
+    /// A case of a case file, by its unique name.
+    Name(String),
+}
+
+#[cfg(feature = "semantic")]
+impl fmt::Display for RubricSubject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(path) => path.fmt(f),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
+}
+
+#[cfg(feature = "semantic")]
+/// One labeled case of a `lint-rubric` run.
+#[derive(Debug, Clone, PartialEq)]
 pub struct RubricCase {
-    /// The labeled document.
-    pub path: RepoPath,
+    /// The labeled document, or the name of the case.
+    pub subject: RubricSubject,
     /// Its label.
     pub expected: RubricLabel,
     /// What the rule decided.
     pub observed: RubricObserved,
-    /// Items the rule assembles from the case.
+    /// Items the rule assembles from the case, each decided once per round.
     pub items: usize,
-    /// Finished items judged defective.
+    /// Finished decisions that found the defect, over all rounds.
     pub defects: usize,
-    /// Validated `noul` scores of the finished items belonging to this case, in item order.
+    /// Validated `noul` scores of the finished decisions about this case, in dispatch order:
+    /// the one of item `i` in round `r` is at `r * items + i`.
     pub scores: Vec<Score>,
+    /// Largest difference between two scores of the same item; `None` until an item has two.
+    pub spread: Option<f64>,
 }
 
 #[cfg(feature = "semantic")]
@@ -1208,7 +1239,10 @@ impl RubricCase {
 #[cfg(feature = "semantic")]
 #[derive(Serialize)]
 struct RubricCaseWire<'a> {
-    path: &'a RepoPath,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a RepoPath>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
     expected: RubricLabel,
     observed: RubricObserved,
     items: usize,
@@ -1219,6 +1253,8 @@ struct RubricCaseWire<'a> {
     min_score: Option<Score>,
     #[serde(skip_serializing_if = "<[Score]>::is_empty")]
     scores: &'a [Score],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spread: Option<f64>,
 }
 
 #[cfg(feature = "semantic")]
@@ -1227,8 +1263,13 @@ impl Serialize for RubricCase {
     where
         S: Serializer,
     {
+        let (path, name) = match &self.subject {
+            RubricSubject::Path(path) => (Some(path), None),
+            RubricSubject::Name(name) => (None, Some(name.as_str())),
+        };
         RubricCaseWire {
-            path: &self.path,
+            path,
+            name,
             expected: self.expected,
             observed: self.observed,
             items: self.items,
@@ -1236,6 +1277,7 @@ impl Serialize for RubricCase {
             max_score: self.max_score(),
             min_score: self.min_score(),
             scores: &self.scores,
+            spread: self.spread,
         }
         .serialize(serializer)
     }
@@ -1246,10 +1288,13 @@ impl Serialize for RubricCase {
 ///
 /// A mismatch fails the calibration whatever the rule's severity, and an incomplete
 /// Tier 3 outcome makes the verdict incomplete whatever matched.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RubricReport {
     verdict: Verdict,
     rule: RuleId,
+    /// How often every item was decided, for a run that repeats them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat: Option<NonZeroU32>,
     matched: usize,
     mismatched: usize,
     unfinished: usize,
@@ -1259,14 +1304,21 @@ pub struct RubricReport {
 
 #[cfg(feature = "semantic")]
 impl RubricReport {
-    /// Builds the report of `rule` for `cases`, reported in the order given.
-    pub fn new(rule: RuleId, cases: Vec<RubricCase>, semantic: SemanticReport) -> Self {
+    /// Builds the report of `rule` for `cases`, reported in the order given; `repeat` is the
+    /// number of rounds of a run that repeats its items.
+    pub fn new(
+        rule: RuleId,
+        repeat: Option<NonZeroU32>,
+        cases: Vec<RubricCase>,
+        semantic: SemanticReport,
+    ) -> Self {
         let count = |wanted| cases.iter().filter(|case| case.matched() == wanted).count();
         let (matched, mismatched, unfinished) =
             (count(Some(true)), count(Some(false)), count(None));
         Self {
             verdict: Verdict::from_counts(mismatched, 0, Some(&semantic.outcome)),
             rule,
+            repeat,
             matched,
             mismatched,
             unfinished,
@@ -1283,22 +1335,25 @@ impl RubricReport {
     /// One line per case, the Tier 3 lines, and the verdict line.
     pub fn to_text(&self) -> String {
         let mut out = String::new();
+        let rounds = self.repeat.map_or(1, NonZeroU32::get);
+        let rounds = usize::try_from(rounds).unwrap_or(usize::MAX);
+        let unit = self.repeat.map_or("item(s)", |_| "decision(s)");
         for case in &self.cases {
+            let decisions = case.items.saturating_mul(rounds);
             let status = match case.matched() {
                 Some(true) => "match",
                 Some(false) => "MISMATCH",
                 None => "unfinished",
             };
-            let scores = format_rubric_scores(case);
+            let scores = format_rubric_scores(case, decisions);
             // Writing to a `String` cannot fail.
             let _ = writeln!(
                 out,
-                "{status:<10}  {}: expected {}, observed {} ({} of {} item(s) defective{scores})",
-                case.path,
+                "{status:<10}  {}: expected {}, observed {} ({} of {decisions} {unit} defective{scores})",
+                case.subject,
                 case.expected.as_str(),
                 case.observed.as_str(),
                 case.defects,
-                case.items,
             );
         }
         out.push_str(&self.semantic.to_text());
@@ -1317,21 +1372,24 @@ impl RubricReport {
 }
 
 #[cfg(feature = "semantic")]
-/// Formats score telemetry for a [`RubricCase`] line, returning empty when no items finished.
-fn format_rubric_scores(case: &RubricCase) -> String {
+/// Formats score telemetry for the line of a [`RubricCase`] with `decisions` scheduled
+/// decisions, returning empty when none finished.
+fn format_rubric_scores(case: &RubricCase, decisions: usize) -> String {
     let (Some(min), Some(max)) = (case.min_score(), case.max_score()) else {
         return String::new();
     };
     let scored = case.scores.len();
-    let partial = if scored < case.items {
-        format!("{scored} of {} scored, ", case.items)
+    let partial = if scored < decisions {
+        format!("{scored} of {decisions} scored, ")
     } else {
         String::new()
     };
     if scored == 1 {
         format!("; {partial}score {max}")
     } else {
-        format!("; {partial}max score {max}, min {min}")
+        let spread = case.spread;
+        let spread = spread.map_or_else(String::new, |spread| format!(", spread {spread}"));
+        format!("; {partial}max score {max}, min {min}{spread}")
     }
 }
 
@@ -1908,15 +1966,16 @@ mod tests {
     #[test]
     fn rubric_case_serializes_and_formats_scores_cleanly() {
         let score = |value| Score::new(value).expect("score");
-        let path = |raw| RepoPath::parse(raw).expect("path");
+        let path = |raw| RubricSubject::Path(RepoPath::parse(raw).expect("path"));
 
         let single = RubricCase {
-            path: path("a.md"),
+            subject: path("a.md"),
             expected: RubricLabel::Fail,
             observed: RubricObserved::Fail,
             items: 1,
             defects: 1,
             scores: vec![score(0.997)],
+            spread: None,
         };
         assert_eq!(
             serde_json::to_value(&single).expect("single json"),
@@ -1931,15 +1990,16 @@ mod tests {
                 "scores": [0.997]
             })
         );
-        assert_eq!(format_rubric_scores(&single), "; score 0.997");
+        assert_eq!(format_rubric_scores(&single, single.items), "; score 0.997");
 
         let multi = RubricCase {
-            path: path("b.md"),
+            subject: path("b.md"),
             expected: RubricLabel::Pass,
             observed: RubricObserved::Pass,
             items: 2,
             defects: 0,
             scores: vec![score(0.001), score(0.4999)],
+            spread: None,
         };
         assert_eq!(
             serde_json::to_value(&multi).expect("multi json"),
@@ -1955,43 +2015,46 @@ mod tests {
             })
         );
         assert_eq!(
-            format_rubric_scores(&multi),
+            format_rubric_scores(&multi, multi.items),
             "; max score 0.4999, min 0.001"
         );
 
         let partial_one = RubricCase {
-            path: path("c.md"),
+            subject: path("c.md"),
             expected: RubricLabel::Fail,
             observed: RubricObserved::Unfinished,
             items: 2,
             defects: 0,
             scores: vec![score(0.1)],
+            spread: None,
         };
         assert_eq!(
-            format_rubric_scores(&partial_one),
+            format_rubric_scores(&partial_one, partial_one.items),
             "; 1 of 2 scored, score 0.1"
         );
 
         let partial_many = RubricCase {
-            path: path("d.md"),
+            subject: path("d.md"),
             expected: RubricLabel::Pass,
             observed: RubricObserved::Unfinished,
             items: 3,
             defects: 0,
             scores: vec![score(0.4), score(0.1)],
+            spread: None,
         };
         assert_eq!(
-            format_rubric_scores(&partial_many),
+            format_rubric_scores(&partial_many, partial_many.items),
             "; 2 of 3 scored, max score 0.4, min 0.1"
         );
 
         let empty = RubricCase {
-            path: path("e.md"),
+            subject: path("e.md"),
             expected: RubricLabel::Fail,
             observed: RubricObserved::Unfinished,
             items: 1,
             defects: 0,
             scores: Vec::new(),
+            spread: None,
         };
         let empty_json = serde_json::to_value(&empty).expect("empty json");
         assert_eq!(
@@ -2004,7 +2067,7 @@ mod tests {
                 "defects": 0
             })
         );
-        assert_eq!(format_rubric_scores(&empty), "");
+        assert_eq!(format_rubric_scores(&empty, empty.items), "");
     }
 
     #[test]

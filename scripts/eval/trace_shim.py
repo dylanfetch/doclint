@@ -37,6 +37,8 @@ VALUE_FLAGS = frozenset(
         "--rule",
         "--pass",
         "--fail",
+        "--cases",
+        "--repeat",
         "--path",
     }
 )

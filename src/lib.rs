@@ -53,8 +53,8 @@ pub use init::{InitError, write_starter as init};
 pub use memory::{MemoryCheckOptions, MemorySnapshot, check_memory};
 #[cfg(feature = "semantic")]
 pub use native::{
-    AuthError, MODELS_ORIGIN_ENV, ModelsError, ModelsOptions, RubricOptions, run_auth_login,
-    run_auth_logout, run_auth_status, run_models, run_rubric,
+    AuthError, MODELS_ORIGIN_ENV, ModelsError, ModelsOptions, RubricCases, RubricOptions,
+    run_auth_login, run_auth_logout, run_auth_status, run_models, run_rubric,
 };
 #[cfg(feature = "native")]
 pub use native::{

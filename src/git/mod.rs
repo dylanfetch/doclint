@@ -41,6 +41,8 @@ mod tests;
 pub use changes::ChangedPaths;
 #[cfg(feature = "semantic")]
 pub use diff::Hunk;
+#[cfg(feature = "semantic")]
+pub(crate) use diff::{TextPair, text_hunks};
 
 /// Failure of a Git query.
 #[derive(Debug)]
