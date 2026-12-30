@@ -114,7 +114,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | Flag | Effect |
 | --- | --- |
 | `--config PATH` | Read this config instead of `<ROOT>/doclint.toml` |
-| `--format text\|json` | Report syntax. Every finding carries code, severity, file, position, message, remedy, and identity; whole-document findings have no line or column |
+| `--format text\|json` | Report syntax. Every finding carries code, severity, file, position, message, remedy, and identity; whole-document findings have no line or column. A finding about [new text](#checks-for-new-text) also carries `matched` when there is text to show, and a [semantic](#tier-3-semantic-checks) one `score` |
 | `--summary` | Print only the counts and the verdict |
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
@@ -284,7 +284,7 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 
 ### Checks for new text
 
-`only_new_text = true` on a `[[rules.pattern]]` table reports only sentences added since `--diff-base`, such as the ones a branch adds. The rule can then look for words that are common in the older text, without a baseline. The finding quotes the sentence, also after a `message` of your own.
+`only_new_text = true` on a `[[rules.pattern]]` table reports only sentences added since `--diff-base`, such as the ones a branch adds. The rule can then look for words that are common in the older text, without a baseline. The finding quotes the sentence, also after a `message` of your own, and shows the first text in it that matched as `matched`, which is left out when that is only whitespace or a line break, the `>` of a quoted next line included. A sentence over 200 characters is quoted around the match.
 
 - **New** means that no linted document changed since the diff base had the sentence before, deleted and renamed documents included. Editing, rewrapping, or moving the text around a sentence does not report it. Rewording it does.
 - **Without `--diff-base`** the rule does not run. The [in-memory check](#checking-a-draft-in-memory) has no diff, so it never runs there.
@@ -360,7 +360,7 @@ false = "The added lines describe how things work now. They may describe a progr
 
 ## Tier 3 semantic checks
 
-`doclint check --semantic --model ID` also evaluates every `[[rules.semantic]]` rule. Each rule asks a decision model one yes/no question, given by its contrastive `criteria = { true = "...", false = "..." }`, about one input at a time. A score of at least `0.5` is the defect and becomes a finding under the rule's `id` and `severity`, in the same report and baseline flow as every other finding. Without `--semantic` nothing is sent and no key is read.
+`doclint check --semantic --model ID` also evaluates every `[[rules.semantic]]` rule. Each rule asks a decision model one yes/no question, given by its contrastive `criteria = { true = "...", false = "..." }`, about one input at a time. A score of at least `0.5` is the defect and becomes a finding under the rule's `id` and `severity`, in the same report and baseline flow as every other finding. The finding shows its `score`: one near `0.5` is a close call, but a score is not the probability that the finding is right. Without `--semantic` nothing is sent and no key is read.
 
 | Mode | One request holds | Finding |
 | --- | --- | --- |

@@ -840,6 +840,31 @@ fn reported_costs_are_summed_apart_from_omitted_ones_and_a_warm_run_is_free() {
 }
 
 #[test]
+fn a_finding_keeps_its_score_when_replayed_and_when_the_run_stops() {
+    let (tree, _) = documents("sem-scores", 3);
+    let config = rule("tone", "message = 'Too harsh.'");
+    let server = server(vec![
+        answer(0.51, None),
+        answer(0.97, None),
+        Reply::status(502, ""),
+        Reply::json(CATALOG),
+        answer(0.499, None),
+    ]);
+    let scores = |run: &Lint| -> Vec<Option<f64>> {
+        assert!(run.findings.iter().all(|it| it.message() == "Too harsh."));
+        run.findings.iter().map(Finding::score).collect()
+    };
+    let stopped = lint(&tree, &config, &server, &FREE_RUN);
+    assert_eq!(stopped.stop().0, IncompleteReason::UpstreamError);
+    assert_eq!(scores(&stopped), [Some(0.51), Some(0.97)]);
+
+    let rerun = lint(&tree, &config, &server, &FREE_RUN);
+    let cost = &rerun.report.cost;
+    assert_eq!((cost.fresh, cost.replayed), (1, 2));
+    assert_eq!(rerun.findings, stopped.findings);
+}
+
+#[test]
 fn a_model_without_a_cost_bound_or_a_credential_stops_before_any_request() {
     for (model, needle) in [
         ("local/unbounded", "no context length"),
