@@ -312,6 +312,7 @@ fn the_readme_recipes_flag_seeded_text_and_pass_ordinary_text() {
             ("AGENTS.md", "# Guide\n\n- Never push to main.\n"),
             ("docs/status.md", "# Status\n\nThe old tool was removed.\n"),
             ("CHANGELOG.md", "# Changes\n"),
+            ("skills/sample/SKILL.md", "# Sample\n"),
         ],
     );
     tree.write(
@@ -329,6 +330,11 @@ fn the_readme_recipes_flag_seeded_text_and_pass_ordinary_text() {
     tree.write(
         "CHANGELOG.md",
         "# Changes\n\n- Local backups were removed.\n",
+    );
+    tree.write(
+        "skills/sample/SKILL.md",
+        "# Sample\n\n`--n-samples` cannot be combined with `--sample-manifest`. Use it for \
+         threshold-only edits.\n",
     );
     let found = found(&tree, recipes[0]);
     assert_eq!(

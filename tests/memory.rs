@@ -149,6 +149,17 @@ fn validates_the_entire_tree_before_filtering() {
 }
 
 #[test]
+fn a_config_for_a_newer_release_is_an_error() {
+    let config = options("[settings]\nmin_version = '999.0.0'\nnew_key = 1");
+    let err = check_memory(snapshot(&[("a.md", "# A")], &[]), &config).expect_err("too new");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("this config needs doclint 999.0.0 or later"),
+        "{msg}"
+    );
+}
+
+#[test]
 fn schema_is_available_without_native_features() {
     assert!(
         schema(SchemaView::Section("settings"), OutputFormat::Text)

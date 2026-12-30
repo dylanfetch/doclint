@@ -14,7 +14,7 @@ Fast, agent-first Markdown linter and typechecker for code repositories and Obsi
 | **Tier 2** | Whole-corpus relative links, `#heading`/`#anchor` candidates, Obsidian `[[wikilinks]]`/`![[embeds]]`/`#^block-ids`, mapped `file://` roots, backticked repo paths, registries, generated blocks, typed cross-doc facts, frozen scopes | Milliseconds, `$0`, offline | On |
 | **Tier 3** | Opt-in calibrated binary (`noul`) decision models (`--semantic`, `lint-rubric`) with split `inference_sha256` caching, hard `--max-cost` caps, non-subscription guardrails, and 5 context modes | Cached `$0` on replay; local loopback or OpenRouter | Opt-in |
 
-The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config, reads mixed baselines, and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `1` in this build.
+The default Cargo features are `cli` and `semantic`. Each enables `native`, which provides filesystem and Git support. For a native CLI without HTTP or TLS dependencies, run `cargo build --release --no-default-features --features cli`. It still validates semantic config, reads mixed baselines, and shows semantic rules as `not_executed` in `check --explain --format json`. Tier 3 flags and commands exit `3` in this build.
 
 ## Install
 
@@ -105,7 +105,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Config file:** `check` and `lint-rubric` read `<ROOT>/doclint.toml`; `rules` and `models` read `./doclint.toml`. Without that file, a command uses zero-config defaults. `--config PATH` on any of the four reads another file instead and moves nothing else: globs, `--file`, the configured baseline, and the Tier 3 cache still belong to `ROOT`. A relative `PATH` starts at the working directory, and a named file that is missing or invalid is an error.
 
-**Failures and pipes:** command failures exit `1` and are reported on stderr. When the reader of stdout closes early, as in `doclint check . --format json | head -n 1`, the command ends quietly with the exit status it computed.
+**Failures and pipes:** a command that could not run, such as one with an invalid config, an unreadable file, or a bad flag, exits `3` and reports the reason on stderr. Under `--format json`, stdout then holds one object with the same message, `{"error": "..."}`, unless stdout itself cannot be written. When the reader of stdout closes early, as in `doclint check . --format json | head -n 1`, the command ends quietly with the exit status it computed.
 
 ## `doclint check`
 
@@ -135,7 +135,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Skipped semantic rules:** without `--semantic`, the verdict ends with, for example, `2 semantic rules skipped` (`"skipped_semantic_rules": 2` in JSON, also under `--summary`) when that flag alone would have run two `[[rules.semantic]]` rules on a checked document. A `diff` rule counts only with `--diff-base`, and a rule about links or pairs counts even if none turns up. The count never changes the verdict or the exit code, needs no key or request, and is absent at zero. `--explain` names the rules.
 
-**Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`) and command failures, `2` warnings only, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
+**Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`), `2` warnings only, `3` the command could not run, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
 
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
 
@@ -240,6 +240,8 @@ source_dir_glob = "packages/*"
 - **Patterns in frontmatter:** `[[rules.pattern]]` searches the body only. `include_frontmatter = true` also searches the raw YAML between the `---` lines, including keys and comments, on its own: `^` matches at the start of each part, and no match spans both.
 - **Vocabulary:** an avoided spelling is not flagged inside a URL, with or without a scheme (`example.com/org/repo`), nor as one hyphen-joined part of an identifier (`tool-5-upgrade`). A spelling with a hyphen of its own, such as `e-mail`, is matched whole.
 
+**Minimum version:** `[settings] min_version = "0.3.1"` names the oldest `doclint` a config works with. An older one stops with `this config needs doclint 0.3.1 or later` instead of an error about a key it does not know. The value is a full release number. Releases that predate `min_version` report the key itself as unknown.
+
 **Heading anchors** follow `[settings] slugger` (`"gfm"` or `"toc"`). A trailing attribute list such as `{#intro}`, `{: #intro .chapter }` or `{.chapter title="Part one"}` is removed from visible text. Bare braces such as `{box}` stay visible. An explicit ID replaces the automatic anchor and consumes no suffix in either mode. HTML elements can also declare an `id`, and `<a>` can declare a `name`.
 
 `duplicate_heading_slugs` defaults to `"suffix"`. The headings `History {#early}`, `History`, `History` publish `early`, `history`, `history-1`. Choose `"error"` for sites that publish `history` twice. Then `STR001` reports the collision and `LNK002` rejects `#history-1` unless the page actually declares it.
@@ -299,7 +301,7 @@ The recipes below warn about text that coding agents often add without being ask
 ```toml
 [[rules.pattern]]
 id = "new-standing-rule"
-files = ["**/{AGENTS,CLAUDE,GEMINI,SKILL}.md"]
+files = ["**/{AGENTS,CLAUDE,GEMINI}.md"]
 pattern = '''(?im)\b(?:must|never|always|do not|don't|cannot|only)\b|^[ \t]*[-*][ \t]+(?:\*\*)?no\b'''
 only_new_text = true
 severity = "warning"
@@ -335,6 +337,8 @@ severity = "warning"
 message = "this change says that something is gone"
 remedy = "Delete the sentence, so the page describes only what exists now; Git keeps the history. Keep it only if the user's message asks for a note about the removal, or the page is a changelog or upgrade notes."
 ```
+
+The `new-standing-rule` recipe leaves out `SKILL.md`, because skills that document a command use words such as "cannot" and "only" for how it works. Add `"**/SKILL.md"` to its `files` if your skills mostly tell agents how to behave.
 
 The removal patterns also match ordinary sentences, such as "the lock was removed by the job". On public repositories, about half of the hits were real notes, and in some repositories almost none, so expect to dismiss some. Leave out documents that describe the past, such as decision records, with `exclude`.
 
@@ -415,7 +419,7 @@ exit "$status"
 - `--pass PATH` (repeatable) labels a document every input of which must be judged clean; `--fail PATH` (repeatable) labels one with at least one input judged defective. At least one of each is required, and labels are never sent.
 - `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
 - Every case is validated before anything is sent: it must be a lint target the rule applies to, be given once, and yield at least one input.
-- **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity) and command failures, `75` the run could not finish; unfinished cases are reported as such, never as passes.
+- **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity), `3` the command could not run, `75` the run could not finish; unfinished cases are reported as such, never as passes.
 
 ### Calibrating a rule
 

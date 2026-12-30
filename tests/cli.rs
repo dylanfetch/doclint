@@ -56,11 +56,26 @@ fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).expect("UTF-8 stdout")
 }
 
-/// Asserts a failure with exit code 1 and empty stdout, returning stderr.
+/// Asserts a failure with exit code 3 and empty stdout, returning stderr.
 fn failure(output: &Output) -> String {
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(3));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     String::from_utf8(output.stderr.clone()).expect("UTF-8 stderr")
+}
+
+/// Asserts a failure under `--format json`: exit code 3, and one object on stdout with the
+/// message that stderr shows. Returns stderr.
+fn json_failure(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(3));
+    let err = String::from_utf8(output.stderr.clone()).expect("UTF-8 stderr");
+    let message = match err.strip_prefix("doclint: error: ") {
+        Some(message) => message.strip_suffix('\n').expect("a complete line"),
+        // The argument parser writes its own prefix.
+        None => &err,
+    };
+    let object: Value = serde_json::from_slice(&output.stdout).expect("one JSON value");
+    assert_eq!(object, serde_json::json!({ "error": message }));
+    err
 }
 
 /// Asserts a finished lint with exit status `code` and empty stderr, returning the report
@@ -132,7 +147,7 @@ fn doclint_closed_stdout(dir: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
-fn version_is_reported_and_usage_errors_exit_one() {
+fn version_is_reported_and_usage_errors_exit_three() {
     let dir = workdir("version");
     // A build from this package's own checkout names its commit; any other build is plain.
     let package = doclint::VERSION;
@@ -143,6 +158,62 @@ fn version_is_reported_and_usage_errors_exit_one() {
     assert_eq!(stdout(&doclint(&dir, &["--version"])), expected);
     assert!(failure(&doclint(&dir, &["frobnicate"])).contains("unrecognized subcommand"));
     assert!(failure(&doclint(&dir, &["schema", "--format", "yaml"])).contains("yaml"));
+}
+
+#[test]
+fn a_command_that_cannot_run_reports_one_json_object() {
+    let dir = workdir("json-failures");
+    fs::write(dir.join("a.md"), "Fine.\n").expect("write document");
+    for (args, needle) in [
+        (&["check", "--file", "nope.md"][..], "does not name a file"),
+        (&["check", "--nope"], "unexpected argument '--nope'"),
+        (&["check", "--file"], "a value is required for '--file"),
+        (&["check", "--config", "absent.toml"], "cannot read config"),
+        (&["frobnicate"], "unrecognized subcommand"),
+    ] {
+        for format in [&["--format", "json"][..], &["--format=json"]] {
+            // Before the rest too: a flag without its value ends the invocation.
+            let args = [&args[..1], format, &args[1..]].concat();
+            let err = json_failure(&doclint(&dir, &args));
+            assert!(err.contains(needle), "{args:?} → {err}");
+        }
+    }
+
+    // Only a `--format` that is an option, and only the last one, asks for JSON.
+    for args in [
+        &["check", "--nope", "--format", "text"][..],
+        &["check", "--format=json", "--format=yaml"],
+        &["check", "absent", "--", "--format", "json"],
+        &["check", "--format"],
+    ] {
+        failure(&doclint(&dir, args));
+    }
+
+    fs::write(dir.join("doclint.toml"), "[settings]\nnope = 1\n").expect("write config");
+    for command in ["check", "rules"] {
+        let err = json_failure(&doclint(&dir, &[command, "--format", "json"]));
+        assert!(err.contains("unknown field `nope`"), "{err}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_of_the_output_exits_three_without_json() {
+    let dir = workdir("full-stdout");
+    for args in [&["schema", "--format", "json"][..], &["--help"]] {
+        let full = fs::File::options().write(true).open("/dev/full");
+        let output = Command::new(env!("CARGO_BIN_EXE_doclint"))
+            .args(args)
+            .current_dir(&dir)
+            .stdout(full.expect("open /dev/full"))
+            .output()
+            .expect("run doclint");
+        let err = failure(&output);
+        assert!(
+            err.starts_with("doclint: error: cannot write the output: "),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -157,6 +228,7 @@ fn a_closed_output_pipe_keeps_the_exit_status_and_stays_quiet() {
     quiet(&["check"], 0);
     quiet(&["schema", "--format", "json"], 0);
     quiet(&["--help"], 0);
+    quiet(&["--version"], 0);
 
     // The verdict's status survives: warnings only, then an error.
     fs::write(dir.join("b.md"), "##\n").expect("write document");
@@ -277,6 +349,22 @@ fn rules_reports_effective_state_and_rejects_bad_configs() {
 
     fs::write(dir.join("doclint.toml"), "[settings\n").expect("write config");
     assert!(failure(&doclint(&dir, &["rules"])).contains("TOML parse error at line 1"));
+}
+
+#[test]
+fn a_config_for_a_newer_release_names_the_version_to_upgrade_to() {
+    let dir = workdir("min-version");
+    fs::write(
+        dir.join("doclint.toml"),
+        "[settings]\nmin_version = '999.0.0'\nnew_key = 1\n",
+    )
+    .expect("write config");
+    let too_new = failure(&doclint(&dir, &["check"]));
+    let expected = format!(
+        "this config needs doclint 999.0.0 or later; this is {}; upgrade doclint\n",
+        doclint::VERSION
+    );
+    assert!(too_new.ends_with(&expected), "{too_new}");
 }
 
 #[test]
@@ -576,7 +664,12 @@ fn a_whole_tree_check_that_selects_no_file_fails() {
         &["--write-baseline", "accepted.txt"],
     ];
     for extra in whole {
-        let refused = failure(&doclint(&dir, &[&["check"][..], extra].concat()));
+        let output = doclint(&dir, &[&["check"][..], extra].concat());
+        let refused = if extra.contains(&"json") {
+            json_failure(&output)
+        } else {
+            failure(&output)
+        };
         assert_eq!(
             refused,
             "doclint: error: nothing to lint: no file that is not ignored matches \
@@ -802,9 +895,7 @@ fn explain_lists_every_index_a_registry_rule_runs_on() {
     .expect("write config");
     assert_eq!(row()["files"], 0);
     stdout(&doclint(&dir, &["check", "--list-files"]));
-    let failed = doclint(&dir, &["check"]);
-    assert_eq!(failed.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&failed.stderr);
+    let err = failure(&doclint(&dir, &["check"]));
     assert!(err.contains("(`sections`).index_glob"), "{err}");
 }
 
@@ -2078,12 +2169,25 @@ fn unavailable_commands_and_flags_are_hidden_and_rejected_before_io() {
         &["help", "lint-rubric"],
         &["help", "models"],
         &["help", "auth"],
+        &["models", "--", "--format", "json"],
     ] {
         let error = failure(&doclint(&dir, args));
         assert_eq!(
             error,
             "doclint: error: Tier 3 is unavailable in this build. Rebuild doclint with `--features semantic`.\n",
             "{args:?}"
+        );
+    }
+    for args in [
+        &["check", "--endpoint=SECRET", "--format=json"][..],
+        &["lint-rubric", "--endpoint=SECRET", "--format", "json"],
+        &["models", "--format", "json"],
+        &["auth", "status", "--format=json"],
+    ] {
+        let error = json_failure(&doclint(&dir, args));
+        assert!(
+            error.contains("Tier 3 is unavailable"),
+            "{args:?} → {error}"
         );
     }
     #[cfg(unix)]
@@ -2232,7 +2336,7 @@ fn models_fails_with_a_safe_remedy_and_validates_config_before_any_request() {
          server error; try again later\n"
     );
     assert_eq!(
-        failure(&doclint_env(&dir, &["models", "--format", "json"], &env)),
+        json_failure(&doclint_env(&dir, &["models", "--format", "json"], &env)),
         "doclint: error: cannot read the model catalog: the response is not a valid payload; \
          check that the endpoint serves this API\n"
     );
@@ -2526,6 +2630,9 @@ fn tier3_flags_are_validated_before_anything_is_read_or_sent() {
             !err.contains("SECRETSENTINEL") && !err.contains("example.com"),
             "{err}"
         );
+        // The object on stdout repeats exactly this text.
+        let json = [&args[..], &["--format", "json"]].concat();
+        assert_eq!(json_failure(&doclint(&dir, &json)), err);
     }
     assert!(!dir.join(".doclint").exists());
 }
@@ -3036,7 +3143,7 @@ fn auth_login_no_browser_prints_openrouter_url_and_rejects_denied_callback_offli
     );
 
     let status = child.wait().expect("wait for doclint auth login");
-    assert_eq!(status.code(), Some(1));
+    assert_eq!(status.code(), Some(3));
     let mut stderr = String::new();
     child
         .stderr

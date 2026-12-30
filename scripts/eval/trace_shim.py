@@ -137,12 +137,16 @@ def classify_outcome(
         "skipped_semantic_rules": None,
     }
 
-    if subcmd == "check" and INSPECT_FLAGS.isdisjoint(argv):
+    lint_output = subcmd == "check" and INSPECT_FLAGS.isdisjoint(argv)
+    if lint_output:
         stripped = stdout_text.strip()
         if stripped.startswith("{"):
             try:
                 parsed = json.loads(stripped)
-                if isinstance(parsed, dict) and "verdict" in parsed:
+                if isinstance(parsed, dict) and "verdict" not in parsed:
+                    # A failure under `--format json`; its message may look like a verdict.
+                    lint_output = False
+                elif isinstance(parsed, dict):
                     out["kind"] = "lint_result"
                     out["verdict"] = parsed.get("verdict")
                     out["errors"] = parsed.get("errors")
@@ -156,7 +160,7 @@ def classify_outcome(
                     return out
             except json.JSONDecodeError:
                 pass
-        match = TEXT_VERDICT_RE.search(stdout_text)
+        match = TEXT_VERDICT_RE.search(stdout_text) if lint_output else None
         if match:
             out["kind"] = "lint_result"
             out["verdict"] = match.group(1)
@@ -176,6 +180,7 @@ def classify_outcome(
             for token in (
                 "doclint.toml",
                 "invalid config",
+                "this config needs doclint",
                 "toml parse error",
                 "unknown field",
                 "cannot read config",

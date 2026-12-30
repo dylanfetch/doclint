@@ -23,6 +23,8 @@ pub(super) struct RawConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RawSettings {
+    /// Known here for its type only; `version` compares it before this parse.
+    pub min_version: Option<String>,
     pub include: Option<Vec<String>>,
     pub ignore: Option<Vec<String>>,
     pub extend_ignore: Vec<String>,
