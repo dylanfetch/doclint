@@ -5,6 +5,7 @@
 
 mod exceptions;
 mod new_text;
+mod path_refs;
 
 use crate::config::{CompiledPolicy, CustomRule, Severity};
 use crate::testutil::TempTree;
