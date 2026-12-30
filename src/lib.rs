@@ -98,6 +98,8 @@ struct Collected {
     excused: usize,
     /// How many links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
     skipped_links: usize,
+    /// How many semantic rules only the missing `--semantic` kept from running.
+    skipped_semantic_rules: usize,
     #[cfg(feature = "semantic")]
     semantic: Option<SemanticReport>,
 }
@@ -136,6 +138,7 @@ impl Collected {
                 baselined,
                 stale,
                 skipped_links: self.skipped_links,
+                skipped_semantic_rules: self.skipped_semantic_rules,
             },
         )
     }

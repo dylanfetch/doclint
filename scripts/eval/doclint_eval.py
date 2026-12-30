@@ -307,6 +307,7 @@ def parse_check_json(
             "baselined": None,
             "stale": None,
             "skipped_links": None,
+            "skipped_semantic_rules": None,
             "findings": None,
         }
     if not isinstance(parsed, dict) or "verdict" not in parsed:
@@ -322,6 +323,7 @@ def parse_check_json(
             "baselined": None,
             "stale": None,
             "skipped_links": None,
+            "skipped_semantic_rules": None,
             "findings": None,
         }
     return {
@@ -336,6 +338,7 @@ def parse_check_json(
         "baselined": parsed.get("baselined"),
         "stale": parsed.get("stale", 0),
         "skipped_links": parsed.get("skipped_links", 0),
+        "skipped_semantic_rules": parsed.get("skipped_semantic_rules", 0),
         "findings": parsed.get("findings", []),
     }
 

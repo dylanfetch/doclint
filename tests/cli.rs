@@ -982,7 +982,8 @@ fn only_entries_a_whole_tree_check_could_match_are_stale() {
     let kept = "LNK001|a.md|link:gone.md\nFRZ001|legal/terms.md|doc\n\
                 tone|a.md|semantic:doc:document\n";
     fs::write(dir.join("accepted.txt"), kept).expect("write baseline");
-    let clean = "verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined)\n";
+    let clean =
+        "verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined, 1 semantic rule skipped)\n";
     assert_eq!(check(&[]), clean);
 
     // Stale: a fixed finding of a built-in and of a custom rule, a deleted file, a rule
@@ -990,13 +991,13 @@ fn only_entries_a_whole_tree_check_could_match_are_stale() {
     let stale = "LNK001|b.md|link:fixed.md\nno-todo|b.md|match:TODO\nLNK001|deleted.md|link:gone.md\n\
                  STR002|a.md|doc\nremoved-rule|a.md|match:TODO\n";
     fs::write(dir.join("accepted.txt"), format!("{kept}{stale}")).expect("write baseline");
-    let counted = "verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined, 5 stale)\n";
+    let counted = "verdict: pass (2 files, 0 errors, 0 warnings, 1 baselined, 5 stale, 1 semantic rule skipped)\n";
     assert_eq!(check(&["--summary", "--deny-warnings"]), counted);
 
     // A check limited to some files does not know about the rest.
     assert_eq!(
         check(&["--file", "a.md"]),
-        "verdict: pass (1 file, 0 errors, 0 warnings, 1 baselined)\n"
+        "verdict: pass (1 file, 0 errors, 0 warnings, 1 baselined, 1 semantic rule skipped)\n"
     );
     git(&dir, &["init", "--quiet"]);
     git(&dir, &["add", "."]);
@@ -1640,7 +1641,7 @@ fn check_runs_custom_rules_beside_built_ins() {
          remedy: Move the TODO to an issue\n\n\
          error[LNK001] docs/a.md:2:1: link `gone.md` points at `docs/gone.md`, which does not exist\n  \
          remedy: fix the link path, or create `docs/gone.md`\n\n\
-         verdict: fail (4 files, 2 errors, 2 warnings)\n"
+         verdict: fail (4 files, 2 errors, 2 warnings, 1 semantic rule skipped)\n"
     );
     let json: Value =
         serde_json::from_str(&report(&doclint(&dir, &["check", "--format", "json"]), 1))
@@ -1665,7 +1666,8 @@ fn check_runs_custom_rules_beside_built_ins() {
     let narrowed = report(&doclint(&dir, &[&["check"][..], &scoped].concat()), 1);
     assert!(!narrowed.contains("[index]"), "{narrowed}");
     assert!(
-        narrowed.ends_with("verdict: fail (2 files, 1 error, 2 warnings)\n"),
+        narrowed
+            .ends_with("verdict: fail (2 files, 1 error, 2 warnings, 1 semantic rule skipped)\n"),
         "{narrowed}"
     );
     let explained = stdout(&doclint(
@@ -1712,7 +1714,7 @@ fn check_runs_custom_rules_beside_built_ins() {
     let accepted = ["check", "--baseline", "accepted.txt"];
     assert_eq!(
         report(&doclint(&dir, &accepted), 0),
-        "verdict: pass (4 files, 0 errors, 0 warnings, 4 baselined)\n"
+        "verdict: pass (4 files, 0 errors, 0 warnings, 4 baselined, 1 semantic rule skipped)\n"
     );
     fs::write(
         dir.join("docs/a.md"),
@@ -1725,7 +1727,9 @@ fn check_runs_custom_rules_beside_built_ins() {
         "{regressed}"
     );
     assert!(
-        regressed.ends_with("verdict: warn (4 files, 0 errors, 1 warning, 4 baselined)\n"),
+        regressed.ends_with(
+            "verdict: warn (4 files, 0 errors, 1 warning, 4 baselined, 1 semantic rule skipped)\n"
+        ),
         "{regressed}"
     );
     let denied = [&accepted[..], &["--deny-warnings"]].concat();
@@ -1943,6 +1947,107 @@ fn ordinary_checks_read_mixed_baselines() {
     let checked: Value = serde_json::from_str(&checked).expect("report");
     assert_eq!(checked["baselined"], 1);
     assert!(checked.get("semantic").is_none());
+}
+
+#[test]
+fn an_ordinary_check_counts_the_semantic_rules_the_flag_alone_would_run() {
+    let dir = workdir("skipped-semantic");
+    let rule = |id: &str, keys: &str| {
+        format!(
+            "[[rules.semantic]]\nid = '{id}'\n{keys}\n\
+             criteria = {{ true = 'DEFECT', false = 'CLEAN' }}\n"
+        )
+    };
+    let config = [
+        "[settings]\nignore_rules = ['off']\n\
+         [[kinds]]\nname = 'legal'\nfiles = ['legal/**']\nscope = 'frozen'\n"
+            .to_owned(),
+        rule("tone", "files = ['guides/**']"),
+        rule(
+            "pairs",
+            "files = ['a.md']\nmode = 'linked_pair'\ntargets = ['guides/**']",
+        ),
+        rule("churn", "mode = 'diff'"),
+        rule("off", ""),
+        rule("frozen", "files = ['legal/**']"),
+    ];
+    fs::write(dir.join("doclint.toml"), config.concat()).expect("write config");
+    for folder in ["guides", "legal"] {
+        fs::create_dir(dir.join(folder)).expect("create directory");
+    }
+    fs::write(dir.join("a.md"), "[b](guides/b.md)\n").expect("write document");
+    fs::write(dir.join("guides/b.md"), "Limit 5.\n").expect("write document");
+    fs::write(dir.join("c.md"), "Text.\n").expect("write document");
+    fs::write(dir.join("legal/terms.md"), "Terms.\n").expect("write document");
+
+    let check = |extra: &[&str]| report(&doclint(&dir, &[&["check"][..], extra].concat()), 0);
+    let clean = |files: &str, skipped: &str| {
+        format!("verdict: pass ({files}, 0 errors, 0 warnings{skipped})\n")
+    };
+    // `tone` and `pairs`: the other rules need a diff base, are off, or have no live document.
+    let two = clean("4 files", ", 2 semantic rules skipped");
+    assert_eq!(check(&[]), two);
+    assert_eq!(check(&["--summary", "--deny-warnings"]), two);
+    let one = clean("1 file", ", 1 semantic rule skipped");
+    assert_eq!(check(&["--file", "a.md"]), one);
+    assert_eq!(check(&["--file", "c.md"]), clean("1 file", ""));
+    let json: Value =
+        serde_json::from_str(&check(&["--format", "json", "--summary"])).expect("report JSON");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "verdict": "pass", "files": 4, "errors": 0, "warnings": 0, "skipped_semantic_rules": 2,
+        })
+    );
+
+    let explained = check(&["--explain"]);
+    let row = explained.lines().find(|row| row.contains("  churn "));
+    assert!(
+        row.is_some_and(
+            |row| row.ends_with("matches 3 file(s); not run without --semantic and --diff-base")
+        ),
+        "{explained}"
+    );
+    let explained: Value =
+        serde_json::from_str(&check(&["--explain", "--format", "json"])).expect("explain JSON");
+    let rows = explained["rules"].as_array().expect("rules");
+    let row = rows.iter().find(|row| row["id"] == "churn").expect("row");
+    assert_eq!(row["execution"], "not_executed");
+
+    git(&dir, &["init", "--quiet"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    let since = ["--diff-base", "HEAD"];
+    assert_eq!(check(&since), clean("0 files", ""));
+    fs::write(dir.join("c.md"), "New text.\n").expect("edit document");
+    assert_eq!(check(&since), one);
+    // A changed link target also brings in the rule of the unchanged document linking to it.
+    fs::write(dir.join("guides/b.md"), "Limit 9.\n").expect("edit document");
+    assert_eq!(
+        check(&since),
+        clean("2 files", ", 3 semantic rules skipped")
+    );
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn an_ordinary_check_with_semantic_rules_stays_offline() {
+    let dir = semantic_dir("semantic-offline", TONE_RULE);
+    let (listener, origin) = listener();
+    let env = [
+        ("OPENROUTER_API_KEY", "sk-or-v1-SECRET"),
+        ("ALL_PROXY", &origin),
+        ("HTTPS_PROXY", &origin),
+        // An inherited bypass would hide a request from the listener.
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+    ];
+    assert_eq!(
+        report(&doclint_env(&dir, &["check"], &env), 0),
+        "verdict: pass (2 files, 0 errors, 0 warnings, 1 semantic rule skipped)\n"
+    );
+    assert_untouched(&listener);
+    assert!(!dir.join(".doclint").exists());
 }
 
 #[cfg(not(feature = "semantic"))]

@@ -6,6 +6,8 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 
 ### New
 
+- **Skipped semantic rules are counted:** without `--semantic`, the verdict ends with, for example, `2 semantic rules skipped` (`"skipped_semantic_rules": 2` in JSON) when that flag alone would have run them on a checked document. The verdict and the exit code do not change. Scripts that parse the verdict line must allow it.
+- **The README shows how to run semantic rules [in CI](README.md#semantic-rules-in-ci)**, where exit `75` means an incomplete run, and how to [calibrate a rule](README.md#calibrating-a-rule) before it blocks a change.
 - **Findings about new text show what matched.** A finding of a `[[rules.pattern]]` rule with `only_new_text` has a `matched` line in text and a `matched` field in JSON, also with your own `message`, unless only whitespace or a line break matched. A sentence over 200 characters is quoted around the match instead of from its start.
 - **Semantic findings show their score**, as a `score` line in text and a number in JSON. A score near `0.5` is a close call. Verdicts and baselines do not change.
 - **Rust API:** `Finding::matched` and `Finding::score`.
@@ -15,6 +17,7 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 
 - **`check --semantic --diff-base` judges links to changed documents.** `linked_pair` and `claim_citation` rules used to skip a document that did not change itself, even when a document it links to did. They now judge those links and report in the unchanged document. A run may send more requests than before, under the same `--max-cost`; if that cap is too low, it exits `75`.
 - **The README recipe for removal notes reports fewer ordinary parentheses.** It still finds `(retired)`, `(removed in #28)`, and `(retired May 1, 2026)`, but no longer `(retired routes)` or `(metadata dropped; SVG refused)`. If you copied the `removal-note` rule, copy its `pattern` again from the [README](README.md#checks-for-new-text).
+- **`check --explain` names both missing flags** for a semantic `diff` rule: `not run without --semantic and --diff-base`.
 
 ## 0.3.0 (2026-12-29)
 

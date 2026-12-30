@@ -352,16 +352,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     };
 
     let (summary, deny_warnings) = match &options.mode {
-        CheckMode::ListFiles => {
-            return Ok(success(if json {
-                to_json(&selection.targets)?
-            } else {
-                selection
-                    .targets
-                    .iter()
-                    .fold(String::new(), |out, path| out + path.as_str() + "\n")
-            }));
-        }
+        CheckMode::ListFiles => return Ok(success(list_files(&selection.targets, json)?)),
         CheckMode::Explain { list_files } => {
             let semantic = options.tier3.semantic;
             let explanation = Explanation::new(&policy, &selection, *list_files, semantic);
@@ -403,13 +394,18 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         client: DecisionClient::for_endpoint(&setup.endpoint),
         diff_base,
     });
-    let collected = collect_findings(
-        root,
-        &policy,
-        selection,
-        #[cfg(feature = "semantic")]
-        tier3.as_ref(),
-    )?;
+    let skipped_semantic_rules =
+        skipped_semantic_rules(&policy, &selection, options.tier3.semantic);
+    let collected = Collected {
+        skipped_semantic_rules,
+        ..collect_findings(
+            root,
+            &policy,
+            selection,
+            #[cfg(feature = "semantic")]
+            tier3.as_ref(),
+        )?
+    };
 
     // An incomplete run never becomes a baseline: it reports what it has and exits 75.
     #[cfg(feature = "semantic")]
@@ -431,6 +427,15 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         },
         exit: report.verdict().to_exit_code(deny_warnings),
     })
+}
+
+/// `--list-files`: one target per line, or a JSON array.
+fn list_files(targets: &[RepoPath], json: bool) -> Result<String, serde_json::Error> {
+    if json {
+        return to_json(&targets);
+    }
+    let lines = targets.iter();
+    Ok(lines.fold(String::new(), |out, path| out + path.as_str() + "\n"))
 }
 
 impl Collected {
@@ -732,6 +737,8 @@ pub(crate) fn collect_findings(
         findings,
         excused: checked.excused,
         skipped_links: checked.skipped_links,
+        // Only `run` knows whether the caller opted in.
+        skipped_semantic_rules: 0,
         #[cfg(feature = "semantic")]
         semantic,
     }
@@ -771,18 +778,39 @@ enum Execution {
     /// A `[[rules.semantic]]` rule is matched against files but not evaluated without
     /// `--semantic`.
     NotExecuted,
+    /// A semantic `diff` rule in a run with neither `--semantic` nor `--diff-base`. JSON
+    /// names only the first gate.
+    #[serde(rename = "not_executed")]
+    NotExecutedNorDiffBase,
 }
 
 /// How a run treats the semantic `rule`: the one invocation gate that `--explain`
 /// describes and `check --semantic` executes.
 fn semantic_execution(rule: &SemanticRule, opted_in: bool, has_diff_base: bool) -> Execution {
-    if !opted_in {
-        Execution::NotExecuted
-    } else if rule.context.mode() == SemanticMode::Diff && !has_diff_base {
-        Execution::NeedsDiffBase
-    } else {
-        Execution::Runs
+    let lacks_diff_base = rule.context.mode() == SemanticMode::Diff && !has_diff_base;
+    match (opted_in, lacks_diff_base) {
+        (true, false) => Execution::Runs,
+        (true, true) => Execution::NeedsDiffBase,
+        (false, false) => Execution::NotExecuted,
+        (false, true) => Execution::NotExecutedNorDiffBase,
     }
+}
+
+/// How many semantic rules a run left out although `--semantic` alone would have run them
+/// on at least one selected document; none when it was given.
+///
+/// Counts rules, not requests, from the selection alone: a pair rule may still find no pair.
+fn skipped_semantic_rules(policy: &CompiledPolicy, selection: &Selection, opted_in: bool) -> usize {
+    if opted_in {
+        return 0;
+    }
+    let has_diff = selection.diff != DiffScope::NotRequested;
+    let is_skipped = |rule: &&CustomRule| {
+        matches!(rule, CustomRule::Semantic(semantic)
+            if semantic_execution(semantic, true, has_diff) == Execution::Runs)
+            && !selection.documents_of(policy, rule).is_empty()
+    };
+    policy.custom_rules.iter().filter(is_skipped).count()
 }
 
 /// One `kinds:` row of `--explain`.
@@ -952,6 +980,10 @@ impl<'a> Explanation<'a> {
                         row.files
                     )
                 }
+                (Execution::NotExecutedNorDiffBase, _) => format!(
+                    "matches {} {subject}; not run without --semantic and --diff-base",
+                    row.files
+                ),
             };
             let id = row.info.id.as_str();
             let _ = writeln!(out, "  {id:<id_width$}  {state:<state_width$}  {execution}");
