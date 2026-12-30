@@ -57,7 +57,7 @@ TEXT_VERDICT_RE = re.compile(
 
 
 class ProbeError(Exception):
-    """`check --help` failed, so it is unknown whether the binary can be kept offline."""
+    """`check --help` gave no answer on whether the binary can be kept offline."""
 
 
 @functools.lru_cache(maxsize=None)
@@ -74,7 +74,14 @@ def offline_flags(doclint_bin: str, cwd: Path) -> tuple[str, ...]:
         raise ProbeError(f"cannot run `{doclint_bin}`: {exc}") from exc
     if proc.returncode != 0:
         raise ProbeError(f"`check --help` failed, so no check was run: {proc.stderr.strip()}")
-    return ("--no-semantic",) if "--no-semantic" in proc.stdout else ()
+    # A wrapper may keep stdout for reports and print the help on stderr.
+    help_text = proc.stdout + proc.stderr
+    if "--no-semantic" in help_text:
+        return ("--no-semantic",)
+    # Only the help of an older build proves that the flag is missing.
+    if "--format" not in help_text:
+        raise ProbeError("`check --help` printed no help, so no check was run")
+    return ()
 
 
 def offline_argv(doclint_bin: str, cwd: Path, argv: list[str]) -> list[str]:
@@ -263,28 +270,9 @@ def pump_stream(pipe: Any, target: Any, buf: bytearray) -> None:
         pipe.close()
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    real_bin = os.environ.get("DOCLINT_REAL_BIN", "doclint")
-    trace_log = os.environ.get("DOCLINT_TRACE_LOG", "")
-    expected_cwd = os.environ.get("DOCLINT_EXPECTED_CWD")
-
-    cwd = Path.cwd()
-    cfg_path = resolve_config_path(cwd, args)
-
-    try:
-        real_args = offline_argv(real_bin, cwd, args)
-    except ProbeError as exc:
-        # The call could start Tier 3, so it is refused.
-        print(f"doclint trace shim: {exc}", file=sys.stderr)
-        return 3
-
-    t0 = time.monotonic()
-    proc = subprocess.Popen(
-        [real_bin, *real_args],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+def run_child(cmd: list[str]) -> tuple[int, bytearray, bytearray]:
+    """Run `cmd`, streaming its output through, and return its status and that output."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdout is not None and proc.stderr is not None
     stdout_buf = bytearray()
     stderr_buf = bytearray()
@@ -295,6 +283,29 @@ def main(argv: list[str] | None = None) -> int:
     returncode = proc.wait()
     t_out.join()
     t_err.join()
+    return returncode, stdout_buf, stderr_buf
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    real_bin = os.environ.get("DOCLINT_REAL_BIN", "doclint")
+    trace_log = os.environ.get("DOCLINT_TRACE_LOG", "")
+    expected_cwd = os.environ.get("DOCLINT_EXPECTED_CWD")
+
+    cwd = Path.cwd()
+    cfg_path = resolve_config_path(cwd, args)
+
+    t0 = time.monotonic()
+    try:
+        real_args = offline_argv(real_bin, cwd, args)
+    except ProbeError as exc:
+        # The call could start Tier 3, so it is refused.
+        message = f"doclint trace shim: {exc}\n"
+        sys.stderr.write(message)
+        returncode, stdout_buf, stderr_buf = 3, bytearray(), bytearray(message.encode())
+    else:
+        t0 = time.monotonic()
+        returncode, stdout_buf, stderr_buf = run_child([real_bin, *real_args])
     duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
     if trace_log:

@@ -290,7 +290,7 @@ class OfflineTests(unittest.TestCase):
     def test_every_own_check_is_offline_when_the_binary_has_the_flag(self) -> None:
         for name, help_text, offline in (
             ("new", "  --no-semantic  Do not run", True),
-            ("old", "  --semantic  Also run", False),
+            ("old", "  --format  Report syntax", False),
         ):
             binary, log = self.fake_bin(name, help_text)
             doclint_eval.parse_check_json(str(binary), self.repo)
@@ -309,7 +309,7 @@ class OfflineTests(unittest.TestCase):
 
     def test_shim_adds_the_flag_to_checks_without_a_tier3_flag(self) -> None:
         new, new_log = self.fake_bin("new", "  --no-semantic  Do not run")
-        old, old_log = self.fake_bin("old", "  --semantic  Also run")
+        old, old_log = self.fake_bin("old", "  --format  Report syntax")
         for argv, expected in (
             (["check", "."], ["check", "--no-semantic", "."]),
             (["check", "--", "--semantic"], ["check", "--no-semantic", "--", "--semantic"]),
@@ -343,12 +343,27 @@ class OfflineTests(unittest.TestCase):
         for result in (check, live):
             self.assertEqual(result["status"], "error")
             self.assertIn("no checkout", result["stderr_excerpt"])
-        env = {**os.environ, "DOCLINT_REAL_BIN": str(wrapper)}
-        shim = [sys.executable, str(EVAL_DIR / "trace_shim.py"), "check", "."]
-        proc = subprocess.run(shim, cwd=self.root, env=env, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 3)
+        proc, record = self.run_shim(str(wrapper), ["check", "."])
+        self.assertEqual((proc.returncode, record["exit_code"]), (3, 3))
+        self.assertEqual((record["argv"], record["kind"]), (["check", "."], "runtime_error"))
         self.assertIn("no checkout", proc.stderr)
+        self.assertIn("no checkout", record["stderr_excerpt"])
         self.assertFalse(log.exists())
+
+    def test_help_on_stderr_counts_and_silence_runs_no_check(self) -> None:
+        binary, log = self.fake_bin("stderr-help", "  --no-semantic  Do not run")
+        source = binary.read_text()
+        on_stderr = source.replace("Do not run')", "Do not run', file=sys.stderr)")
+        self.assertNotEqual(source, on_stderr)
+        binary.write_text(on_stderr, encoding="utf-8")
+        self.assertEqual(doclint_eval.parse_check_json(str(binary), self.repo)["status"], "ok")
+        self.assertIn("--no-semantic", json.loads(log.read_text()))
+
+        silent, silent_log = self.fake_bin("silent", "")
+        check = doclint_eval.parse_check_json(str(silent), self.repo)
+        self.assertEqual(check["status"], "error")
+        self.assertIn("printed no help", check["stderr_excerpt"])
+        self.assertFalse(silent_log.exists())
 
     def test_an_enabled_alternate_config_stays_offline(self) -> None:
         binary = locate_doclint_bin()
@@ -621,9 +636,9 @@ class EvalWorkflowTests(unittest.TestCase):
         }
         bin_json_err = self.root / "fake-bin-json-err"
         for path, body in (
-            (bin_json_err, "#!/usr/bin/env python3\nimport sys\nprint('{\"error\": \"bad key\"}')\nsys.exit(0 if '--help' in sys.argv else 3)\n"),
-            (bin_a, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({one_finding!r}))\nsys.exit('--help' not in sys.argv)\n"),
-            (bin_b, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({two_findings!r}))\nsys.exit('--help' not in sys.argv)\n"),
+            (bin_json_err, "#!/usr/bin/env python3\nimport sys\nprint('--format' if '--help' in sys.argv else '{\"error\": \"bad key\"}')\nsys.exit(0 if '--help' in sys.argv else 3)\n"),
+            (bin_a, f"#!/usr/bin/env python3\nimport json, sys\nprint('--format') if '--help' in sys.argv else print(json.dumps({one_finding!r}))\nsys.exit('--help' not in sys.argv)\n"),
+            (bin_b, f"#!/usr/bin/env python3\nimport json, sys\nprint('--format') if '--help' in sys.argv else print(json.dumps({two_findings!r}))\nsys.exit('--help' not in sys.argv)\n"),
             (bin_err, "#!/usr/bin/env python3\nimport sys\nprint('invalid config', file=sys.stderr)\nsys.exit(1)\n"),
         ):
             path.write_text(body, encoding="utf-8")
