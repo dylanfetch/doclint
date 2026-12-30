@@ -8,8 +8,11 @@ mod new_text;
 mod path_refs;
 
 use crate::config::{CompiledPolicy, CustomRule, Severity};
+use crate::diagnostic::RepoPath;
 use crate::testutil::TempTree;
-use crate::workspace::{Selection, SelectionRequest, WorkspaceError};
+use crate::workspace::{
+    LinkOutcome, LoadedDocs, PathIndex, RepoTarget, Selection, SelectionRequest, WorkspaceError,
+};
 use crate::{CheckError, CheckReport, MemoryCheckOptions, MemorySnapshot, check_memory};
 
 mod registry_scopes;
@@ -362,6 +365,169 @@ fn link_rules_flag_missing_targets_broken_anchors_and_absolute_paths() {
          ```\n[fenced](zzz.md#nope) [fenced](app://zzz)\n```\n",
     );
     assert_eq!(lint(&tree, DOCS_ONLY), NONE);
+}
+
+#[test]
+fn opt_in_link_rules_flag_root_relative_and_scheme_relative_links() {
+    let tree = link_tree("rules-link-spelling");
+    tree.write("a.md", "[root](/)\n");
+    let seeded = "[file](/ref/guide.md#install)\n\
+         ![image](/img/logo.png)\n\
+         [dir](/ref/)\n\
+         [root](/)\n\
+         [gone](/etc/passwd)\n\
+         [web](//example.com/foo)\n\
+         [share](//server/share/file.md)\n\
+         ![image](//example.com/a.png)\n\
+         [reference][x]\n\n\
+         [x]: //host/y\n";
+    tree.write("docs/sub/a.md", seeded);
+    let config =
+        |rest: &str| format!("[settings]\ninclude = ['a.md', 'docs/**', 'site/docs/**']\n{rest}");
+    let relative = "use the path relative to this document:";
+    let scheme = "write `https://...` for a website, or a `file://host/share` URL below a `settings.file_url_roots` prefix for a network share";
+    let gone =
+        "LNK001 docs/sub/a.md:5:1 link:/etc/passwd => fix the link path, or create `etc/passwd`";
+    let on = config("select = ['LNK']\n");
+    assert_eq!(
+        lint(&tree, &on),
+        [
+            format!("LNK005 a.md:1:1 link:/ => {relative} `./`"),
+            format!(
+                "LNK005 docs/sub/a.md:1:1 link:/ref/guide.md#install => {relative} `../../ref/guide.md#install`"
+            ),
+            format!(
+                "LNK005 docs/sub/a.md:2:1 link:/img/logo.png => {relative} `../../img/logo.png`"
+            ),
+            format!("LNK005 docs/sub/a.md:3:1 link:/ref/ => {relative} `../../ref/`"),
+            format!("LNK005 docs/sub/a.md:4:1 link:/ => {relative} `../../`"),
+            // The missing target and the spelling are separate problems.
+            gone.to_owned(),
+            "LNK005 docs/sub/a.md:5:1 link:/etc/passwd => use a path relative to this document"
+                .to_owned(),
+            format!("LNK006 docs/sub/a.md:6:1 link://example.com/foo => {scheme}"),
+            format!("LNK006 docs/sub/a.md:7:1 link://server/share/file.md => {scheme}"),
+            format!("LNK006 docs/sub/a.md:8:1 link://example.com/a.png => {scheme}"),
+            format!("LNK006 docs/sub/a.md:9:1 link://host/y => {scheme}"),
+        ]
+    );
+    // Without `select` only the missing target is reported.
+    assert_eq!(lint(&tree, &config("")), [gone]);
+
+    // A kind whose site resolves `/path` can leave `LNK005` off; other documents keep it.
+    let kind = "[[kinds]]\nname = 'site'\nfiles = ['docs/**']\nignore_rules = ['LNK005']\n";
+    let findings = lint(&tree, &format!("{on}{kind}"));
+    let codes: Vec<&str> = findings.iter().map(|line| &line[..6]).collect();
+    assert_eq!(
+        codes,
+        ["LNK005", "LNK001", "LNK006", "LNK006", "LNK006", "LNK006"]
+    );
+    assert!(findings[0].starts_with("LNK005 a.md"));
+
+    // The remedy starts from the resolved target, which is below `root_link_base`.
+    tree.write("a.md", "");
+    tree.write("docs/sub/a.md", "");
+    tree.write("site/top.md", "");
+    tree.write("site/docs/a.md", "[top](/top.md) [base](/)\n");
+    assert_eq!(
+        lint(
+            &tree,
+            &config("select = ['LNK']\nroot_link_base = 'site'\n")
+        ),
+        [
+            format!("LNK005 site/docs/a.md:1:1 link:/top.md => {relative} `../top.md`"),
+            format!("LNK005 site/docs/a.md:1:16 link:/ => {relative} `../../site/`"),
+        ]
+    );
+
+    tree.write("site/docs/a.md", "");
+    tree.write(
+        "docs/sub/a.md",
+        "## Here\n\n[self](#here) [doc](../../ref/guide.md) ![image](../../img/logo.png)\n\
+         [web](https://example.com//x) [mail](mailto:a@example.com) [file](file:///repo/ref/guide.md)\n\
+         `[code](/ref/guide.md)` `[code](//example.com)`\n\n\
+         ```\n[fenced](/ref/guide.md) [fenced](//example.com)\n```\n",
+    );
+    let mounted = format!("{on}[settings.file_url_roots]\n'/repo' = '.'\n");
+    assert_eq!(lint(&tree, &mounted), NONE);
+}
+
+/// Target and fragment of every repository link in the document at `source`.
+fn repo_links(tree: &TempTree, config: &str, source: &str) -> Vec<(RepoTarget, Option<String>)> {
+    let policy = CompiledPolicy::compile(config, tree.path()).expect("valid config");
+    let request = SelectionRequest {
+        files: &[],
+        diff_base: None,
+    };
+    let selection = Selection::select(tree.path(), &policy, request).expect("selection");
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
+    let docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
+    let source = RepoPath::parse(source).expect("valid repo path");
+    let links = &docs.get(&source).expect("loaded document").links;
+    let place = |outcome: &LinkOutcome| match outcome {
+        LinkOutcome::Repo {
+            target, fragment, ..
+        } => (target.clone(), fragment.clone()),
+        other => panic!("not a repository link: {other:?}"),
+    };
+    links.iter().map(|link| place(&link.outcome)).collect()
+}
+
+#[test]
+fn root_relative_remedies_resolve_to_the_same_target_and_anchor() {
+    let tree = TempTree::new("rules-link-remedy");
+    for file in [
+        "docs/Guide#FAQ.md",
+        "docs/a b (1).md",
+        "docs/100%25 `x`|[y].md",
+        "docs/what?&copy;.md",
+        "docs/mailto:x.md",
+        "docs/C:/x.md",
+        "docs/café.md",
+        "docs/gen.md",
+    ] {
+        tree.write(file, "## Set up {#setup}\n\n## Paren {#p(1)}\n");
+    }
+    let config = "[settings]\nselect = ['LNK']\ninclude = ['docs/index.md']\n\
+                  link_fallback_extensions = ['.md']\ngenerated_targets = ['docs/gen']\n";
+    let seeded = [
+        ("/docs/Guide%23FAQ.md#setup", "Guide%23FAQ.md#setup"),
+        (
+            "</docs/a b (1).md?v=1 2#p(1)>",
+            "a%20b%20%281%29.md?v=1%202#p%281%29",
+        ),
+        (
+            "</docs/100%2525 `x`|[y].md#set%75p>",
+            "100%2525%20%60x%60%7C%5By%5D.md#set%75p",
+        ),
+        ("/docs/what%3F%26copy;.md", "what%3F%26copy;.md"),
+        ("/docs/mailto:x.md", "./mailto:x.md"),
+        ("/docs/C:/x.md", "./C:/x.md"),
+        ("/docs/café.md#setup", "café.md#setup"),
+        // Without the slash this would fall back to `gen.md`.
+        ("/docs/gen/", "gen/"),
+        ("/docs/?q#x", "../docs/?q#x"),
+        ("/#x", "../#x"),
+    ];
+    let links = |destinations: &mut dyn Iterator<Item = &str>| -> String {
+        let lines: Vec<String> = destinations.map(|to| format!("[x]({to})")).collect();
+        lines.join("\n")
+    };
+    tree.write(
+        "docs/index.md",
+        links(&mut seeded.iter().map(|(written, _)| *written)),
+    );
+    let findings = lint(&tree, config);
+    let suggested: Vec<&str> = findings
+        .iter()
+        .map(|line| line.rsplit('`').nth(1).expect("a suggested destination"))
+        .collect();
+    assert_eq!(suggested, seeded.map(|(_, expected)| expected));
+
+    let original = repo_links(&tree, config, "docs/index.md");
+    tree.write("docs/index.md", links(&mut suggested.iter().copied()));
+    assert_eq!(repo_links(&tree, config, "docs/index.md"), original);
+    assert_eq!(lint(&tree, config), NONE);
 }
 
 #[test]

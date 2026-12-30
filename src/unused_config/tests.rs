@@ -419,10 +419,11 @@ fn an_ignore_paths_glob_is_needed_while_the_rule_would_check_a_reference_it_matc
 fn ignore_paths_globs_are_judged_by_the_path_of_a_command_argument() {
     let tree = TempTree::new("unused-exemptions-commands");
     tree.write("scripts/real.sh", "");
-    tree.write(
-        "a.md",
-        "```sh\nrun @scripts/gone.sh @org/socket.io --out=gen/x.json\n```\n",
-    );
+    let command = "run @scripts/gone.sh @org/socket.io --out=gen/x.json";
+    let fence = format!("```sh\n{command}\n```\n");
+    let inline = format!("`{command}`\n");
+    // An inline command also needs the first directory of a plain path.
+    tree.write("gen/a.json", "");
     for (glob, needed) in [
         ("scripts/**", true),
         ("gen/**", true),
@@ -433,8 +434,18 @@ fn ignore_paths_globs_are_judged_by_the_path_of_a_command_argument() {
         ("org/**", false),
         ("@org/**", false),
     ] {
-        let config = exempting(&format!("'{glob}'"), "fenced_flags = ['sh']");
-        assert_eq!(idle_globs(&tree, &config).is_empty(), needed, "{glob}");
+        for (text, key) in [
+            (&fence, "fenced_flags = ['sh']"),
+            (&inline, "inline_commands = true"),
+        ] {
+            tree.write("a.md", text);
+            let config = exempting(&format!("'{glob}'"), key);
+            assert_eq!(
+                idle_globs(&tree, &config).is_empty(),
+                needed,
+                "{glob} {key}"
+            );
+        }
     }
 }
 

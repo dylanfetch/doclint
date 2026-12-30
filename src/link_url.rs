@@ -6,7 +6,7 @@
 //! canonical string and [`below`] is the only prefix matcher, so a prefix written in
 //! config can never be read differently from the link it is meant to cover.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 /// Why a destination cannot name a file at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,42 @@ pub(crate) fn percent_decode(raw: &str) -> Result<String, InvalidTarget> {
         return Err(InvalidTarget::NullByte);
     }
     Ok(decoded)
+}
+
+/// Spells the decoded `path` as a Markdown link destination: [`percent_decode`] gives `path`
+/// back, and nothing in it ends the path, the destination, or a code span around it.
+pub(crate) fn encode_path(path: &str) -> String {
+    escape(path, |c| {
+        breaks_destination(c) || matches!(c, '%' | '#' | '?' | '&')
+    })
+}
+
+/// Spells a `?query#fragment` that Markdown has already unescaped as the end of a link
+/// destination. Its own percent-escapes and delimiters stay as written.
+pub(crate) fn encode_suffix(suffix: &str) -> String {
+    escape(suffix, breaks_destination)
+}
+
+/// Characters that end or change a Markdown destination, a code span, or a table cell.
+const fn breaks_destination(c: char) -> bool {
+    c.is_ascii_control()
+        || matches!(
+            c,
+            ' ' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '\\' | '`' | '|'
+        )
+}
+
+/// Percent-escapes each character that `special` selects, which must be ASCII.
+fn escape(raw: &str, special: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if special(c) {
+            let _ = write!(out, "%{:02X}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Byte spelled by the two hex digits after the `%` at `percent`, if both are there.

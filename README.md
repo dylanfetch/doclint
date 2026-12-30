@@ -98,7 +98,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | `doclint rules [--config PATH] [--format json]` | Lists built-in and custom rules with their effective state (`on`, `conditional`, `off`) and a one-line summary under `./doclint.toml` |
 | `doclint init [--path PATH]` | Writes a starter `doclint.toml`; never overwrites an existing file |
 | `doclint check [ROOT] [flags]` | Lints the Markdown documents below `ROOT` (default `.`) with the built-in rules and the custom rules of `<ROOT>/doclint.toml` |
-| `doclint lint-rubric [ROOT] --rule ID --pass PATH --fail PATH [flags]` | Calibrates one `[[rules.semantic]]` rule: checks that its criteria decide labeled documents as labeled |
+| `doclint lint-rubric [ROOT] --rule ID (--pass PATH --fail PATH \| --cases PATH) [flags]` | Calibrates one `[[rules.semantic]]` rule: checks that its criteria decide labeled documents or cases as labeled |
 | `doclint models [--config PATH] [--format json]` | Lists the pay-as-you-go decision models Tier 3 can use, with context length and prices |
 | `doclint --version` | Prints the package version, followed by the short commit when the binary was built from a Git checkout of this repository, such as `doclint 0.2.0 (9c6d5d1e)` |
 | `doclint auth <login\|status\|logout>` | Authenticates with OpenRouter via OAuth PKCE, shows credential source, or removes stored credentials |
@@ -109,7 +109,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 ## `doclint check`
 
-`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`, `EXC001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules run only with `--semantic` or when the config enables them; see [Tier 3 semantic checks](#tier-3-semantic-checks).
+`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK006`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`, `EXC001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules run only with `--semantic` or when the config enables them; see [Tier 3 semantic checks](#tier-3-semantic-checks).
 
 | Flag | Effect |
 | --- | --- |
@@ -225,6 +225,10 @@ source_dir_glob = "packages/*"
 - **Missing-file remedies:** `LNK001`, `LNK004`, and `[[rules.path_refs]]` share one candidate pool to name where a missing target may have moved: files of the same name first (ranked by shared trailing directories), then similar stems whose file extension matches the target (or extensionless and `.md` files for extensionless Markdown links and wikilinks). For ordinary links, `LNK001` also considers the configured source extensions and phrases possible moves as suggestions. A file below `.git` or `node_modules` at any depth is never suggested, and a path reference also leaves out files Git ignores.
 - **Paths written from another directory:** when the leading directories of a missing `[[rules.path_refs]]` path exist in exactly one other place, the path exists there, and nothing of that name lies beside a document, the remedy also gives the entry that resolves it, such as `"clean-v3" = "datasets/run/clean-v3"` for a path that starts with `clean-v3`. Add it to `prefix_roots` and those references stay checked, unlike with `ignore_paths`. A mapped directory that Git ignores can be missing in a fresh worktree or in CI, where its references are then findings.
 - **Paths in commands:** in a code block that `fenced_flags` selects, `--config=<path>` is checked as the path alone, and so is a file argument such as `@<path>` or `--data=@<path>`. Without `./` after the `@`, that needs a file extension and an existing first directory, so `@scope/name` is not a finding, but neither is a missing `@bin/tool`. A package with a dot, as in `npm install @org/socket.io`, is read as a path only when a directory named `org` exists. If a directory name itself starts with `@`, map it to itself in `prefix_roots`.
+- **Paths in inline commands:** `inline_commands = true` also checks the words of a code span such as `` `python <script> --config=<path>` ``. Commands in prose often run elsewhere, so only a file with an extension counts, and only when its first directory exists or it uses a `prefix_roots` shorthand. Directories are skipped, and so are paths that climb out with `..`, but one that climbs out of a `prefix_roots` directory is still a finding.
+  - **Package READMEs:** set `doc_relative = true` as well, or a file beside the document is reported when its first directory also exists at the lint root.
+  - **Quotes:** a word that itself holds a quote is skipped, but a path between other quoted words is checked.
+  - **Output files:** a new file that a command would write into an existing directory is reported, unless Git ignores it. Exempt it with `ignore_paths`.
 - **Directory references:** with `check_dirs = true`, a backticked path with a trailing `/`, a leading `./`, or a `prefix_roots` shorthand is always checked. Any other path without a file extension is checked only when its first directory exists, so `N/A`, `origin/main`, `text/html`, and `@org/pkg` are not findings.
 - **Other names spelled like paths:** a suffix without a letter is no file extension, so a versioned ID such as `org/model-1.2` is treated like `origin/main`. A leading `./` or a `prefix_roots` shorthand still makes it a file. `ignore_paths = ["artifacts/**", "tools/list"]` exempts references by their written text, such as names in a remote bucket. Prefer it to turning `check_dirs` off. The verdict [counts the findings it hides](#doclint-check), so a glob that matches too much shows.
 - **Line numbers and anchors:** `src/main.rs:12`, `src/main.rs:12-20`, `src/main.rs:12:5`, and `docs/architecture.md#module-map` are checked as the file alone, and a finding and `ignore_paths` name the path without the suffix. This needs a file name with an extension, so `org/image:12` is no reference, and neither is an issue number such as `org/project.js#123`.
@@ -279,6 +283,20 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 - **Published links** use exact paths by default. With the settings above, `/about` and `/about.html` can resolve to `about.md`, and `/guide/` can resolve to the directory’s `index.md`. Existing files always win. Directories (including `/` under `root_link_base`) try only index filenames and remain valid without one. A trailing slash never selects a sibling file. Fallbacks try indexed files in order, match case exactly and apply once. Images, wikilinks and `file:` URLs keep their usual resolution.
 - **Generated targets** are lint-root-relative globs for build outputs. If a link, image or in-repo `file:` URL still has no target, only its original normalized path can match. Absent matches skip the missing-file error and provide no anchors or graph edges. Registry entries still need an existing file. Present files get normal checks. Git-ignored misses still produce `LNK001` with a hint to verify the build output.
 - **Schemes:** `external_schemes` replaces the default list and `extend_external_schemes` adds to it. An undeclared `scheme://` URL or one preceded by stray delimiters produces `LNK001` with the URL as written.
+- **Links that start with `/` or `//`:** a `/path` link resolves from the lint root or `root_link_base`, and a `//host` link counts as external. The opt-in rule `LNK005` reports the first kind, and `LNK006` the second, which is either a URL without a scheme or a network share. Paths that name a drive or start with a backslash (`C:\dir`, `/C:/dir`, `\dir`, `\\host\share`) are neither: `LNK003` reports them, and it is on by default. `select` is an exact set, so turn them on with `ALL` and list the opt-in rules you do not want:
+
+  ```toml
+  [settings]
+  select = ["ALL"]
+  ignore_rules = ["STR003", "STR004"]
+
+  # The site resolves `/path` links, so they are fine here.
+  [[kinds]]
+  name = "site"
+  files = ["docs/**/*.md"]
+  ignore_rules = ["LNK005"]
+  ```
+
 - **Default ignores:** `node_modules` at any depth, and at the lint root `.git`, `.doclint`, `target`, `.venv`, `.venv-ci`, `dist`, `build`, `__pycache__`, and Obsidian's `.obsidian` and `.trash`, are neither linted nor offered as wikilink targets. `ignore` replaces the list and `extend_ignore` adds to it. Inside a Git repository, paths matched by `.gitignore`, `.git/info/exclude`, and global Git excludes are left out as well, whatever `ignore` says; `respect_gitignore = false` keeps them. The patterns decide, so a file added with `git add -f` is left out too, and personal excludes can make two machines check different files. A directory that a pattern names is still checked when you pass it as `ROOT`. Hidden dotfiles and `.ignore` files stay unaffected, and existing relative link targets on disk still resolve.
 - **`file:` URLs:** a link below a `file_url_roots` prefix is always checked (`LNK001`, `LNK002`); one below an `ignore_unmounted_file_urls` prefix is skipped; any other is `LNK003`. Where `LNK003` is on, the verdict counts the skipped links (`84 links skipped`, `"skipped_links": 84` in JSON). A prefix is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL that may name a host, and `file://host` alone exempts a whole host. Hosts and drive letters match in any case, the rest of the path exactly.
 - **Rejected at config load:** a prefix that is relative, root-only, or holds `.`/`..`, a `?query`, a `#fragment`, a port, or user info, and one that starts with two separators (`//host/share`, `\\host\share`): write `file://host/share` for another host, or one leading `/` for a local directory.
@@ -428,22 +446,80 @@ exit "$status"
 
 ### `doclint lint-rubric`
 
-`lint-rubric` runs one semantic rule on documents you labeled, with the same inputs, criteria, and `0.5` boundary as `check --semantic`, to show whether the criteria separate them.
+`lint-rubric` runs one semantic rule on documents or [cases](#case-files) you labeled, with the same inputs, criteria, and `0.5` boundary as `check --semantic`, to show whether the criteria separate them.
 
 - `--pass PATH` (repeatable) labels a document every input of which must be judged clean; `--fail PATH` (repeatable) labels one with at least one input judged defective. At least one of each is required, and labels are never sent.
-- `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`, and so do `model` and `max_cost` of the config. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
-- Every case is validated before anything is sent: it must be a lint target the rule applies to, be given once, and yield at least one input.
+- `--cases PATH` reads labeled texts from a [case file](#case-files) instead, for a `diff` or `linked_pair` rule. It cannot be combined with `--pass`, `--fail`, or `--diff-base`.
+- `--repeat N` (2 or more) judges every input `N` times to show [how far its score varies](#repeated-runs).
+- `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`, and so do `model` and `max_cost` of the config. With `--pass` and `--fail`, `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
+- Every case is validated before anything is sent: a document must be a lint target the rule applies to, be given once, and yield at least one input. One error names every case that cannot be used.
 - **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity), `3` the command could not run, `75` the run could not finish; unfinished cases are reported as such, never as passes.
+
+#### Case files
+
+A case file holds the texts themselves, so you can keep examples of a defect that is no longer in your documents, and judge a `diff` rule without a commit for every example. It has cases for one rule but does not name it, so you can run the same cases against a second wording of the rule:
+
+```sh
+doclint lint-rubric --rule removal-note --cases removal-note.toml
+```
+
+```toml
+[[cases]]
+name = "names a retired command"
+expect = "fail"
+path = "docs/cli.md"
+old = '''
+Run `tool sync` to update.
+'''
+new = '''
+Run `tool sync` to update. `tool pull` is gone.
+'''
+```
+
+A case of a `linked_pair` rule has two documents instead of `path`, `old`, and `new`:
+
+```toml
+[[cases]]
+name = "timeouts differ"
+expect = "fail"
+
+[cases.source]
+path = "guide.md"
+text = '''See the [spec](spec.md). Requests time out after 30 s.'''
+
+[cases.linked]
+path = "spec.md"
+text = '''Requests time out after 60 s.'''
+```
+
+- **Every key is required.** An empty `old` is a new file, and an empty `new` a deleted one. `name` is unique and on one line, and stands in the report where a document has its path. A relative `--cases` path starts at the working directory.
+- **Paths are only text for the model.** They must be valid paths relative to `ROOT`, but they need not exist, nothing is read from them, and the rule's `files`, `exclude`, and `targets` do not apply. Names and labels are never sent.
+- **The model sees what `check` sends**, with the two exceptions below. Git makes the hunks of a `diff` case, as for a committed change, so one case can give several inputs. Valid inline exceptions of a `linked_pair` case are blanked. In a repository, Git attributes for a file name or an extension apply, such as `*.md diff=markdown`, but not patterns that name a directory or a `.gitattributes` file in a directory below the root. Such attributes can change what `check` sends or suppress it, as `*.md -diff` in the `.gitattributes` of a docs directory does, while the case is judged without them.
+- **A deletion is only a test input.** `check` never sends the hunk of a deleted document, because it judges the documents that exist.
+- **Nothing to judge** is an error: a `diff` case whose texts Git finds equal, or a `linked_pair` case with a blank text.
+
+#### Repeated runs
+
+A cached decision replays the same score, so running again shows nothing about variation. `--repeat N` judges every input `N` times and neither reads nor writes the cache. Every request is paid for, all under one `--max-cost`. The inputs are judged round by round, so a run that reaches the cap has a score for as many cases as possible.
+
+```text
+MISMATCH    borderline note: expected pass, observed mixed (1 of 3 decision(s) defective; max score 0.52, min 0.27, spread 0.25)
+```
+
+- **`mixed`** means that one round found the defect and another did not. It matches neither label. `pass` and `fail` need all rounds to agree.
+- **`spread`** is the largest difference between the scores of one input. Different inputs of a case are never compared.
+- **JSON** has `repeat` in the report and `spread` in each case. `items` counts the inputs of one round, `defects` counts decisions over all rounds, and `scores` lists round after round: input `i` of round `r` is at `r * items + i`, both counted from 0.
 
 ### Calibrating a rule
 
 Calibrate a rule with the model it will use before it can block a change. Until its scores are clear, give it `severity = "warning"` and [let warnings pass](#semantic-rules-in-ci) in the semantic step.
 
 - **Representative documents:** use real pages of the kind the rule will read, several for `--pass` and several for `--fail`. A page written to be obviously wrong shows little.
+- **Kept examples:** for a `diff` or `linked_pair` rule, put each false alarm and each miss into a [case file](#case-files) and run it again after every change to the criteria.
 - **One defect per rule:** a rule that asks about two defects cannot say which one it found, and its criteria are harder to separate. Write two rules.
 - **Look-alikes that should pass:** add `--pass` documents that resemble the defect, such as a page that explains how to delete a file for a rule against removal notes. They show whether the criteria find the defect or only its vocabulary.
 - **Distance from `0.5`:** a label that matches at `0.52` may not match next time. Look at `max_score`: it should be far below `0.5` for every `--pass` document and far above it for every `--fail` document, where one defective input is enough. A low `min_score` on a `--fail` document only means that at least one other input was judged clean; `scores` in the JSON output lists them all. When a score is close, sharpen the criteria instead of relabeling the document.
-- **Repeated runs:** a cached decision replays the same score, so running again shows nothing about variation. A fresh run can score the same input differently. To see by how much, move `.doclint/cache/` away and pay for the run again.
+- **Repeated runs:** a cached decision replays the same score, so running again shows nothing about variation. A fresh run can score the same input differently. [`--repeat`](#repeated-runs) shows by how much.
 
 **`claim_citation` or `linked_pair`:** both send the linked document whole. `claim_citation` sends one paragraph or list item of the citing document, so its finding points at the claim itself. The model does not see the heading, the sentences around it, or the frontmatter, and can misjudge a claim that needs them. `linked_pair` sends the citing document whole, but its finding points at the first link to the other document, wherever the contradiction is. Use `claim_citation` when each claim makes sense alone.
 

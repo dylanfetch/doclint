@@ -77,6 +77,99 @@ fn command_words_are_checked_as_the_path_they_carry() {
     assert_eq!(missing(&tree, &mapped), NONE);
 }
 
+/// A `path_refs` rule that reads inline commands, then `keys`, with the shorthand `@app`.
+fn inline(keys: &str) -> String {
+    format!(
+        "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\ninline_commands = true\n{keys}\n\
+         [rules.path_refs.prefix_roots]\n'@app' = 'packages/app'\n"
+    )
+}
+
+#[test]
+fn inline_commands_are_checked_word_by_word_for_missing_files() {
+    let tree = TempTree::new("rules-path-refs-inline-commands");
+    for file in [
+        "configs/a.yaml",
+        "tools/run.py",
+        "packages/app/main.rs",
+        "org/a.md",
+    ] {
+        tree.write(file, "");
+    }
+    let defects = "Run `python tools/gone.py --config configs/a.yaml`, `run --config=configs/no.yaml`,\n\
+         `--config=configs/b.yaml`, `run @app/gone.rs:3`, or ``  é ./tools/gone.sh ``.\n\
+         A span may wrap: `python tools/run.py\n  tools/late.py`.\n\
+         `echo \"see tools/quoted.py here\"`\n";
+    let expected = [
+        "1:13 tools/gone.py",
+        "1:67 configs/no.yaml",
+        "2:11 configs/b.yaml",
+        "2:33 @app/gone.rs",
+        "2:59 ./tools/gone.sh",
+        "4:3 tools/late.py",
+        "5:12 tools/quoted.py",
+    ];
+    tree.write("docs/a.md", defects);
+    assert_eq!(missing(&tree, &inline("")), expected);
+    let off = inline("").replace("inline_commands = true\n", "");
+    assert_eq!(missing(&tree, &off), NONE);
+
+    tree.write(
+        "docs/a.md",
+        "`python tools/run.py:3 --config=configs/a.yaml @app/main.rs @tools/run.py`\n\n\
+         `run \"tools/gone.py\" 'tools/gone.py' --config=\"configs/no.yaml\"`\n\n\
+         `echo \"see tools/gone.py#usage\" \"or tools/gone.py:12\"`\n\n\
+         `cd ../other/x.py ./../x.py tools/../../x.py`\n\n\
+         `ls tools/gone/ tools/gone ./gone @app/gone/ @app/gone`\n\n\
+         `cp out/x.json ./out/x.json ./run.sh run.sh`\n\n\
+         `~/Library/Application Support/tools/run.toml`\n\n\
+         `KEY=configs/no.yaml run -f=configs/no.yaml`\n\n\
+         `npm install @scope/name @scope/socket.io @scope/name@1.2.3`\n",
+    );
+    assert_eq!(missing(&tree, &inline("")), NONE);
+
+    // Only a path that no shorthand maps may climb out unreported.
+    tree.write("docs/a.md", "`python @app/../x.py ../x.py`\n");
+    assert_eq!(missing(&tree, &inline("")), ["1:9 @app/../x.py"]);
+
+    // A shorthand for `scope` makes no path of a package in that scope.
+    tree.write("docs/a.md", "`npm install @scope/socket.io`\n");
+    let scoped = inline("") + "'scope' = 'packages/app'\n";
+    assert_eq!(missing(&tree, &scoped), NONE);
+}
+
+#[test]
+fn inline_commands_leave_references_that_are_a_whole_span_alone() {
+    let tree = TempTree::new("rules-path-refs-inline-whole");
+    tree.write("src/lib.rs", "");
+    tree.write(
+        "docs/a.md",
+        "`src/lib.rs` `src/gone.rs:12` `src/gone` `src/gone/` `./gone/x.rs` `gone/x.rs` `N/A`\n\
+         `../../up.md` `@app/gone.rs` `@app/gone` `@src/gone.rs` [`docs/no.md`](no.md)\n",
+    );
+    let on = inline("");
+    let off = on.replace("inline_commands = true\n", "");
+    let findings = lint(&tree, &off);
+    assert!(findings.len() > 8, "{findings:?}");
+    assert_eq!(lint(&tree, &on), findings);
+}
+
+#[test]
+fn an_inline_command_may_name_a_file_beside_its_document_under_doc_relative() {
+    let tree = TempTree::new("rules-path-refs-inline-beside");
+    tree.write("tools/run.py", "");
+    tree.write("docs/tools/beside.py", "");
+    tree.write("docs/own/x.py", "");
+    tree.write(
+        "docs/a.md",
+        "`python tools/beside.py` `python ./own/x.py` `python own/gone.py`\n",
+    );
+    // From the lint root alone, `own/` is no directory.
+    assert_eq!(missing(&tree, &inline("")), ["1:9 tools/beside.py"]);
+    let relative = inline("doc_relative = true");
+    assert_eq!(missing(&tree, &relative), ["1:54 own/gone.py"]);
+}
+
 const MAPPED: &str = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n";
 
 /// The `prefix_roots` entry in the remedy for `written`, the only reference of
@@ -261,7 +354,10 @@ fn exempted_references_are_counted_when_the_rule_would_report_them() {
     for file in ["scripts/real.sh", "scripts/cache", "docs/scripts/beside.sh"] {
         tree.write(file, "");
     }
-    let all = exempting("**", "fenced_flags = ['bash']\ndoc_relative = true");
+    let all = exempting(
+        "**",
+        "fenced_flags = ['bash']\ninline_commands = true\ndoc_relative = true",
+    );
     for (text, expected) in [
         ("`scripts/gone0.sh`", 1),
         ("`scripts/gone.sh:12` and `scripts/gone.sh`", 2),
@@ -276,6 +372,9 @@ fn exempted_references_are_counted_when_the_rule_would_report_them() {
         // What the rule would not report either.
         ("`scripts/real.sh` `scripts/` `scripts/beside.sh`", 0),
         ("`scripts/out/x.sh` `scripts/cache/`", 0),
+        // Words of an inline command count like those of a fence.
+        ("`run scripts/a.sh --in=scripts/b.sh scripts/real.sh`", 2),
+        ("`run out/a.sh scripts/gone/ ../x.sh`", 0),
         ("`origin/main`", 0),
         ("[`scripts/gone.sh`](../scripts/gone.sh)", 0),
     ] {

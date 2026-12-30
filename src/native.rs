@@ -21,9 +21,9 @@ use crate::rules::{BuiltinRule, RuleId};
 #[cfg(feature = "semantic")]
 use crate::semantic::{
     self, AuthLoginOptions, AuthStatusOptions, ClientError, DecisionClient, Endpoint,
-    EndpointError, ExecutionFlags, ModelId, RubricError, SemanticSetup, confine,
-    context::{ActiveRule, Context},
-    rubric,
+    EndpointError, ExecutionFlags, ModelId, Rounds, RubricError, SemanticSetup, cases, confine,
+    context::{ActiveRule, Context, Item},
+    rubric::{self, Group},
 };
 use crate::unused_config::UnusedConfig;
 #[cfg(feature = "semantic")]
@@ -170,20 +170,36 @@ pub struct RubricOptions {
     pub config: Option<PathBuf>,
     /// `--rule`: ID of the semantic rule to calibrate.
     pub rule: String,
-    /// Repeatable `--pass` cases: documents the rule must judge clean.
-    pub pass: Vec<String>,
-    /// Repeatable `--fail` cases: documents the rule must judge defective.
-    pub fail: Vec<String>,
+    /// The labeled cases.
+    pub cases: RubricCases,
+    /// `--repeat`: decide every input this many times, at least 2, without the cache.
+    pub repeat: Option<u32>,
     /// `--model`: decision model ID; overrides the models of the config.
     pub model: Option<String>,
     /// `--max-cost`: hard spending cap in USD; overrides the one of the config.
     pub max_cost: Option<String>,
     /// `--endpoint`: loopback decision server used instead of OpenRouter.
     pub endpoint: Option<String>,
-    /// `--diff-base` revision; required for, and only accepted by, a `diff` rule.
-    pub diff_base: Option<String>,
     /// Output syntax.
     pub format: OutputFormat,
+}
+
+#[cfg(feature = "semantic")]
+/// Where the labeled cases of `doclint lint-rubric` come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RubricCases {
+    /// Documents of the lint root.
+    Documents {
+        /// Repeatable `--pass` cases: documents the rule must judge clean.
+        pass: Vec<String>,
+        /// Repeatable `--fail` cases: documents the rule must judge defective.
+        fail: Vec<String>,
+        /// `--diff-base` revision; required for, and only accepted by, a `diff` rule.
+        diff_base: Option<String>,
+    },
+    /// `--cases`: TOML file with labeled texts for a `diff` or `linked_pair` rule; a
+    /// relative path starts at the working directory.
+    File(PathBuf),
 }
 
 /// Standard output and exit status of a finished `doclint check` or `lint-rubric` run.
@@ -488,8 +504,8 @@ fn list_files(targets: &[RepoPath], json: bool) -> Result<String, serde_json::Er
 }
 
 #[cfg(feature = "semantic")]
-/// Runs `doclint lint-rubric`: decides the items of one semantic rule for labeled
-/// documents and reports whether each label was observed.
+/// Runs `doclint lint-rubric`: decides the items of one semantic rule for labeled cases
+/// and reports whether each label was observed.
 ///
 /// The rule, every case, and the flags are validated before the cache is opened or
 /// anything is sent. Only the named rule runs; no other rule is evaluated and no finding
@@ -498,50 +514,121 @@ pub fn run_rubric(options: &RubricOptions) -> Result<CheckOutput, CheckError> {
     let root = options.root.as_path();
     let (max_cost, endpoint) = (options.max_cost.as_deref(), options.endpoint.as_deref());
     let execution = ExecutionFlags::parse(options.model.as_deref(), max_cost, endpoint)?;
+    let rounds = rubric::rounds(options.repeat)?;
     require_directory(root, "`--pass PATH` or `--fail PATH`")?;
     let policy = CompiledPolicy::load(root, options.config.as_deref())?;
     let (custom, rule) = rubric::find_rule(&policy, &options.rule)?;
-    let model = require_model("lint-rubric", &policy, &execution, rule)?;
-    let setup = execution.setup(&policy.semantic);
-    let cases = rubric::labels(&options.pass, &options.fail)?;
-    let diff_base = options.diff_base.as_deref();
-    rubric::check_diff_base(rule, diff_base)?;
-
-    let files: Vec<String> = cases.keys().map(ToString::to_string).collect();
-    let request = SelectionRequest {
-        files: &files,
-        diff_base,
+    let calibration = Calibration {
+        root,
+        policy: &policy,
+        custom,
+        rule,
+        model: require_model("lint-rubric", &policy, &execution, rule)?,
+        setup: execution.setup(&policy.semantic),
+        rounds,
+        format: options.format,
     };
-    let mut selection = match Selection::select(root, &policy, request) {
-        // `Selection` owns file scoping; only its `--file` wording is replaced here.
-        Err(WorkspaceError::MissingFile { path }) => {
-            return Err(RubricError::NotATarget(path).into());
+    match &options.cases {
+        RubricCases::Documents {
+            pass,
+            fail,
+            diff_base,
+        } => calibration.documents(rubric::labels(pass, fail)?, diff_base.as_deref()),
+        RubricCases::File(path) => calibration.file(path),
+    }
+}
+
+/// One `lint-rubric` run after its flags, config, and rule were accepted.
+#[cfg(feature = "semantic")]
+struct Calibration<'a> {
+    root: &'a Path,
+    policy: &'a CompiledPolicy,
+    custom: &'a CustomRule,
+    /// The semantic rule inside `custom`.
+    rule: &'a SemanticRule,
+    model: &'a ModelId,
+    setup: SemanticSetup,
+    rounds: Rounds,
+    format: OutputFormat,
+}
+
+#[cfg(feature = "semantic")]
+impl Calibration<'_> {
+    /// Judges labeled documents of the lint root.
+    fn documents(
+        &self,
+        mut cases: rubric::Cases,
+        diff_base: Option<&str>,
+    ) -> Result<CheckOutput, CheckError> {
+        let (root, policy) = (self.root, self.policy);
+        rubric::check_diff_base(self.rule, diff_base)?;
+        let mut problems = rubric::Problems::new();
+        let unusable = |problems: rubric::Problems| {
+            CheckError::from(RubricError::unusable(
+                None,
+                problems.into_values().collect(),
+            ))
+        };
+
+        let selected = rubric::select(root, policy, diff_base, &mut cases, &mut problems)?;
+        let Some(mut selection) = selected else {
+            return Err(unusable(problems));
+        };
+        rubric::check_targets(policy, &selection, self.custom, &mut cases, &mut problems);
+        // No document is read for rejected cases alone: one that cannot be read would hide
+        // why they were rejected.
+        if cases.is_empty() {
+            return Err(unusable(problems));
         }
-        selection => selection?,
-    };
-    rubric::check_targets(&policy, &selection, custom, &cases)?;
-    let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
-    let mut docs = LoadedDocs::load(&selection, &index, &policy)?;
-    let rules = ActiveRule::new(custom, model).into_iter().collect();
-    let context = Context::load(
-        root, &policy, &selection, &index, &mut docs, rules, diff_base,
-    )?;
-    let items = context.items()?;
-    rubric::check_items(rule, &cases, &items)?;
-    confine::require_own_cache(root)?;
+        let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
+        let mut docs = LoadedDocs::load(&selection, &index, policy)?;
+        let rules = ActiveRule::new(self.custom, self.model)
+            .into_iter()
+            .collect();
+        let context = Context::load(
+            root, policy, &selection, &index, &mut docs, rules, diff_base,
+        )?;
+        let items = context.items()?;
+        let groups = rubric::groups(self.rule, &cases, &items, &mut problems);
+        if !problems.is_empty() {
+            return Err(unusable(problems));
+        }
+        self.finish(&items, &groups)
+    }
 
-    let client = DecisionClient::for_endpoint(&setup.endpoint);
-    let run = semantic::execute(root, &setup, &client, &items);
-    let compared = rubric::compare(&cases, &items, &run.scores);
-    let id = RuleId::Custom(rule.header.id.clone());
-    let report = RubricReport::new(id, compared, run.report);
-    Ok(CheckOutput {
-        stdout: match options.format {
-            OutputFormat::Json => report.to_json()? + "\n",
-            OutputFormat::Text => report.to_text(),
-        },
-        exit: report.verdict().to_exit_code(false),
-    })
+    /// Judges the cases of the case file at `path`.
+    fn file(&self, path: &Path) -> Result<CheckOutput, CheckError> {
+        Selection::require_root(self.root)?;
+        let mode = self.rule.context.mode();
+        cases::check_mode(mode)?;
+        let labeled = cases::load(path, mode)?;
+        let assembled =
+            cases::assemble(self.root, self.policy, &labeled).map_err(WorkspaceError::from)?;
+        cases::check_inputs(path, &labeled, &assembled)?;
+        let (items, groups) = cases::items(self.rule, self.model, &labeled, &assembled);
+        self.finish(&items, &groups)
+    }
+
+    /// Decides `items` and reports what they say about `groups`.
+    fn finish(&self, items: &[Item<'_>], groups: &[Group]) -> Result<CheckOutput, CheckError> {
+        confine::require_own_cache(self.root)?;
+        let client = DecisionClient::for_endpoint(&self.setup.endpoint);
+        let run = semantic::execute(self.root, &self.setup, &client, items, self.rounds);
+        let compared = rubric::compare(groups, items.len(), self.rounds, &run.scores);
+        let id = RuleId::Custom(self.rule.header.id.clone());
+        let repeat = match self.rounds {
+            Rounds::Once => None,
+            Rounds::Repeated(times) => Some(times),
+        };
+        let report = RubricReport::new(id, repeat, compared, run.report);
+        Ok(CheckOutput {
+            stdout: match self.format {
+                OutputFormat::Json => report.to_json()? + "\n",
+                OutputFormat::Text => report.to_text(),
+            },
+            exit: report.verdict().to_exit_code(false),
+        })
+    }
 }
 
 fn to_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
@@ -732,7 +819,7 @@ pub(crate) fn collect_findings(
             let items = context.items()?;
             confine::require_documents_inside(root, &items)?;
             confine::require_own_cache(root)?;
-            let run = semantic::execute(root, &tier3.setup, &tier3.client, &items);
+            let run = semantic::execute(root, &tier3.setup, &tier3.client, &items, Rounds::Once);
             let defective = items
                 .iter()
                 .zip(&run.scores)

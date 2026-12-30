@@ -1151,8 +1151,8 @@ fn rules_with_different_models_share_one_catalog_read_and_one_cap() {
 }
 
 #[test]
-fn rubric_labels_are_one_per_file_and_a_defect_settles_a_case() {
-    use crate::diagnostic::{RubricLabel, RubricObserved};
+fn rubric_labels_are_one_per_file() {
+    use crate::diagnostic::RubricLabel;
     use rubric::{check_diff_base, labels};
 
     let owned = |paths: &[&str]| {
@@ -1172,14 +1172,24 @@ fn rubric_labels_are_one_per_file_and_a_defect_settles_a_case() {
         labeled,
         [("a.md", clean), ("b.md", clean), ("c.md", defective)]
     );
-    assert_eq!(labels(&pass, &[]), Err(RubricError::MissingLabel));
+    assert_eq!(
+        labels(&pass, &[]),
+        Err(RubricError::MissingLabel { file: None })
+    );
     let twice = labels(&pass, &owned(&["docs/../a.md"])).expect_err("duplicate");
     assert_eq!(
         twice.to_string(),
         "case `a.md` is given more than once; label each file once"
     );
-    let outside = labels(&pass, &owned(&["../x.md"])).expect_err("outside the root");
-    assert!(matches!(outside, RubricError::InvalidCase { .. }));
+    // Every value that cannot be a case is in one error.
+    let several = labels(&pass, &owned(&["../x.md", "a.md", "/y.md"])).expect_err("unusable");
+    let several = several.to_string();
+    assert!(
+        several.starts_with("3 problems with the cases:\n  - invalid case `../x.md`: ")
+            && several.contains("\n  - case `a.md` is given more than once")
+            && several.contains("\n  - invalid case `/y.md`: "),
+        "{several}"
+    );
 
     let config = rule("tone", "") + &rule("change", "mode = 'diff'");
     let policy = crate::config::compile_for_test(&config).expect("config");
@@ -1199,40 +1209,97 @@ fn rubric_labels_are_one_per_file_and_a_defect_settles_a_case() {
     ] {
         assert_eq!(rubric::find_rule(&policy, id).map(|_| ()), Err(error));
     }
+}
 
-    // Three one-item cases with the run stopped after the second: the third is
-    // unfinished, not passed.
-    let model = ModelId::parse(FREE).expect("model");
-    let paths = ["a.md", "b.md", "c.md"].map(|path| RepoPath::parse(path).expect("path"));
-    let item = |file| context::Item {
-        rule: tone,
-        model: &model,
-        file,
-        also: None,
-        position: Position::Document,
-        subject: "document".to_owned(),
-        input: context::Input::Diff {
-            path: file,
-            comparison: "unstaged",
-            patch: "",
-        },
+#[test]
+fn rubric_cases_are_settled_by_a_defect_or_by_rounds_that_agree() {
+    use crate::diagnostic::{RubricLabel, RubricObserved, RubricSubject};
+    use RubricObserved::{Fail, Mixed, Pass, Unfinished};
+
+    // Items 0 and 2 belong to the first case and item 1 to the second.
+    let group = |name: &str, items: &[usize]| rubric::Group {
+        subject: RubricSubject::Name(name.to_owned()),
+        expected: RubricLabel::Pass,
+        items: items.to_vec(),
     };
-    let items: Vec<_> = paths.iter().map(item).collect();
-    let score = |value| Score::new(value).expect("score");
-    let compared = rubric::compare(&cases, &items, &[score(0.1), score(0.9)]);
-    let observed: Vec<_> = compared
-        .iter()
-        .map(|case| (case.observed, case.items, case.defects, case.max_score()))
-        .collect();
+    let groups = [group("two", &[0, 2]), group("one", &[1])];
+    let compared = |repeat: Option<u32>, scores: &[f64]| {
+        let score = |&value: &f64| Score::new(value).expect("score");
+        let scores: Vec<Score> = scores.iter().map(score).collect();
+        let rounds = rubric::rounds(repeat).expect("rounds");
+        let cases = rubric::compare(&groups, 3, rounds, &scores);
+        let [two, one] = [0, 1].map(|index| {
+            let case = &cases[index];
+            (case.observed, case.defects, case.scores.len(), case.spread)
+        });
+        [two, one]
+    };
+    // One round, stopped after the first and the second item, and finished.
     assert_eq!(
-        observed,
-        [
-            (RubricObserved::Pass, 1, 0, Some(score(0.1))),
-            (RubricObserved::Fail, 1, 1, Some(score(0.9))),
-            (RubricObserved::Unfinished, 1, 0, None),
-        ]
+        compared(None, &[0.1]),
+        [(Unfinished, 0, 1, None), (Unfinished, 0, 0, None)]
     );
-    assert_eq!(compared[2].scores, []);
+    assert_eq!(
+        compared(None, &[0.9, 0.1]),
+        [(Fail, 1, 1, None), (Pass, 0, 1, None)]
+    );
+    assert_eq!(
+        compared(None, &[0.1, 0.1, 0.1]),
+        [(Pass, 0, 2, None), (Pass, 0, 1, None)]
+    );
+
+    // Different items are never compared: the first case has a range of 0.4 and no spread.
+    assert_eq!(
+        compared(Some(2), &[0.4, 0.3, 0.0, 0.3, 0.4, 0.05]),
+        [(Pass, 0, 4, Some(0.1)), (Pass, 0, 2, Some(0.1))]
+    );
+    // Rounds that differ are final even when the run stops; agreement needs all of them.
+    assert_eq!(
+        compared(Some(3), &[0.1, 0.2, 0.2, 0.9, 0.2]),
+        [(Mixed, 1, 3, Some(0.8)), (Unfinished, 0, 2, Some(0.0))]
+    );
+    // A defective round is settled before all its items are, a clean one is not.
+    assert_eq!(
+        compared(Some(2), &[0.9, 0.9, 0.9, 0.9]),
+        [(Fail, 3, 3, Some(0.0)), (Unfinished, 1, 1, None)]
+    );
+    assert_eq!(
+        compared(Some(2), &[0.9, 0.9, 0.9, 0.1]),
+        [(Unfinished, 2, 3, Some(0.8)), (Unfinished, 1, 1, None)]
+    );
+    for few in [0, 1] {
+        assert_eq!(rubric::rounds(Some(few)), Err(RubricError::TooFewRounds));
+    }
+}
+
+fn owned(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|&path| path.to_owned()).collect()
+}
+
+/// Options of a run of `rule_id` with the free model.
+fn rubric_options(
+    tree: &TempTree,
+    rule_id: &str,
+    cases: crate::RubricCases,
+    server: &MockServer,
+) -> crate::RubricOptions {
+    crate::RubricOptions {
+        root: tree.path().to_path_buf(),
+        config: None,
+        rule: rule_id.to_owned(),
+        cases,
+        repeat: None,
+        model: Some(FREE.to_owned()),
+        max_cost: None,
+        endpoint: Some(server.origin()),
+        format: crate::OutputFormat::Json,
+    }
+}
+
+fn rubric_report(options: &crate::RubricOptions) -> (std::process::ExitCode, Value) {
+    let output = crate::run_rubric(options).expect("run_rubric");
+    let report: Value = serde_json::from_str(&output.stdout).expect("rubric JSON");
+    (output.exit, report)
 }
 
 fn run_rubric_json(
@@ -1242,21 +1309,12 @@ fn run_rubric_json(
     fail: &[&str],
     server: &MockServer,
 ) -> (std::process::ExitCode, Value) {
-    let options = crate::RubricOptions {
-        root: tree.path().to_path_buf(),
-        config: None,
-        rule: rule_id.to_owned(),
-        pass: pass.iter().map(|&path| path.to_owned()).collect(),
-        fail: fail.iter().map(|&path| path.to_owned()).collect(),
-        model: Some(FREE.to_owned()),
-        max_cost: None,
-        endpoint: Some(server.origin()),
+    let cases = crate::RubricCases::Documents {
+        pass: owned(pass),
+        fail: owned(fail),
         diff_base: None,
-        format: crate::OutputFormat::Json,
     };
-    let output = crate::run_rubric(&options).expect("run_rubric");
-    let report: Value = serde_json::from_str(&output.stdout).expect("rubric JSON");
-    (output.exit, report)
+    rubric_report(&rubric_options(tree, rule_id, cases, server))
 }
 
 fn observed_cases(report: &Value) -> Vec<(&str, &str, u64, u64)> {
@@ -1481,4 +1539,399 @@ fn rubric_settles_multi_item_cases_on_defect_or_full_completion() {
             },
         ])
     );
+}
+
+/// Writes `text` as the case file of `tree`.
+fn case_file(tree: &TempTree, text: &str) -> crate::RubricCases {
+    tree.write("cases.toml", text);
+    crate::RubricCases::File(tree.path().join("cases.toml"))
+}
+
+/// Request states a server received, in dispatch order.
+fn states(server: &MockServer) -> Vec<String> {
+    let requests = server.requests();
+    let bodies = requests.iter().filter_map(|request| {
+        let (head, body) = request.split_once("\r\n\r\n")?;
+        head.starts_with("POST ").then_some(body)
+    });
+    bodies
+        .map(|body| {
+            let post: Value = serde_json::from_str(body).expect("JSON body");
+            post["state"].as_str().expect("state").to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn a_diff_case_sends_what_a_check_of_the_same_commit_sends() {
+    let filler = "text\n".repeat(9);
+    let (old, new) = (
+        format!("# Top\n{filler}old\n{filler}## Next\n{filler}old\n"),
+        format!("# Top\n{filler}new\n{filler}## Next\n{filler}new\n"),
+    );
+    for attributes in ["", "*.md diff=markdown\n", "README.md diff=markdown\n"] {
+        let tree = TempTree::repo("rubric-diff-case");
+        tree.write(".gitattributes", attributes);
+        tree.write("doclint.toml", rule("change", "mode = 'diff'"));
+        tree.write("docs/README.md", &old);
+        tree.write("docs/b.md", "Same.\n");
+        tree.commit_all("base");
+        tree.git(&["tag", "base"]);
+        tree.write("docs/README.md", &new);
+        tree.write("docs/b.md", "Other.\n");
+        tree.commit_all("change");
+        let answers = || server([0.1, 0.9, 0.1].map(|noul| answer(noul, None)).into());
+
+        let committed = answers();
+        let documents = crate::RubricCases::Documents {
+            pass: owned(&["docs/b.md"]),
+            fail: owned(&["docs/README.md"]),
+            diff_base: Some("base".to_owned()),
+        };
+        let (_, report) = rubric_report(&rubric_options(&tree, "change", documents, &committed));
+        assert_eq!(report["verdict"], "pass");
+        std::fs::remove_dir_all(tree.path().join(".doclint")).expect("cold cache");
+
+        let labeled = answers();
+        // `gone/` does not exist and the rule never sees it: a path is only text.
+        let file = case_file(
+            &tree,
+            &format!(
+                "[[cases]]\nname = 'z'\nexpect = 'fail'\npath = 'docs/README.md'\n\
+                 old = '''\n{old}'''\nnew = '''\n{new}'''\n\
+                 [[cases]]\nname = 'a'\nexpect = 'pass'\npath = 'docs/b.md'\n\
+                 old = \"Same.\\n\"\nnew = \"Other.\\n\"\n"
+            ),
+        );
+        let options = rubric_options(&tree, "change", file, &labeled);
+        let (exit, report) = rubric_report(&options);
+        assert_eq!(states(&labeled), states(&committed));
+        assert_eq!(states(&labeled).len(), 3);
+        assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        // File order, and a defective hunk settles its case.
+        assert_eq!(
+            report["cases"],
+            json!([
+                {
+                    "name": "z", "expected": "fail", "observed": "fail",
+                    "items": 2, "defects": 1, "max_score": 0.9, "min_score": 0.1,
+                    "scores": [0.1, 0.9]
+                },
+                {
+                    "name": "a", "expected": "pass", "observed": "pass",
+                    "items": 1, "defects": 0, "max_score": 0.1, "min_score": 0.1,
+                    "scores": [0.1]
+                },
+            ])
+        );
+
+        // Without `--repeat` the decisions are cached like those of a check.
+        let (_, again) = rubric_report(&options);
+        assert_eq!(again["semantic"]["cost"]["replayed"], 3);
+        assert_eq!(states(&labeled).len(), 3);
+    }
+}
+
+#[test]
+fn a_linked_pair_case_sends_what_a_check_of_the_same_documents_sends() {
+    let source = "<!-- doclint-disable-next-line LNK001 -- checked by hand -->\n\
+                  See the [spec](spec.md). Requests time out after 30 s.\n";
+    let linked = "---\ntitle: Spec\n---\nRequests time out after 60 s.\n";
+    let tree = TempTree::new("rubric-pair-case");
+    tree.write("doclint.toml", rule("pairs", "mode = 'linked_pair'"));
+    tree.write("guide.md", source);
+    tree.write("ok.md", "[spec](spec.md)\n");
+    tree.write("spec.md", linked);
+    let answers = || server(vec![answer(0.9, None), answer(0.1, None)]);
+    let checked = answers();
+    let (_, report) = run_rubric_json(&tree, "pairs", &["ok.md"], &["guide.md"], &checked);
+    assert_eq!(report["verdict"], "pass");
+    std::fs::remove_dir_all(tree.path().join(".doclint")).expect("cold cache");
+
+    let labeled = answers();
+    let case = |name: &str, expect: &str, path: &str, text: &str| {
+        format!(
+            "[[cases]]\nname = '{name}'\nexpect = '{expect}'\n\
+             [cases.source]\npath = '{path}'\ntext = '''\n{text}'''\n\
+             [cases.linked]\npath = 'spec.md'\ntext = '''\n{linked}'''\n"
+        )
+    };
+    let text = case("differ", "fail", "guide.md", source)
+        + &case("agree", "pass", "ok.md", "[spec](spec.md)\n");
+    let file = case_file(&tree, &text);
+    let (_, report) = rubric_report(&rubric_options(&tree, "pairs", file, &labeled));
+    assert_eq!(report["verdict"], "pass");
+    assert_eq!(states(&labeled), states(&checked));
+    assert!(!states(&labeled)[0].contains("doclint-disable"));
+}
+
+#[test]
+fn one_error_names_every_unusable_case_and_nothing_is_sent() {
+    let tree = TempTree::new("rubric-unusable");
+    let config = rule("tone", "files = ['docs/**']")
+        + &rule("change", "mode = 'diff'")
+        + &rule("pairs", "mode = 'linked_pair'");
+    tree.write("doclint.toml", config);
+    tree.write("docs/good.md", "Fine.\n");
+    tree.write("docs/link.md", "[good](good.md)\n");
+    tree.write("other.md", "Fine.\n");
+    let idle = server(Vec::new());
+    let refused = |rule_id: &str, cases: crate::RubricCases| {
+        let options = rubric_options(&tree, rule_id, cases, &idle);
+        crate::run_rubric(&options)
+            .expect_err("unusable cases")
+            .to_string()
+    };
+    let documents = |pass: &[&str], fail: &[&str]| crate::RubricCases::Documents {
+        pass: owned(pass),
+        fail: owned(fail),
+        diff_base: None,
+    };
+
+    // Two missing files and one the rule does not cover, by path.
+    let message = refused(
+        "tone",
+        documents(&["docs/good.md", "z.md"], &["a.md", "other.md"]),
+    );
+    let lines: Vec<&str> = message.lines().collect();
+    assert_eq!(lines.len(), 4, "{message}");
+    assert_eq!(lines[0], "3 problems with the cases:");
+    assert!(lines[1].starts_with("  - case `a.md` is not a lint target"));
+    assert!(lines[2].starts_with("  - the rule does not apply to case `other.md`"));
+    assert!(lines[3].starts_with("  - case `z.md` is not a lint target"));
+    // A usable case is still assembled, so an empty one is in the same error.
+    let message = refused(
+        "pairs",
+        documents(&["docs/good.md"], &["docs/link.md", "a.md"]),
+    );
+    assert!(
+        message.contains("\n  - case `a.md` is not a lint target")
+            && message.contains("\n  - case `docs/good.md` gives a `linked_pair` rule nothing"),
+        "{message}"
+    );
+    // Rejected cases are named even when one of them could not be read.
+    tree.write("binary.md", [0xff_u8]);
+    let message = refused("tone", documents(&["binary.md"], &["gone.md"]));
+    assert!(
+        message.starts_with("2 problems with the cases:")
+            && message.contains("\n  - the rule does not apply to case `binary.md`")
+            && message.contains("\n  - case `gone.md` is not a lint target"),
+        "{message}"
+    );
+    // Without a case left, nothing is selected, not the whole tree.
+    let policy = CompiledPolicy::load(tree.path(), None).expect("config");
+    let mut cases = rubric::labels(&owned(&["y.md"]), &owned(&["z.md"])).expect("labels");
+    let mut problems = rubric::Problems::new();
+    let selected = rubric::select(tree.path(), &policy, None, &mut cases, &mut problems);
+    assert!(selected.expect("selection").is_none());
+    assert_eq!((cases.len(), problems.len()), (0, 2));
+
+    let change = |name: &str, old: &str, new: &str| {
+        format!(
+            "[[cases]]\nname = '{name}'\nexpect = 'pass'\npath = 'a.md'\n\
+             old = '{old}'\nnew = '{new}'\n"
+        )
+    };
+    let usable = change("one", "a", "b") + &change("two", "a", "c").replace("pass", "fail");
+    let text = usable.clone() + &change("same", "a", "a") + &change("void", "", "");
+    let message = refused("change", case_file(&tree, &text));
+    assert!(message.starts_with("invalid case file `"), "{message}");
+    for needle in [
+        "cases.toml`: 2 problems with the cases:",
+        "\n  - case `same`: Git finds no changed line",
+        "\n  - case `void`: Git finds no changed line",
+    ] {
+        assert!(message.contains(needle), "{needle}: {message}");
+    }
+    let blank = "[[cases]]\nname = 'blank'\nexpect = 'pass'\n\
+                 source = { path = 'a.md', text = \" \\n\" }\n\
+                 linked = { path = 'b.md', text = '' }\n";
+    let text = blank.to_owned() + &blank.replace("blank", "too").replace("pass", "fail");
+    let message = refused("pairs", case_file(&tree, &text));
+    for needle in [
+        "4 problems",
+        "case `blank`: `source.text` is",
+        "case `too`: `linked.text` is",
+    ] {
+        assert!(message.contains(needle), "{needle}: {message}");
+    }
+
+    // Shape problems come first, one line each, and a nameless case goes by its number.
+    let shapes = change("one", "a", "b")
+        + &change("one", "a", "b")
+        + "[[cases]]\nexpect = 'fail'\npath = '../a.md'\nold = ''\n\
+           source = { path = 'a.md', text = '' }\n"
+        + &change(" ", "a", "b");
+    let message = refused("change", case_file(&tree, &shapes));
+    let lines: Vec<&str> = message.lines().skip(1).collect();
+    assert_eq!(lines.len(), 6, "{message}");
+    for (line, start) in lines.iter().zip([
+        "  - case `one`: an earlier case has the same `name`",
+        "  - case 3: `name` is missing",
+        "  - case 3: `source` does not belong in a case of a `diff` rule",
+        "  - case 3: invalid `path`: ",
+        "  - case 3: `new` is missing",
+        "  - case 4: `name` must be one line of text",
+    ]) {
+        assert!(line.starts_with(start), "{start}: {message}");
+    }
+
+    for (rule_id, text, needle) in [
+        ("change", "[[cases]\n", "TOML parse error at line 1"),
+        ("change", "[[cases]]\nnote = 'x'\n", "unknown field `note`"),
+        (
+            "change",
+            "[[cases]]\nexpect = 'no'\n",
+            "unknown variant `no`",
+        ),
+        ("change", "[[cases]]\nname = 1\n", "invalid type: integer"),
+        ("change", "", "at least one case with `expect = \"pass\"`"),
+        (
+            "change",
+            &change("one", "a", "b"),
+            "and one with `expect = \"fail\"`",
+        ),
+        ("tone", &usable, "this rule has mode `doc`"),
+    ] {
+        let message = refused(rule_id, case_file(&tree, text));
+        assert!(message.contains(needle), "{needle}: {message}");
+    }
+    let missing = crate::RubricCases::File(tree.path().join("gone.toml"));
+    let message = refused("change", missing);
+    assert!(
+        message.contains("gone.toml`: the file cannot be read"),
+        "{message}"
+    );
+
+    assert_eq!(idle.requests().len(), 0);
+    assert!(!tree.path().join(".doclint").exists());
+}
+
+#[test]
+fn repeated_rounds_bypass_the_cache_and_show_the_spread() {
+    use std::process::ExitCode;
+
+    let (tree, config) = documents("rubric-repeat", 2);
+    tree.write("doclint.toml", config);
+    let cases = || crate::RubricCases::Documents {
+        pass: owned(&["d1.md"]),
+        fail: owned(&["d2.md"]),
+        diff_base: None,
+    };
+    let run = |repeat, cap: Option<&str>, server: &MockServer| {
+        rubric_report(&crate::RubricOptions {
+            repeat: Some(repeat),
+            model: Some(cap.map_or(FREE, |_| PAID).to_owned()),
+            max_cost: cap.map(str::to_owned),
+            ..rubric_options(&tree, "tone", cases(), server)
+        })
+    };
+    let answers = |nouls: &[f64]| server(nouls.iter().map(|&noul| answer(noul, None)).collect());
+
+    // Round by round. The cold run leaves no cache behind.
+    let agreeing = answers(&[0.1, 0.9, 0.3, 0.8, 0.2, 0.95]);
+    let (exit, report) = run(3, None, &agreeing);
+    assert_eq!(exit, ExitCode::SUCCESS);
+    assert_eq!(report["repeat"], 3);
+    assert_eq!(report["semantic"]["cost"]["fresh"], 6);
+    assert_eq!(
+        report["cases"][0],
+        json!({
+            "path": "d1.md", "expected": "pass", "observed": "pass",
+            "items": 1, "defects": 0, "max_score": 0.3, "min_score": 0.1,
+            "scores": [0.1, 0.3, 0.2], "spread": 0.2
+        })
+    );
+    assert_eq!(report["cases"][1]["defects"], 3);
+    let sent = states(&agreeing);
+    assert_eq!((&sent[..2], &sent[..2]), (&sent[2..4], &sent[4..]));
+    assert!(sent[0].contains("d1.md") && sent[1].contains("d2.md"));
+    assert!(!tree.path().join(".doclint").exists());
+
+    // Decisions already cached are neither replayed nor replaced.
+    // One server for both runs, because its origin is part of the replay key.
+    let once = [answer(0.1, None), answer(0.9, None), Reply::json(CATALOG)];
+    let repeated = [0.6, 0.9, 0.4, 0.9].map(|noul| answer(noul, None));
+    let mixed = server(once.into_iter().chain(repeated).collect());
+    let (exit, _) = rubric_report(&rubric_options(&tree, "tone", cases(), &mixed));
+    assert_eq!(exit, ExitCode::SUCCESS);
+    let cache = std::fs::read(tree.path().join(CACHE_FILE)).expect("cache");
+    let (exit, report) = run(2, None, &mixed);
+    assert_eq!(exit, ExitCode::from(1));
+    assert_eq!(report["cases"][0]["observed"], "mixed");
+    assert_eq!(report["mismatched"], 1);
+    assert_eq!(report["semantic"]["cost"]["fresh"], 4);
+    assert_eq!(states(&mixed).len(), 6);
+    let same = std::fs::read(tree.path().join(CACHE_FILE)).expect("cache");
+    assert_eq!(same, cache);
+
+    // A stop in round 2: a case that already differs is final, the other is not settled.
+    let stopped = server(vec![
+        answer(0.1, None),
+        answer(0.9, None),
+        answer(0.7, None),
+        Reply::Disconnect,
+    ]);
+    let (exit, report) = run(3, None, &stopped);
+    assert_eq!(
+        exit,
+        ExitCode::from(crate::diagnostic::EXIT_CODE_INCOMPLETE)
+    );
+    let observed = observed_cases(&report);
+    assert_eq!(
+        observed,
+        [("d1.md", "mixed", 1, 1), ("d2.md", "unfinished", 1, 1)]
+    );
+    assert_eq!(report["cases"][1].get("spread"), None);
+    assert_eq!(report["semantic"]["remaining_items"], 3);
+
+    // One request reserves 0.0031 and settles 0.000112, so this cap covers three of four.
+    let capped = answers(&[0.1, 0.9, 0.1]);
+    let (exit, report) = run(2, Some("0.0034"), &capped);
+    assert_eq!(
+        exit,
+        ExitCode::from(crate::diagnostic::EXIT_CODE_INCOMPLETE)
+    );
+    assert_eq!(report["semantic"]["reason"], "budget_exhausted");
+    assert_eq!(report["semantic"]["cost"]["fresh"], 3);
+    assert_eq!(states(&capped).len(), 3);
+}
+
+#[test]
+fn a_case_file_run_needs_an_existing_root() {
+    let tree = TempTree::new("rubric-case-root");
+    tree.write("shared.toml", rule("pairs", "mode = 'linked_pair'"));
+    let case = "[[cases]]\nname = 'one'\nexpect = 'pass'\n\
+                source = { path = 'a.md', text = 'A' }\nlinked = { path = 'b.md', text = 'B' }\n";
+    let text = case.to_owned() + &case.replace("one", "two").replace("pass", "fail");
+    let idle = server(Vec::new());
+    let options = crate::RubricOptions {
+        root: tree.path().join("gone"),
+        config: Some(tree.path().join("shared.toml")),
+        ..rubric_options(&tree, "pairs", case_file(&tree, &text), &idle)
+    };
+    let error = crate::run_rubric(&options).expect_err("missing root");
+    assert!(error.to_string().starts_with("cannot lint `"), "{error}");
+    assert_eq!(idle.requests().len(), 0);
+    assert!(!tree.path().join("gone").exists());
+}
+
+#[test]
+fn a_stopped_case_file_run_names_the_failed_case() {
+    let tree = TempTree::new("rubric-case-stop");
+    tree.write("doclint.toml", rule("change", "mode = 'diff'"));
+    let text = "[[cases]]\nname = 'first try'\nexpect = 'pass'\npath = 'a.md'\n\
+                old = 'a'\nnew = 'b'\n[[cases]]\nname = 'second try'\nexpect = 'fail'\n\
+                path = 'a.md'\nold = 'a'\nnew = 'c'\n";
+    let cut = server(vec![answer(0.1, None), Reply::Disconnect]);
+    let file = case_file(&tree, text);
+    let (_, report) = rubric_report(&rubric_options(&tree, "change", file, &cut));
+    assert_eq!(
+        report["semantic"]["failed_item"],
+        json!({ "rule": "change", "file": "a.md", "mode": "diff", "subject": "second try" })
+    );
+    // Neither a name nor a label is part of a request.
+    for request in cut.requests() {
+        assert!(!request.contains("try") && !request.contains("expect"));
+    }
 }

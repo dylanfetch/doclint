@@ -336,6 +336,8 @@ pub struct PathRefsRule {
     pub ignore_paths: GlobList,
     /// Fence info-string flags whose code blocks are scanned for paths too.
     pub fenced_flags: BTreeSet<String>,
+    /// Also check the files that the words of an inline command name.
+    pub inline_commands: bool,
 }
 
 impl PathRefsRule {
@@ -373,6 +375,7 @@ impl PathRefsRule {
             doc_relative: raw.doc_relative,
             ignore_paths: GlobList::compile(&raw.ignore_paths, &format!("{context}.ignore_paths"))?,
             fenced_flags,
+            inline_commands: raw.inline_commands,
         })
     }
 }
@@ -993,12 +996,13 @@ mod tests {
     fn path_refs_registry_and_generated_rules_compile_their_matchers() {
         let CustomRule::PathRefs(refs) = only_rule(
             "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\nfenced_flags = ['tree']\n\
-             doc_relative = true\nignore_paths = ['./ops/**']\n\
+             doc_relative = true\ninline_commands = true\nignore_paths = ['./ops/**']\n\
              [rules.path_refs.prefix_roots]\n'@app/' = 'packages/app/src'\n'@app/ui/' = './packages/ui/'",
         ) else {
             panic!("expected a path_refs rule");
         };
         assert!(refs.check_dirs && refs.fenced_flags.contains("tree"));
+        assert!(refs.inline_commands);
         assert!(refs.doc_relative && refs.ignore_paths.is_match_str("ops/run.json"));
         let roots: Vec<(&str, &str)> = refs
             .prefix_roots

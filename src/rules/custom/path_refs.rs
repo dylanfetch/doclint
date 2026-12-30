@@ -23,7 +23,7 @@ use crate::rules::{BuiltinRule, DocContext};
 use crate::workspace::LoadedDocs;
 use crate::workspace::{LinkOrigin, PathIndex, PathKind, RepoTarget, WorkspaceError};
 use mapping::Mappings;
-use words::{CommandWord, command_words};
+use words::{CommandWord, command_words, inline_words};
 
 mod mapping;
 mod words;
@@ -82,9 +82,10 @@ struct NamedPath {
 }
 
 /// The first directory of `path` from the lint root, and from the directory of the document
-/// `file` when the path may also start there.
+/// `file` when the path may also start there. A leading `./` names none.
 fn first_dirs(path: &str, file: &RepoPath, doc_relative: bool) -> Vec<RepoPath> {
-    let first = path.split('/').next().unwrap_or_default();
+    let first = path.trim_start_matches("./").split('/').next();
+    let first = first.unwrap_or_default();
     let beside = doc_relative.then(|| file.resolve_relative(first).ok());
     let from_root = RepoPath::parse(first).ok().into_iter();
     from_root.chain(beside.flatten()).collect()
@@ -117,7 +118,7 @@ impl Spelling {
     }
 }
 
-/// What a code span or fence word refers to, when it is spelled like a repository path.
+/// What a code span or a word of a command refers to, when it is spelled like a repository path.
 enum Reference<'a> {
     /// A path inside the lint root.
     Path(NamedPath),
@@ -127,7 +128,7 @@ enum Reference<'a> {
 
 /// One reference of a document, before `ignore_paths` applies.
 struct Written<'a> {
-    /// Byte offset of the code span or fence word.
+    /// Byte offset of the code span, or of the word in a fence or an inline command.
     offset: usize,
     /// See [`Site::written`].
     text: &'a str,
@@ -141,18 +142,32 @@ fn exemptible(written: &str) -> &str {
 
 /// The path references of one document, exempted ones included: its inline code spans,
 /// plus the words of fenced blocks whose info string carries one of the rule's
-/// `fenced_flags`.
+/// `fenced_flags`, and with `inline_commands` the words of each span that is no reference
+/// as a whole.
 fn references<'a>(ctx: &DocContext<'a>, rule: &'a PathRefsRule) -> Vec<Written<'a>> {
     let (source, parsed) = (ctx.doc.source.as_str(), &ctx.doc.parsed);
     let labels = LinkLabels::new(ctx);
-    let spans = parsed.inline_code.iter();
-    let mut words: Vec<CommandWord<'a>> = spans
-        .map(|span| CommandWord {
-            offset: span.bytes.start,
-            text: span.slice(source).trim_matches('`').trim(),
-            maybe_package: false,
-        })
-        .collect();
+    let mut words: Vec<CommandWord<'a>> = Vec::new();
+    for span in &parsed.inline_code {
+        let (start, slice) = (span.bytes.start, span.slice(source));
+        let whole = CommandWord {
+            offset: start,
+            text: slice.trim_matches('`').trim(),
+            needs_first_dir: false,
+        };
+        let is_reference =
+            || classify(without_location(whole.text, rule), ctx.path, rule).is_some();
+        if !rule.inline_commands || is_reference() {
+            words.push(whole);
+            continue;
+        }
+        let ticks = slice.len() - slice.trim_start_matches('`').len();
+        let command = slice.trim_matches('`');
+        words.extend(inline_words(command, rule).map(|word| CommandWord {
+            offset: start + ticks + word.offset,
+            ..word
+        }));
+    }
     for block in &parsed.code_blocks {
         let CodeBlockKind::Fenced { info, closed } = &block.kind else {
             continue;
@@ -186,7 +201,7 @@ fn references<'a>(ctx: &DocContext<'a>, rule: &'a PathRefsRule) -> Vec<Written<'
         let text = without_location(word.text, rule);
         let mut reference = classify(text, ctx.path, rule)?;
         if let Reference::Path(path) = &mut reference
-            && word.maybe_package
+            && word.needs_first_dir
         {
             // As written: a shorthand must not make a path of a package, or hide one.
             path.first_dirs = Some(first_dirs(text, ctx.path, rule.doc_relative));

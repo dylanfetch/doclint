@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::{Report, finding, prose_lines, relative_link, source_files};
+use super::{Report, finding, prose_lines, source_files};
 use crate::config::GeneratedRule;
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
 use crate::rules::DocContext;
@@ -125,7 +125,7 @@ pub(super) fn check(
     for source in source_files(ctx.index, |file| sources.is_match(file), ctx.path)? {
         if !linked.contains(source) {
             let message = format!("generated section does not link `{source}`");
-            let link = relative_link(ctx.path, source);
+            let link = source.path_from(ctx.path);
             let remedy = format!("regenerate the section, or add a link to `{link}` inside it");
             report(at(marker), Some(source), message, remedy);
         }

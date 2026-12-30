@@ -29,6 +29,14 @@ pub(crate) struct Document<'a> {
     content: &'a str,
 }
 
+impl<'a> Document<'a> {
+    /// The document at `path`; `content` must have its valid inline exceptions blanked, as
+    /// `LoadedDoc::source` has.
+    pub(crate) const fn new(path: &'a RepoPath, content: &'a str) -> Self {
+        Self { path, content }
+    }
+}
+
 /// Typed model input of one item. Its JSON form, tagged with the mode, is the request state.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -357,7 +365,7 @@ impl<'a> Context<'a> {
             input,
         };
         let content = doc.source.as_str();
-        let document = Document { path, content };
+        let document = Document::new(path, content);
         match &rule.context {
             SemanticContext::Doc => {
                 let input = Input::Doc { document };
@@ -392,10 +400,7 @@ impl<'a> Context<'a> {
                     let Some(linked) = self.docs.get(peer.peer) else {
                         continue;
                     };
-                    let linked = Document {
-                        path: peer.peer,
-                        content: &linked.source,
-                    };
+                    let linked = Document::new(peer.peer, &linked.source);
                     items.push(match peer.unit {
                         None => item(
                             peer.link.position(),
@@ -452,7 +457,7 @@ impl<'a> Context<'a> {
                 groups
                     .entry(entity)
                     .or_default()
-                    .push(Document { path, content });
+                    .push(Document::new(path, content));
             }
         }
         let mut pairs = Vec::new();

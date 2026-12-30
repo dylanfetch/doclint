@@ -146,6 +146,20 @@ struct Gathered {
 }
 
 impl Selection {
+    /// Fails unless `root` is an existing directory. Selecting checks this itself; a run
+    /// that selects nothing must call it before it sends or writes anything.
+    #[cfg(feature = "native")]
+    pub(crate) fn require_root(root: &Path) -> Result<(), WorkspaceError> {
+        let is_dir = fs::metadata(root).and_then(|metadata| {
+            let found = metadata.is_dir().then_some(());
+            found.ok_or_else(|| io::ErrorKind::NotADirectory.into())
+        });
+        is_dir.map_err(|source| WorkspaceError::Root {
+            root: root.to_path_buf(),
+            source,
+        })
+    }
+
     /// Walks `root` and applies `request`, asking Git for changed paths when a diff base is set.
     #[cfg(feature = "native")]
     pub fn select(
@@ -610,9 +624,7 @@ impl WalkRoots {
             root: root.to_path_buf(),
             source,
         };
-        if !fs::metadata(root).map_err(root_error)?.is_dir() {
-            return Err(root_error(io::ErrorKind::NotADirectory.into()));
-        }
+        Selection::require_root(root)?;
         if !settings.respect_gitignore {
             return Ok(Self {
                 walk_root: root.to_path_buf(),

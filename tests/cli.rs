@@ -297,6 +297,10 @@ fn rules_reports_effective_state_and_rejects_bad_configs() {
     }
     assert!(zero_config.contains("Duplicate heading ID or reserved layout ID collision"));
     assert!(zero_config.contains("LNK001  tier2  error    on "));
+    for id in ["LNK005", "LNK006"] {
+        let off = format!("{id}  tier2  error    off (opt-in; add it to select)");
+        assert!(zero_config.contains(&off), "{zero_config}");
+    }
     assert!(zero_config.contains("scheme:// link outside settings.external_schemes"));
     assert!(zero_config.contains(
         "file:// link below no settings.file_url_roots mount and no settings.ignore_unmounted_file_urls prefix"
@@ -1046,6 +1050,54 @@ fn a_semantic_rule_that_does_not_run_never_needs_every_file() {
     assert_untouched(&listener);
 }
 
+#[cfg(all(unix, feature = "semantic"))]
+#[test]
+fn lint_rubric_needs_every_file_only_when_a_check_would() {
+    let rules = "\n[[rules.semantic]]\nid = 'whole'\ncriteria = { true = 'Bad.', false = 'Good.' }\n\
+         [[rules.semantic]]\nid = 'hunk'\nmode = 'diff'\ncriteria = { true = 'Bad.', false = 'Good.' }\n";
+    let registry =
+        "\n[[rules.registry]]\nid = 'r'\nindex = 'docs/a.md'\nsource_glob = 'locked/*.md'\n";
+    let calibrate = |dir: &Path, origin: &str, extra: &[&str]| {
+        let args = ["lint-rubric", "--model", "local/free", "--max-cost", "0"];
+        let args = [&args[..], &["--endpoint", origin], extra].concat();
+        while_locked(dir, || doclint(dir, &args))
+    };
+    let whole = [
+        "--rule",
+        "whole",
+        "--pass",
+        "docs/a.md",
+        "--fail",
+        "docs/b.md",
+    ];
+    let hunk = ["--rule", "hunk", "--diff-base", "HEAD"];
+    let hunk = [&hunk[..], &["--pass", "docs/b.md", "--fail", "docs/c.md"]].concat();
+    let answers = || vec![Reply::json(DECIDERS), verdict("0.1"), verdict("0.9")];
+    let server = MockServer::start(answers());
+
+    let dir = narrow_repo("narrow-rubric", rules);
+    fs::write(dir.join("docs/b.md"), "Bad.\n").expect("write document");
+    let Some(calibrated) = calibrate(&dir, &server.origin(), &whole) else {
+        return;
+    };
+    report(&calibrated, 0);
+    let sent = server.requests().len();
+    // A wikilink of a case needs the list, before anything is sent.
+    fs::write(dir.join("docs/b.md"), "[[a]]\n").expect("write document");
+    let err = failure(&calibrate(&dir, &server.origin(), &whole).expect("locked"));
+    assert!(err.contains("cannot walk the lint root"), "{err}");
+    assert_eq!(server.requests().len(), sent);
+
+    // A registry rule whose index is no case plays no part, also under a diff base.
+    let dir = narrow_repo("narrow-rubric-registry", &format!("{rules}{registry}"));
+    for (file, text) in [("docs/b.md", "New.\n"), ("docs/c.md", "Newer.\n")] {
+        fs::write(dir.join(file), text).expect("write document");
+    }
+    let server = MockServer::start(answers());
+    let calibrated = calibrate(&dir, &server.origin(), &hunk).expect("locked");
+    report(&calibrated, 0);
+}
+
 /// Runs `check --diff-base HEAD` with one more `flag`.
 #[cfg(all(unix, feature = "semantic"))]
 fn check_at_diff(dir: &Path, flag: &str) -> Output {
@@ -1429,11 +1481,9 @@ fn check_lists_and_explains_without_linting() {
         explained["kinds"][1]["paths"],
         serde_json::json!(["binary.md", "notes.md"])
     );
-    let frozen = &explained["rules"].as_array().expect("rules")[16];
-    assert_eq!(
-        (&frozen["id"], &frozen["execution"]),
-        (&"FRZ001".into(), &"needs_diff_base".into())
-    );
+    let mut rules = explained["rules"].as_array().expect("rules").iter();
+    let frozen = rules.find(|rule| rule["id"] == "FRZ001").expect("FRZ001");
+    assert_eq!(frozen["execution"], "needs_diff_base");
 }
 
 #[test]
@@ -3068,6 +3118,103 @@ fn lint_rubric_compares_labels_with_what_the_rule_decides() {
         "{unfinished}"
     );
     assert_eq!(server.requests().len(), 4);
+}
+
+#[cfg(feature = "semantic")]
+#[test]
+fn lint_rubric_judges_a_case_file_in_repeated_rounds() {
+    let dir = semantic_dir("rubric-cases", TONE_RULE);
+    let below = dir.join("rubrics");
+    let temp = dir.join("tmp");
+    fs::create_dir(&below).expect("create directory");
+    fs::create_dir(&temp).expect("create directory");
+    let case = |name: &str, expect: &str, new: &str| {
+        format!(
+            "[[cases]]\nname = '{name}'\nexpect = '{expect}'\npath = 'docs/cli.md'\n\
+             old = ''\nnew = '{new}'\n"
+        )
+    };
+    let text = case("plain note", "pass", "One.") + &case("borderline note", "fail", "Two.");
+    fs::write(below.join("churn.toml"), text).expect("write cases");
+    let answers = ["0.1", "0.52", "0.1", "0.27", "0.1", "0.3"].map(verdict);
+    let catalog = [Reply::json(DECIDERS)];
+    let server = MockServer::start(catalog.into_iter().chain(answers).collect());
+    let origin = server.origin();
+    // The case file is found from the working directory, not from ROOT.
+    let run = |extra: &[&str]| {
+        let args = ["lint-rubric", "..", "--rule", "churn", "--model"];
+        Command::new(env!("CARGO_BIN_EXE_doclint"))
+            .args([&args[..], &["local/free", "--endpoint", &origin], extra].concat())
+            .current_dir(&below)
+            .env("TMPDIR", &temp)
+            .output()
+            .expect("run doclint")
+    };
+
+    let text = report(&run(&["--cases", "churn.toml", "--repeat", "3"]), 1);
+    assert_eq!(
+        text,
+        format!(
+            "match       plain note: expected pass, observed pass (0 of 3 decision(s) \
+             defective; max score 0.1, min 0.1, spread 0)\n\
+             MISMATCH    borderline note: expected fail, observed mixed (1 of 3 decision(s) \
+             defective; max score 0.52, min 0.27, spread 0.25)\n\
+             semantic: complete\nsemantic cost: 6 fresh, 0 replayed; {FREE_COST}reported 0 \
+             USD, 6 response(s) reported no cost)\n\
+             verdict: fail (rule `churn`: 1 matched, 1 mismatched, 0 unfinished)\n"
+        )
+    );
+    assert_eq!(server.requests().len(), 7);
+
+    for (args, needle) in [
+        (
+            &["--cases", "churn.toml", "--repeat", "1"][..],
+            "invalid `--repeat`",
+        ),
+        (
+            &["--cases", "churn.toml", "--pass", "good.md"],
+            "cannot be used with",
+        ),
+        (
+            &["--cases", "churn.toml", "--diff-base", "HEAD"],
+            "cannot be used with",
+        ),
+        (&["--repeat", "2"], "required arguments were not provided"),
+        (&["--cases", "../churn.toml"], "the file cannot be read"),
+    ] {
+        let err = failure(&run(args));
+        assert!(err.contains(needle), "{args:?} → {err}");
+    }
+    let config = dir.join("doclint.toml");
+    let config = config.to_str().expect("UTF-8 path");
+    let gone = [
+        "lint-rubric",
+        "gone",
+        "--rule",
+        "churn",
+        "--model",
+        "local/free",
+    ];
+    let cases = [
+        "--config",
+        config,
+        "--cases",
+        "churn.toml",
+        "--endpoint",
+        &origin,
+    ];
+    let err = failure(&doclint(&below, &[gone, cases].concat()));
+    assert!(err.contains("cannot lint `gone`"), "{err}");
+    assert!(!below.join("gone").exists());
+    // Git fails after the texts were written; they are gone all the same.
+    git(&dir, &["init", "--quiet"]);
+    fs::write(dir.join(".git/config"), "[broken\n").expect("break the repository");
+    let err = failure(&run(&["--cases", "churn.toml"]));
+    assert!(err.contains("--no-index"), "{err}");
+    #[cfg(unix)]
+    assert_eq!(fs::read_dir(&temp).expect("list").count(), 0);
+    assert!(!dir.join(".doclint").exists());
+    assert_eq!(server.requests().len(), 7);
 }
 
 /// Runs `doclint` with isolated user config directories (`XDG_CONFIG_HOME`, `HOME`,

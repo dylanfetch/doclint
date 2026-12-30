@@ -48,8 +48,8 @@ pub(crate) use index::directories_of;
 pub use index::{PathIndex, PathKind};
 pub(crate) use inventory::{Inventory, Listing};
 pub use links::{
-    FileLocation, FileUrl, InvalidTarget, LinkOccurrence, LinkOrigin, LinkOutcome, OccurrenceKind,
-    RepoTarget,
+    FileLocation, FileUrl, InvalidTarget, LinkBase, LinkOccurrence, LinkOrigin, LinkOutcome,
+    OccurrenceKind, RepoTarget,
 };
 #[cfg(feature = "native")]
 pub use selection::SelectionRequest;

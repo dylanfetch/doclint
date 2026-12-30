@@ -107,6 +107,7 @@ fn show(outcome: &LinkOutcome) -> String {
         LinkOutcome::MalformedUrl => "malformed URL".to_owned(),
         LinkOutcome::Invalid(invalid) => format!("invalid {invalid:?}"),
         LinkOutcome::External { scheme } => format!("external {scheme}"),
+        LinkOutcome::SchemeRelative => "scheme-relative".to_owned(),
         LinkOutcome::UnknownScheme { scheme } => format!("unknown scheme {scheme}"),
         LinkOutcome::FileUrl { url, fragment } => {
             let location = match &url.location {
@@ -241,7 +242,7 @@ fn stray_delimiters_are_only_detected_immediately_before_a_leading_url() {
             "dir/(https://example.org) => missing dir/(https:/example.org)",
             "a.md?q=]https://example.org => file a.md",
             "#]https://example.org => file a.md #]https://example.org",
-            "//example.org/path => external ",
+            "//example.org/path => scheme-relative",
             "(notes).md => missing (notes).md",
         ]
     );
@@ -862,7 +863,7 @@ fn standard_links_resolve_once_into_typed_outcomes() {
             "user@example.com => external mailto",
             // A URL of an undeclared scheme is never read as the path `docs/obsidian:/open`.
             "obsidian://open?vault=x => unknown scheme obsidian",
-            "//cdn.example.com/x.js => external ",
+            "//cdn.example.com/x.js => scheme-relative",
         ]
     );
 
@@ -888,6 +889,41 @@ fn standard_links_resolve_once_into_typed_outcomes() {
     assert_eq!(links[2].outcome.target_file(), Some(&path("README.md")));
     assert!(links[2].outcome.has_fragment() && !links[0].outcome.has_fragment());
     assert_eq!(links[6].outcome.target_file(), None);
+}
+
+#[test]
+fn a_leading_slash_is_classified_after_decoding_and_two_before() {
+    let tree = link_tree("ws-link-base");
+    tree.write(
+        "docs/guide.md",
+        "[a](/README.md) [b](%2FREADME.md) [c](/) [d](/nope.md) [e](//host/x) ![f](///x.png)\n\
+         [g](../README.md) [h](#top) [i](/C:/x.md) [j](</\\server/x>) [k](/../x.md)\n",
+    );
+    let (_, _, docs) = load(&tree, "");
+    let links = &docs.get(&path("docs/guide.md")).expect("guide").links;
+    let shown: Vec<String> = links
+        .iter()
+        .map(|link| match &link.outcome {
+            LinkOutcome::Repo { base, .. } => format!("{base:?} {}", show(&link.outcome)),
+            other => show(other),
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "Root file README.md",
+            "Root file README.md",
+            "Root root",
+            "Root missing nope.md",
+            "scheme-relative",
+            "scheme-relative",
+            "Document file README.md",
+            "Document file docs/guide.md #top",
+            "absolute /C:/x.md",
+            r"absolute /\server/x",
+            "escapes /../x.md",
+        ]
+    );
 }
 
 #[test]
@@ -1857,6 +1893,8 @@ fn only_what_needs_every_file_walks_directories_outside_include() {
     let indexes = format!("{narrow}link_index_files = ['index.md']\n");
     let off = format!("{narrow}ignore_rules = ['LNK']\n");
     let refs = format!("{narrow}\n[[rules.path_refs]]\nid = 'refs'\ncheck_dirs = true\n");
+    let commands = format!("{refs}inline_commands = true\n");
+    let root_links = format!("{narrow}select = ['LNK005', 'LNK006']\n");
     let own_remedy = format!("{refs}remedy = 'Ask the owner.'\n");
     let elsewhere = format!(
         "{narrow}\n[[rules.registry]]\nid = 'r'\nindex = 'pkg/index.md'\nsource_glob = 'src/*.rs'\n"
@@ -1896,6 +1934,20 @@ fn only_what_needs_every_file_walks_directories_outside_include() {
         (&refs, "`src/missing/`", 1, false),
         (&refs, "`missing/src/`", 1, true),
         (&own_remedy, "`src/gone.rs`", 1, false),
+        // Neither the remedy for `/path` nor a word that names no path needs the list.
+        (
+            &root_links,
+            "[a](/src/a.rs) [b](/src/) [c](/gone.md) [d](//host/x)",
+            4,
+            false,
+        ),
+        (
+            &commands,
+            "`run src/a.rs --in=src/a.rs gone/x.rs`",
+            0,
+            false,
+        ),
+        (&commands, "`run src/gone.rs`", 1, true),
         (&elsewhere, "Text.", 0, false),
         (&refs, "`src/a.rs`", 0, false),
         (&refs, "`src/gone.rs`", 1, true),
