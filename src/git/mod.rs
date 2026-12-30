@@ -205,6 +205,15 @@ impl GitContext {
         })
     }
 
+    /// Top directory of the work tree.
+    #[cfg(any(feature = "semantic", test))]
+    fn top(&self) -> Result<PathBuf, GitError> {
+        let args = ["rev-parse", "--show-cdup"];
+        let stdout = run(&self.root, &args, None, &[0])?;
+        let up = String::from_utf8(stdout).map_err(|_| malformed(&args, "it is not UTF-8"))?;
+        Ok(self.root.join(up.trim_end_matches(['\r', '\n'])))
+    }
+
     /// Lint root every query runs in.
     #[cfg(any(feature = "semantic", test))]
     pub fn root(&self) -> &Path {
