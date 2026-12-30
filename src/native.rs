@@ -23,7 +23,7 @@ use crate::semantic::{
     self, AuthLoginOptions, AuthStatusOptions, ClientError, DecisionClient, Endpoint,
     EndpointError, ExecutionFlags, ModelId, Rounds, RubricError, SemanticSetup, cases, confine,
     context::{ActiveRule, Context, Item},
-    rubric::{self, CaseError, Group},
+    rubric::{self, Group},
 };
 use crate::unused_config::UnusedConfig;
 #[cfg(feature = "semantic")]
@@ -563,26 +563,16 @@ impl Calibration<'_> {
             ))
         };
 
-        let mut selection = loop {
-            let files: Vec<String> = cases.keys().map(ToString::to_string).collect();
-            let request = SelectionRequest {
-                files: &files,
-                diff_base,
-            };
-            match Selection::select(root, policy, request) {
-                // `Selection` stops at the first missing file, so the others are selected
-                // again without it.
-                Err(WorkspaceError::MissingFile { path }) if cases.remove(&path).is_some() => {
-                    problems.insert(path.clone(), CaseError::NotATarget(path));
-                    // An empty list of files would select the whole tree.
-                    if cases.is_empty() {
-                        return Err(unusable(problems));
-                    }
-                }
-                selection => break selection?,
-            }
+        let selected = rubric::select(root, policy, diff_base, &mut cases, &mut problems)?;
+        let Some(mut selection) = selected else {
+            return Err(unusable(problems));
         };
         rubric::check_targets(policy, &selection, self.custom, &mut cases, &mut problems);
+        // No document is read for rejected cases alone: one that cannot be read would hide
+        // why they were rejected.
+        if cases.is_empty() {
+            return Err(unusable(problems));
+        }
         let index = PathIndex::new(
             root,
             std::mem::take(&mut selection.inventory),

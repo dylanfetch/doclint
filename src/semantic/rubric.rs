@@ -18,7 +18,7 @@ use crate::config::{CompiledPolicy, CustomRule, SemanticMode, SemanticRule};
 use crate::diagnostic::{
     RepoPath, RepoPathError, RubricCase, RubricLabel, RubricObserved, RubricSubject,
 };
-use crate::workspace::Selection;
+use crate::workspace::{Selection, SelectionRequest, WorkspaceError};
 
 /// Why `lint-rubric` cannot calibrate the requested rule on the given cases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +292,33 @@ pub(crate) fn check_diff_base(
         (SemanticMode::Diff, Some(_)) | (_, None) => Ok(()),
         (mode, Some(_)) => Err(RubricError::UnexpectedDiffBase(mode)),
     }
+}
+
+/// Selects the files of `cases`, moving every missing one to `problems`; `None` when no case
+/// is left, because an empty list of files would select the whole tree.
+pub(crate) fn select(
+    root: &Path,
+    policy: &CompiledPolicy,
+    diff_base: Option<&str>,
+    cases: &mut Cases,
+    problems: &mut Problems,
+) -> Result<Option<Selection>, WorkspaceError> {
+    while !cases.is_empty() {
+        let files: Vec<String> = cases.keys().map(ToString::to_string).collect();
+        let request = SelectionRequest {
+            files: &files,
+            diff_base,
+        };
+        match Selection::select(root, policy, request) {
+            // `Selection` stops at the first missing file, so the others are selected again
+            // without it.
+            Err(WorkspaceError::MissingFile { path }) if cases.remove(&path).is_some() => {
+                problems.insert(path.clone(), CaseError::NotATarget(path));
+            }
+            selection => return selection.map(Some),
+        }
+    }
+    Ok(None)
 }
 
 /// Moves every case that is no lint target the rule applies to from `cases` to `problems`.

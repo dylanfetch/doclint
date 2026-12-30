@@ -132,7 +132,8 @@ pub(crate) struct TextPair<'a> {
 /// [`GitContext::diff_hunks`] would cut them for a committed change.
 ///
 /// One `git diff --no-index` in `root` compares all pairs, so it works outside a
-/// repository, and inside one the attributes for a file name or an extension apply. The
+/// repository, and inside one the attributes for a file name or an extension apply, but
+/// none tied to a directory, which can change or suppress the hunks of a real file. The
 /// texts are written to a private temporary directory only, which is gone on return. A
 /// pair without a textual change has no hunk; a failed comparison is an error.
 pub(crate) fn text_hunks(root: &Path, pairs: &[TextPair<'_>]) -> Result<Vec<Vec<Hunk>>, GitError> {

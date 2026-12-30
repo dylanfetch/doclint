@@ -1709,13 +1709,22 @@ fn one_error_names_every_unusable_case_and_nothing_is_sent() {
             && message.contains("\n  - case `docs/good.md` gives a `linked_pair` rule nothing"),
         "{message}"
     );
-    // Without a case left, the whole tree must not stand in for them: reading it would fail.
-    tree.write("docs/binary.md", [0xff_u8]);
-    let message = refused("tone", documents(&["y.md"], &["z.md"]));
+    // Rejected cases are named even when one of them could not be read.
+    tree.write("binary.md", [0xff_u8]);
+    let message = refused("tone", documents(&["binary.md"], &["gone.md"]));
     assert!(
-        message.starts_with("2 problems with the cases:"),
+        message.starts_with("2 problems with the cases:")
+            && message.contains("\n  - the rule does not apply to case `binary.md`")
+            && message.contains("\n  - case `gone.md` is not a lint target"),
         "{message}"
     );
+    // Without a case left, nothing is selected, not the whole tree.
+    let policy = CompiledPolicy::load(tree.path(), None).expect("config");
+    let mut cases = rubric::labels(&owned(&["y.md"]), &owned(&["z.md"])).expect("labels");
+    let mut problems = rubric::Problems::new();
+    let selected = rubric::select(tree.path(), &policy, None, &mut cases, &mut problems);
+    assert_eq!(selected.expect("selection"), None);
+    assert_eq!((cases.len(), problems.len()), (0, 2));
 
     let change = |name: &str, old: &str, new: &str| {
         format!(
