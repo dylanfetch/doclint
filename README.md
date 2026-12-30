@@ -299,7 +299,7 @@ The recipes below warn about text that coding agents often add without being ask
 ```toml
 [[rules.pattern]]
 id = "new-standing-rule"
-files = ["**/{AGENTS,CLAUDE,GEMINI,SKILL}.md"]
+files = ["**/{AGENTS,CLAUDE,GEMINI}.md"]
 pattern = '''(?im)\b(?:must|never|always|do not|don't|cannot|only)\b|^[ \t]*[-*][ \t]+(?:\*\*)?no\b'''
 only_new_text = true
 severity = "warning"
@@ -335,6 +335,8 @@ severity = "warning"
 message = "this change says that something is gone"
 remedy = "Delete the sentence, so the page describes only what exists now; Git keeps the history. Keep it only if the user's message asks for a note about the removal, or the page is a changelog or upgrade notes."
 ```
+
+The `new-standing-rule` recipe leaves out `SKILL.md`, because skills that document a command use words such as "cannot" and "only" for how it works. Add `"**/SKILL.md"` to its `files` if your skills mostly tell agents how to behave.
 
 The removal patterns also match ordinary sentences, such as "the lock was removed by the job". On public repositories, about half of the hits were real notes, and in some repositories almost none, so expect to dismiss some. Leave out documents that describe the past, such as decision records, with `exclude`.
 

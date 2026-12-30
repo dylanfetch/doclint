@@ -18,6 +18,7 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 
 - **`check --semantic --diff-base` judges links to changed documents.** `linked_pair` and `claim_citation` rules used to skip a document that did not change itself, even when a document it links to did. They now judge those links and report in the unchanged document. A run may send more requests than before, under the same `--max-cost`; if that cap is too low, it exits `75`.
 - **The README recipe for removal notes reports fewer ordinary parentheses.** It still finds `(retired)`, `(removed in #28)`, and `(retired May 1, 2026)`, but no longer `(retired routes)` or `(metadata dropped; SVG refused)`. If you copied the `removal-note` rule, copy its `pattern` again from the [README](README.md#checks-for-new-text).
+- **The README recipe for new standing rules no longer covers `SKILL.md`**, where most of its findings were ordinary technical text. If you copied the `new-standing-rule` rule, remove `SKILL` from its `files`, unless your skills mostly tell agents how to behave.
 - **`check --explain` names both missing flags** for a semantic `diff` rule: `not run without --semantic and --diff-base`.
 
 ## 0.3.0 (2026-12-29)
