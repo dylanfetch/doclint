@@ -396,7 +396,8 @@ fi
 exit "$status"
 ```
 
-- **Exit `75`** gets its own message and still fails the step. Every other status passes through, so findings and command failures stay as they are. The findings made before the run stopped are in the output. To let a change through when the run could not finish, add `exit 0` after the `echo`, inside the `if`.
+- **Exit `75`** gets its own message and still fails the step. Every other status passes through, so findings and command failures stay as they are. The findings made before the run stopped are in the output, so read them before you decide to go on without the rest.
+- **Warnings that only inform:** `--deny-warnings` makes a semantic warning fail the step. For rules you are still calibrating, leave that flag out of this step and put `[ "$status" -ne 2 ] || status=0` before the `exit` line. Errors and `75` still fail it, and the first step still denies the warnings of rules that run without `--diff-base`.
 - **`--model`** names one model, so scores stay comparable between runs. Calibrate again before you change it.
 - **`--max-cost`** must cover the worst case of at least one request, which `doclint models` lets you work out from the context length and prices. See **Budget** above.
 - **`--diff-base`** is the branch the change merges into. It limits the run to what the change touches, and `diff` rules need it. Fetch enough history for the merge base: a shallow clone may not have it.
@@ -413,12 +414,12 @@ exit "$status"
 
 ### Calibrating a rule
 
-Calibrate a rule with the model CI will use before it can block a change. Until its scores are clear, give it `severity = "warning"`.
+Calibrate a rule with the model CI will use before it can block a change. Until its scores are clear, give it `severity = "warning"` and [let warnings pass](#semantic-rules-in-ci) in the semantic step.
 
 - **Representative documents:** use real pages of the kind the rule will read, several for `--pass` and several for `--fail`. A page written to be obviously wrong shows little.
 - **One defect per rule:** a rule that asks about two defects cannot say which one it found, and its criteria are harder to separate. Write two rules.
 - **Look-alikes that should pass:** add `--pass` documents that resemble the defect, such as a page that explains how to delete a file for a rule against removal notes. They show whether the criteria find the defect or only its vocabulary.
-- **Distance from `0.5`:** a label that matches at `0.52` may not match next time. Look at `max_score`: it should be far below `0.5` for every `--pass` document and far above it for every `--fail` document, where one defective input is enough. A `min_score` far below it shows that the other inputs of a `--fail` document were judged clean. When a score is close, sharpen the criteria instead of relabeling the document.
+- **Distance from `0.5`:** a label that matches at `0.52` may not match next time. Look at `max_score`: it should be far below `0.5` for every `--pass` document and far above it for every `--fail` document, where one defective input is enough. A low `min_score` on a `--fail` document only means that at least one other input was judged clean; `scores` in the JSON output lists them all. When a score is close, sharpen the criteria instead of relabeling the document.
 - **Repeated runs:** a cached decision replays the same score, so running again shows nothing about variation. A fresh run can score the same input differently. To see by how much, move `.doclint/cache/` away and pay for the run again.
 
 **`claim_citation` or `linked_pair`:** both send the linked document whole. `claim_citation` sends one paragraph or list item of the citing document, so its finding points at the claim itself. The model does not see the heading, the sentences around it, or the frontmatter, and can misjudge a claim that needs them. `linked_pair` sends the citing document whole, but its finding points at the first link to the other document, wherever the contradiction is. Use `claim_citation` when each claim makes sense alone.
