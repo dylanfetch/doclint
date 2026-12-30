@@ -4,6 +4,11 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 
 ## 0.3.1 (unreleased)
 
+### Changed behavior
+
+- **A command that could not run exits `3` instead of `1`**, for example after an invalid config, an unreadable file, or a bad flag. `1` now always means errors, denied warnings, or `lint-rubric` mismatches. A script that reads `1` as "findings or failure" must also handle `3`.
+- **Under `--format json`, such a failure prints `{"error": "..."}` on stdout**, which used to stay empty. The message on stderr does not change. Scripts that read the report must check for `error` or for exit `3` first.
+
 ### New
 
 - **Skipped semantic rules are counted:** without `--semantic`, the verdict ends with, for example, `2 semantic rules skipped` (`"skipped_semantic_rules": 2` in JSON) when that flag alone would have run them on a checked document. The verdict and the exit code do not change. Scripts that parse the verdict line must allow it.

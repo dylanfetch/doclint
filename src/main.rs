@@ -1,4 +1,3 @@
-#[cfg(not(feature = "semantic"))]
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -308,33 +307,88 @@ fn reduced_args() -> Vec<OsString> {
     args
 }
 
+/// Exit status of a command that could not run, which no verdict uses.
+const EXIT_FAILED: u8 = 3;
+
+/// Why a command ended without its result.
+enum Failure {
+    /// The argument parser rejected the invocation.
+    Usage(clap::Error),
+    /// The command could not run.
+    Command(String),
+    /// Standard output did not accept the command's output.
+    Output(io::Error),
+}
+
 fn main() -> ExitCode {
+    let json = json_requested(std::env::args_os());
     #[cfg(feature = "semantic")]
     let parsed = Cli::try_parse();
     #[cfg(not(feature = "semantic"))]
     let parsed = Cli::try_parse_from(reduced_args());
-    // Exit code 2 is reserved for "warnings only" verdicts, so usage errors exit 1.
     let cli = match parsed {
         Ok(cli) => cli,
-        Err(err) => {
-            let _ = err.print();
-            return ExitCode::from(u8::from(err.use_stderr()));
+        Err(err) if err.use_stderr() => return fail(Failure::Usage(err), json),
+        // `--help` and `--version`.
+        Err(shown) => {
+            return match ignore_closed_pipe(shown.print()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => fail(Failure::Output(err), json),
+            };
         }
     };
     match run(cli.command) {
         Ok((output, exit)) => match write_output(&mut io::stdout().lock(), &output) {
             Ok(()) => exit,
-            Err(err) => fail(&format!("cannot write the output: {err}")),
+            Err(err) => fail(Failure::Output(err), json),
         },
-        Err(message) => fail(&message),
+        Err(message) => fail(Failure::Command(message), json),
     }
 }
 
-/// Reports a command failure on standard error and returns exit status 1.
-fn fail(message: &str) -> ExitCode {
+/// Whether the raw arguments ask for JSON, which must be known even when they do not parse:
+/// the last `--format` before a `--` decides.
+fn json_requested(args: impl Iterator<Item = OsString>) -> bool {
+    let args: Vec<_> = args.take_while(|arg| arg != "--").collect();
+    let last = args.iter().enumerate().rev().find_map(|(at, arg)| {
+        let arg = arg.to_str()?;
+        if arg == "--format" {
+            Some(args.get(at + 1).is_some_and(|value| value == "json"))
+        } else {
+            arg.strip_prefix("--format=").map(|value| value == "json")
+        }
+    });
+    last.unwrap_or(false)
+}
+
+/// Reports a failure on standard error and, under `--format json`, as one object on
+/// standard output, and returns [`EXIT_FAILED`].
+fn fail(failure: Failure, json: bool) -> ExitCode {
     // Nothing is left to report to when standard error itself is closed.
-    let _ = writeln!(io::stderr().lock(), "doclint: error: {message}");
-    ExitCode::FAILURE
+    let report = |message: &str| {
+        let _ = writeln!(io::stderr().lock(), "doclint: error: {message}");
+    };
+    let message = match failure {
+        Failure::Usage(err) => {
+            let _ = err.print();
+            Some(err.render().to_string())
+        }
+        Failure::Command(message) => {
+            report(&message);
+            Some(message)
+        }
+        // Standard output is what failed, so it gets no JSON.
+        Failure::Output(err) => {
+            report(&format!("cannot write the output: {err}"));
+            None
+        }
+    };
+    if let Some(message) = message.filter(|_| json) {
+        let object = serde_json::json!({ "error": message });
+        // Standard error and the exit status still tell when this cannot be written.
+        let _ = write_output(&mut io::stdout().lock(), &format!("{object}\n"));
+    }
+    ExitCode::from(EXIT_FAILED)
 }
 
 /// Writes and flushes a finished command's output.
@@ -342,7 +396,11 @@ fn fail(message: &str) -> ExitCode {
 /// A reader that closed the pipe early, as in `doclint check | head -n 1`, has what it
 /// asked for: the run keeps the exit status it computed. Any other failure is an error.
 fn write_output(out: &mut impl Write, output: &str) -> io::Result<()> {
-    match out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
+    ignore_closed_pipe(out.write_all(output.as_bytes()).and_then(|()| out.flush()))
+}
+
+fn ignore_closed_pipe(written: io::Result<()>) -> io::Result<()> {
+    match written {
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => result,
     }
