@@ -124,7 +124,8 @@ pub enum CheckMode {
     },
     /// `--unused-config`: list the config entries that have no effect on the whole tree,
     /// so it accepts neither [`CheckOptions::files`] nor [`CheckOptions::diff_base`].
-    /// Documents are checked only to judge `ignore_rules`, and no finding is reported.
+    /// Documents are read only to judge `ignore_rules` and `ignore_paths`, and no finding is
+    /// reported.
     UnusedConfig,
     /// Lint the targets.
     Lint {

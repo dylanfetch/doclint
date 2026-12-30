@@ -2,10 +2,12 @@
 //!
 //! Globs, kinds, and rules are judged by the selection alone, and one counts as used
 //! whenever that leaves a doubt, since removing a working entry costs more than keeping a
-//! dead one. Only `ignore_rules` entries need the documents: the deterministic checks run
-//! without the entries, to see whether the rules they turn off find anything. No semantic
-//! rule ever runs.
+//! dead one. Only two keys need the documents. For `ignore_rules`, the deterministic checks
+//! run without the entries, to see whether the rules they turn off find anything. For
+//! `ignore_paths`, the references of the documents are gathered as the rule does. No
+//! semantic rule ever runs.
 
+use std::cell::LazyCell;
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::path::Path;
@@ -13,16 +15,17 @@ use std::path::Path;
 use serde::{Serialize, Serializer};
 
 use crate::config::{
-    CompiledPolicy, CustomRule, DocMatcher, FactCheck, GlobList, PlacedIgnore, RegistryIndex,
-    RegistryRule, RegistrySource, SemanticMode,
+    CompiledPolicy, CustomRule, DocMatcher, FactCheck, GlobList, PathRefsRule, PlacedIgnore,
+    RegistryIndex, RegistryRule, RegistrySource, SemanticMode,
 };
 use crate::deterministic;
 use crate::diagnostic::{Finding, RepoPath, Verdict};
 use crate::native::single_line;
 use crate::rules::RuleId;
+use crate::rules::custom::path_refs::{IdleExemptions, idle_exemptions};
 use crate::workspace::{
-    PathIndex, PathKind, Selection, SelectionRequest, directories_of, files_without_extend_ignore,
-    is_document,
+    LoadedDocs, PathIndex, PathKind, Selection, SelectionRequest, directories_of,
+    files_without_extend_ignore, is_document,
 };
 
 const EXTEND_IGNORE: &str = "settings.extend_ignore";
@@ -46,6 +49,8 @@ enum Reason {
     HidesUnreadFiles,
     /// The rules of an `ignore_rules` entry find nothing.
     HidesNoFinding,
+    /// An `ignore_paths` glob matches no reference its rule would check.
+    ExemptsNoReference,
     /// A `prefix_roots` entry expands to something that is no directory.
     NoDirectory(RepoPath),
     /// Not judged: the walk without `extend_ignore` failed with this message.
@@ -58,6 +63,9 @@ enum Reason {
     RuleNotEvaluated(RuleId),
     /// Not judged: the check without the `ignore_rules` entry failed with this message.
     CheckFailed(String),
+    /// Not judged: gathering the references an `ignore_paths` glob may match failed with
+    /// this message.
+    ReferencesUnknown(String),
 }
 
 impl fmt::Display for Reason {
@@ -77,6 +85,9 @@ impl fmt::Display for Reason {
             Self::HidesNothing => "matches no file that is not ignored already",
             Self::HidesUnreadFiles => "hides only files that no rule reads",
             Self::NoDirectory(root) => return write!(f, "`{root}` is not a directory"),
+            Self::ExemptsNoReference => {
+                "matches no reference that the rule would check in its documents"
+            }
             Self::HidesNoFinding => "the rules it turns off would report nothing",
             Self::RuleNotEvaluated(rule) => {
                 return write!(
@@ -87,7 +98,9 @@ impl fmt::Display for Reason {
             Self::CheckFailed(error) => {
                 return write!(f, "the check without it failed: {error}");
             }
-            Self::HiddenFilesUnknown(error) | Self::DirectoryUnknown(error) => error,
+            Self::HiddenFilesUnknown(error)
+            | Self::DirectoryUnknown(error)
+            | Self::ReferencesUnknown(error) => error,
         })
     }
 }
@@ -127,6 +140,10 @@ impl Reason {
                  files, if findings should not suggest them, or if it keeps the check out of a \
                  very large directory"
             }
+            Self::ExemptsNoReference => {
+                "correct the glob, or remove it; it must match the path as the document writes \
+                 it, without a leading `./`, a line number, or an `#anchor`"
+            }
             Self::NoDirectory(_) => "correct the directory, or remove the entry",
             Self::HiddenFilesUnknown(_) => {
                 "keep a glob that is there because a check cannot read what it ignores; to \
@@ -148,6 +165,7 @@ impl Reason {
                 "keep the entry if a rule it turns off causes the error; otherwise correct the \
                  error to judge the entry"
             }
+            Self::ReferencesUnknown(_) => "keep the entry, or correct the error to judge it",
         }
     }
 }
@@ -523,6 +541,9 @@ impl<'a> Tree<'a> {
     /// Reports what is unused in each custom rule, except one that rule selection turns
     /// off: that is off on purpose.
     fn rules(&self, found: &mut UnusedConfig) {
+        let docs = LazyCell::new(|| {
+            LoadedDocs::load(self.selection, self.index, self.policy).map_err(|err| err.to_string())
+        });
         let rules = self.policy.custom_rules.iter();
         for rule in rules.filter(|rule| !self.policy.custom_is_deselected(rule)) {
             let table = format!("rules.{}", rule.family());
@@ -534,7 +555,8 @@ impl<'a> Tree<'a> {
                     docs.unmatched_files(&self.selection.targets)
                 }
             });
-            let runs = !self.selection.documents_of(self.policy, rule).is_empty();
+            let documents = self.selection.documents_of(self.policy, rule);
+            let runs = !documents.is_empty();
             if globs.is_empty() && !runs {
                 let why = match rule {
                     CustomRule::Registry(_) => Reason::HasNoIndex,
@@ -565,6 +587,14 @@ impl<'a> Tree<'a> {
                 let key = format!("{table}.prefix_roots");
                 entries.push(Entry::new(key, name, Some(&entry.prefix), why));
             }
+            // Without documents, the globs go with the rule.
+            if runs && !rule.ignore_paths.patterns().is_empty() {
+                let idle = docs.as_ref().map_err(Clone::clone).and_then(|docs| {
+                    idle_exemptions(self.policy, self.index, docs, rule, &documents)
+                        .map_err(|err| err.to_string())
+                });
+                report_exemptions(rule, idle, found);
+            }
         }
     }
 }
@@ -573,6 +603,34 @@ impl<'a> Tree<'a> {
 fn pairs_entities(rule: &CustomRule) -> bool {
     matches!(rule, CustomRule::Semantic(rule)
         if rule.context.mode() == SemanticMode::SharedEntityPair)
+}
+
+/// Reports the `ignore_paths` globs of `rule` that are `idle`, or all of them as unchecked
+/// when that is not known.
+fn report_exemptions(
+    rule: &PathRefsRule,
+    idle: Result<IdleExemptions<'_>, String>,
+    found: &mut UnusedConfig,
+) {
+    let idle = idle.unwrap_or_else(|error| {
+        let globs = rule.ignore_paths.patterns().iter();
+        IdleExemptions {
+            unused: Vec::new(),
+            unknown: globs.map(|glob| (glob.as_str(), error.clone())).collect(),
+        }
+    });
+    let entry = |glob: &str, why| {
+        let (key, name) = ("rules.path_refs.ignore_paths", rule.header.id.as_str());
+        Entry::new(key, Some(name), Some(glob), why)
+    };
+    let unused = idle.unused.into_iter();
+    found
+        .unused
+        .extend(unused.map(|glob| entry(glob, Reason::ExemptsNoReference)));
+    let unknown = idle.unknown.into_iter();
+    found
+        .unchecked
+        .extend(unknown.map(|(glob, error)| entry(glob, Reason::ReferencesUnknown(error))));
 }
 
 /// Reports `globs`, the ones of `docs` that match no document.

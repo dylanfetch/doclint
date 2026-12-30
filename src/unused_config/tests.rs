@@ -333,6 +333,120 @@ fn a_prefix_root_must_be_a_directory() {
     );
 }
 
+/// A `path_refs` rule with these `ignore_paths`, then `keys`.
+fn exempting(globs: &str, keys: &str) -> String {
+    format!(
+        "[[rules.path_refs]]\nid = 'refs'\ncheck_dirs = true\nignore_paths = [{globs}]\n{keys}\n"
+    )
+}
+
+/// The `ignore_paths` globs of `config` that are reported as unused.
+fn idle_globs(tree: &TempTree, config: &str) -> Vec<String> {
+    let entries = unused(tree, config).into_iter();
+    let globs = entries.map(|(entry, reason)| {
+        assert_eq!(reason, Reason::ExemptsNoReference, "{entry}");
+        let glob = entry.strip_prefix("rules.path_refs.ignore_paths refs ");
+        glob.expect("an `ignore_paths` entry").to_owned()
+    });
+    globs.collect()
+}
+
+#[test]
+fn an_ignore_paths_glob_is_needed_while_the_rule_would_check_a_reference_it_matches() {
+    let tree = TempTree::new("unused-exemptions");
+    tree.write("src/lib.rs", "");
+    tree.write("src/unnamed.rs", "");
+    tree.write(
+        "docs/a.md",
+        "`src/lib.rs`, `gen/x.rs:12`, `./out/run.json`, `../up/x.md`, `src/sub`, `tools/list`,\n\
+         `@app/x.rs`, [`docs/no.md`](no.md).\n\n\
+         <!-- doclint-disable-next-line refs -- known -->\n`excused/x.rs`\n\n\
+         ```text paths\nflagged/x.rs\n```\n\n```text\nplain/x.rs\n```\n",
+    );
+    tree.write("old/a.md", "`archived/x.rs`\n");
+    tree.write("skip/a.md", "`skipped/x.rs`\n");
+    let keys = "exclude = ['skip/**']\nfenced_flags = ['paths']\nprefix_roots = { '@app' = 'src' }";
+    for (glob, needed) in [
+        // Whether the path exists plays no part, and neither does an inline exception.
+        ("src/lib.rs", true),
+        ("gen/*.rs", true),
+        ("out/**", true),
+        ("./out/**", true),
+        ("../up/**", true),
+        ("src/sub", true),
+        ("@app/**", true),
+        ("excused/**", true),
+        ("flagged/**", true),
+        // Named by no document, or matched only as something else than it is written.
+        ("never/matches/**", false),
+        ("src/unnamed.rs", false),
+        ("src/x.rs", false),
+        ("gen/x.rs:12", false),
+        // Text the rule does not take for a reference: no first directory, a label that
+        // `LNK001` settles, a plain fence.
+        ("tools/list", false),
+        ("docs/no.md", false),
+        ("plain/**", false),
+        // Documents the rule does not run on.
+        ("archived/**", false),
+        ("skipped/**", false),
+    ] {
+        let config = exempting(&format!("'{glob}'"), keys) + ARCHIVE;
+        assert_eq!(idle_globs(&tree, &config).is_empty(), needed, "{glob}");
+    }
+
+    // Overlapping globs both count, and a stale one shows beside them.
+    let several = exempting("'gen/**', 'stale/**', 'gen/x.rs'", keys);
+    assert_eq!(idle_globs(&tree, &several), ["stale/**"]);
+
+    // A rule that is off or runs on no document is reported without its globs, if at all.
+    let off = format!(
+        "[settings]\nselect = ['LNK']\n\n{}",
+        exempting("'stale/**'", "")
+    );
+    assert_eq!(unused(&tree, &off), []);
+    let idle = exempting("'stale/**'", "files = ['old/**']") + ARCHIVE;
+    assert_eq!(
+        unused(&tree, &idle),
+        one("rules.path_refs refs", Reason::RunsOnNoDocument)
+    );
+}
+
+#[test]
+fn ignore_paths_globs_are_unchecked_when_a_document_cannot_be_read() {
+    let tree = TempTree::new("unused-exemptions-unread");
+    tree.write("a.md", "`gen/x.rs`\n");
+    tree.write("b.md", b"\xff");
+    let found = find(&tree, &exempting("'gen/**', 'stale/**'", ""));
+    assert_eq!(found.verdict(), Verdict::Pass);
+    assert!(found.unused.is_empty(), "{:?}", found.unused);
+    let globs = found.unchecked.iter().map(|entry| {
+        assert_eq!(entry.key, "rules.path_refs.ignore_paths");
+        let reason = entry.reason.to_string();
+        assert!(reason.contains("b.md"), "{reason}");
+        entry.value.as_deref()
+    });
+    assert_eq!(
+        globs.collect::<Vec<_>>(),
+        [Some("gen/**"), Some("stale/**")]
+    );
+}
+
+/// `loop` links to itself, so looking up a directory of that name fails.
+#[cfg(unix)]
+#[test]
+fn a_failed_first_directory_lookup_leaves_only_the_globs_that_need_it_unchecked() {
+    let tree = TempTree::new("unused-exemptions-lookup");
+    tree.write("a.md", "`loop/list` `loop/x.rs`\n");
+    std::os::unix::fs::symlink("loop", tree.path().join("loop")).expect("create link");
+    let found = find(&tree, &exempting("'loop/list', 'loop/*', 'stale/**'", ""));
+    let values = |entries: &[Entry]| -> Vec<Option<String>> {
+        entries.iter().map(|entry| entry.value.clone()).collect()
+    };
+    assert_eq!(values(&found.unchecked), [Some("loop/list".to_owned())]);
+    assert_eq!(values(&found.unused), [Some("stale/**".to_owned())]);
+}
+
 /// `ignore_rules` entries reported as unused and as unchecked, as `selector` or
 /// `kind selector`.
 ///
