@@ -317,7 +317,7 @@ exclude = [
 pattern = '''(?imx)
   \b(?:was|were|has\ been|have\ been)\s+(?:\w+ly\s+)?(?:removed|retired|deleted|dropped|reverted|discontinued)\b
 | \b(?:is|are)\s+(?:now\s+)?(?:retired|discontinued)\b
-| \((?:removed|retired|deleted|dropped|reverted|discontinued)(?:\)|\s+(?:in|on|by|since|(?:\d{1,2}\s+)?(?:[a-z]+\s+)?(?:\d{1,2},\s+)?20\d\d)\b)
+| \((?:removed|retired|deleted|dropped|reverted|discontinued)(?:\)|\s+(?:in|on|by|since|(?:\d{1,2}\s+)?(?:20\d\d|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?))\b)
 | ^[^.\n]{0,60}\bremoved\.?[ \t]*\|?$
 | \bno\ longer\s+(?:used|supported|needed|available|read|runs?)\b
 | \b(?:it|they|we|this|that|which|there)\s+used\ to\b
