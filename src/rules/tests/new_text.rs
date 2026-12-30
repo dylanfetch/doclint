@@ -256,6 +256,8 @@ fn the_removal_recipe_reads_a_parenthesis_only_when_it_is_about_the_removal() {
         "Export (removed in #28)",
         "Export (removed in [#28](a.md))",
         "Export (retired February 19, 2026)",
+        "Export (retired 19 February 2026)",
+        "Export (removed 2026-02-19)",
     ];
     let ordinary = [
         "Redirects (retired routes)",
@@ -264,6 +266,8 @@ fn the_removal_recipe_reads_a_parenthesis_only_when_it_is_about_the_removal() {
         "Inputs (pages, redirect sources, retired routes)",
         "Logo (metadata dropped; SVG refused)",
         "Checks (links, anchors, and retired-term guards)",
+        "Field (deletedAt must be on or after 2026-01-01)",
+        "Checks (removed-page rule for the 2026 export)",
     ];
     let tree = repo("new-text-removals", &[("a.md", "# Status\n")]);
     let items: Vec<String> = notes
