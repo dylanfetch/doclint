@@ -230,6 +230,8 @@ rule_table!(RawPathRefs {
     ignore_paths: Vec<String>,
     #[serde(default)]
     fenced_flags: Vec<String>,
+    #[serde(default)]
+    inline_commands: bool,
 });
 
 rule_table!(RawRegistry {

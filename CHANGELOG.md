@@ -33,6 +33,7 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 - **Rust API:** `Finding::matched`, `Finding::score`, and `CheckReport::exempted_paths`.
 - **`check --unused-config` reports stale `ignore_paths` globs.** It lists each glob of a `[[rules.path_refs]]` rule that matches no reference the rule would check, so an exemption cannot outlive the text it was written for. A CI step that runs `--unused-config` can start to exit `2`.
 - **A missing path's remedy can name a `prefix_roots` entry.** When a missing path exists below exactly one other directory, the remedy of a `[[rules.path_refs]]` finding gives the entry that resolves it, such as `"clean-v3" = "datasets/run/clean-v3"`. What is reported does not change.
+- **`[[rules.path_refs]]` can check paths in inline commands.** With `inline_commands = true`, a missing script or config file in a code span such as `` `python <script> --config=<path>` `` is reported. Only files with an extension below an existing first directory, or below a `prefix_roots` shorthand, are checked. It is off by default. The [README](README.md#doclint-check) has the details.
 
 ### Fixed
 

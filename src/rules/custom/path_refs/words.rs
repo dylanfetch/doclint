@@ -2,6 +2,7 @@
 
 use super::{names_file, shorthand, without_location};
 use crate::config::PathRefsRule;
+use crate::diagnostic::{RepoPath, RepoPathError};
 
 /// One word of a command line, reduced to the part that may name a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,9 +10,10 @@ pub(super) struct CommandWord<'a> {
     /// Byte offset of `text` in the line.
     pub offset: usize,
     pub text: &'a str,
-    /// The text followed an `@` that may also start a scoped package name, as in
-    /// `@org/socket.io`: it is a path only when its first directory exists.
-    pub maybe_package: bool,
+    /// It is a path only when its first directory exists: it followed an `@` that may also
+    /// start a scoped package name, as in `@org/socket.io`, or it is a word of an inline
+    /// command (see [`inline_words`]).
+    pub needs_first_dir: bool,
 }
 
 /// The whitespace-separated words of `line`: of `--flag=value` the value, and of a file
@@ -38,9 +40,33 @@ pub(super) fn command_words<'a>(
             offset: start + word.len() - text.len(),
             text,
             // No package name starts with a dot segment.
-            maybe_package: path
+            needs_first_dir: path
                 .is_some_and(|path| !(path.starts_with("./") || path.starts_with("../"))),
         }
+    })
+}
+
+/// The words of the inline code span `text` that may name a file, read as a command.
+///
+/// Prose quotes commands that run elsewhere or only show the idea, so less counts as a
+/// path than in a fence: never a directory, nor a path that climbs out of the directory
+/// the command runs in, which is unknown. Unless a word is a `prefix_roots` shorthand, its
+/// first directory must exist.
+pub(super) fn inline_words<'a>(
+    text: &'a str,
+    rule: &PathRefsRule,
+) -> impl Iterator<Item = CommandWord<'a>> {
+    command_words(text, rule).filter_map(|word| {
+        let path = without_location(word.text, rule);
+        if let Some((_, below)) = shorthand(path, rule) {
+            // An `@` cut from a possible package keeps its condition.
+            return names_file(below, true).then_some(word);
+        }
+        let climbs = matches!(RepoPath::parse(path), Err(RepoPathError::EscapesRoot(_)));
+        (names_file(path, path.starts_with("./")) && !climbs).then_some(CommandWord {
+            needs_first_dir: true,
+            ..word
+        })
     })
 }
 
@@ -72,7 +98,7 @@ mod tests {
     #[test]
     fn a_flag_gives_its_value_and_a_file_argument_its_path() {
         let rule = rule("[rules.path_refs.prefix_roots]\n'@app' = 'packages/app'");
-        for (word, offset, text, maybe_package) in [
+        for (word, offset, text, needs_first_dir) in [
             ("src/a.rs", 0, "src/a.rs", false),
             ("--config=src/a.yaml", 9, "src/a.yaml", false),
             ("--set=key=src/a.yaml", 6, "key=src/a.yaml", false),
@@ -98,13 +124,50 @@ mod tests {
             let expected = CommandWord {
                 offset,
                 text,
-                maybe_package,
+                needs_first_dir,
             };
             assert_eq!(
                 command_words(word, &rule).collect::<Vec<_>>(),
                 [expected],
                 "`{word}`"
             );
+        }
+    }
+
+    #[test]
+    fn an_inline_command_gives_only_words_that_name_a_file() {
+        let rule = rule(
+            "check_dirs = true\n[rules.path_refs.prefix_roots]\n\
+             '@app' = 'packages/app'\n'org' = 'packages/org'",
+        );
+        for (word, expected) in [
+            ("src/a.rs", Some(("src/a.rs", true))),
+            ("src/a.rs:12", Some(("src/a.rs:12", true))),
+            ("./tools/run.sh", Some(("./tools/run.sh", true))),
+            ("--config=src/a.yaml", Some(("src/a.yaml", true))),
+            ("@src/run.sh", Some(("src/run.sh", true))),
+            ("@./src/run.sh", Some(("./src/run.sh", true))),
+            // A shorthand needs no first directory, but a package in its scope does.
+            ("@app/main.rs", Some(("@app/main.rs", false))),
+            ("org/main.rs", Some(("org/main.rs", false))),
+            ("@org/socket.io", Some(("org/socket.io", true))),
+            // Directories, or files without an extension.
+            ("src/bin/", None),
+            ("src/bin/tool", None),
+            ("./bin/tool", None),
+            ("@app", None),
+            ("@app/gen/", None),
+            ("src/model-1.2", None),
+            // The directory the command runs in is unknown.
+            ("../src/a.rs", None),
+            ("./../src/a.rs", None),
+            ("src/../../a.rs", None),
+            ("--config=../a.yaml", None),
+        ] {
+            let words: Vec<_> = inline_words(word, &rule)
+                .map(|word| (word.text, word.needs_first_dir))
+                .collect();
+            assert_eq!(words, Vec::from_iter(expected), "`{word}`");
         }
     }
 }
