@@ -1644,6 +1644,13 @@ fn respect_gitignore_filters_git_ignores_info_exclude_and_composes_with_settings
         .expect("sub selection");
     assert_eq!(names(&sub.targets), ["gen/keep.md", "guide.md"]);
 
+    // An ignored directory named as the lint root was asked for, so it is linted.
+    let named = repo.path().join("personal-notes");
+    let named_policy = CompiledPolicy::compile("", &named).expect("named policy");
+    let named = Selection::select(&named, &named_policy, SelectionRequest::default())
+        .expect("named selection");
+    assert_eq!(names(&named.targets), ["note.md"]);
+
     // Outside a Git repository, `respect_gitignore` is a no-op: stray `.gitignore` files
     // are not loaded, even if they contain malformed patterns.
     let plain = TempTree::new("ws-gitignore-non-git");

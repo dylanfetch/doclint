@@ -81,7 +81,7 @@ pub enum WorkspaceError {
         /// The `settings.include` globs.
         include: Vec<String>,
     },
-    /// A check of the whole tree selected no document because Git ignores every one.
+    /// A check of the whole tree selected no document, but would without Git's ignore rules.
     #[cfg(feature = "native")]
     GitIgnoresTargets {
         /// The `settings.include` globs.
@@ -168,8 +168,8 @@ impl fmt::Display for WorkspaceError {
             #[cfg(feature = "native")]
             Self::GitIgnoresTargets { include } => write!(
                 f,
-                "nothing to lint: Git ignores every file that matches `settings.include` (`{}`); \
-                 set `respect_gitignore = false` under `[settings]` to lint them",
+                "nothing to lint: Git ignores every file that `[settings]` would otherwise select \
+                 (`include`: `{}`); set `respect_gitignore = false` under `[settings]` to lint them",
                 include.join("`, `")
             ),
             #[cfg(feature = "native")]

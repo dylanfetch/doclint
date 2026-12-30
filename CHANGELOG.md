@@ -10,8 +10,8 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 - **Under `--format json`, such a failure prints `{"error": "..."}` on stdout**, which used to stay empty. The message on stderr does not change. Scripts that read the report must check for `error` or for exit `3` first.
 - **Files that Git ignores are no longer checked** inside a Git repository, because `settings.respect_gitignore` is now `true` by default. This covers `.gitignore`, `.git/info/exclude`, and global Git excludes, and also a file added with `git add -f` that a pattern matches. To keep checking them, set `respect_gitignore = false`.
   - Wikilinks, suggestions, and rules that list files no longer find them. An ordinary link to one still works.
-  - `--unused-config` reports an `extend_ignore` glob that repeats `.gitignore`, and exits `2`. Remove the glob.
-  - If Git ignores every file that matches `settings.include`, the check fails and says so.
+  - `--unused-config` reports an `extend_ignore` glob that repeats `.gitignore`, and exits `2`. Remove the glob, unless the config must also work outside Git, for example in a source archive.
+  - If that leaves nothing to check, the check fails and names the setting.
 
 ### New
 

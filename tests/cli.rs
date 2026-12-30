@@ -689,9 +689,9 @@ fn a_whole_tree_check_that_selects_no_file_fails() {
         let args = [&["check", "--config", "ignored.toml"][..], mode].concat();
         assert_eq!(
             failure(&doclint(&dir, &args)),
-            "doclint: error: nothing to lint: Git ignores every file that matches \
-             `settings.include` (`*.md`); set `respect_gitignore = false` under `[settings]` to \
-             lint them\n",
+            "doclint: error: nothing to lint: Git ignores every file that `[settings]` would \
+             otherwise select (`include`: `*.md`); set `respect_gitignore = false` under \
+             `[settings]` to lint them\n",
             "{mode:?}"
         );
     }
