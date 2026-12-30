@@ -5,9 +5,11 @@
 //! A [`Session`] makes the decisions of one run: each is replayed from the
 //! [`DecisionCache`] or, on a miss, dispatched once through the [`budget`] reservation.
 //! [`execute`] drives the items [`context`] assembles through one, and the first item that
-//! cannot finish stops the run fail-closed.
+//! cannot finish stops the run fail-closed. [`check`] does the same and then looks for the
+//! [`sections`] its defective pairs are about.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -19,7 +21,9 @@ use sha2::{Digest, Sha256};
 use ureq::http::Uri;
 
 use crate::config::{Criteria, SemanticRule, SemanticSettings};
-use crate::diagnostic::{IncompleteReason, SemanticFailureSite, SemanticOutcome, SemanticReport};
+use crate::diagnostic::{
+    IncompleteReason, Sections, SemanticFailureSite, SemanticOutcome, SemanticReport,
+};
 
 pub(crate) mod auth;
 mod budget;
@@ -30,6 +34,7 @@ mod client;
 pub(crate) mod confine;
 pub(crate) mod context;
 pub(crate) mod rubric;
+mod sections;
 
 #[cfg(test)]
 mod execution_tests;
@@ -639,6 +644,11 @@ impl Stop {
         }
     }
 
+    /// A stop because a request state could not be serialized.
+    fn unencodable() -> Self {
+        Self::precondition("cannot encode the request state as JSON".to_owned())
+    }
+
     /// Attaches the remaining unfinished item count for a run-level stop before any item.
     const fn with_remaining(mut self, remaining_items: usize) -> Self {
         self.remaining_items = Some(remaining_items);
@@ -746,6 +756,7 @@ impl<'a> Session<'a> {
     pub(crate) fn report(&self, ended: Result<(), Stop>) -> SemanticReport {
         SemanticReport {
             outcome: ended.map_or_else(Stop::into, |()| SemanticOutcome::Complete),
+            unlocated: None,
             cost: self.budget.accounting(),
         }
     }
@@ -804,7 +815,48 @@ pub(crate) fn execute(
     }
 }
 
-/// Body of [`execute`]: pushes one score per finished decision until one cannot finish.
+/// What a `check` decided about its items.
+#[derive(Debug)]
+pub(crate) struct Checked {
+    /// Validated score of each finished item, in order.
+    pub scores: Vec<Score>,
+    /// Sections that the defective pairs are about, by the index of their item.
+    pub sections: BTreeMap<usize, Sections>,
+    /// Completion and cost evidence of both steps.
+    pub report: SemanticReport,
+}
+
+/// Decides `items` once, as [`execute`] does, and then, only if all of them were decided,
+/// finds the sections of the defective pairs with what is left of the budget.
+///
+/// A search that stops changes neither a score nor the outcome; the report counts what it
+/// left out.
+pub(crate) fn check<'a>(
+    root: &Path,
+    setup: &SemanticSetup,
+    client: &DecisionClient,
+    context: &'a context::Context<'_>,
+    items: &[context::Item<'a>],
+) -> Checked {
+    let mut session = Session::new(setup, client);
+    let mut scores = Vec::with_capacity(items.len());
+    let ended = drive(root, &mut session, items, Rounds::Once, &mut scores);
+    let located = if ended.is_ok() {
+        sections::locate(&mut session, context, items, &scores)
+    } else {
+        sections::Located::default()
+    };
+    Checked {
+        scores,
+        sections: located.sections,
+        report: SemanticReport {
+            unlocated: located.unlocated,
+            ..session.report(ended)
+        },
+    }
+}
+
+/// Body of [`execute`] and the first step of [`check`]: pushes one score per finished decision until one cannot finish.
 fn drive(
     root: &Path,
     session: &mut Session<'_>,
@@ -822,8 +874,7 @@ fn drive(
     }
     for item in (0..rounds.count()).flat_map(|_| items) {
         let state = item.input.state().map_err(|_| {
-            Stop::precondition("cannot encode the request state as JSON".to_owned())
-                .at_item(item.failure_site(), scheduled - scores.len())
+            Stop::unencodable().at_item(item.failure_site(), scheduled - scores.len())
         })?;
         let request = DecisionRequest::new(
             session.endpoint(),

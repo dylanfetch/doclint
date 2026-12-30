@@ -114,7 +114,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | Flag | Effect |
 | --- | --- |
 | `--config PATH` | Read this config instead of `<ROOT>/doclint.toml` |
-| `--format text\|json` | Report syntax. Every finding carries code, severity, file, position, message, remedy, and identity; whole-document findings have no line or column. A finding about [new text](#checks-for-new-text) also carries `matched` when there is text to show, and a [semantic](#tier-3-semantic-checks) one `score` |
+| `--format text\|json` | Report syntax. Every finding carries code, severity, file, position, message, remedy, and identity; whole-document findings have no line or column. A finding about [new text](#checks-for-new-text) also carries `matched` when there is text to show, and a [semantic](#tier-3-semantic-checks) one `score`, and for a `linked_pair` rule the [`sections`](#sections-of-a-linked-pair) that disagree |
 | `--summary` | Print only the counts and the verdict |
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
@@ -387,7 +387,7 @@ false = "The added lines describe how things work now. They may describe a progr
 | --- | --- | --- |
 | `doc` | The whole document, frontmatter included | On the document |
 | `diff` | One changed hunk since `--diff-base` (committed, staged, unstaged, or untracked); skipped without `--diff-base` | On the document, quoting the first added lines, identified by the hunk's content |
-| `linked_pair` | The document and one document it links to, once per linked document, narrowed by `targets` | At the first link, identified by the linked path |
+| `linked_pair` | The document and one document it links to, once per linked document, narrowed by `targets` | At the first link, identified by the linked path, naming the [sections](#sections-of-a-linked-pair) of both documents |
 | `shared_entity_pair` | Two matched documents whose `entity_field` holds the same scalar of the same YAML type | On the first of the two that is being linted, identified by the other path |
 | `claim_citation` | One paragraph or list item and one document it links to, narrowed by `targets` | At the paragraph or list item, identified by a digest of its text and the cited path |
 
@@ -398,6 +398,25 @@ false = "The added lines describe how things work now. They may describe a progr
 - **Budget:** before a request is sent, its worst case at catalog prices is reserved against `--max-cost`: the model's whole context length as input and again as output, plus the request fee. A request that does not fit is not sent. The default cap of `0` therefore fits only cache replays and models without any charge; a per-token model without a stated context length cannot be used. Nothing is estimated from text length. After the answer, the greater of its catalog cost and the cost the provider reported is charged and the rest of the reservation is released.
 - **Cache replay:** a decision already in `.doclint/cache/decisions.jsonl` is replayed without a key, a catalog read, a reservation, or a request, so a repeated run costs nothing. `.doclint/**` is ignored by default; add `.doclint/` to `.gitignore` in repositories that use Tier 3.
 - **Incomplete runs:** a run that cannot finish (budget exhausted, missing key or price, unusable cache, failed request) stops at the first such item, prints what it finished, and exits `75`; `--deny-warnings` does not turn it into another exit code. The report's `semantic` lines (a `semantic` object in JSON) state the reason, whether a sent request may have been billed, the redacted failing rule/file/item and remaining item count (`semantic stopped:` in text; `failed_item` and `remaining_items` in JSON), and the cost evidence: requests answered and replayed, catalog cost, reported cost, and any amount still reserved.
+
+### Sections of a linked pair
+
+When a `linked_pair` rule finds a defect, `check` looks for the two sections it is about and adds them to the finding:
+
+```text
+error[pairs] guides/g.md:3:5: semantic rule `pairs` judged this document and the linked `specs/api.md` defective: ...
+  score: 0.91
+  sections: guides/g.md:40-58 "Timeouts" and specs/api.md:12-30 "Limits" (score 0.88)
+  remedy: ...
+```
+
+- **Search:** each document is cut at its headings into at most 12 parts; short neighbors are joined, and `(+2 more)` counts the further headings of a joined part. The model first judges each part of the document against the whole linked one, then the best of them against each part of the linked one, with the criteria of the rule.
+- **Score:** the `score` in the `sections` line is about these two parts alone. Below `0.5`, the line says `below 0.5 on their own`: the finding may be a false alarm, or the conflict is spread over several sections.
+- **JSON:** `sections` holds `source` and `linked`, each with `file`, `line`, `end_line`, and `headings`, and the `score`. It is absent when neither document can be divided.
+- **Cost:** a defective pair takes up to 24 more requests, under the same `--max-cost`. They are sent only after every item of the run is decided and are cached like any other. A pair whose decision is already cached can still need them once.
+- **Stopped search:** if the budget runs out or a request fails, the findings, the verdict, and the exit code stay the same. The findings still to be searched have no sections, and a `semantic sections: missing for ...` line (`unlocated` in the `semantic` object) gives their number and the reason. A later run continues where the search stopped.
+
+`lint-rubric` compares scores only and never looks for sections.
 
 ### Semantic rules in the config
 
@@ -521,7 +540,7 @@ Calibrate a rule with the model it will use before it can block a change. Until 
 - **Distance from `0.5`:** a label that matches at `0.52` may not match next time. Look at `max_score`: it should be far below `0.5` for every `--pass` document and far above it for every `--fail` document, where one defective input is enough. A low `min_score` on a `--fail` document only means that at least one other input was judged clean; `scores` in the JSON output lists them all. When a score is close, sharpen the criteria instead of relabeling the document.
 - **Repeated runs:** a cached decision replays the same score, so running again shows nothing about variation. A fresh run can score the same input differently. [`--repeat`](#repeated-runs) shows by how much.
 
-**`claim_citation` or `linked_pair`:** both send the linked document whole. `claim_citation` sends one paragraph or list item of the citing document, so its finding points at the claim itself. The model does not see the heading, the sentences around it, or the frontmatter, and can misjudge a claim that needs them. `linked_pair` sends the citing document whole, but its finding points at the first link to the other document, wherever the contradiction is. Use `claim_citation` when each claim makes sense alone.
+**`claim_citation` or `linked_pair`:** both send the linked document whole. `claim_citation` sends one paragraph or list item of the citing document, so its finding points at the claim itself. The model does not see the heading, the sentences around it, or the frontmatter, and can misjudge a claim that needs them. `linked_pair` sends the citing document whole. Its finding stands at the first link to the other document and names the [sections](#sections-of-a-linked-pair) that disagree, which takes more requests and can miss a conflict spread over several sections. Use `claim_citation` when each claim makes sense alone.
 
 ## `doclint models`
 

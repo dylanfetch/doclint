@@ -447,6 +447,67 @@ impl fmt::Display for Evidence {
     }
 }
 
+/// Part of a document that a semantic finding points at.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[cfg(feature = "semantic")]
+pub(crate) struct Section {
+    /// Document the part belongs to.
+    pub file: RepoPath,
+    /// First line with content.
+    pub line: NonZeroUsize,
+    /// Last line with content.
+    pub end_line: NonZeroUsize,
+    /// Every heading the part was cut at; empty for text before the first one.
+    pub headings: Vec<String>,
+}
+
+/// `file:line-end_line`, or `file:line` for one line, then the first heading and how many more there are.
+#[cfg(feature = "semantic")]
+impl fmt::Display for Section {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.file, self.line)?;
+        if self.end_line != self.line {
+            write!(f, "-{}", self.end_line)?;
+        }
+        if let Some((first, more)) = self.headings.split_first() {
+            write!(f, " \"{}\"", excerpt(first))?;
+            if !more.is_empty() {
+                write!(f, " (+{} more)", more.len())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The two parts of a defective `linked_pair` that best show the defect.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[cfg(feature = "semantic")]
+pub(crate) struct Sections {
+    /// Part of the document the finding is in.
+    pub source: Section,
+    /// Part of the document it links to.
+    pub linked: Section,
+    /// Score of exactly these two parts, which can be below `0.5`.
+    pub score: Score,
+}
+
+#[cfg(feature = "semantic")]
+impl fmt::Display for Sections {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            source,
+            linked,
+            score,
+        } = self;
+        let weak = if score.is_defect() {
+            ""
+        } else {
+            ", below 0.5 on their own"
+        };
+        write!(f, "sections: {source} and {linked} (score {score}{weak})")
+    }
+}
+
 /// Compiler-grade lint diagnostic emitted by built-in, custom, or Tier 3 rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -468,6 +529,10 @@ pub struct Finding {
     /// The matched text or the decision score, as its own JSON field when there is one.
     #[serde(flatten)]
     pub(crate) evidence: Option<Evidence>,
+    /// Where in the two documents of a semantic pair the defect is, when it was looked for.
+    #[cfg(feature = "semantic")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sections: Option<Box<Sections>>,
 }
 
 impl Finding {
@@ -558,6 +623,11 @@ impl Finding {
     pub(crate) fn format_text(&self) -> String {
         let evidence = self.evidence.as_ref();
         let evidence = evidence.map_or_else(String::new, |shown| format!("\n  {shown}"));
+        #[cfg(feature = "semantic")]
+        let evidence = match &self.sections {
+            Some(sections) => format!("{evidence}\n  {sections}"),
+            None => evidence,
+        };
         format!(
             "{}[{}] {}: {}{evidence}\n  remedy: {}",
             self.severity,
@@ -577,7 +647,8 @@ impl PartialOrd for Finding {
 
 impl Ord for Finding {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.file
+        let order = self
+            .file
             .cmp(&other.file)
             .then_with(|| self.position.cmp(&other.position))
             .then_with(|| self.code.cmp(&other.code))
@@ -585,7 +656,10 @@ impl Ord for Finding {
             .then_with(|| self.severity.cmp(&other.severity))
             .then_with(|| self.message.cmp(&other.message))
             .then_with(|| self.remedy.cmp(&other.remedy))
-            .then_with(|| self.evidence.cmp(&other.evidence))
+            .then_with(|| self.evidence.cmp(&other.evidence));
+        #[cfg(feature = "semantic")]
+        let order = order.then_with(|| self.sections.cmp(&other.sections));
+        order
     }
 }
 
@@ -683,6 +757,8 @@ impl FindingBuilder<Present, Present> {
             remedy: self.remedy.0,
             identity: self.identity,
             evidence: self.evidence,
+            #[cfg(feature = "semantic")]
+            sections: None,
         }
     }
 }
@@ -875,21 +951,40 @@ impl fmt::Display for Verdict {
 }
 
 #[cfg(feature = "semantic")]
+/// Why some defective pairs of a completed run are reported without their sections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unlocated {
+    /// How many findings lack them.
+    pub findings: usize,
+    /// Typed category of what ended the search.
+    pub reason: IncompleteReason,
+    /// Redacted human-readable detail.
+    pub detail: String,
+    /// `true` when a request of the search may have been billed without a usable response.
+    pub billing_uncertain: bool,
+}
+
+#[cfg(feature = "semantic")]
 /// Tier 3 part of a report: whether the semantic run completed, and its cost evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SemanticReport {
     /// Completion state; an incomplete run makes the whole report incomplete.
     #[serde(flatten)]
     pub outcome: SemanticOutcome,
+    /// Findings whose sections a completed run could not look for; never changes the verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlocated: Option<Unlocated>,
     /// What the run spent, reserved, and replayed.
     pub cost: Accounting,
 }
 
 #[cfg(feature = "semantic")]
 impl SemanticReport {
-    /// Completion state with safe detail, optional failure-site line, and cost evidence.
+    /// Completion state with safe detail, optional failure-site line, findings without
+    /// sections, and cost evidence.
     pub fn to_text(&self) -> String {
         let mut out = String::new();
+        let billing = |uncertain: bool| if uncertain { ", billing uncertain" } else { "" };
         match &self.outcome {
             SemanticOutcome::Complete => out.push_str("semantic: complete\n"),
             SemanticOutcome::Incomplete {
@@ -899,11 +994,7 @@ impl SemanticReport {
                 failed_item,
                 remaining_items,
             } => {
-                let billing = if *billing_uncertain {
-                    ", billing uncertain"
-                } else {
-                    ""
-                };
+                let billing = billing(*billing_uncertain);
                 // Writing to a `String` cannot fail.
                 let _ = writeln!(out, "semantic: incomplete ({reason}{billing}): {detail}");
                 if let Some(stopped) = format_semantic_stop(failed_item.as_ref(), *remaining_items)
@@ -911,6 +1002,16 @@ impl SemanticReport {
                     let _ = writeln!(out, "semantic stopped: {stopped}");
                 }
             }
+        }
+        if let Some(unlocated) = &self.unlocated {
+            let _ = writeln!(
+                out,
+                "semantic sections: missing for {} finding(s) ({}{}): {}",
+                unlocated.findings,
+                unlocated.reason,
+                billing(unlocated.billing_uncertain),
+                unlocated.detail
+            );
         }
         let _ = writeln!(out, "semantic cost: {}", self.cost);
         out

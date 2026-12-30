@@ -2213,6 +2213,69 @@ fn semantic_dir(name: &str, config: &str) -> PathBuf {
 
 #[cfg(feature = "semantic")]
 #[test]
+fn a_defective_pair_names_its_sections_or_says_why_it_cannot() {
+    let config = "[[rules.semantic]]\nid = 'pairs'\nmode = 'linked_pair'\nmessage = 'They differ.'\n\
+                  remedy = 'Fix one.'\ncriteria = { true = 'x', false = 'y' }\n";
+    let dir = workdir("semantic-sections");
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    let guide = "# Guide\n\n## Links\n\n[API](api.md)\n\n## Timeouts\nWait 5 s.\n";
+    fs::write(dir.join("guide.md"), guide).expect("write document");
+    fs::write(dir.join("api.md"), "Wait 9 s.\n").expect("write document");
+    let server = MockServer::start(vec![
+        Reply::json(DECIDERS),
+        verdict("0.9"),
+        Reply::Disconnect,
+        Reply::json(DECIDERS),
+        verdict("0.31"),
+        verdict("0.2"),
+    ]);
+    let origin = server.origin();
+    let run = |extra: &[&str]| {
+        let flags = ["check", "--semantic", "--model", "local/free"];
+        doclint(
+            &dir,
+            &[&flags[..], &["--endpoint", &origin], extra].concat(),
+        )
+    };
+    let head = "error[pairs] guide.md:5:1: They differ.\n  score: 0.9\n";
+
+    // The search fails, which changes neither the finding nor the exit code.
+    let stopped = report(&run(&[]), 1);
+    assert!(
+        stopped.starts_with(&format!(
+            "{head}  remedy: Fix one.\n\nsemantic: complete\nsemantic sections: missing for \
+             1 finding(s) (transport_error, billing uncertain): "
+        )),
+        "{stopped}"
+    );
+
+    let found = report(&run(&[]), 1);
+    let sections = "  sections: guide.md:1-5 \"Guide\" (+1 more) and api.md:1 (score 0.31, \
+                    below 0.5 on their own)\n";
+    assert!(
+        found.starts_with(&format!(
+            "{head}{sections}  remedy: Fix one.\n\nsemantic: complete\nsemantic cost: "
+        )),
+        "{found}"
+    );
+    let json: Value =
+        serde_json::from_str(&report(&run(&["--format", "json"]), 1)).expect("report JSON");
+    let finding = &json["findings"][0];
+    assert_eq!(finding["score"], 0.9);
+    assert_eq!(
+        finding["sections"],
+        serde_json::json!({
+            "source": { "file": "guide.md", "line": 1, "end_line": 5, "headings": ["Guide", "Links"] },
+            "linked": { "file": "api.md", "line": 1, "end_line": 1, "headings": [] },
+            "score": 0.31,
+        })
+    );
+    assert_eq!(json["semantic"].get("unlocated"), None);
+    assert_eq!(server.requests().len(), 6);
+}
+
+#[cfg(feature = "semantic")]
+#[test]
 fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() {
     let config = TONE_RULE.replacen("id = 'tone'", "id = 'tone'\nseverity = 'warning'", 1);
     let dir = semantic_dir("semantic-check", &config);

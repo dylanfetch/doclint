@@ -13,6 +13,8 @@ use crate::native::{Tier3, active_rules, collect_findings};
 use crate::testutil::{MockServer, Reply, TempTree};
 use crate::workspace::{Selection, SelectionRequest};
 
+mod section_search;
+
 /// Free without a context length; priced per token with a 1000-token window, so one
 /// request reserves 1000 × 0.000001 + 1000 × 0.000002 + 0.0001 = 0.0031 USD, under two IDs; and three
 /// models whose prices cannot bound a request.
