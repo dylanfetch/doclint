@@ -124,8 +124,18 @@ class TraceShimTests(unittest.TestCase):
 
     def test_shim_reads_a_config_for_a_newer_release_as_a_config_error(self) -> None:
         stderr = "error: this config needs doclint 9.0.0 or later; this is 0.3.1; upgrade doclint\n"
-        out = trace_shim.classify_outcome(["check"], 1, "", stderr)
+        out = trace_shim.classify_outcome(["check"], 3, "", stderr)
         self.assertEqual(out["kind"], "config_error")
+
+    def test_a_json_error_is_no_lint_result(self) -> None:
+        message = "invalid config: `verdict: pass (1 file, 0 errors, 0 warnings)`"
+        out = trace_shim.classify_outcome(
+            ["check", "--format", "json"],
+            3,
+            json.dumps({"error": message}) + "\n",
+            f"doclint: error: {message}\n",
+        )
+        self.assertEqual((out["kind"], out["verdict"]), ("config_error", None))
 
     def test_shim_records_null_uncertainty_and_preserves_closed_pipe_exit(self) -> None:
         doclint_bin = locate_doclint_bin()
@@ -496,7 +506,9 @@ class EvalWorkflowTests(unittest.TestCase):
                 {"code": "LNK001", "file": "README.md", "identity": "./missing.md"},
             ],
         }
+        bin_json_err = self.root / "fake-bin-json-err"
         for path, body in (
+            (bin_json_err, "#!/usr/bin/env python3\nimport sys\nprint('{\"error\": \"bad key\"}')\nsys.exit(3)\n"),
             (bin_a, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({one_finding!r}))\nsys.exit(1)\n"),
             (bin_b, f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({two_findings!r}))\nsys.exit(1)\n"),
             (bin_err, "#!/usr/bin/env python3\nimport sys\nprint('invalid config', file=sys.stderr)\nsys.exit(1)\n"),
@@ -551,6 +563,8 @@ class EvalWorkflowTests(unittest.TestCase):
         self.assertIsNone(err_data["repos"][0]["added_count"])
         self.assertEqual(err_data["repos"][0]["b"]["status"], "error")
         self.assertIn("invalid config", err_data["repos"][0]["b"]["stderr_excerpt"])
+        check = doclint_eval.parse_check_json(str(bin_json_err), repo)
+        self.assertEqual((check["status"], check["stderr_excerpt"]), ("error", "bad key"))
 
     def test_prepare_pins_rev_and_auto_mutations_and_forbid_path(self) -> None:
         src = self.root / "git-src"
