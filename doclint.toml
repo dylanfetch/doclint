@@ -6,7 +6,8 @@
 
 [settings]
 min_version = "0.3.1"
-# Enable opt-in STR003 (raw HTML) alongside all default rules; keep standard H1 doc titles.
+# Enable opt-in STR003 (raw HTML), LNK005 (`/path` links), and LNK006 (`//` links) alongside
+# all default rules; keep standard H1 doc titles.
 select = ["ALL"]
 ignore_rules = ["STR004"]
 

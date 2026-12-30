@@ -143,6 +143,23 @@ impl RepoPath {
         normalize_segments(&parent_segments, relative).map(Self)
     }
 
+    /// Relative path that leads from the directory of `document` to `self`: what
+    /// [`RepoPath::resolve_relative`] of `document` resolves back to `self`.
+    pub(crate) fn path_from(&self, document: &Self) -> String {
+        let dirs: Vec<&str> = document
+            .parent_str()
+            .into_iter()
+            .flat_map(|dir| dir.split('/'))
+            .collect();
+        let target: Vec<&str> = self.0.split('/').collect();
+        let shared = dirs.iter().zip(&target).take_while(|(a, b)| a == b);
+        // The last segment of `self` is never a shared directory.
+        let shared = shared.count().min(target.len().saturating_sub(1));
+        let ups = std::iter::repeat_n("..", dirs.len() - shared);
+        let parts: Vec<&str> = ups.chain(target.iter().skip(shared).copied()).collect();
+        parts.join("/")
+    }
+
     /// Resolves a relative path treating `self` as a repository directory.
     pub fn join(&self, relative: &str) -> Result<Self, RepoPathError> {
         let base_segments: Vec<&str> = self.0.split('/').collect();
@@ -293,7 +310,7 @@ impl Serialize for Position {
 pub enum FindingIdentity {
     /// Whole-document finding with no narrower item key (e.g. `FMT001`, `STR005`, `FRZ001`).
     Document,
-    /// Link or wikilink destination (`LNK001`–`LNK004`).
+    /// Link or wikilink destination (`LNK001`–`LNK006`).
     LinkTarget(String),
     /// Heading slug, custom ID, or text (`STR001`, `STR002`, `STR004`, `KND001`).
     Heading(String),
@@ -1372,6 +1389,24 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn path_from_climbs_to_the_shared_directory_and_resolves_back() {
+        let path = |raw: &str| RepoPath::parse(raw).expect("valid repo path");
+        for (document, target, expected) in [
+            ("AGENTS.md", "docs/a.md", "docs/a.md"),
+            ("docs/index.md", "docs/a.md", "a.md"),
+            ("docs/adr/README.md", "docs/guide/a.md", "../guide/a.md"),
+            ("a/b/c.md", "top.md", "../../top.md"),
+            // A directory named like the target file is not shared with it.
+            ("docs/a/index.md", "docs/a", "../a"),
+        ] {
+            let (document, target) = (path(document), path(target));
+            let relative = target.path_from(&document);
+            assert_eq!(relative, expected, "{document}");
+            assert_eq!(document.resolve_relative(&relative), Ok(target));
+        }
+    }
 
     #[test]
     fn repo_path_normalizes_valid_inputs_and_resolves_relatives() {

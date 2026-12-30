@@ -1,4 +1,4 @@
-//! Link rules `LNK001`–`LNK004`.
+//! Link rules `LNK001`–`LNK006`.
 //!
 //! Every check dispatches on the stored [`LinkOccurrence`] outcome: nothing here splits,
 //! decodes, or resolves a destination again.
@@ -18,8 +18,8 @@ use crate::diagnostic::{Finding, FindingIdentity, RepoPath, split_name};
 use crate::git::{GitContext, GitError, IgnoreQuery, IgnoreStatus, is_absent};
 use crate::markdown::{Heading, WikilinkFragment};
 use crate::workspace::{
-    FileLocation, FileUrl, InvalidTarget, LinkOccurrence, LinkOutcome, LoadedDoc, OccurrenceKind,
-    PathIndex, RepoTarget, WorkspaceError,
+    FileLocation, FileUrl, InvalidTarget, LinkBase, LinkOccurrence, LinkOutcome, LoadedDoc,
+    OccurrenceKind, PathIndex, RepoTarget, WorkspaceError,
 };
 
 /// Git supplies optional context for a remedy, never permission to drop a finding.
@@ -115,11 +115,22 @@ pub(super) fn check(
         };
         match &link.outcome {
             LinkOutcome::External { .. } => {}
+            LinkOutcome::SchemeRelative => site.report(BuiltinRule::Lnk006, findings, || {
+                let message = format!(
+                    "{} starts with `//`, which is a URL without a scheme or a network share",
+                    site.label()
+                );
+                (message, SCHEME_OR_MOUNTED.to_owned())
+            }),
             LinkOutcome::Repo {
                 target,
+                base,
                 fragment,
                 trailing_slash,
             } => {
+                if *base == LinkBase::Root {
+                    site.root_relative(target, findings);
+                }
                 site.repo_target(target, fragment.as_deref(), *trailing_slash, findings);
             }
             LinkOutcome::FileUrl { url, fragment } => {
@@ -180,6 +191,9 @@ pub(super) fn check(
 
 /// `LNK003` remedy for an absolute path that is not a `file:` URL.
 const RELATIVE_OR_MOUNTED: &str = "use a relative link, or map the directory in `settings.file_url_roots` and link with a `file:` URL below it";
+
+/// `LNK006` remedy. Nothing in the text says which of the two was meant.
+const SCHEME_OR_MOUNTED: &str = "write `https://...` for a website, or a `file://host/share` URL below a `settings.file_url_roots` prefix for a network share";
 
 /// `LNK001` remedy when Git ignores a missing repository target.
 const IGNORED_TARGET_REMEDY: &str = "Git ignores this path. It may be generated at build time. Verify the build output before adding it to `settings.generated_targets`.";
@@ -245,6 +259,34 @@ impl Site<'_> {
                 .remedy(remedy)
                 .build(),
         );
+    }
+
+    /// `LNK005`: the path starts at the root. Whether its target exists is left to
+    /// `LNK001`, which also suggests where a missing file is.
+    fn root_relative(&self, target: &RepoTarget, findings: &mut Vec<Finding>) {
+        self.report(BuiltinRule::Lnk005, findings, || {
+            let document = self.ctx.path;
+            let relative = match target {
+                RepoTarget::File(path)
+                | RepoTarget::Directory(path)
+                | RepoTarget::Generated(path) => Some(path.path_from(document)),
+                // No `RepoPath` expresses the lint root, so climb out of every directory.
+                RepoTarget::Root => Some(match document.as_str().matches('/').count() {
+                    0 => ".".to_owned(),
+                    depth => vec![".."; depth].join("/"),
+                }),
+                RepoTarget::Missing(_) => None,
+            };
+            let message = format!(
+                "{} starts at the root instead of this document",
+                self.label()
+            );
+            let remedy = relative.map_or_else(
+                || "use a path relative to this document".to_owned(),
+                |path| format!("use the path relative to this document: `{path}`"),
+            );
+            (message, remedy)
+        });
     }
 
     /// `LNK001` for a missing path, `LNK002` for a fragment of an existing document.

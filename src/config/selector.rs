@@ -191,7 +191,9 @@ mod tests {
         // `PAT1` is an exact ID, so it does not also select `PAT10`.
         assert_eq!(
             codes(select),
-            ["LNK001", "LNK002", "LNK003", "LNK004", "PAT1", "STR003"]
+            [
+                "LNK001", "LNK002", "LNK003", "LNK004", "LNK005", "LNK006", "PAT1", "STR003"
+            ]
         );
         let [all] = policy.selection.ignore.as_slice() else {
             panic!("one entry per selector");

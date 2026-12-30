@@ -365,6 +365,91 @@ fn link_rules_flag_missing_targets_broken_anchors_and_absolute_paths() {
 }
 
 #[test]
+fn opt_in_link_rules_flag_root_relative_and_scheme_relative_links() {
+    let tree = link_tree("rules-link-spelling");
+    tree.write("a.md", "[root](/)\n");
+    let seeded = "[file](/ref/guide.md#install)\n\
+         ![image](/img/logo.png)\n\
+         [dir](/ref/)\n\
+         [root](/)\n\
+         [gone](/etc/passwd)\n\
+         [web](//example.com/foo)\n\
+         [share](//server/share/file.md)\n\
+         ![image](//example.com/a.png)\n\
+         [reference][x]\n\n\
+         [x]: //host/y\n";
+    tree.write("docs/sub/a.md", seeded);
+    let config =
+        |rest: &str| format!("[settings]\ninclude = ['a.md', 'docs/**', 'site/docs/**']\n{rest}");
+    let relative = "use the path relative to this document:";
+    let scheme = "write `https://...` for a website, or a `file://host/share` URL below a `settings.file_url_roots` prefix for a network share";
+    let gone =
+        "LNK001 docs/sub/a.md:5:1 link:/etc/passwd => fix the link path, or create `etc/passwd`";
+    let on = config("select = ['LNK']\n");
+    assert_eq!(
+        lint(&tree, &on),
+        [
+            format!("LNK005 a.md:1:1 link:/ => {relative} `.`"),
+            format!(
+                "LNK005 docs/sub/a.md:1:1 link:/ref/guide.md#install => {relative} `../../ref/guide.md`"
+            ),
+            format!(
+                "LNK005 docs/sub/a.md:2:1 link:/img/logo.png => {relative} `../../img/logo.png`"
+            ),
+            format!("LNK005 docs/sub/a.md:3:1 link:/ref/ => {relative} `../../ref`"),
+            format!("LNK005 docs/sub/a.md:4:1 link:/ => {relative} `../..`"),
+            // The missing target and the spelling are separate problems.
+            gone.to_owned(),
+            "LNK005 docs/sub/a.md:5:1 link:/etc/passwd => use a path relative to this document"
+                .to_owned(),
+            format!("LNK006 docs/sub/a.md:6:1 link://example.com/foo => {scheme}"),
+            format!("LNK006 docs/sub/a.md:7:1 link://server/share/file.md => {scheme}"),
+            format!("LNK006 docs/sub/a.md:8:1 link://example.com/a.png => {scheme}"),
+            format!("LNK006 docs/sub/a.md:9:1 link://host/y => {scheme}"),
+        ]
+    );
+    // Without `select` only the missing target is reported.
+    assert_eq!(lint(&tree, &config("")), [gone]);
+
+    // A kind whose site resolves `/path` can leave `LNK005` off; other documents keep it.
+    let kind = "[[kinds]]\nname = 'site'\nfiles = ['docs/**']\nignore_rules = ['LNK005']\n";
+    let findings = lint(&tree, &format!("{on}{kind}"));
+    let codes: Vec<&str> = findings.iter().map(|line| &line[..6]).collect();
+    assert_eq!(
+        codes,
+        ["LNK005", "LNK001", "LNK006", "LNK006", "LNK006", "LNK006"]
+    );
+    assert!(findings[0].starts_with("LNK005 a.md"));
+
+    // The remedy starts from the resolved target, which is below `root_link_base`.
+    tree.write("a.md", "");
+    tree.write("docs/sub/a.md", "");
+    tree.write("site/top.md", "");
+    tree.write("site/docs/a.md", "[top](/top.md) [base](/)\n");
+    assert_eq!(
+        lint(
+            &tree,
+            &config("select = ['LNK']\nroot_link_base = 'site'\n")
+        ),
+        [
+            format!("LNK005 site/docs/a.md:1:1 link:/top.md => {relative} `../top.md`"),
+            format!("LNK005 site/docs/a.md:1:16 link:/ => {relative} `../../site`"),
+        ]
+    );
+
+    tree.write("site/docs/a.md", "");
+    tree.write(
+        "docs/sub/a.md",
+        "## Here\n\n[self](#here) [doc](../../ref/guide.md) ![image](../../img/logo.png)\n\
+         [web](https://example.com//x) [mail](mailto:a@example.com) [file](file:///repo/ref/guide.md)\n\
+         `[code](/ref/guide.md)` `[code](//example.com)`\n\n\
+         ```\n[fenced](/ref/guide.md) [fenced](//example.com)\n```\n",
+    );
+    let mounted = format!("{on}[settings.file_url_roots]\n'/repo' = '.'\n");
+    assert_eq!(lint(&tree, &mounted), NONE);
+}
+
+#[test]
 fn file_urls_are_checked_below_mounts_and_rejected_elsewhere() {
     let tree = link_tree("rules-file-urls");
     let external = TempTree::new("rules-file-urls-external");
