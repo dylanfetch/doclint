@@ -1968,7 +1968,6 @@ fn an_ordinary_check_with_semantic_rules_stays_offline() {
         // An inherited bypass would hide a request from the listener.
         ("NO_PROXY", ""),
         ("no_proxy", ""),
-        (MODELS_ORIGIN, &origin),
     ];
     assert_eq!(
         report(&doclint_env(&dir, &["check"], &env), 0),

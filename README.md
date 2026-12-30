@@ -397,7 +397,7 @@ exit "$status"
 ```
 
 - **Exit `75`** gets its own message and still fails the step. Every other status passes through, so findings and command failures stay as they are. The findings made before the run stopped are in the output, so read them before you decide to go on without the rest.
-- **Warnings that only inform:** `--deny-warnings` makes a semantic warning fail the step. For rules you are still calibrating, leave that flag out of this step and put `[ "$status" -ne 2 ] || status=0` before the `exit` line. Errors and `75` still fail it, and the first step still denies the warnings of rules that run without `--diff-base`.
+- **Warnings that only inform:** `--deny-warnings` makes a semantic warning fail the step. For rules you are still calibrating, leave that flag out of this step and put `[ "$status" -ne 2 ] || status=0` before the `exit` line. Errors and `75` still fail it, and the first step still denies the warnings of rules that run without `--diff-base`. Warnings of rules that need that flag, such as patterns with `only_new_text`, then pass as well.
 - **`--model`** names one model, so scores stay comparable between runs. Calibrate again before you change it.
 - **`--max-cost`** must cover the worst case of at least one request, which `doclint models` lets you work out from the context length and prices. See **Budget** above.
 - **`--diff-base`** is the branch the change merges into. It limits the run to what the change touches, and `diff` rules need it. Fetch enough history for the merge base: a shallow clone may not have it.
