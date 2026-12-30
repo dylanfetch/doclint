@@ -133,6 +133,8 @@ The result is the full check report even for warnings or failures. Errors have t
 
 **Nothing to lint:** a check without `--file` or `--diff-base` that selects no file is a command failure, so a typo in `settings.include` cannot pass. The verdict and the JSON report count the linted files, the same ones `--list-files` prints: `verdict: pass (17 files, 0 errors, 0 warnings)` and `"files": 17`.
 
+**Skipped semantic rules:** without `--semantic`, the verdict ends with, for example, `2 semantic rules skipped` (`"skipped_semantic_rules": 2` in JSON, also under `--summary`) when that flag alone would have run two `[[rules.semantic]]` rules on a checked document. A `diff` rule counts only with `--diff-base`, and a rule about links or pairs counts even if none turns up. The count never changes the verdict or the exit code, needs no key or request, and is absent at zero. `--explain` names the rules.
+
 **Exit codes:** `0` no findings, `1` errors (or warnings under `--deny-warnings`) and command failures, `2` warnings only, `75` a `--semantic` run that could not finish. The report is printed on stdout even when the lint fails or stops.
 
 **Baselines** hold one `code|file|identity` line per accepted finding and never a line number, so moving text does not invalidate them. A line hides one occurrence: a second identical finding in the same file is reported. A missing or malformed baseline is rejected before any document is read.
@@ -374,6 +376,32 @@ false = "The added lines describe how things work now. They may describe a progr
 - **Cache replay:** a decision already in `.doclint/cache/decisions.jsonl` is replayed without a key, a catalog read, a reservation, or a request, so a repeated run costs nothing. `.doclint/**` is ignored by default; add `.doclint/` to `.gitignore` in repositories that use Tier 3.
 - **Incomplete runs:** a run that cannot finish (budget exhausted, missing key or price, unusable cache, failed request) stops at the first such item, prints what it finished, and exits `75`; it never writes a baseline, and no baseline or `--deny-warnings` turns it into another exit code. The report's `semantic` lines (a `semantic` object in JSON) state the reason, whether a sent request may have been billed, the redacted failing rule/file/item and remaining item count (`semantic stopped:` in text; `failed_item` and `remaining_items` in JSON), and the cost evidence: requests answered and replayed, catalog cost, reported cost, and any amount still reserved.
 
+### Semantic rules in CI
+
+Keep the ordinary check as a step of its own. It is free, needs no key, and fails on its own findings before anything is sent:
+
+```sh
+doclint check . --config doclint.toml --deny-warnings
+```
+
+Then run the semantic rules in a second step, with the key in `OPENROUTER_API_KEY`:
+
+```sh
+status=0
+doclint check . --config doclint.toml --deny-warnings --diff-base origin/main \
+  --semantic --model google/gemini-decision-2 --max-cost 0.50 || status=$?
+if [ "$status" -eq 75 ]; then
+  echo "Semantic check incomplete: not a pass, and not a finding. See the reason above." >&2
+fi
+exit "$status"
+```
+
+- **Exit `75`** gets its own message and still fails the step. Every other status passes through, so findings and command failures stay as they are. The findings made before the run stopped are in the output. To let a change through when the run could not finish, add `exit 0` after the `echo`, inside the `if`.
+- **`--model`** names one model, so scores stay comparable between runs. Calibrate again before you change it.
+- **`--max-cost`** must cover the worst case of at least one request, which `doclint models` lets you work out from the context length and prices. See **Budget** above.
+- **`--diff-base`** is the branch the change merges into. It limits the run to what the change touches, and `diff` rules need it. Fetch enough history for the merge base: a shallow clone may not have it.
+- **Cache:** a fresh checkout has no `.doclint/cache/`, so every run pays again unless CI keeps that directory between runs.
+
 ### `doclint lint-rubric`
 
 `lint-rubric` runs one semantic rule on documents you labeled, with the same inputs, criteria, and `0.5` boundary as `check --semantic`, to show whether the criteria separate them.
@@ -382,6 +410,18 @@ false = "The added lines describe how things work now. They may describe a progr
 - `--config`, `--model`, `--max-cost`, and `--endpoint` work as for `check`. `--diff-base REV` is required for a `diff` rule and rejected for any other mode. Both text and `--format json` output report each case's completed `noul` decision scores (`max_score`, `min_score`, and per-item `scores` in JSON; omitted when no items finished), alongside the `semantic` object.
 - Every case is validated before anything is sent: it must be a lint target the rule applies to, be given once, and yield at least one input.
 - **Exit codes:** `0` every label was observed, `1` any mismatch (whatever the rule's severity) and command failures, `75` the run could not finish; unfinished cases are reported as such, never as passes.
+
+### Calibrating a rule
+
+Calibrate a rule with the model CI will use before it can block a change. Until its scores are clear, give it `severity = "warning"`.
+
+- **Representative documents:** use real pages of the kind the rule will read, several for `--pass` and several for `--fail`. A page written to be obviously wrong shows little.
+- **One defect per rule:** a rule that asks about two defects cannot say which one it found, and its criteria are harder to separate. Write two rules.
+- **Look-alikes that should pass:** add `--pass` documents that resemble the defect, such as a page that explains how to delete a file for a rule against removal notes. They show whether the criteria find the defect or only its vocabulary.
+- **Distance from `0.5`:** a label that matches at `0.52` may not match next time. Look at `max_score`: it should be far below `0.5` for every `--pass` document and far above it for every `--fail` document, where one defective input is enough. A `min_score` far below it shows that the other inputs of a `--fail` document were judged clean. When a score is close, sharpen the criteria instead of relabeling the document.
+- **Repeated runs:** a cached decision replays the same score, so running again shows nothing about variation. A fresh run can score the same input differently. To see by how much, move `.doclint/cache/` away and pay for the run again.
+
+**`claim_citation` or `linked_pair`:** both send the linked document whole. `claim_citation` sends one paragraph or list item of the citing document, so its finding points at the claim itself. The model does not see the heading, the sentences around it, or the frontmatter, and can misjudge a claim that needs them. `linked_pair` sends the citing document whole, but its finding points at the first link to the other document, wherever the contradiction is. Use `claim_citation` when each claim makes sense alone.
 
 ## `doclint models`
 

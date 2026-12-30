@@ -1005,12 +1005,14 @@ pub(crate) struct HiddenCounts {
     pub stale: usize,
     /// Links `settings.ignore_unmounted_file_urls` kept from `LNK003`.
     pub skipped_links: usize,
+    /// Semantic rules that would have run on some document with `--semantic` alone.
+    pub skipped_semantic_rules: usize,
 }
 
 /// JSON shape of a [`CheckReport`]; `--summary` leaves `findings` out, `excused` is
 /// present only when an inline exception hid something, `baselined` only when a baseline was read,
-/// `stale` only when an entry of it is stale, `skipped_links` only when a link was skipped, and
-/// `semantic` only when Tier 3 was requested.
+/// `stale` only when an entry of it is stale, `skipped_links` only when a link was skipped,
+/// `skipped_semantic_rules` only when a rule was, and `semantic` only when Tier 3 was requested.
 #[derive(Serialize)]
 struct CheckReportWire<'a> {
     verdict: Verdict,
@@ -1025,6 +1027,8 @@ struct CheckReportWire<'a> {
     stale: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_links: Option<NonZeroUsize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_semantic_rules: Option<NonZeroUsize>,
     #[cfg(feature = "semantic")]
     #[serde(skip_serializing_if = "Option::is_none")]
     semantic: Option<&'a SemanticReport>,
@@ -1061,6 +1065,11 @@ impl CheckReport {
     /// Links that `settings.ignore_unmounted_file_urls` kept from an `LNK003` finding.
     pub const fn skipped_links(&self) -> usize {
         self.hidden.skipped_links
+    }
+    /// Semantic rules that apply to a checked document and that `--semantic` alone would
+    /// have run. Zero in a run with `--semantic` and in a snapshot check.
+    pub const fn skipped_semantic_rules(&self) -> usize {
+        self.hidden.skipped_semantic_rules
     }
     /// Unsuppressed findings in report order.
     pub fn findings(&self) -> &[Finding] {
@@ -1108,8 +1117,9 @@ impl CheckReport {
     /// Renders every finding, the Tier 3 lines of a semantic run, and the verdict line;
     /// `summary` leaves the findings out. Findings hidden by inline exceptions are
     /// counted when there are any, those hidden by a baseline whenever one was read, and
-    /// stale baseline entries and skipped links when there are any, as in `verdict: pass
-    /// (17 files, 0 errors, 0 warnings, 2 excused, 12 baselined, 3 stale, 84 links skipped)`.
+    /// stale baseline entries, skipped links, and skipped semantic rules when there are any,
+    /// as in `verdict: pass (17 files, 0 errors, 0 warnings, 2 excused, 12 baselined, 3 stale,
+    /// 84 links skipped, 2 semantic rules skipped)`.
     pub fn to_text(&self, summary: bool) -> String {
         let mut out = String::new();
         if !summary {
@@ -1135,10 +1145,14 @@ impl CheckReport {
             .map_or_else(String::new, |links| {
                 format!(", {links} link{} skipped", plural(links.get()))
             });
+        let unexecuted = NonZeroUsize::new(self.hidden.skipped_semantic_rules)
+            .map_or_else(String::new, |rules| {
+                format!(", {rules} semantic rule{} skipped", plural(rules.get()))
+            });
         // Writing to a `String` cannot fail.
         let _ = writeln!(
             out,
-            "verdict: {} ({} file{}, {} error{}, {} warning{}{excused}{baselined}{stale}{skipped})",
+            "verdict: {} ({} file{}, {} error{}, {} warning{}{excused}{baselined}{stale}{skipped}{unexecuted})",
             self.verdict,
             self.files,
             plural(self.files),
@@ -1161,6 +1175,7 @@ impl CheckReport {
             baselined: self.hidden.baselined,
             stale: NonZeroUsize::new(self.hidden.stale),
             skipped_links: NonZeroUsize::new(self.hidden.skipped_links),
+            skipped_semantic_rules: NonZeroUsize::new(self.hidden.skipped_semantic_rules),
             #[cfg(feature = "semantic")]
             semantic: self.semantic.as_ref(),
             findings: (!summary).then_some(self.findings.as_slice()),
@@ -1828,7 +1843,7 @@ mod tests {
 
     #[test]
     fn hidden_counts_follow_the_warnings_in_text_and_json() {
-        let report = |excused, baselined, stale, skipped_links| {
+        let report = |excused, baselined, stale, skipped_links, skipped_semantic_rules| {
             CheckReport::build(
                 17,
                 Vec::new(),
@@ -1839,25 +1854,26 @@ mod tests {
                     baselined,
                     stale,
                     skipped_links,
+                    skipped_semantic_rules,
                 },
             )
         };
         for (report, text, json) in [
-            (report(0, None, 0, 0), "", ""),
+            (report(0, None, 0, 0, 0), "", ""),
             (
-                report(0, None, 0, 1),
+                report(0, None, 0, 1, 0),
                 ", 1 link skipped",
                 ",\n  \"skipped_links\": 1",
             ),
             (
-                report(0, Some(12), 3, 0),
-                ", 12 baselined, 3 stale",
-                ",\n  \"baselined\": 12,\n  \"stale\": 3",
+                report(0, Some(12), 3, 0, 1),
+                ", 12 baselined, 3 stale, 1 semantic rule skipped",
+                ",\n  \"baselined\": 12,\n  \"stale\": 3,\n  \"skipped_semantic_rules\": 1",
             ),
             (
-                report(2, Some(0), 1, 84),
-                ", 2 excused, 0 baselined, 1 stale, 84 links skipped",
-                ",\n  \"excused\": 2,\n  \"baselined\": 0,\n  \"stale\": 1,\n  \"skipped_links\": 84",
+                report(2, Some(0), 1, 84, 2),
+                ", 2 excused, 0 baselined, 1 stale, 84 links skipped, 2 semantic rules skipped",
+                ",\n  \"excused\": 2,\n  \"baselined\": 0,\n  \"stale\": 1,\n  \"skipped_links\": 84,\n  \"skipped_semantic_rules\": 2",
             ),
         ] {
             for (summary, findings) in [(true, ""), (false, ",\n  \"findings\": []")] {

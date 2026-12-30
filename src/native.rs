@@ -402,13 +402,21 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         client: DecisionClient::for_endpoint(&setup.endpoint),
         diff_base,
     });
-    let collected = collect_findings(
-        root,
-        &policy,
-        selection,
-        #[cfg(feature = "semantic")]
-        tier3.as_ref(),
-    )?;
+    let skipped_semantic_rules = if options.tier3.semantic {
+        0
+    } else {
+        skipped_semantic_rules(&policy, &selection)
+    };
+    let collected = Collected {
+        skipped_semantic_rules,
+        ..collect_findings(
+            root,
+            &policy,
+            selection,
+            #[cfg(feature = "semantic")]
+            tier3.as_ref(),
+        )?
+    };
 
     // An incomplete run never becomes a baseline: it reports what it has and exits 75.
     #[cfg(feature = "semantic")]
@@ -731,6 +739,8 @@ pub(crate) fn collect_findings(
         findings,
         excused: checked.excused,
         skipped_links: checked.skipped_links,
+        // Only `run` knows whether the caller opted in.
+        skipped_semantic_rules: 0,
         #[cfg(feature = "semantic")]
         semantic,
     }
@@ -770,18 +780,36 @@ enum Execution {
     /// A `[[rules.semantic]]` rule is matched against files but not evaluated without
     /// `--semantic`.
     NotExecuted,
+    /// A semantic `diff` rule in a run with neither `--semantic` nor `--diff-base`. JSON
+    /// names only the first gate.
+    #[serde(rename = "not_executed")]
+    NotExecutedNorDiffBase,
 }
 
 /// How a run treats the semantic `rule`: the one invocation gate that `--explain`
 /// describes and `check --semantic` executes.
 fn semantic_execution(rule: &SemanticRule, opted_in: bool, has_diff_base: bool) -> Execution {
-    if !opted_in {
-        Execution::NotExecuted
-    } else if rule.context.mode() == SemanticMode::Diff && !has_diff_base {
-        Execution::NeedsDiffBase
-    } else {
-        Execution::Runs
+    let lacks_diff_base = rule.context.mode() == SemanticMode::Diff && !has_diff_base;
+    match (opted_in, lacks_diff_base) {
+        (true, false) => Execution::Runs,
+        (true, true) => Execution::NeedsDiffBase,
+        (false, false) => Execution::NotExecuted,
+        (false, true) => Execution::NotExecutedNorDiffBase,
     }
+}
+
+/// How many semantic rules a run without `--semantic` left out although that flag alone
+/// would have run them on at least one selected document.
+///
+/// Counts rules, not requests, from the selection alone: a pair rule may still find no pair.
+fn skipped_semantic_rules(policy: &CompiledPolicy, selection: &Selection) -> usize {
+    let has_diff = selection.diff != DiffScope::NotRequested;
+    let is_skipped = |rule: &&CustomRule| {
+        matches!(rule, CustomRule::Semantic(semantic)
+            if semantic_execution(semantic, true, has_diff) == Execution::Runs)
+            && !selection.documents_of(policy, rule).is_empty()
+    };
+    policy.custom_rules.iter().filter(is_skipped).count()
 }
 
 /// One `kinds:` row of `--explain`.
@@ -951,6 +979,10 @@ impl<'a> Explanation<'a> {
                         row.files
                     )
                 }
+                (Execution::NotExecutedNorDiffBase, _) => format!(
+                    "matches {} {subject}; not run without --semantic and --diff-base",
+                    row.files
+                ),
             };
             let id = row.info.id.as_str();
             let _ = writeln!(out, "  {id:<id_width$}  {state:<state_width$}  {execution}");

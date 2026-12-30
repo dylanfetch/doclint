@@ -49,7 +49,8 @@ TEXT_VERDICT_RE = re.compile(
     # Builds before 0.3.0 print no file count.
     r"verdict:\s+(\w+)\s+\((?:\d+\s+files?,\s+)?(\d+)\s+errors?,\s+(\d+)\s+warnings?"
     r"(?:,\s+(\d+)\s+excused)?(?:,\s+(\d+)\s+baselined)?(?:,\s+(\d+)\s+stale)?"
-    r"(?:,\s+(\d+)\s+links?\s+skipped)?\)"
+    r"(?:,\s+(\d+)\s+links?\s+skipped)?"
+    r"(?:,\s+(\d+)\s+semantic\s+rules?\s+skipped)?\)"
 )
 
 
@@ -133,6 +134,7 @@ def classify_outcome(
         "baselined": None,
         "stale": None,
         "skipped_links": None,
+        "skipped_semantic_rules": None,
     }
 
     if subcmd == "check" and INSPECT_FLAGS.isdisjoint(argv):
@@ -145,11 +147,12 @@ def classify_outcome(
                     out["verdict"] = parsed.get("verdict")
                     out["errors"] = parsed.get("errors")
                     out["warnings"] = parsed.get("warnings")
-                    # doclint leaves `excused`, `stale`, and `skipped_links` out at zero.
+                    # doclint leaves every count but `baselined` out at zero.
                     out["excused"] = parsed.get("excused", 0)
                     out["baselined"] = parsed.get("baselined")
                     out["stale"] = parsed.get("stale", 0)
                     out["skipped_links"] = parsed.get("skipped_links", 0)
+                    out["skipped_semantic_rules"] = parsed.get("skipped_semantic_rules", 0)
                     return out
             except json.JSONDecodeError:
                 pass
@@ -163,6 +166,7 @@ def classify_outcome(
             out["baselined"] = int(match.group(5)) if match.group(5) is not None else None
             out["stale"] = int(match.group(6) or 0)
             out["skipped_links"] = int(match.group(7) or 0)
+            out["skipped_semantic_rules"] = int(match.group(8) or 0)
             return out
 
     if returncode != 0 and stderr_text.strip():
