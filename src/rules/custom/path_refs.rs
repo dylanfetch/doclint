@@ -9,6 +9,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use super::{Report, finding};
+#[cfg(feature = "native")]
+use crate::config::CompiledPolicy;
 use crate::config::{PathRefsRule, RuleHeader};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathError, split_name};
 #[cfg(feature = "native")]
@@ -18,6 +20,8 @@ use crate::markdown::CodeBlockKind;
 use crate::rules::MAX_SUGGESTIONS;
 use crate::rules::links::{CandidateKind, MovedCandidates};
 use crate::rules::{BuiltinRule, DocContext};
+#[cfg(feature = "native")]
+use crate::workspace::LoadedDocs;
 use crate::workspace::{LinkOrigin, PathIndex, PathKind, RepoTarget, WorkspaceError};
 
 /// Initial per-target candidate cap for the first `git check-ignore` batch.
@@ -83,17 +87,24 @@ enum Reference<'a> {
     Escapes(Option<&'a RepoPath>),
 }
 
-/// Gathers the path references of one document: its inline code spans, plus the words of
-/// fenced blocks whose info string carries one of the rule's `fenced_flags`.
-///
-/// A reference that climbs out of its root is reported here, before any Git or disk
-/// query; every other reference becomes a [`Site`].
-pub(super) fn collect<'a>(
-    ctx: &DocContext<'a>,
-    rule: &'a PathRefsRule,
-    sites: &mut Vec<Site<'a>>,
-    findings: &mut Vec<Finding>,
-) {
+/// One reference of a document, before `ignore_paths` applies.
+struct Written<'a> {
+    /// Byte offset of the code span or fence word.
+    offset: usize,
+    /// See [`Site::written`].
+    text: &'a str,
+    reference: Reference<'a>,
+}
+
+/// `written` as `ignore_paths` sees it: without a leading `./`.
+fn exemptible(written: &str) -> &str {
+    written.strip_prefix("./").unwrap_or(written)
+}
+
+/// The path references of one document, exempted ones included: its inline code spans,
+/// plus the words of fenced blocks whose info string carries one of the rule's
+/// `fenced_flags`.
+fn references<'a>(ctx: &DocContext<'a>, rule: &'a PathRefsRule) -> Vec<Written<'a>> {
     let (source, parsed) = (ctx.doc.source.as_str(), &ctx.doc.parsed);
     let labels = LinkLabels::new(ctx);
     let spans = parsed.inline_code.iter();
@@ -129,16 +140,37 @@ pub(super) fn collect<'a>(
         }
     }
 
-    for (offset, written) in words {
-        let written = without_location(written, rule);
-        let Some(reference) = classify(written, ctx.path, rule) else {
-            continue;
-        };
-        if labels.owns(offset, written, &reference, rule) {
+    let references = words.into_iter().filter_map(|(offset, word)| {
+        let text = without_location(word, rule);
+        let reference = classify(text, ctx.path, rule)?;
+        let owned = labels.owns(offset, text, &reference, rule);
+        (!owned).then_some(Written {
+            offset,
+            text,
+            reference,
+        })
+    });
+    references.collect()
+}
+
+/// Gathers the references of one document that `ignore_paths` does not exempt.
+///
+/// A reference that climbs out of its root is reported here, before any Git or disk
+/// query; every other reference becomes a [`Site`].
+pub(super) fn collect<'a>(
+    ctx: &DocContext<'a>,
+    rule: &'a PathRefsRule,
+    sites: &mut Vec<Site<'a>>,
+    findings: &mut Vec<Finding>,
+) {
+    let (source, parsed) = (ctx.doc.source.as_str(), &ctx.doc.parsed);
+    for found in references(ctx, rule) {
+        if rule.ignore_paths.is_match_str(exemptible(found.text)) {
             continue;
         }
-        let position = parsed.line_index.position(source, offset);
-        match reference {
+        let written = found.text;
+        let position = parsed.line_index.position(source, found.offset);
+        match found.reference {
             Reference::Path {
                 target,
                 beside,
@@ -170,6 +202,72 @@ pub(super) fn collect<'a>(
             }
         }
     }
+}
+
+/// The `ignore_paths` globs of one rule that no reference is known to need, in config order.
+#[cfg(feature = "native")]
+#[derive(Debug, Default)]
+pub(crate) struct IdleExemptions<'a> {
+    /// Globs that match no reference.
+    pub unused: Vec<&'a str>,
+    /// Globs that match only text that may be no reference, because this lookup of its
+    /// first directory failed.
+    pub unknown: Vec<(&'a str, String)>,
+}
+
+/// Judges the `ignore_paths` globs of `rule` by the references in `documents`, the loaded
+/// documents it runs on. Whether a referenced path exists plays no part.
+#[cfg(feature = "native")]
+pub(crate) fn idle_exemptions<'a>(
+    policy: &CompiledPolicy,
+    index: &PathIndex,
+    docs: &LoadedDocs,
+    rule: &'a PathRefsRule,
+    documents: &[&RepoPath],
+) -> Result<IdleExemptions<'a>, WorkspaceError> {
+    let mut first_dirs = FirstDirs::default();
+    let mut used = BTreeSet::new();
+    let mut failed: BTreeMap<usize, String> = BTreeMap::new();
+    for &path in documents {
+        let Some(doc) = docs.get(path) else {
+            return Err(WorkspaceError::MissingText(path.clone()));
+        };
+        let ctx = DocContext::new(policy, index, docs, (path, doc));
+        for found in references(&ctx, rule) {
+            let globs = rule.ignore_paths.matches_str(exemptible(found.text));
+            if globs.iter().all(|glob| used.contains(glob)) {
+                continue;
+            }
+            let anchored = match &found.reference {
+                Reference::Path {
+                    target,
+                    beside,
+                    spelling: Spelling::Unanchored,
+                } => first_dirs.anchor(index, path, target, beside.as_ref()),
+                Reference::Path { .. } | Reference::Escapes(_) => Ok(true),
+            };
+            match anchored {
+                Ok(true) => used.extend(globs),
+                Ok(false) => {}
+                Err(err) => {
+                    for glob in globs {
+                        failed.entry(glob).or_insert_with(|| err.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut idle = IdleExemptions::default();
+    for (position, glob) in rule.ignore_paths.patterns().iter().enumerate() {
+        if used.contains(&position) {
+            continue;
+        }
+        match failed.remove(&position) {
+            Some(error) => idle.unknown.push((glob, error)),
+            None => idle.unused.push(glob),
+        }
+    }
+    Ok(idle)
 }
 
 /// The links of one document whose text may hold a code span that names their target.
@@ -279,7 +377,7 @@ fn without_location<'a>(word: &'a str, rule: &PathRefsRule) -> &'a str {
 }
 
 /// Decides whether `written`, found in the document `file`, is a repository path
-/// reference the rule checks.
+/// reference the rule checks unless `ignore_paths` exempts it.
 ///
 /// The first matching `prefix_roots` shorthand wins; they are sorted longest first.
 /// Otherwise the text must be spelled as a path from the lint root. Placeholders, globs,
@@ -287,10 +385,6 @@ fn without_location<'a>(word: &'a str, rule: &PathRefsRule) -> &'a str {
 /// directory, so it is checked only under `check_dirs`, and unless it ends in `/`,
 /// starts with `./`, or uses a shorthand, only once [`settle`] finds its first directory.
 fn classify<'a>(written: &str, file: &RepoPath, rule: &'a PathRefsRule) -> Option<Reference<'a>> {
-    let bare = written.strip_prefix("./").unwrap_or(written);
-    if rule.ignore_paths.is_match_str(bare) {
-        return None;
-    }
     let mut roots = rule.prefix_roots.iter();
     let shorthand = roots.find_map(|root| Some((&root.root, below(written, &root.prefix)?)));
     let (root, path) = match shorthand {
@@ -504,17 +598,54 @@ impl Site<'_> {
         !matches!(self.spelling, Spelling::File)
     }
 
-    /// The first directory of the path in each place it may name.
-    fn first_dirs(&self) -> impl Iterator<Item = RepoPath> {
-        let first = self.target.as_str().split('/').next().unwrap_or_default();
-        let beside = self.beside.as_ref();
-        let beside = beside.and_then(|_| self.file.resolve_relative(first).ok());
-        RepoPath::parse(first).ok().into_iter().chain(beside)
-    }
-
     /// Every place the reference may name; one that fits is enough.
     fn places(&self) -> impl Iterator<Item = &RepoPath> {
         std::iter::once(&self.target).chain(&self.beside)
+    }
+}
+
+/// Whether each first directory asked about exists, looked up once.
+#[derive(Default)]
+struct FirstDirs(BTreeMap<RepoPath, bool>);
+
+impl FirstDirs {
+    /// `true` when an unanchored spelling in the document `file` is a reference: the first
+    /// directory of `target`, or of the same path from the document's directory when there
+    /// is a `beside`, exists.
+    ///
+    /// Fails when the disk cannot say so for one place and the other has none.
+    fn anchor(
+        &mut self,
+        index: &PathIndex,
+        file: &RepoPath,
+        target: &RepoPath,
+        beside: Option<&RepoPath>,
+    ) -> Result<bool, WorkspaceError> {
+        let first = target.as_str().split('/').next().unwrap_or_default();
+        let beside = beside.and_then(|_| file.resolve_relative(first).ok());
+        // One confirmed directory is enough, whatever the other lookup says.
+        let mut failed = None;
+        for dir in RepoPath::parse(first).ok().into_iter().chain(beside) {
+            let exists = if let Some(&known) = self.0.get(&dir) {
+                known
+            } else {
+                match index.kind(&dir) {
+                    Ok(kind) => {
+                        let exists = kind == PathKind::Directory;
+                        self.0.insert(dir, exists);
+                        exists
+                    }
+                    Err(err) => {
+                        failed.get_or_insert(err);
+                        false
+                    }
+                }
+            };
+            if exists {
+                return Ok(true);
+            }
+        }
+        failed.map_or(Ok(false), Err)
     }
 }
 
@@ -540,40 +671,14 @@ impl<'a> Survey<'a> {
     /// Fails when the disk cannot say whether a first directory exists, and no other place
     /// the reference may start from has one.
     fn new(index: &'a PathIndex, gathered: &'a [Site<'a>]) -> Result<Self, WorkspaceError> {
-        let mut first_dirs: BTreeMap<RepoPath, bool> = BTreeMap::new();
+        let mut first_dirs = FirstDirs::default();
         let mut sites = Vec::with_capacity(gathered.len());
         for site in gathered {
-            if site.spelling == Spelling::Unanchored {
-                // One confirmed directory is enough, whatever the other lookup says.
-                let (mut anchored, mut failed) = (false, None);
-                for dir in site.first_dirs() {
-                    anchored = if let Some(&known) = first_dirs.get(&dir) {
-                        known
-                    } else {
-                        match index.kind(&dir) {
-                            Ok(kind) => {
-                                let exists = kind == PathKind::Directory;
-                                first_dirs.insert(dir, exists);
-                                exists
-                            }
-                            Err(err) => {
-                                failed.get_or_insert(err);
-                                false
-                            }
-                        }
-                    };
-                    if anchored {
-                        break;
-                    }
-                }
-                if !anchored {
-                    if let Some(err) = failed {
-                        return Err(err);
-                    }
-                    continue;
-                }
+            if site.spelling != Spelling::Unanchored
+                || first_dirs.anchor(index, site.file, &site.target, site.beside.as_ref())?
+            {
+                sites.push(site);
             }
-            sites.push(site);
         }
 
         let (mut kinds, mut unknown) = (BTreeMap::new(), BTreeMap::new());
@@ -896,26 +1001,50 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native")]
     fn ignored_references_are_matched_as_written() {
-        let rule = rule(
-            "check_dirs = true\nignore_paths = ['tools/list', 'src/', 'ops/**', '@app/gen/**', '../up/**']\n\
-             [rules.path_refs.prefix_roots]\n'@app' = 'packages/app'",
-        );
+        let config = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n\
+             ignore_paths = ['tools/list', 'src/', 'ops/**', '@app/gen/**', '../up/**']\n\
+             [rules.path_refs.prefix_roots]\n'@app' = 'packages/app'";
+        let policy = compile_for_test(config).expect("compile");
+        let Some(CustomRule::PathRefs(rule)) = policy.custom_rules.first() else {
+            panic!("expected a path_refs rule");
+        };
+        // Whether `collect` keeps `written` as a site or reports it as an escape.
+        let collected = |written: &str| {
+            let tree = TempTree::new("path-refs-ignored");
+            tree.write("a.md", format!("`{written}`\n"));
+            let selection = Selection::select(tree.path(), &policy, SelectionRequest::default());
+            let mut selection = selection.expect("selection");
+            let inventory = std::mem::take(&mut selection.inventory);
+            let index = PathIndex::new(tree.path(), inventory, BTreeSet::new());
+            let docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
+            let target = docs.targets().next().expect("one document");
+            let (mut sites, mut findings) = (Vec::new(), Vec::new());
+            let ctx = DocContext::new(&policy, &index, &docs, target);
+            collect(&ctx, rule, &mut sites, &mut findings);
+            match (sites.as_slice(), findings.len()) {
+                ([], 0) => "-".to_owned(),
+                ([], 1) => "escapes".to_owned(),
+                ([site], 0) => site.target.to_string(),
+                _ => panic!("one reference gives one result: `{written}`"),
+            }
+        };
         for (written, expected) in [
             ("tools/list", "-"),
-            ("tools/lists", "unanchored tools/lists"),
+            ("tools/lists", "tools/lists"),
             // Only the bare directory is exempt, not what lies below it.
             ("src/", "-"),
             ("./src/", "-"),
-            ("src/gone.rs", "file src/gone.rs"),
+            ("src/gone.rs", "src/gone.rs"),
             ("ops/a/run.json", "-"),
             // The shorthand as written, not the directory it stands for.
             ("@app/gen/x.rs", "-"),
-            ("packages/app/gen/x.rs", "file packages/app/gen/x.rs"),
+            ("packages/app/gen/x.rs", "packages/app/gen/x.rs"),
             ("../up/x.md", "-"),
             ("../other/x.md", "escapes"),
         ] {
-            assert_eq!(show(written, &rule), expected, "`{written}`");
+            assert_eq!(collected(written), expected, "`{written}`");
         }
     }
 

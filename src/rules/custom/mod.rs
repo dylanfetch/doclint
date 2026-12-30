@@ -22,7 +22,7 @@ use sentences::KnownSentences;
 
 mod facts;
 mod generated;
-mod path_refs;
+pub(crate) mod path_refs;
 mod pattern;
 mod registry;
 mod sentences;

@@ -4,6 +4,10 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 
 ## 0.3.1 (unreleased)
 
+### New
+
+- **`check --unused-config` reports stale `ignore_paths` globs.** It lists each glob of a `[[rules.path_refs]]` rule that matches no reference the rule would check, so an exemption cannot outlive the text it was written for. A CI step that runs `--unused-config` can start to exit `2`.
+
 ### Fixed
 
 - **`check --semantic --diff-base` judges links to changed documents.** `linked_pair` and `claim_citation` rules used to skip a document that did not change itself, even when a document it links to did. They now judge those links and report in the unchanged document. A run may send more requests than before, under the same `--max-cost`; if that cap is too low, it exits `75`.
