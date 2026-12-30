@@ -55,8 +55,8 @@ if expected_base is None:
         file=sys.stderr,
     )
     print(
-        "  remedy: run 'git fetch origin main' (or 'git fetch --unshallow' in a shallow clone), "
-        "then run 'python3 scripts/check.py' and push again.",
+        "  remedy: run 'git fetch origin refs/heads/main:refs/remotes/origin/main' "
+        "(add '--unshallow' in a shallow clone), then run 'python3 scripts/check.py' and push again.",
         file=sys.stderr,
     )
     sys.exit(1)

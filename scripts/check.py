@@ -349,8 +349,8 @@ def main() -> int:
     if merge_base is None:
         print(
             "Warning: could not resolve merge base against origin/main (diff-only checks were skipped); "
-            "pass stamp not written. Run 'git fetch origin main' (or 'git fetch --unshallow') and re-run "
-            "'python3 scripts/check.py'."
+            "pass stamp not written. Run 'git fetch origin refs/heads/main:refs/remotes/origin/main' "
+            "(add '--unshallow' in a shallow clone) and re-run 'python3 scripts/check.py'."
         )
         return 0
 
