@@ -101,7 +101,13 @@ fn search(
         let endpoint = session.endpoint();
         let request = DecisionRequest::new(endpoint, item.model, INSTRUCTIONS, criteria, &state);
         let decided = session.decide(&request)?;
-        decided.stop.map_or(Ok(decided.score), Err)
+        match decided.unrecorded {
+            None => Ok(decided.score),
+            Some(error) => Err(Stop::precondition(format!(
+                "{error}; the section score was discarded, and nothing more was sent because \
+                 it could not be replayed"
+            ))),
+        }
     };
     let (mut from, mut to, mut top) = (&source.whole, &linked.whole, None);
     if let Some((part, score)) = best(&source.parts, |part| judge(part, &linked.whole))? {

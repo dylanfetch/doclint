@@ -2440,6 +2440,8 @@ fn a_defective_pair_names_its_sections_or_says_why_it_cannot() {
         verdict("0.9"),
         Reply::Disconnect,
         Reply::json(DECIDERS),
+        Reply::Disconnect,
+        Reply::json(DECIDERS),
         verdict("0.31"),
         verdict("0.2"),
     ]);
@@ -2461,6 +2463,20 @@ fn a_defective_pair_names_its_sections_or_says_why_it_cannot() {
              1 finding(s) (transport_error, billing uncertain): "
         )),
         "{stopped}"
+    );
+
+    let summary = report(&run(&["--format", "json", "--summary"]), 1);
+    let json: Value = serde_json::from_str(&summary).expect("report JSON");
+    assert_eq!(json.get("findings"), None);
+    assert_eq!(json["semantic"]["status"], "complete");
+    let mut unlocated = json["semantic"]["unlocated"].clone();
+    let detail = unlocated["detail"].take();
+    assert!(detail.as_str().is_some_and(|text| !text.is_empty()));
+    assert_eq!(
+        unlocated,
+        serde_json::json!({
+            "findings": 1, "reason": "transport_error", "detail": null, "billing_uncertain": true,
+        })
     );
 
     let found = report(&run(&[]), 1);
@@ -2485,7 +2501,7 @@ fn a_defective_pair_names_its_sections_or_says_why_it_cannot() {
         })
     );
     assert_eq!(json["semantic"].get("unlocated"), None);
-    assert_eq!(server.requests().len(), 6);
+    assert_eq!(server.requests().len(), 8);
 }
 
 #[cfg(feature = "semantic")]

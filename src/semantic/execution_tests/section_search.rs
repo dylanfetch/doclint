@@ -258,7 +258,7 @@ fn a_search_over_budget_keeps_the_findings_and_continues_in_a_later_run() {
 #[cfg(unix)]
 #[test]
 fn a_failed_section_request_or_cache_write_ends_only_the_search() {
-    use std::fs::{Permissions, set_permissions};
+    use std::fs::{OpenOptions, Permissions, set_permissions};
     use std::os::unix::fs::PermissionsExt;
 
     let (tree, config) = three_pairs("sem-sections-failure");
@@ -278,11 +278,22 @@ fn a_failed_section_request_or_cache_write_ends_only_the_search() {
     // The pairs are replayed; the first section request is settled but cannot be recorded.
     let cache = tree.path().join(CACHE_FILE);
     set_permissions(&cache, Permissions::from_mode(0o444)).expect("read-only");
-    let unwritable = lint(&tree, &config, &server, &paid("1"));
+    // Root can write any file, which leaves nothing to observe.
+    let denied = OpenOptions::new().append(true).open(&cache).is_err();
+    let unwritable = denied.then(|| lint(&tree, &config, &server, &paid("1")));
     set_permissions(&cache, Permissions::from_mode(0o644)).expect("writable");
+    let Some(unwritable) = unwritable else {
+        return;
+    };
     assert_eq!(
         unlocated(&unwritable),
         (2, IncompleteReason::PreconditionFailed, false)
+    );
+    let gap = unwritable.report.unlocated.as_ref().expect("unlocated");
+    assert!(
+        gap.detail.contains("the section score was discarded") && !gap.detail.contains("kept"),
+        "{}",
+        gap.detail
     );
     let cost = &unwritable.report.cost;
     assert_eq!((cost.replayed, cost.fresh), (3, 1));

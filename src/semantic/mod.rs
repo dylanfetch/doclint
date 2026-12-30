@@ -691,13 +691,13 @@ pub(crate) struct Session<'a> {
 }
 
 /// A decision that was obtained, by replay or by a request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Decided {
-    /// The score, valid even when `stop` is set.
+    /// The score, valid even when `unrecorded` is set.
     pub score: Score,
-    /// Why the caller must not decide anything more: the answer was settled but could not
-    /// be cached, so sending more would pay for answers that cannot be replayed.
-    pub stop: Option<Stop>,
+    /// Why the settled answer could not be cached. The caller must not decide anything more:
+    /// sending more would pay for answers that cannot be replayed.
+    pub unrecorded: Option<CacheError>,
 }
 
 impl<'a> Session<'a> {
@@ -728,28 +728,26 @@ impl<'a> Session<'a> {
     /// it, and records the score.
     ///
     /// An error means there is no decision; whether it may have been billed is in the
-    /// [`Stop`]. The caller must send nothing more after an error or a [`Decided::stop`].
+    /// [`Stop`]. The caller must send nothing more after an error or a [`Decided::unrecorded`].
     pub(crate) fn decide(&mut self, request: &DecisionRequest<'_>) -> Result<Decided, Stop> {
         let Self { budget, cache, .. } = self;
         let Some(cache) = cache else {
             let score = budget.decide(request)?.score;
-            return Ok(Decided { score, stop: None });
+            return Ok(Decided {
+                score,
+                unrecorded: None,
+            });
         };
         let resolution = resolve_with(cache, request, || budget.decide(request))?;
         let score = resolution.score();
-        let stop = match resolution {
+        let unrecorded = match resolution {
             Resolution::Replayed(_) => {
                 budget.replayed();
                 None
             }
-            Resolution::Fresh { cache_write, .. } => cache_write.err().map(|error| {
-                Stop::precondition(format!(
-                    "{error}; the decision was kept, and nothing more was sent because it \
-                     could not be replayed"
-                ))
-            }),
+            Resolution::Fresh { cache_write, .. } => cache_write.err(),
         };
-        Ok(Decided { score, stop })
+        Ok(Decided { score, unrecorded })
     }
 
     /// Report of a run that ended as `ended`, with the cost of every decision so far.
@@ -887,7 +885,11 @@ fn drive(
             .decide(&request)
             .map_err(|stop| stop.at_item(item.failure_site(), scheduled - scores.len()))?;
         scores.push(decided.score);
-        if let Some(stop) = decided.stop {
+        if let Some(error) = decided.unrecorded {
+            let stop = Stop::precondition(format!(
+                "{error}; the decision was kept, and nothing more was sent because it could \
+                 not be replayed"
+            ));
             return Err(stop.at_item(item.failure_site(), scheduled - scores.len()));
         }
     }

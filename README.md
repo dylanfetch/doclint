@@ -115,7 +115,7 @@ The result is the full check report even for warnings or failures. Errors have t
 | --- | --- |
 | `--config PATH` | Read this config instead of `<ROOT>/doclint.toml` |
 | `--format text\|json` | Report syntax. Every finding carries code, severity, file, position, message, remedy, and identity; whole-document findings have no line or column. A finding about [new text](#checks-for-new-text) also carries `matched` when there is text to show, and a [semantic](#tier-3-semantic-checks) one `score`, and for a `linked_pair` rule the [`sections`](#sections-of-a-linked-pair) that disagree |
-| `--summary` | Print only the counts and the verdict |
+| `--summary` | Leave out the findings; print the counts, the verdict, and the report of the semantic run, if any |
 | `--deny-warnings` | Exit `1` instead of `2` when warnings are the only findings |
 | `--file PATH` (repeatable) | Lint only these files, relative to `ROOT` |
 | `--diff-base REV` | Lint only files changed since the merge base with `REV`, report changed `frozen` documents (`FRZ001`), and run a `[[rules.registry]]` rule on an unchanged index when a file or directory that index must list changed. In a run with semantic rules, `linked_pair` and `claim_citation` rules also [judge unchanged files that link to a changed one](#tier-3-semantic-checks). `[[rules.pattern]]` rules with `only_new_text` run only with this flag |
