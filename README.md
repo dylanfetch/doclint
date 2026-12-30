@@ -109,7 +109,7 @@ The result is the full check report even for warnings or failures. Errors have t
 
 ## `doclint check`
 
-`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK004`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`, `EXC001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules run only with `--semantic` or when the config enables them; see [Tier 3 semantic checks](#tier-3-semantic-checks).
+`check` runs the built-in rules (`STR001`–`STR005`, `LNK001`–`LNK006`, `FMT001`–`FMT005`, `KND001`–`KND002`, `FRZ001`, `EXC001`) and the custom `[[rules.pattern]]`, `[[rules.vocabulary]]`, `[[rules.path_refs]]`, `[[rules.registry]]`, `[[rules.generated]]`, and `[[rules.facts]]` rules of `doclint.toml`, which check `live` documents and report under their own `id`; `doclint rules` shows which are on and `doclint schema rules.<family>` describes each family. `[[rules.semantic]]` rules run only with `--semantic` or when the config enables them; see [Tier 3 semantic checks](#tier-3-semantic-checks).
 
 | Flag | Effect |
 | --- | --- |
@@ -283,6 +283,20 @@ ignore_unmounted_file_urls = ["file://wsl.localhost/Other", "file://offline"]
 - **Published links** use exact paths by default. With the settings above, `/about` and `/about.html` can resolve to `about.md`, and `/guide/` can resolve to the directory’s `index.md`. Existing files always win. Directories (including `/` under `root_link_base`) try only index filenames and remain valid without one. A trailing slash never selects a sibling file. Fallbacks try indexed files in order, match case exactly and apply once. Images, wikilinks and `file:` URLs keep their usual resolution.
 - **Generated targets** are lint-root-relative globs for build outputs. If a link, image or in-repo `file:` URL still has no target, only its original normalized path can match. Absent matches skip the missing-file error and provide no anchors or graph edges. Registry entries still need an existing file. Present files get normal checks. Git-ignored misses still produce `LNK001` with a hint to verify the build output.
 - **Schemes:** `external_schemes` replaces the default list and `extend_external_schemes` adds to it. An undeclared `scheme://` URL or one preceded by stray delimiters produces `LNK001` with the URL as written.
+- **Links that start with `/` or `//`:** a `/path` link resolves from the lint root or `root_link_base`, and a `//host` link counts as external. The opt-in rule `LNK005` reports the first kind, and `LNK006` the second, which is either a URL without a scheme or a network share. Paths that name a drive or start with a backslash (`C:\dir`, `/C:/dir`, `\dir`, `\\host\share`) are neither: `LNK003` reports them, and it is on by default. `select` is an exact set, so turn them on with `ALL` and list the opt-in rules you do not want:
+
+  ```toml
+  [settings]
+  select = ["ALL"]
+  ignore_rules = ["STR003", "STR004"]
+
+  # The site resolves `/path` links, so they are fine here.
+  [[kinds]]
+  name = "site"
+  files = ["docs/**/*.md"]
+  ignore_rules = ["LNK005"]
+  ```
+
 - **Default ignores:** `node_modules` at any depth, and at the lint root `.git`, `.doclint`, `target`, `.venv`, `.venv-ci`, `dist`, `build`, `__pycache__`, and Obsidian's `.obsidian` and `.trash`, are neither linted nor offered as wikilink targets. `ignore` replaces the list and `extend_ignore` adds to it. Inside a Git repository, paths matched by `.gitignore`, `.git/info/exclude`, and global Git excludes are left out as well, whatever `ignore` says; `respect_gitignore = false` keeps them. The patterns decide, so a file added with `git add -f` is left out too, and personal excludes can make two machines check different files. A directory that a pattern names is still checked when you pass it as `ROOT`. Hidden dotfiles and `.ignore` files stay unaffected, and existing relative link targets on disk still resolve.
 - **`file:` URLs:** a link below a `file_url_roots` prefix is always checked (`LNK001`, `LNK002`); one below an `ignore_unmounted_file_urls` prefix is skipped; any other is `LNK003`. Where `LNK003` is on, the verdict counts the skipped links (`84 links skipped`, `"skipped_links": 84` in JSON). A prefix is an absolute path (`/home/me/vault`, `C:/vault`) or a `file:` URL that may name a host, and `file://host` alone exempts a whole host. Hosts and drive letters match in any case, the rest of the path exactly.
 - **Rejected at config load:** a prefix that is relative, root-only, or holds `.`/`..`, a `?query`, a `#fragment`, a port, or user info, and one that starts with two separators (`//host/share`, `\\host\share`): write `file://host/share` for another host, or one leading `/` for a local directory.

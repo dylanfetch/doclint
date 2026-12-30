@@ -297,6 +297,10 @@ fn rules_reports_effective_state_and_rejects_bad_configs() {
     }
     assert!(zero_config.contains("Duplicate heading ID or reserved layout ID collision"));
     assert!(zero_config.contains("LNK001  tier2  error    on "));
+    for id in ["LNK005", "LNK006"] {
+        let off = format!("{id}  tier2  error    off (opt-in; add it to select)");
+        assert!(zero_config.contains(&off), "{zero_config}");
+    }
     assert!(zero_config.contains("scheme:// link outside settings.external_schemes"));
     assert!(zero_config.contains(
         "file:// link below no settings.file_url_roots mount and no settings.ignore_unmounted_file_urls prefix"
@@ -1263,11 +1267,9 @@ fn check_lists_and_explains_without_linting() {
         explained["kinds"][1]["paths"],
         serde_json::json!(["binary.md", "notes.md"])
     );
-    let frozen = &explained["rules"].as_array().expect("rules")[16];
-    assert_eq!(
-        (&frozen["id"], &frozen["execution"]),
-        (&"FRZ001".into(), &"needs_diff_base".into())
-    );
+    let mut rules = explained["rules"].as_array().expect("rules").iter();
+    let frozen = rules.find(|rule| rule["id"] == "FRZ001").expect("FRZ001");
+    assert_eq!(frozen["execution"], "needs_diff_base");
 }
 
 #[test]
