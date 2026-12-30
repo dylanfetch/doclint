@@ -363,7 +363,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
             }));
         }
         CheckMode::UnusedConfig => {
-            selection.require_targets(&policy)?;
+            selection.require_targets_on_disk(root, &policy)?;
             let unused = UnusedConfig::find(root, &policy, selection);
             return Ok(CheckOutput {
                 stdout: if json {
@@ -384,7 +384,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     // A scoped run may have nothing to do; a run of the whole tree never should.
     let whole_tree = options.files.is_empty() && diff_base.is_none();
     if whole_tree {
-        selection.require_targets(&policy)?;
+        selection.require_targets_on_disk(root, &policy)?;
     }
 
     // OpenRouter credentials are read only by a Tier 3 run targeting OpenRouter.

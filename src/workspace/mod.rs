@@ -81,6 +81,12 @@ pub enum WorkspaceError {
         /// The `settings.include` globs.
         include: Vec<String>,
     },
+    /// A check of the whole tree selected no document because Git ignores every one.
+    #[cfg(feature = "native")]
+    GitIgnoresTargets {
+        /// The `settings.include` globs.
+        include: Vec<String>,
+    },
     /// The lint root is not a readable directory.
     #[cfg(feature = "native")]
     Root {
@@ -160,6 +166,13 @@ impl fmt::Display for WorkspaceError {
                 include.join("`, `")
             ),
             #[cfg(feature = "native")]
+            Self::GitIgnoresTargets { include } => write!(
+                f,
+                "nothing to lint: Git ignores every file that matches `settings.include` (`{}`); \
+                 set `respect_gitignore = false` under `[settings]` to lint them",
+                include.join("`, `")
+            ),
+            #[cfg(feature = "native")]
             Self::Root { root, source } => {
                 write!(f, "cannot lint `{}`: {source}", root.display())
             }
@@ -193,7 +206,7 @@ impl Error for WorkspaceError {
             #[cfg(feature = "native")]
             Self::Git(source) => source.source(),
             #[cfg(feature = "native")]
-            Self::MissingFile { .. } => None,
+            Self::MissingFile { .. } | Self::GitIgnoresTargets { .. } => None,
             Self::SnapshotPath { source, .. } => Some(source),
             #[cfg(not(feature = "native"))]
             Self::Config(source) => Some(source),

@@ -4,8 +4,6 @@
 # `doclint schema` lists every section and `doclint rules` shows every rule's state.
 
 [settings]
-# Respect .gitignore and .git/info/exclude so locally excluded scratch directories stay out of lint targets.
-respect_gitignore = true
 # Enable opt-in STR003 (raw HTML) alongside all default rules; keep standard H1 doc titles.
 select = ["ALL"]
 ignore_rules = ["STR004"]

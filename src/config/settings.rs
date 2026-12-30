@@ -186,7 +186,8 @@ pub struct Settings {
     /// How many globs of `dir_prune_set` come from the first `own_ignores` ones.
     #[cfg(any(feature = "native", test))]
     pub own_prunes: usize,
-    /// When `true`, also exclude files matched by Git ignore rules inside a Git repository.
+    /// When `true`, the default, also exclude files matched by Git ignore rules inside a
+    /// Git repository.
     #[cfg(any(feature = "native", test))]
     pub respect_gitignore: bool,
     /// Heading anchor slugger.
@@ -243,7 +244,7 @@ impl Settings {
             #[cfg(any(feature = "native", test))]
             own_ignores,
             #[cfg(any(feature = "native", test))]
-            respect_gitignore: raw.respect_gitignore,
+            respect_gitignore: raw.respect_gitignore.unwrap_or(true),
             slugger: raw.slugger,
             duplicate_heading_slugs: raw.duplicate_heading_slugs,
             admonition_tab_files: GlobList::compile(
@@ -526,7 +527,7 @@ mod tests {
         assert_eq!(settings.file_url_roots, []);
         assert_eq!(settings.ignore_unmounted_file_urls, [""; 0]);
         assert_eq!(settings.baseline, None);
-        assert!(!settings.respect_gitignore);
+        assert!(settings.respect_gitignore);
 
         assert!(settings.is_included(&path("docs/guide.md")));
         assert!(!settings.is_included(&path("docs/guide.txt")));
@@ -598,10 +599,10 @@ mod tests {
         assert!(emptied.include_set.is_empty());
         assert!(!emptied.is_included(&path("docs/guide.md")));
 
-        let gitignored = compile_for_test("[settings]\nrespect_gitignore = true")
+        let unfiltered = compile_for_test("[settings]\nrespect_gitignore = false")
             .expect("compile")
             .settings;
-        assert!(gitignored.respect_gitignore);
+        assert!(!unfiltered.respect_gitignore);
         let err = compile_error("[settings]\nrespect_gitignore = 'yes'");
         assert!(err.contains("invalid type"), "{err}");
     }

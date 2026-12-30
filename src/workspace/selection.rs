@@ -133,8 +133,8 @@ impl Selection {
     /// Walks `root` and scopes it by `files` and already gathered change evidence.
     ///
     /// Ignore handling follows `[settings]` (`ignore`/`extend_ignore`), plus Git ignore
-    /// rules (`.gitignore`, `.git/info/exclude`, and global Git excludes) when
-    /// `settings.respect_gitignore` is `true` inside a Git repository. Hidden dotfiles,
+    /// rules (`.gitignore`, `.git/info/exclude`, and global Git excludes) inside a Git
+    /// repository unless `settings.respect_gitignore` is `false`. Hidden dotfiles,
     /// `.ignore` files, and symbolic links to directories are never skipped/followed on
     /// their own.
     #[cfg(feature = "native")]
@@ -275,6 +275,40 @@ impl Selection {
         }
         Ok(())
     }
+
+    /// [`Selection::require_targets`] for a selection walked from `root`: the error says so
+    /// when Git's ignore rules are what left no document.
+    #[cfg(feature = "native")]
+    pub(crate) fn require_targets_on_disk(
+        &self,
+        root: &Path,
+        policy: &CompiledPolicy,
+    ) -> Result<(), WorkspaceError> {
+        self.require_targets(policy).map_err(|err| match err {
+            WorkspaceError::NoTargets { include }
+                if git_ignores_targets(root, &policy.settings) =>
+            {
+                WorkspaceError::GitIgnoresTargets { include }
+            }
+            other => other,
+        })
+    }
+}
+
+/// Whether a walk without Git's ignore rules finds a document, for a walk with them that
+/// found none. `false` when Git's rules played no part or the second walk fails.
+#[cfg(feature = "native")]
+fn git_ignores_targets(root: &Path, settings: &Settings) -> bool {
+    let Ok(mut roots) = WalkRoots::resolve(root, settings) else {
+        return false;
+    };
+    if roots.git_root.take().is_none() {
+        return false;
+    }
+    walk(&roots, settings, Ignores::All).is_ok_and(|(inventory, unresolved)| {
+        let mut files = inventory.iter().chain(&unresolved);
+        files.any(|path| settings.is_included(path))
+    })
 }
 
 /// Gathered paths that registry indexes and linking documents are selected from.

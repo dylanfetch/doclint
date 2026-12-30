@@ -681,6 +681,25 @@ fn a_whole_tree_check_that_selects_no_file_fails() {
     }
     assert!(!dir.join("accepted.txt").exists());
 
+    // Files that match but are all ignored by Git get an error that names that reason.
+    fs::write(dir.join(".git/info/exclude"), "a.md\n").expect("write info exclude");
+    let ignored = "[settings]\ninclude = ['*.md']\n";
+    fs::write(dir.join("ignored.toml"), ignored).expect("write config");
+    for mode in [&[][..], &["--unused-config"]] {
+        let args = [&["check", "--config", "ignored.toml"][..], mode].concat();
+        assert_eq!(
+            failure(&doclint(&dir, &args)),
+            "doclint: error: nothing to lint: Git ignores every file that matches \
+             `settings.include` (`*.md`); set `respect_gitignore = false` under `[settings]` to \
+             lint them\n",
+            "{mode:?}"
+        );
+    }
+    // While Git ignores a file `include` does not match, the globs are still the mistake.
+    let err = failure(&doclint(&dir, &["check"]));
+    assert!(err.contains("no file that is not ignored matches"), "{err}");
+    fs::write(dir.join(".git/info/exclude"), "").expect("clear info exclude");
+
     // Inspection shows what the config selects, and a scoped run may have nothing to do.
     assert_eq!(stdout(&doclint(&dir, &["check", "--list-files"])), "");
     let explained = stdout(&doclint(&dir, &["check", "--explain"]));
@@ -3192,7 +3211,7 @@ fn respect_gitignore_cli_honors_info_exclude_global_excludes_and_relative_links(
     fs::write(&empty_gitconfig, "").expect("write empty gitconfig");
 
     git(&dir, &["init", "--quiet"]);
-    let cfg = "[settings]\nrespect_gitignore = true\n";
+    let cfg = "";
     fs::write(dir.join("doclint.toml"), cfg).expect("write config");
     fs::write(dir.join(".git/info/exclude"), "/local-scratch/\n").expect("write info exclude");
     fs::create_dir_all(dir.join("local-scratch")).expect("mkdir local-scratch");

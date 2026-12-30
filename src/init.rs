@@ -25,8 +25,9 @@ include = ["**/*.md"]
 # Added to the default ignores (node_modules at any depth, and at the lint root .git,
 # .doclint, target, .venv, dist, build, .obsidian, .trash, ...).
 extend_ignore = []
-# Also skip files ignored by Git (.gitignore, .git/info/exclude, global Git excludes).
-# respect_gitignore = true
+# Files that Git ignores (.gitignore, .git/info/exclude, global Git excludes) are skipped
+# too. Uncomment to lint them.
+# respect_gitignore = false
 # Rules switched off everywhere: rule IDs or ID prefixes such as "LNK".
 ignore_rules = []
 # Accepted findings to hide on every check, relative to the lint root. Create the file
@@ -120,7 +121,7 @@ mod tests {
         assert_eq!(policy.settings.include_set.patterns(), DEFAULT_INCLUDE);
         assert_eq!(policy.settings.ignore_set.patterns(), DEFAULT_IGNORE);
         assert_eq!(policy.settings.baseline, None);
-        assert!(!policy.settings.respect_gitignore);
+        assert!(policy.settings.respect_gitignore);
         let zero = compile_for_test("").expect("zero config").settings;
         assert!(policy.settings.generated_targets.is_empty());
         assert_eq!(policy.settings.link_fallbacks, zero.link_fallbacks);
@@ -131,7 +132,7 @@ mod tests {
         );
         assert!(policy.settings.admonition_tab_files.is_empty());
         assert!(policy.settings.jsx_component_files.is_empty());
-        assert!(STARTER_CONFIG.contains("\n# respect_gitignore = true\n"));
+        assert!(STARTER_CONFIG.contains("\n# respect_gitignore = false\n"));
         assert!(STARTER_CONFIG.contains("\n# extend_external_schemes = [\"app\"]\n"));
         assert_eq!(
             policy.selection,
