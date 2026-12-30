@@ -427,7 +427,11 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
     )?;
 
     // An incomplete run never becomes a baseline: it reports what it has and exits 75.
-    if let (Some(writer), true) = (&writer, collected.is_complete()) {
+    #[cfg(feature = "semantic")]
+    let complete = collected.is_complete();
+    #[cfg(not(feature = "semantic"))]
+    let complete = true;
+    if let (Some(writer), true) = (&writer, complete) {
         let written = writer.write(&policy, &collected, whole_tree, json)?;
         return Ok(success(written));
     }

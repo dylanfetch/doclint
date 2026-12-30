@@ -87,15 +87,12 @@ impl<'a> BaselineWriter<'a> {
     }
 }
 
+#[cfg(feature = "semantic")]
 impl Collected {
     /// Whether the run judged everything it set out to, so that it may write a baseline.
     pub(super) fn is_complete(&self) -> bool {
-        #[cfg(feature = "semantic")]
-        let complete = self.semantic.as_ref();
-        #[cfg(feature = "semantic")]
-        return complete.is_none_or(|run| run.outcome.is_complete());
-        #[cfg(not(feature = "semantic"))]
-        true
+        let semantic = self.semantic.as_ref();
+        semantic.is_none_or(|run| run.outcome.is_complete())
     }
 }
 
