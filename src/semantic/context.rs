@@ -10,9 +10,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::digest;
+use super::{Score, digest};
 use crate::config::{CompiledPolicy, CustomRule, SemanticContext, SemanticMode, SemanticRule};
-use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, SemanticFailureSite};
+use crate::diagnostic::{
+    Evidence, Finding, FindingIdentity, Position, RepoPath, SemanticFailureSite,
+};
 use crate::git::{GitContext, Hunk};
 use crate::markdown::FrontmatterValue;
 use crate::rules::custom::{Report, excerpt, finding_with_detail, shortened};
@@ -126,8 +128,8 @@ impl Item<'_> {
         }
     }
 
-    /// Finding for an item the model judged defective.
-    pub(crate) fn finding(&self) -> Finding {
+    /// Finding for an item the model judged defective with `score`.
+    pub(crate) fn finding(&self, score: Score) -> Finding {
         let (rule, criteria) = (&self.rule.header.id, &self.rule.criteria);
         let (subject, fix) = match &self.input {
             Input::Doc { .. } => ("this document".to_owned(), "Revise the document"),
@@ -174,7 +176,8 @@ impl Item<'_> {
             Input::Diff { patch, .. } => added_text(patch),
             _ => String::new(),
         };
-        finding_with_detail(&self.rule.header, self.file, report, &detail)
+        let evidence = Some(Evidence::Score(score));
+        finding_with_detail(&self.rule.header, self.file, report, &detail, evidence)
     }
 }
 

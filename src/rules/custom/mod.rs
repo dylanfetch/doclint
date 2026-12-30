@@ -16,13 +16,13 @@ use crate::CheckError;
 use crate::config::{
     CompiledPolicy, CustomRule, RuleHeader, VocabSet, VocabularyRule, VocabularySource,
 };
-use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
+use crate::diagnostic::{Evidence, Finding, FindingIdentity, Position, RepoPath};
 use crate::workspace::{BaseTexts, LoadedDoc, LoadedDocs, PathIndex, Selection, WorkspaceError};
 use sentences::KnownSentences;
 
 mod facts;
 mod generated;
-mod path_refs;
+pub(crate) mod path_refs;
 mod pattern;
 mod registry;
 mod sentences;
@@ -193,10 +193,11 @@ pub(crate) struct Report {
 /// The rule's ID and severity come from the header, whose `message` and `remedy` each
 /// replace the family's wording when set.
 pub(crate) fn finding(header: &RuleHeader, file: &RepoPath, report: Report) -> Finding {
-    finding_with_detail(header, file, report, "")
+    finding_with_detail(header, file, report, "", None)
 }
 
-/// Like [`finding`], with `detail` after the message, a configured `message` included.
+/// Like [`finding`], with `detail` after the message, a configured `message` included,
+/// and with `evidence` in a field of its own.
 ///
 /// `detail` starts with the punctuation that joins it, so a full stop or colon that ends
 /// the message is dropped.
@@ -205,6 +206,7 @@ pub(crate) fn finding_with_detail(
     file: &RepoPath,
     report: Report,
     detail: &str,
+    evidence: Option<Evidence>,
 ) -> Finding {
     let mut message = header.message.clone().unwrap_or(report.message);
     if !detail.is_empty() {
@@ -218,6 +220,7 @@ pub(crate) fn finding_with_detail(
     )
     .position(report.position)
     .identity(report.identity)
+    .evidence(evidence)
     .message(message)
     .remedy(header.remedy.clone().unwrap_or(report.remedy))
     .build()

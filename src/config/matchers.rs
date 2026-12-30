@@ -84,6 +84,12 @@ impl GlobList {
         }
     }
 
+    /// Positions of the patterns that match `path`, a normalized path or a spelling of one.
+    #[cfg(feature = "native")]
+    pub(crate) fn matches_str(&self, path: &str) -> Vec<usize> {
+        self.set.matches(path)
+    }
+
     /// Patterns that match none of `paths`, in declaration order.
     #[cfg(any(feature = "native", test))]
     pub fn unmatched<'p>(&self, paths: impl IntoIterator<Item = &'p RepoPath>) -> Vec<&str> {

@@ -9,9 +9,9 @@ use std::ops::Range;
 use regex::{Match, Regex};
 
 use super::sentences::{self, KnownSentences};
-use super::{Report, excerpt, finding, finding_with_detail, shortened};
+use super::{Report, excerpt, finding, finding_with_detail};
 use crate::config::{PatternExpectation, PatternRule, PatternScope};
-use crate::diagnostic::{Finding, FindingIdentity, Position};
+use crate::diagnostic::{Evidence, Finding, FindingIdentity, Position};
 use crate::markdown::SpanProvenance;
 use crate::rules::DocContext;
 use crate::workspace::LoadedDoc;
@@ -484,10 +484,37 @@ fn new_sentences(
                 message: format!("new text matches the forbidden pattern `{}`", rule.regex),
                 remedy: "remove or rewrite the quoted sentence".to_owned(),
             };
-            let detail = format!(": \"{}\"", shortened(&sentence.normalized, MAX_QUOTED));
-            findings.push(finding_with_detail(&rule.header, ctx.path, report, &detail));
+            let (matched, at) = sentence.touched(text.text(), &found.range());
+            let detail = format!(": \"{}\"", quote_around(&sentence.normalized, &at));
+            // A match on whitespace or a line break alone has nothing to show.
+            let evidence = (!matched.is_empty()).then_some(Evidence::Matched(matched));
+            let header = &rule.header;
+            findings.push(finding_with_detail(
+                header, ctx.path, report, &detail, evidence,
+            ));
         }
     }
+}
+
+/// At most [`MAX_QUOTED`] characters of `sentence` with the bytes `found` in the middle, or
+/// from the start of `found` when that is longer. `…` marks each side that was cut.
+fn quote_around(sentence: &str, found: &Range<usize>) -> String {
+    let chars = |range: Range<usize>| sentence.get(range).unwrap_or_default().chars().count();
+    let total = chars(0..sentence.len());
+    if total <= MAX_QUOTED {
+        return sentence.to_owned();
+    }
+    let around = MAX_QUOTED.saturating_sub(chars(found.clone()));
+    let start = chars(0..found.start).saturating_sub(around / 2);
+    let start = start.min(total - MAX_QUOTED);
+    let quoted: String = sentence.chars().skip(start).take(MAX_QUOTED).collect();
+    let before = if start > 0 { "…" } else { "" };
+    let after = if start + MAX_QUOTED < total {
+        "…"
+    } else {
+        ""
+    };
+    format!("{before}{quoted}{after}")
 }
 
 #[cfg(test)]

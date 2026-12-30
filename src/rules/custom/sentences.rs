@@ -16,8 +16,33 @@ pub(super) type KnownSentences = BTreeSet<String>;
 pub(super) struct Sentence {
     /// Bytes in the text of the part, block markers before the sentence included.
     pub range: Range<usize>,
+    /// Offset in the text of the part where the sentence goes on after its block markers.
+    text_start: usize,
     /// The sentence on one line, without block markers: equal for a rewrapped sentence.
     pub normalized: String,
+}
+
+impl Sentence {
+    /// What the bytes `found` of the part's `text` touch of this sentence: that text on one
+    /// line, and the bytes of `normalized` it covers.
+    pub(super) fn touched(&self, text: &str, found: &Range<usize>) -> (String, Range<usize>) {
+        // From its text on, a sentence also has the whitespace and quote marker of a line
+        // break before it, which `normalized` drops.
+        let first = self.range.start.min(self.text_start);
+        let (start, end) = (found.start.max(first), found.end.min(self.range.end));
+        let touched = normalized(text.get(start..end).unwrap_or_default());
+
+        // Text up to an offset normalizes to the start of the sentence, except for the space
+        // that a line break or a run of whitespace became, and for what closes a heading.
+        let len_until = |at: usize| {
+            let before = text.get(self.text_start..at).unwrap_or_default();
+            normalized(before).len().min(self.normalized.len())
+        };
+        let (from, to) = (len_until(start), len_until(end));
+        let rest = self.normalized.get(from..).unwrap_or_default();
+        let from = from + usize::from(rest.starts_with(' '));
+        (touched, from..to.max(from))
+    }
 }
 
 /// Adds every sentence of `doc`, frontmatter included, to `known`.
@@ -78,7 +103,11 @@ pub(super) fn of(part: &Part<'_>) -> Vec<Sentence> {
             if syntax != Syntax::Table || !is_table_line(&normalized) {
                 let range =
                     markers.take().unwrap_or(range_start)..from + rest[..len].trim_end().len();
-                found.push(Sentence { range, normalized });
+                found.push(Sentence {
+                    range,
+                    text_start: from,
+                    normalized,
+                });
             }
             from += len;
             let after = text.get(from..text_end).unwrap_or_default();
