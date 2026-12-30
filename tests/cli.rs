@@ -1053,10 +1053,35 @@ fn a_rule_for_new_text_runs_only_with_a_diff_base() {
 
     assert_eq!(
         report(&doclint(&dir, &since), 2),
-        "warning[strict] a.md:1:13: A new rule: \"Never pull.\"\n  remedy: Ask first.\n\n\
+        "warning[strict] a.md:1:13: A new rule: \"Never pull.\"\n  matched: Never\n  remedy: Ask first.\n\n\
          verdict: warn (1 file, 0 errors, 1 warning)\n"
     );
     report(&doclint(&dir, &["check", "--deny-warnings"]), 0);
+    let json = |args: &[&str]| -> Value {
+        let output = doclint(&dir, &[args, &["--format", "json"]].concat());
+        serde_json::from_str(&report(&output, 2)).expect("report JSON")
+    };
+    assert_eq!(
+        json(&since)["findings"][0],
+        serde_json::json!({
+            "code": "strict",
+            "severity": "warning",
+            "file": "a.md",
+            "line": 1,
+            "col": 13,
+            "message": "A new rule: \"Never pull.\"",
+            "remedy": "Ask first.",
+            "identity": "match:Never pull.",
+            "matched": "Never",
+        })
+    );
+    // An ordinary pattern finding already names its match and gets no such field.
+    let ordinary = config.replace("only_new_text = true\n", "");
+    fs::write(dir.join("ordinary.toml"), ordinary).expect("write config");
+    let ordinary = json(&["check", "--config", "ordinary.toml"]);
+    let findings = ordinary["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 2);
+    assert!(findings.iter().all(|it| it.get("matched").is_none()));
 
     let explained = stdout(&doclint(&dir, &["check", "--explain"]));
     let row = explained.lines().find(|row| row.contains("strict"));
@@ -1070,6 +1095,8 @@ fn a_rule_for_new_text_runs_only_with_a_diff_base() {
     // A baseline accepts the finding, and a check that cannot see it calls nothing stale.
     let written = ["--write-baseline", "accepted.txt"];
     stdout(&doclint(&dir, &[&since[..], &written].concat()));
+    let records = fs::read_to_string(dir.join("accepted.txt")).expect("read baseline");
+    assert_eq!(records, "strict|a.md|match:Never pull.\n");
     let accepted = ["--baseline", "accepted.txt"];
     let hidden = report(&doclint(&dir, &[&since[..], &accepted].concat()), 0);
     assert!(hidden.contains("1 baselined)"), "{hidden}");
@@ -2194,7 +2221,7 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
     // Cold: one catalog read on the first miss, then one request per document. The
     // `diff` rule assembles nothing without `--diff-base`.
     let finding = "warning[tone] bad.md: semantic rule `tone` judged this document defective: \
-                   The tone is hostile.\n  \
+                   The tone is hostile.\n  score: 0.9\n  \
                    remedy: Revise the document until this holds: The tone is neutral.\n\n";
     assert_eq!(
         report(&run(&[]), 2),
@@ -2226,6 +2253,10 @@ fn semantic_check_reports_defects_with_cost_and_replays_them_without_requests() 
         "semantic": { "status": "complete", "cost": cost },
     });
     assert_eq!(json, expected);
+
+    let warm = run(&["--format", "json"]);
+    let json: Value = serde_json::from_str(&report(&warm, 2)).expect("report JSON");
+    assert_eq!(json["findings"][0]["score"], 0.9);
 
     // A complete run can be recorded and then accepted, finding by finding.
     let replayed = format!(
@@ -2374,7 +2405,7 @@ fn an_incomplete_semantic_run_exits_75_and_keeps_what_it_finished() {
     assert_eq!(
         report(&dropped, 75),
         "error[tone] bad.md: semantic rule `tone` judged this document defective: The tone is \
-         hostile.\n  remedy: Revise the document until this holds: The tone is neutral.\n\n\
+         hostile.\n  score: 0.9\n  remedy: Revise the document until this holds: The tone is neutral.\n\n\
          semantic: incomplete (transport_error, billing uncertain): decision request failed \
          after dispatch: the connection failed; check the network, proxy settings, and the \
          endpoint (it was not retried and may have been billed)\n\

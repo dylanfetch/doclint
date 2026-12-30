@@ -720,7 +720,7 @@ pub(crate) fn collect_findings(
                 .iter()
                 .zip(&run.scores)
                 .filter(|(_, score)| score.is_defect());
-            findings.extend(defective.map(|(item, _)| item.finding()));
+            findings.extend(defective.map(|(item, &score)| item.finding(score)));
             Some(run.report)
         }
         None => None,

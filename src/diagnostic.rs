@@ -16,6 +16,7 @@ use serde::{Serialize, Serializer};
 use crate::config::{SemanticMode, Severity};
 #[cfg(feature = "semantic")]
 use crate::rules::CustomRuleId;
+use crate::rules::custom::excerpt;
 use crate::rules::{BuiltinRule, RuleId};
 #[cfg(feature = "semantic")]
 use crate::semantic::{Accounting, Score};
@@ -514,6 +515,29 @@ impl Serialize for FindingIdentity {
     }
 }
 
+/// What made a rule report a finding, shown beside its message whatever the message says.
+///
+/// No part of the [`FindingIdentity`], so it never decides what a baseline accepts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Evidence {
+    /// Text of the reported sentence that a pattern matched, on one line.
+    Matched(String),
+    /// Decision score of a semantic finding.
+    #[cfg(feature = "semantic")]
+    Score(Score),
+}
+
+impl fmt::Display for Evidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Matched(text) => write!(f, "matched: {}", excerpt(text)),
+            #[cfg(feature = "semantic")]
+            Self::Score(score) => write!(f, "score: {score}"),
+        }
+    }
+}
+
 /// Compiler-grade lint diagnostic emitted by built-in, custom, or Tier 3 rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -532,6 +556,9 @@ pub struct Finding {
     pub(crate) remedy: String,
     /// Stable baseline item identity (never derived from line numbers).
     pub(crate) identity: FindingIdentity,
+    /// The matched text or the decision score, as its own JSON field when there is one.
+    #[serde(flatten)]
+    pub(crate) evidence: Option<Evidence>,
 }
 
 impl Finding {
@@ -563,6 +590,21 @@ impl Finding {
     pub fn identity(&self) -> String {
         self.identity.canonical()
     }
+    /// Text that matched in the reported sentence, for a pattern rule with `only_new_text`.
+    pub fn matched(&self) -> Option<&str> {
+        match &self.evidence {
+            Some(Evidence::Matched(text)) => Some(text),
+            _ => None,
+        }
+    }
+    /// Decision score of a semantic finding, from `0.5` to `1`.
+    #[cfg(feature = "semantic")]
+    pub fn score(&self) -> Option<f64> {
+        match &self.evidence {
+            Some(Evidence::Score(score)) => Some(score.get()),
+            _ => None,
+        }
+    }
 
     /// Starts a typed builder for a built-in rule, taking its code and default
     /// severity directly from [`crate::rules::BUILTIN_RULES`].
@@ -586,6 +628,7 @@ impl Finding {
             file,
             position: Position::Document,
             identity: FindingIdentity::Document,
+            evidence: None,
             message: Missing,
             remedy: Missing,
         }
@@ -603,8 +646,10 @@ impl Finding {
 
     /// Formats this finding for human- and agent-readable text reports.
     pub(crate) fn format_text(&self) -> String {
+        let evidence = self.evidence.as_ref();
+        let evidence = evidence.map_or_else(String::new, |shown| format!("\n  {shown}"));
         format!(
-            "{}[{}] {}: {}\n  remedy: {}",
+            "{}[{}] {}: {}{evidence}\n  remedy: {}",
             self.severity,
             self.code,
             self.location_display(),
@@ -630,6 +675,7 @@ impl Ord for Finding {
             .then_with(|| self.severity.cmp(&other.severity))
             .then_with(|| self.message.cmp(&other.message))
             .then_with(|| self.remedy.cmp(&other.remedy))
+            .then_with(|| self.evidence.cmp(&other.evidence))
     }
 }
 
@@ -649,6 +695,7 @@ pub struct FindingBuilder<M = Missing, R = Missing> {
     file: RepoPath,
     position: Position,
     identity: FindingIdentity,
+    evidence: Option<Evidence>,
     message: M,
     remedy: R,
 }
@@ -675,6 +722,13 @@ impl<M, R> FindingBuilder<M, R> {
         self
     }
 
+    /// Sets the [`Evidence`] shown beside the message.
+    #[must_use]
+    pub(crate) fn evidence(mut self, evidence: Option<Evidence>) -> Self {
+        self.evidence = evidence;
+        self
+    }
+
     /// Sets the required diagnostic message.
     #[must_use]
     pub fn message(self, message: impl Into<String>) -> FindingBuilder<Present, R> {
@@ -684,6 +738,7 @@ impl<M, R> FindingBuilder<M, R> {
             file: self.file,
             position: self.position,
             identity: self.identity,
+            evidence: self.evidence,
             message: Present(message.into()),
             remedy: self.remedy,
         }
@@ -698,6 +753,7 @@ impl<M, R> FindingBuilder<M, R> {
             file: self.file,
             position: self.position,
             identity: self.identity,
+            evidence: self.evidence,
             message: self.message,
             remedy: Present(remedy.into()),
         }
@@ -716,6 +772,7 @@ impl FindingBuilder<Present, Present> {
             message: self.message.0,
             remedy: self.remedy.0,
             identity: self.identity,
+            evidence: self.evidence,
         }
     }
 }

@@ -4,6 +4,12 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 
 ## 0.3.1 (unreleased)
 
+### New
+
+- **Findings about new text show what matched.** A finding of a `[[rules.pattern]]` rule with `only_new_text` has a `matched` line in text and a `matched` field in JSON, also with your own `message`. A sentence over 200 characters is quoted around the match instead of from its start.
+- **Semantic findings show their score**, as a `score` line in text and a number in JSON. A score near `0.5` is a close call. Verdicts and baselines do not change.
+- **Rust API:** `Finding::matched` and `Finding::score`.
+
 ### Fixed
 
 - **`check --semantic --diff-base` judges links to changed documents.** `linked_pair` and `claim_citation` rules used to skip a document that did not change itself, even when a document it links to did. They now judge those links and report in the unchanged document. A run may send more requests than before, under the same `--max-cost`; if that cap is too low, it exits `75`.

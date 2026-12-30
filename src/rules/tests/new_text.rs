@@ -27,8 +27,8 @@ fn found(tree: &TempTree, config: &str) -> Vec<String> {
     lines.into_iter().map(place).collect()
 }
 
-/// Every message since `base`.
-fn messages(tree: &TempTree, config: &str) -> Vec<String> {
+/// Every finding since `base`.
+fn findings(tree: &TempTree, config: &str) -> Vec<Finding> {
     let policy = CompiledPolicy::compile(config, tree.path()).expect("valid config");
     let request = SelectionRequest {
         files: &[],
@@ -43,8 +43,13 @@ fn messages(tree: &TempTree, config: &str) -> Vec<String> {
         None,
     )
     .expect("lint");
-    let findings = collected.findings.into_iter();
-    findings.map(|finding| finding.message).collect()
+    collected.findings
+}
+
+/// Every message since `base`.
+fn messages(tree: &TempTree, config: &str) -> Vec<String> {
+    let found = findings(tree, config).into_iter();
+    found.map(|finding| finding.message).collect()
 }
 
 #[test]
@@ -173,6 +178,100 @@ fn a_finding_quotes_the_sentence_after_either_message() {
             format!("A new rule: \"{long}\"")
         ]
     );
+}
+
+#[test]
+fn a_finding_shows_the_match_and_quotes_the_sentence_around_it() {
+    let tree = repo("new-text-matched", &[("a.md", "Keep old.\n")]);
+    let words = "word ".repeat(52);
+    let long = format!("{}was removed.", &words[words.len() - 188..]);
+    let accents = |count| "é".repeat(count);
+    let run = "N".repeat(200);
+    // Pattern, new text, and the match and quote of each finding.
+    let cases: [(&str, String, &[(Option<&str>, &str)]); 8] = [
+        (
+            "was removed",
+            format!("{words}was removed."),
+            &[(Some("was removed"), &format!("…{long}"))],
+        ),
+        (
+            "must|never",
+            "It must never fail.".to_owned(),
+            &[(Some("must"), "It must never fail.")],
+        ),
+        // Each sentence shows its own part of the match, and a known one is not shown.
+        (
+            r"end\. Second",
+            "First end. Second start.".to_owned(),
+            &[
+                (Some("end."), "First end."),
+                (Some("Second"), "Second start."),
+            ],
+        ),
+        (
+            r"old\.[\s>]*Never",
+            "> Keep old.\n> Never skip.".to_owned(),
+            &[(Some("Never"), "Never skip.")],
+        ),
+        (
+            r"must[\s>]*never",
+            "> You must\n> never skip.".to_owned(),
+            &[(Some("must never"), "You must never skip.")],
+        ),
+        (
+            "Never",
+            format!("{} Never {}", accents(150), accents(150)),
+            &[(
+                Some("Never"),
+                &format!("…{} Never {}…", accents(96), accents(97)),
+            )],
+        ),
+        // A marker is no part of the quoted sentence, and whitespace is nothing to show.
+        (
+            r"(?m)^\* \[ \]|  ",
+            "* [ ] later\n\nTwo  spaces".to_owned(),
+            &[(Some("* [ ]"), "later"), (None, "Two spaces")],
+        ),
+        (
+            r"\s+N+",
+            format!("{}\n{run} tail", accents(50)),
+            &[(Some(&run), &format!("…{run}…"))],
+        ),
+    ];
+    for (pattern, text, expected) in cases {
+        tree.write("a.md", format!("{text}\n"));
+        let rule =
+            format!("[[rules.pattern]]\nid = 'p'\npattern = '{pattern}'\nonly_new_text = true\n");
+        for (config, message) in [
+            (
+                rule.clone(),
+                format!("new text matches the forbidden pattern `{pattern}`"),
+            ),
+            (format!("{rule}message = 'Mine.'\n"), "Mine".to_owned()),
+        ] {
+            let found = findings(&tree, &config);
+            let shown = found
+                .iter()
+                .map(|it| (it.matched(), it.message().to_owned()));
+            let expected = expected
+                .iter()
+                .map(|(matched, quote)| (*matched, format!("{message}: \"{quote}\"")));
+            assert_eq!(
+                shown.collect::<Vec<_>>(),
+                expected.collect::<Vec<_>>(),
+                "{pattern}"
+            );
+        }
+    }
+    // Text output shortens a long match, which `matched` holds whole.
+    let text = findings(
+        &tree,
+        "[[rules.pattern]]\nid = 'p'\npattern = 'N+'\nonly_new_text = true\n",
+    )
+    .first()
+    .map(Finding::format_text);
+    let line = format!("\n  matched: {}…\n  remedy: ", &run[..60]);
+    assert!(text.is_some_and(|text| text.contains(&line)));
 }
 
 #[test]
