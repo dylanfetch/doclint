@@ -16,7 +16,7 @@ use serde::{Serialize, Serializer};
 
 use crate::config::{
     CompiledPolicy, CustomRule, DocMatcher, FactCheck, GlobList, PathRefsRule, PlacedIgnore,
-    RegistryIndex, RegistryRule, RegistrySource, SemanticMode,
+    RegistryIndex, RegistryRule, RegistrySource, SemanticMode, prunable_dir,
 };
 use crate::deterministic;
 use crate::diagnostic::{Finding, RepoPath, Verdict};
@@ -24,8 +24,8 @@ use crate::native::single_line;
 use crate::rules::RuleId;
 use crate::rules::custom::path_refs::{IdleExemptions, idle_exemptions};
 use crate::workspace::{
-    LoadedDocs, PathIndex, PathKind, Selection, SelectionRequest, directories_of,
-    files_without_extend_ignore, is_document,
+    Listing, LoadedDocs, PathIndex, PathKind, Selection, SelectionRequest, WorkspaceError,
+    directories_of, files_without_extend_ignore, is_document,
 };
 
 const EXTEND_IGNORE: &str = "settings.extend_ignore";
@@ -137,8 +137,7 @@ impl Reason {
             }
             Self::HidesUnreadFiles => {
                 "remove the glob, but keep it if a wikilink would then resolve to one of these \
-                 files, if findings should not suggest them, or if it keeps the check out of a \
-                 very large directory"
+                 files, or if findings should not suggest them"
             }
             Self::ExemptsNoReference => {
                 "correct the glob, or remove it; it must match the path as the document writes \
@@ -212,17 +211,19 @@ pub(crate) struct UnusedConfig {
 
 impl UnusedConfig {
     /// Judges `policy` by `selection`, which must cover the whole tree below `root`.
-    pub(crate) fn find(root: &Path, policy: &CompiledPolicy, mut selection: Selection) -> Self {
-        let index = PathIndex::new(
-            root,
-            std::mem::take(&mut selection.inventory),
-            std::mem::take(&mut selection.unresolved),
-        );
+    /// Fails when that tree cannot be listed.
+    pub(crate) fn find(
+        root: &Path,
+        policy: &CompiledPolicy,
+        mut selection: Selection,
+    ) -> Result<Self, WorkspaceError> {
+        let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
         let tree = Tree {
             root,
             policy,
             selection: &selection,
             index: &index,
+            files: index.full()?,
         };
         let mut found = Self {
             targets: selection.targets.len(),
@@ -242,7 +243,7 @@ impl UnusedConfig {
             ignored.report(Some(name), &mut found);
         }
         tree.rules(&mut found);
-        found
+        Ok(found)
     }
 
     /// Unused entries are warnings; an entry left unchecked is none.
@@ -365,11 +366,7 @@ fn findings(root: &Path, policy: &CompiledPolicy) -> Result<Vec<Finding>, String
     // Selected again because the indexes of a registry rule depend on which rules are on.
     let mut selection = Selection::select(root, policy, SelectionRequest::default())
         .map_err(|err| err.to_string())?;
-    let index = PathIndex::new(
-        root,
-        std::mem::take(&mut selection.inventory),
-        std::mem::take(&mut selection.unresolved),
-    );
+    let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
     let checked = deterministic(policy, &selection, &index, None).map_err(|err| err.to_string())?;
     Ok(checked.findings)
 }
@@ -393,18 +390,21 @@ struct Tree<'a> {
     /// Its inventory has moved into `index`.
     selection: &'a Selection,
     index: &'a PathIndex,
+    /// Every file of `index`.
+    files: &'a Listing,
 }
 
 impl<'a> Tree<'a> {
     /// Every document a `shared_entity_pair` rule may read, linted or not.
     fn indexed_documents(&self) -> Vec<&'a RepoPath> {
-        let files = self.index.files_and_unresolved();
+        let files = self.files.files_and_unresolved();
         files
             .filter(|path| is_document(&self.policy.settings, path))
             .collect()
     }
 
-    /// Reports `extend_ignore` globs that hide nothing a check would use.
+    /// Reports `extend_ignore` globs that hide nothing a check would use. A `dir/**` glob
+    /// that hides any file is used, since it keeps every walk out of the directory.
     ///
     /// Hidden files are in no inventory, so the tree is walked again without these globs.
     /// That walk may enter a directory that is ignored because it cannot be read, which
@@ -431,6 +431,8 @@ impl<'a> Tree<'a> {
         for glob in globs.unmatched_from(own, read) {
             let why = if idle.contains(&glob) {
                 Reason::HidesNothing
+            } else if prunable_dir(glob).is_some() {
+                continue;
             } else {
                 Reason::HidesUnreadFiles
             };

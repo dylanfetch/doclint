@@ -44,6 +44,8 @@ pub use policy::{CompiledPolicy, DocPolicy};
 pub use semantic::SemanticRule;
 #[cfg(feature = "semantic")]
 pub use semantic::{Criteria, SemanticContext, SemanticSettings};
+#[cfg(feature = "native")]
+pub(crate) use settings::prunable_dir;
 pub use settings::{
     DEFAULT_EXTERNAL_SCHEMES, DEFAULT_IGNORE, DEFAULT_INCLUDE, FileUrlMount, LinkFallbacks,
     MountTarget, Settings, UNSUGGESTED_DIRS,

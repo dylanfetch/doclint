@@ -13,7 +13,7 @@ fn tree(name: &str, files: &[&str]) -> TempTree {
 fn find(tree: &TempTree, config: &str) -> UnusedConfig {
     let policy = CompiledPolicy::compile(config, tree.path()).expect("compile");
     let selection = Selection::select(tree.path(), &policy, SelectionRequest::default());
-    UnusedConfig::find(tree.path(), &policy, selection.expect("select"))
+    UnusedConfig::find(tree.path(), &policy, selection.expect("select")).expect("find")
 }
 
 /// Reported entries as `key name value` without the absent parts, each with its reason.
@@ -144,11 +144,11 @@ fn an_extend_ignore_glob_that_decides_whether_registry_globs_match_is_used() {
         "source_dir_glob = 'src'",
         "source_glob = 'src/*.rs'\nexclude = ['pkg/one/src/**']",
     ] {
-        for glob in ["pkg/one/src/**", "pkg/one/README.md", "pkg/one/**"] {
+        for glob in ["pkg/one/src/*.rs", "pkg/one/README.md", "pkg/one/**/*"] {
             assert_eq!(ignores(&config(glob, source)), 0, "{glob} {source}");
         }
         assert_eq!(ignores(&config("pkg/x.txt", source)), 1, "{source}");
-        let off = config("pkg/one/**", source).replace("\n\n", "\nignore_rules = ['r']\n\n");
+        let off = config("pkg/one/**/*", source).replace("\n\n", "\nignore_rules = ['r']\n\n");
         assert_eq!(ignores(&off), 1, "{source}");
     }
 }
@@ -209,6 +209,9 @@ fn an_extend_ignore_glob_is_used_when_a_check_would_read_what_it_hides() {
         );
     }
 
+    // Any file is enough for a glob that keeps the walk out of its directory.
+    assert_eq!(unused(&tree, &config("src/gen/**", "")), []);
+
     let registry =
         |source: &str| format!("[[rules.registry]]\nid = 'r'\nindex = 'docs/index.md'\n{source}\n");
     let generated = "[[rules.generated]]\nid = 'g'\nfiles = ['docs/index.md']\n\
@@ -222,19 +225,19 @@ fn an_extend_ignore_glob_is_used_when_a_check_would_read_what_it_hides() {
     let excluded = registry("source_glob = 'src/**/*.rs'\nexclude = ['src/gen/**']");
     let off = files.clone() + "\n[[kinds]]\nname = 'k'\nfiles = ['docs/**']\nignore_rules = ['r']";
     for (glob, rest, used) in [
-        ("src/gen/**", "", false),
-        ("src/gen/**", files.as_str(), true),
-        ("src/gen/**", &dirs, true),
-        ("src/gen/**", &excluded, false),
-        ("src/gen/**", &off, false),
-        ("src/gen/**", generated, true),
-        ("src/gen/**", inbound, false),
-        ("src/gen/**", linked, false),
-        ("wiki/**", "", false),
-        ("wiki/**", inbound, true),
-        ("wiki/**", linked, true),
-        ("wiki/**", PAIRS, true),
-        ("wiki/**", &alone, false),
+        ("src/gen/*.rs", "", false),
+        ("src/gen/*.rs", files.as_str(), true),
+        ("src/gen/*.rs", &dirs, true),
+        ("src/gen/*.rs", &excluded, false),
+        ("src/gen/*.rs", &off, false),
+        ("src/gen/*.rs", generated, true),
+        ("src/gen/*.rs", inbound, false),
+        ("src/gen/*.rs", linked, false),
+        ("wiki/*.md", "", false),
+        ("wiki/*.md", inbound, true),
+        ("wiki/*.md", linked, true),
+        ("wiki/*.md", PAIRS, true),
+        ("wiki/*.md", &alone, false),
     ] {
         let expected = if used {
             Vec::new()
@@ -254,7 +257,7 @@ fn an_extend_ignore_glob_is_used_when_a_check_would_read_what_it_hides() {
         ("link_index_files = ['index.md']", false),
         ("link_fallback_extensions = ['.mdx']", false),
     ] {
-        let linked = config("wiki/**", "").trim_end().to_owned() + "\n" + setting;
+        let linked = config("wiki/*.md", "").trim_end().to_owned() + "\n" + setting;
         assert_eq!(unused(&tree, &linked).is_empty(), used, "{setting}");
     }
 

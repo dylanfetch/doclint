@@ -279,7 +279,8 @@ impl<'a> Context<'a> {
     /// query.
     ///
     /// A `diff` rule without a diff base assembles nothing. Git and read failures are
-    /// errors, never an empty context.
+    /// errors, never an empty context. Git also leaves out untracked files in a directory it
+    /// cannot open, so a diff that a rule follows links to needs the whole tree listed.
     pub(crate) fn load(
         root: &Path,
         policy: &'a CompiledPolicy,
@@ -289,11 +290,16 @@ impl<'a> Context<'a> {
         rules: Vec<ActiveRule<'a>>,
         diff_base: Option<&str>,
     ) -> Result<Self, WorkspaceError> {
+        let may_link =
+            |active: &ActiveRule<'_>| selection.may_link.contains(&active.rule.header.id);
+        if rules.iter().any(may_link) {
+            index.full()?;
+        }
         let customs: Vec<&CustomRule> = rules.iter().map(|active| active.custom).collect();
         let linking = customs.iter();
         let linking = linking.filter_map(|rule| selection.linking.get(&rule.header().id));
         docs.load_extras(linking.flatten().cloned(), index, policy)?;
-        let extras = docs.rubric_extras(selection, index, policy, &customs);
+        let extras = docs.rubric_extras(selection, index, policy, &customs)?;
         docs.load_extras(extras, index, policy)?;
         let docs: &'a LoadedDocs = docs;
         let diffed = |active: &&ActiveRule<'_>| active.rule.context.mode() == SemanticMode::Diff;
@@ -323,21 +329,21 @@ impl<'a> Context<'a> {
     }
 
     /// Every item of the loaded rules, in rule declaration order.
-    pub(crate) fn items(&'a self) -> Vec<Item<'a>> {
+    pub(crate) fn items(&'a self) -> Result<Vec<Item<'a>>, WorkspaceError> {
         let mut items = Vec::new();
         for &active in &self.rules {
             if let SemanticContext::SharedEntityPair { entity_field } = &active.rule.context {
-                self.entity_pairs(active, entity_field, &mut items);
+                self.entity_pairs(active, entity_field, &mut items)?;
                 continue;
             }
             for path in self.selection.documents_of(self.policy, active.custom) {
                 // `load` read every document selected for these same rules.
                 if let Some(doc) = self.docs.get(path) {
-                    self.target_items(active, path, doc, &mut items);
+                    self.target_items(active, path, doc, &mut items)?;
                 }
             }
         }
-        items
+        Ok(items)
     }
 
     /// Items of the per-document rule `active` for the selected document `doc` at `path`.
@@ -347,7 +353,7 @@ impl<'a> Context<'a> {
         path: &'a RepoPath,
         doc: &'a LoadedDoc,
         items: &mut Vec<Item<'a>>,
-    ) {
+    ) -> Result<(), WorkspaceError> {
         let ActiveRule { rule, model, .. } = active;
         let item = |position, subject, input| Item {
             rule,
@@ -389,7 +395,7 @@ impl<'a> Context<'a> {
                     path,
                     doc,
                     &rule.context,
-                ) {
+                )? {
                     // `load` read every peer this same gate names for these same rules.
                     let Some(linked) = self.docs.get(peer.peer) else {
                         continue;
@@ -421,6 +427,7 @@ impl<'a> Context<'a> {
             }
             SemanticContext::SharedEntityPair { .. } => {}
         }
+        Ok(())
     }
 
     /// Items of a `shared_entity_pair` rule: every unordered pair of matching documents
@@ -433,9 +440,14 @@ impl<'a> Context<'a> {
         active: ActiveRule<'a>,
         entity_field: &'a str,
         items: &mut Vec<Item<'a>>,
-    ) {
+    ) -> Result<(), WorkspaceError> {
+        // Every pair touches a target, and `load` read no member without one.
+        let targets = self.selection.documents_of(self.policy, active.custom);
+        if targets.is_empty() {
+            return Ok(());
+        }
         let mut groups: BTreeMap<Entity<'a>, Vec<Document<'a>>> = BTreeMap::new();
-        for path in entity_members(self.index, self.policy, active.custom) {
+        for path in entity_members(self.index.full()?, self.policy, active.custom) {
             let Some(doc) = self.docs.get(path) else {
                 continue;
             };
@@ -475,6 +487,7 @@ impl<'a> Context<'a> {
         }
         pairs.sort_by(|a, b| (a.file, &a.subject).cmp(&(b.file, &b.subject)));
         items.extend(pairs);
+        Ok(())
     }
 }
 

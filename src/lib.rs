@@ -255,7 +255,7 @@ fn deterministic(
     base: Option<&BaseTexts>,
 ) -> Result<Deterministic, CheckError> {
     let mut docs = LoadedDocs::load(selection, index, policy)?;
-    let extras = docs.check_extras(&selection.registries, index, policy);
+    let extras = docs.check_extras(&selection.registries, index, policy)?;
     docs.load_extras(extras, index, policy)?;
     let (mut findings, skipped_links) = rules::check_builtins(policy, selection, index, &docs)?;
     let (custom_findings, exempted_paths) =

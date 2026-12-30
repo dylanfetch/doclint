@@ -460,11 +460,7 @@ fn repo_links(tree: &TempTree, config: &str, source: &str) -> Vec<(RepoTarget, O
         diff_base: None,
     };
     let selection = Selection::select(tree.path(), &policy, request).expect("selection");
-    let index = PathIndex::new(
-        tree.path(),
-        selection.inventory.clone(),
-        selection.unresolved.clone(),
-    );
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
     let docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
     let source = RepoPath::parse(source).expect("valid repo path");
     let links = &docs.get(&source).expect("loaded document").links;

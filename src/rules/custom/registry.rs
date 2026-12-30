@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::{Report, finding, source_files};
+use crate::CheckError;
 use crate::config::{ConfigError, RegistryIndex, RegistryRule, RegistrySource};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath};
 use crate::rules::DocContext;
@@ -18,15 +19,16 @@ use crate::workspace::{
 /// The whole index is judged, never what `--file` or `--diff-base` selected, and
 /// `exclude` plays no part. A link that cannot be examined counts as a match: only a
 /// selected index depends on what it is, and reading that index fails.
-pub(super) fn require_matches(rule: &RegistryRule, index: &PathIndex) -> Result<(), ConfigError> {
+pub(super) fn require_matches(rule: &RegistryRule, index: &PathIndex) -> Result<(), CheckError> {
     let RegistryIndex::Each(globs) = &rule.index else {
         return Ok(());
     };
     let fail = |key: &str, message: String| {
         let context = format!("rules.registry (`{}`).{key}", rule.header.id);
-        Err(ConfigError::invalid(context, message))
+        Err(ConfigError::invalid(context, message).into())
     };
-    let files = || index.files_and_unresolved();
+    let listing = index.full()?;
+    let files = || listing.files_and_unresolved();
     let indexes: Vec<&RepoPath> = files().filter(|path| rule.is_index(path)).collect();
     let Some(first) = indexes.first() else {
         let glob = globs.patterns().join(", ");

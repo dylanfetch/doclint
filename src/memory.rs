@@ -5,7 +5,9 @@ use std::path::Path;
 
 use crate::config::{CompiledPolicy, ConfigError, MountTarget, Settings};
 use crate::diagnostic::RepoPath;
-use crate::workspace::{DiffScope, PathIndex, PathKind, Selection, WorkspaceError};
+use crate::workspace::{
+    DiffScope, Inventory, Listing, PathIndex, PathKind, Selection, WorkspaceError,
+};
 use crate::{CheckError, CheckReport, Collected, deterministic};
 
 /// Entire current tree. Omit a previously present file to delete it.
@@ -42,12 +44,11 @@ pub fn check_memory(
     let files = MemoryFiles::new(snapshot)?;
     let mut selection = Selection::from_inventory(
         &policy,
-        files.inventory(&policy.settings),
-        BTreeSet::new(),
+        Inventory::complete(files.listing(&policy.settings)),
         None,
         DiffScope::NotRequested,
         &BTreeSet::new(),
-    );
+    )?;
     selection.require_targets(&policy)?;
     let index = PathIndex::memory(files, std::mem::take(&mut selection.inventory));
     let checked = deterministic(&policy, &selection, &index, None)?;
@@ -119,8 +120,9 @@ impl MemoryFiles {
         })
     }
 
-    fn inventory(&self, settings: &Settings) -> BTreeSet<RepoPath> {
-        self.documents
+    fn listing(&self, settings: &Settings) -> Listing {
+        let files = self
+            .documents
             .keys()
             .chain(&self.assets)
             .filter(|path| {
@@ -129,7 +131,8 @@ impl MemoryFiles {
                         .any(|dir| settings.dir_prune_set.is_match(&dir))
             })
             .cloned()
-            .collect()
+            .collect();
+        Listing::new(files, BTreeSet::new())
     }
 
     pub(crate) fn kind(&self, path: &RepoPath) -> PathKind {

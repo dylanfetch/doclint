@@ -21,6 +21,11 @@ fn names<'a>(paths: impl IntoIterator<Item = &'a RepoPath>) -> Vec<&'a str> {
     paths.into_iter().map(RepoPath::as_str).collect()
 }
 
+/// Every file of the tree, assets included.
+fn files(inventory: &Inventory) -> &BTreeSet<RepoPath> {
+    &inventory.full().expect("readable tree").files
+}
+
 fn policy(tree: &TempTree, config: &str) -> CompiledPolicy {
     CompiledPolicy::compile(config, tree.path()).expect("valid config")
 }
@@ -45,11 +50,7 @@ fn changed_scope(changed: &[&str]) -> DiffScope {
 fn load(tree: &TempTree, config: &str) -> (PathIndex, CompiledPolicy, LoadedDocs) {
     let policy = policy(tree, config);
     let selection = select(tree, config, &[]).expect("selection");
-    let index = PathIndex::new(
-        tree.path(),
-        selection.inventory.clone(),
-        selection.unresolved.clone(),
-    );
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
     let docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
     (index, policy, docs)
 }
@@ -282,11 +283,10 @@ fn selection_follows_settings_and_gitignore() {
         ]
     );
     // Assets outside `include` are indexed but never linted.
-    assert!(default.inventory.contains(&path("assets/logo.png")));
-    assert!(default.inventory.contains(&path(".gitignore")));
+    assert!(files(&default.inventory).contains(&path("assets/logo.png")));
+    assert!(files(&default.inventory).contains(&path(".gitignore")));
     assert!(
-        !default
-            .inventory
+        !files(&default.inventory)
             .iter()
             .any(|file| file.as_str().starts_with("target/")
                 || file.as_str().starts_with(".doclint/"))
@@ -308,7 +308,7 @@ fn selection_follows_settings_and_gitignore() {
     ] {
         assert!(everything.targets.contains(&path(kept)), "{kept}");
     }
-    assert!(everything.inventory.contains(&path(".git/HEAD")));
+    assert!(files(&everything.inventory).contains(&path(".git/HEAD")));
 
     let extended = "[settings]\nextend_ignore = ['drafts/**', 'docs/*.tmp.md']";
     let narrowed = select(&tree, extended, &[]).expect("extended ignores");
@@ -316,7 +316,7 @@ fn selection_follows_settings_and_gitignore() {
         names(&narrowed.targets),
         [".hidden/note.md", "README.md", "docs/guide.md"]
     );
-    assert!(!narrowed.inventory.contains(&path("drafts/idea.md")));
+    assert!(!files(&narrowed.inventory).contains(&path("drafts/idea.md")));
 }
 
 #[cfg(unix)]
@@ -466,7 +466,7 @@ fn diff_scope_intersects_targets_and_keeps_frozen_deletions() {
     };
     assert!(changed.paths.contains(&path("legal/notes.txt")));
     assert_eq!(
-        names(&all.inventory),
+        names(files(&all.inventory)),
         [
             "docs/a.md",
             "docs/b.md",
@@ -630,11 +630,7 @@ fn listing_never_reads_documents_but_loading_fails_closed() {
         ["docs/a.md", "docs/b.md", "docs/c.md"]
     );
 
-    let index = PathIndex::new(
-        tree.path(),
-        selection.inventory.clone(),
-        selection.unresolved.clone(),
-    );
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
     let err = LoadedDocs::load(&selection, &index, &policy).expect_err("undecodable target");
     // The first failure in path order is reported, whichever thread hit one first.
     assert!(
@@ -653,8 +649,11 @@ fn path_index_reports_disk_state_beyond_the_inventory() {
     tree.write("node_modules/pkg/README.md", "");
     tree.write("packages/a/node_modules/pkg/README.md", "");
     let selection = select(&tree, "", &[]).expect("selection");
-    let index = PathIndex::new(tree.path(), selection.inventory, selection.unresolved);
-    assert_eq!(names(index.files()), ["docs/guide.md"]);
+    let index = PathIndex::new(tree.path(), selection.inventory);
+    assert_eq!(
+        names(&index.full().expect("readable tree").files),
+        ["docs/guide.md"]
+    );
 
     for (raw, kind) in [
         ("docs/guide.md", PathKind::File),
@@ -687,27 +686,26 @@ fn remedy_files_leave_out_git_and_dependency_directories_at_any_depth() {
         "packages/x/node_modules/dep/config.json",
         "packages/x/sub/.git/config.json",
     ];
-    let index = PathIndex::new(
-        std::path::Path::new("."),
+    let listing = Listing::new(
         inventory.iter().map(|raw| path(raw)).collect(),
         BTreeSet::new(),
     );
     assert_eq!(
-        names(index.remedy_files()),
+        names(listing.remedy_files()),
         ["config.json", "docs/node_modules", "packages/x/config.json"]
     );
     assert_eq!(
-        names(index.remedy_files_named("config.json")),
+        names(listing.remedy_files_named("config.json")),
         ["config.json", "packages/x/config.json"]
     );
     // A file that merely has such a name is an ordinary file.
     assert_eq!(
-        names(index.remedy_files_named("node_modules")),
+        names(listing.remedy_files_named("node_modules")),
         ["docs/node_modules"]
     );
-    assert_eq!(names(index.remedy_files_named("absent.json")), [""; 0]);
+    assert_eq!(names(listing.remedy_files_named("absent.json")), [""; 0]);
     // The view narrows suggestions only: every file is still indexed.
-    assert_eq!(names(index.files()), inventory);
+    assert_eq!(names(&listing.files), inventory);
 }
 
 #[test]
@@ -727,7 +725,7 @@ fn wikilinks_resolve_deterministically_to_markdown_first() {
         tree.write(file, "");
     }
     let selection = select(&tree, "", &[]).expect("selection");
-    let index = PathIndex::new(tree.path(), selection.inventory, selection.unresolved);
+    let index = PathIndex::new(tree.path(), selection.inventory);
     let resolve = |source: &str, target: &str| match index
         .resolve_wikilink(&path(source), target)
         .expect("readable tree")
@@ -992,7 +990,7 @@ fn obsidian_folders_are_ignored_by_default_for_targets_inventory_and_wikilinks()
         tree.write(file, "");
     }
     let hidden = |selection: &Selection| {
-        let inventory = selection.inventory.iter().map(RepoPath::as_str);
+        let inventory = files(&selection.inventory).iter().map(RepoPath::as_str);
         inventory
             .filter(|file| file.starts_with(".trash/") || file.starts_with(".obsidian/"))
             .count()
@@ -1465,17 +1463,15 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
         diff_base: None,
     };
     let selection = Selection::select(tree.path(), &policy, request).expect("selection");
-    let index = PathIndex::new(
-        tree.path(),
-        selection.inventory.clone(),
-        selection.unresolved.clone(),
-    );
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
     let mut docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
     assert_eq!(docs.iter().count(), 3);
 
     // Fragment targets that are documents, configured paths, and fact neighbors: never
     // assets, directories, missing files, fragment-less links, or rule-disabled kinds.
-    let check = docs.check_extras(&selection.registries, &index, &policy);
+    let check = docs
+        .check_extras(&selection.registries, &index, &policy)
+        .expect("extras");
     assert_eq!(
         names(&check),
         [
@@ -1501,8 +1497,10 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
                 .expect("rule")
         };
         let specs = ["specs/api.md", "specs/plain.md", "specs/spec notes.md"];
-        let extras_of =
-            |rules: &[&CustomRule]| docs.rubric_extras(&selection, &index, &policy, rules);
+        let extras_of = |rules: &[&CustomRule]| {
+            docs.rubric_extras(&selection, &index, &policy, rules)
+                .expect("extras")
+        };
         assert_eq!(names(&extras_of(&[rule("pair")])), specs);
         assert_eq!(names(&extras_of(&[rule("cited")])), specs);
         assert_eq!(names(&extras_of(&[rule("entity")])), ["teams/web.md"]);
@@ -1545,7 +1543,9 @@ fn extras_are_requested_lazily_deduplicated_and_kept_out_of_targets() {
     // A configured document that is missing fails the load instead of being skipped.
     fs::remove_file(tree.path().join("glossary.md")).expect("remove glossary");
     let mut fresh = LoadedDocs::load(&selection, &index, &policy).expect("load");
-    let extras = fresh.check_extras(&selection.registries, &index, &policy);
+    let extras = fresh
+        .check_extras(&selection.registries, &index, &policy)
+        .expect("extras");
     let err = fresh
         .load_extras(extras, &index, &policy)
         .expect_err("missing glossary");
@@ -1578,7 +1578,9 @@ fn fact_extras_follow_each_check_instead_of_every_link() {
             "[settings]\ninclude = ['notes/**']\n\n[[rules.facts]]\nid = 'facts'\n{checks}"
         );
         let (index, policy, mut docs) = load(&tree, &config);
-        let extras = docs.check_extras(&BTreeMap::new(), &index, &policy);
+        let extras = docs
+            .check_extras(&BTreeMap::new(), &index, &policy)
+            .expect("extras");
         let requested: Vec<String> = extras.iter().map(ToString::to_string).collect();
         (requested, docs.load_extras(extras, &index, &policy))
     };
@@ -1803,7 +1805,11 @@ false = 'Consistent.'
     // Outside `settings.include`, `.mdx` files are loaded only for `#fragment` checks,
     // never for fact checks (frontmatter, date range, or inbound links) or Tier 3 peers.
     assert_eq!(
-        names(&docs.check_extras(&BTreeMap::new(), &index, &policy)),
+        names(
+            &docs
+                .check_extras(&BTreeMap::new(), &index, &policy)
+                .expect("extras")
+        ),
         ["guide.mdx"]
     );
     let selection =
@@ -1813,6 +1819,7 @@ false = 'Consistent.'
         let semantic_rules: Vec<_> = policy.custom_rules.iter().collect();
         assert!(
             docs.rubric_extras(&selection, &index, &policy, &semantic_rules)
+                .expect("extras")
                 .is_empty()
         );
     }
@@ -1850,18 +1857,184 @@ fn an_unresolved_link_is_a_shared_entity_member_that_fails_to_load() {
     std::os::unix::fs::symlink("loop.md", tree.path().join("teams/loop.md")).expect("symlink");
     let policy = policy(&tree, EXTRAS_CONFIG);
     let selection = select(&tree, EXTRAS_CONFIG, &["teams/core.md"]).expect("selection");
-    assert_eq!(names(&selection.unresolved), ["teams/loop.md"]);
-    let index = PathIndex::new(
-        tree.path(),
-        selection.inventory.clone(),
-        selection.unresolved.clone(),
+    assert_eq!(
+        names(&selection.inventory.near().unresolved),
+        ["teams/loop.md"]
     );
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
     let mut docs = LoadedDocs::load(&selection, &index, &policy).expect("load");
     let rules: Vec<&CustomRule> = policy.custom_rules.iter().collect();
-    let extras = docs.rubric_extras(&selection, &index, &policy, &rules);
+    let extras = docs
+        .rubric_extras(&selection, &index, &policy, &rules)
+        .expect("extras");
     assert!(extras.contains(&path("teams/loop.md")), "{extras:?}");
     let err = docs
         .load_extras(extras, &index, &policy)
         .expect_err("unreadable member");
     assert!(err.to_string().contains("teams/loop.md"), "{err}");
+}
+
+/// Checks `tree` with every deterministic rule: how many findings there are, and whether
+/// how often the whole tree was walked for them.
+fn check_reach(tree: &TempTree, config: &str) -> Result<(usize, usize), crate::CheckError> {
+    let policy = policy(tree, config);
+    let selection = select(tree, config, &[])?;
+    let index = PathIndex::new(tree.path(), selection.inventory.clone());
+    let checked = crate::deterministic(&policy, &selection, &index, None)?;
+    Ok((checked.findings.len(), index.full_walks()))
+}
+
+#[cfg(unix)]
+#[test]
+fn only_what_needs_every_file_walks_directories_outside_include() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let narrow = "[settings]\ninclude = ['docs/**']\n";
+    let indexes = format!("{narrow}link_index_files = ['index.md']\n");
+    let off = format!("{narrow}ignore_rules = ['LNK']\n");
+    let refs = format!("{narrow}\n[[rules.path_refs]]\nid = 'refs'\ncheck_dirs = true\n");
+    let commands = format!("{refs}inline_commands = true\n");
+    let root_links = format!("{narrow}select = ['LNK005', 'LNK006']\n");
+    let own_remedy = format!("{refs}remedy = 'Ask the owner.'\n");
+    let elsewhere = format!(
+        "{narrow}\n[[rules.registry]]\nid = 'r'\nindex = 'pkg/index.md'\nsource_glob = 'src/*.rs'\n"
+    );
+    let excused = "<!-- doclint-disable-next-line LNK001 -- Planned. -->\n[gone](gone.md)";
+    let registry = format!(
+        "{narrow}\n[[rules.registry]]\nid = 'r'\nindex = 'docs/a.md'\nsource_glob = 'src/*.rs'\n"
+    );
+    let generated = format!(
+        "{narrow}\n[[rules.generated]]\nid = 'g'\nfiles = ['docs/a.md']\n\
+         start_marker = 'START'\nend_marker = 'END'\nsource_glob = 'src/*.rs'\n"
+    );
+    let inbound = format!(
+        "{narrow}\n[[rules.facts]]\nid = 'f'\nfiles = ['docs/b.md']\nrequire_inbound_from = ['docs/a.md']\n"
+    );
+    for (config, text, findings, walks) in [
+        (
+            narrow,
+            "[b](b.md) [code](../src/a.rs) [dir](../src)",
+            0,
+            false,
+        ),
+        (narrow, "[[./b]] [[../docs/b]] [[/docs/b]]", 0, false),
+        (narrow, "[[/src/a.rs]]", 0, true),
+        (narrow, "[[b]]", 0, true),
+        (narrow, "[[gone]]", 1, true),
+        (narrow, "[gone](gone.md)", 1, true),
+        (&off, "[gone](gone.md) [[./gone]]", 0, false),
+        (&indexes, "[docs](../docs/)", 0, false),
+        (&indexes, "[pkg](../pkg/)", 0, true),
+        // An index file that does not exist needs no list, nor does a fixed remedy.
+        (&indexes, "[src](../src/)", 0, false),
+        (narrow, "[[/]]", 1, false),
+        (narrow, excused, 0, false),
+        (&refs, "`./missing/`", 1, false),
+        (&refs, "`docs/missing/`", 1, false),
+        (&refs, "`src/missing/`", 1, false),
+        (&refs, "`missing/src/`", 1, true),
+        (&own_remedy, "`src/gone.rs`", 1, false),
+        // Neither the remedy for `/path` nor a word that names no path needs the list.
+        (
+            &root_links,
+            "[a](/src/a.rs) [b](/src/) [c](/gone.md) [d](//host/x)",
+            4,
+            false,
+        ),
+        (
+            &commands,
+            "`run src/a.rs --in=src/a.rs gone/x.rs`",
+            0,
+            false,
+        ),
+        (&commands, "`run src/gone.rs`", 1, true),
+        (&elsewhere, "Text.", 0, false),
+        (&refs, "`src/a.rs`", 0, false),
+        (&refs, "`src/gone.rs`", 1, true),
+        (&registry, "[code](../src/a.rs)", 0, true),
+        (&generated, "START\n\n[code](../src/a.rs)\n\nEND", 0, true),
+        (&inbound, "[b](b.md)", 0, true),
+    ] {
+        let tree = TempTree::new("ws-reach");
+        tree.write("docs/a.md", format!("{text}\n"));
+        tree.write("docs/b.md", "");
+        tree.write("src/a.rs", "");
+        tree.write("pkg/index.md", "");
+        tree.write("locked/x.txt", "");
+        let found = check_reach(&tree, config).expect("readable tree");
+        assert_eq!(found, (findings, usize::from(walks)), "{config}{text}");
+
+        let locked = tree.path().join("locked");
+        let set_mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode));
+        set_mode(0o000).expect("lock directory");
+        // Root can read any directory, which leaves nothing to observe.
+        let observable = fs::read_dir(&locked).is_err();
+        let checked = check_reach(&tree, config).map_err(|err| err.to_string());
+        set_mode(0o755).expect("unlock directory");
+        if !observable {
+            continue;
+        }
+        if walks {
+            let err = checked.expect_err("unreadable directory");
+            assert!(err.starts_with("cannot walk the lint root: "), "{err}");
+            assert!(err.contains("locked"), "{err}");
+        } else {
+            assert_eq!(checked, Ok((findings, 0)), "{config}{text}");
+        }
+    }
+}
+
+#[test]
+fn include_finds_documents_behind_a_class_that_can_hold_a_slash() {
+    let tree = TempTree::new("ws-include-class");
+    tree.write("docs/reference/a.md", "");
+    tree.write("data/x.md", "");
+    let config = "[settings]\ninclude = ['[!/]ocs/reference/*.md']";
+    let selection = select(&tree, config, &[]).expect("selection");
+    assert_eq!(names(&selection.targets), ["docs/reference/a.md"]);
+}
+
+#[test]
+fn documents_checked_in_parallel_share_one_walk_of_the_whole_tree() {
+    let tree = TempTree::new("ws-parallel-walk");
+    tree.write("notes/page.md", "");
+    for number in 0..100 {
+        tree.write(
+            &format!("docs/{number}.md"),
+            "[[page]] [moved](page.md) [[gone]]\n",
+        );
+    }
+    let config = "[settings]\ninclude = ['docs/**']\n";
+    let found = check_reach(&tree, config).expect("readable tree");
+    assert_eq!(found, (200, 1));
+}
+
+#[test]
+fn a_changed_link_target_outside_include_is_judged_by_itself() {
+    let tree = TempTree::repo("ws-linking-evidence");
+    tree.write(".gitignore", "/old/\n");
+    for file in ["docs/a.md", "archive/x.md", "old/x.md", "dist/x.md"] {
+        tree.write(file, "");
+    }
+    let config = |settings: &str| {
+        format!(
+            "[settings]\ninclude = ['docs/**']\n{settings}\n[[rules.semantic]]\nid = 'pair'\n\
+             mode = 'linked_pair'\ncriteria = {{ true = 'Bad.', false = 'Good.' }}\n"
+        )
+    };
+    let linking = |settings: &str, changed: &[&str]| {
+        let policy = policy(&tree, &config(settings));
+        let selection = Selection::with_diff(tree.path(), &policy, &[], changed_scope(changed))
+            .expect("select");
+        assert_eq!(selection.inventory.full_walks(), 0);
+        !selection.linking.is_empty()
+    };
+    assert!(linking("", &["archive/x.md"]));
+    // Deleted, ignored by Git, and ignored by default.
+    for gone in ["archive/gone.md", "old/x.md", "dist/x.md"] {
+        assert!(!linking("", &[gone]), "{gone}");
+    }
+    // No unchanged document, and a rule that is off.
+    assert!(!linking("", &["archive/x.md", "docs/a.md"]));
+    assert!(!linking("ignore_rules = ['pair']", &["archive/x.md"]));
 }

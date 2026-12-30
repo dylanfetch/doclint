@@ -413,16 +413,20 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         files: &options.files,
         diff_base,
     };
-    let selection = Selection::select(root, &policy, request)?;
+    let select = || Selection::select(root, &policy, request);
     let json = options.format == OutputFormat::Json;
     let success = |stdout| CheckOutput {
         stdout,
         exit: ExitCode::SUCCESS,
     };
 
-    let (summary, deny_warnings) = match &options.mode {
-        CheckMode::ListFiles => return Ok(success(list_files(&selection.targets, json)?)),
+    let (selection, summary, deny_warnings) = match &options.mode {
+        CheckMode::ListFiles => {
+            let targets = Selection::list_targets(root, &policy, request)?;
+            return Ok(success(list_files(&targets, json)?));
+        }
         CheckMode::Explain { list_files } => {
+            let selection = select()?;
             let gate = SemanticGate::of(&options.tier3, &policy);
             let explanation = Explanation::new(&policy, &selection, *list_files, gate);
             return Ok(success(if json {
@@ -432,8 +436,11 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
             }));
         }
         CheckMode::UnusedConfig => {
+            let selection = select()?;
+            // The config is judged by the whole tree, whatever else is wrong.
+            selection.inventory.full()?;
             selection.require_targets_on_disk(root, &policy)?;
-            let unused = UnusedConfig::find(root, &policy, selection);
+            let unused = UnusedConfig::find(root, &policy, selection)?;
             return Ok(CheckOutput {
                 stdout: if json {
                     to_json(&unused)?
@@ -446,7 +453,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         CheckMode::Lint {
             summary,
             deny_warnings,
-        } => (*summary, *deny_warnings),
+        } => (select()?, *summary, *deny_warnings),
     };
 
     // A scoped run may have nothing to do; a run of the whole tree never should.
@@ -573,11 +580,7 @@ impl Calibration<'_> {
         if cases.is_empty() {
             return Err(unusable(problems));
         }
-        let index = PathIndex::new(
-            root,
-            std::mem::take(&mut selection.inventory),
-            std::mem::take(&mut selection.unresolved),
-        );
+        let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
         let mut docs = LoadedDocs::load(&selection, &index, policy)?;
         let rules = ActiveRule::new(self.custom, self.model)
             .into_iter()
@@ -585,7 +588,7 @@ impl Calibration<'_> {
         let context = Context::load(
             root, policy, &selection, &index, &mut docs, rules, diff_base,
         )?;
-        let items = context.items();
+        let items = context.items()?;
         let groups = rubric::groups(self.rule, &cases, &items, &mut problems);
         if !problems.is_empty() {
             return Err(unusable(problems));
@@ -793,11 +796,7 @@ pub(crate) fn collect_findings(
     mut selection: Selection,
     #[cfg(feature = "semantic")] tier3: Option<&Tier3<'_>>,
 ) -> Result<Collected, CheckError> {
-    let index = PathIndex::new(
-        root,
-        std::mem::take(&mut selection.inventory),
-        std::mem::take(&mut selection.unresolved),
-    );
+    let index = PathIndex::new(root, std::mem::take(&mut selection.inventory));
     let base = base_texts(root, policy, &selection)?;
     let checked = deterministic(policy, &selection, &index, base.as_ref())?;
     #[cfg(feature = "semantic")]
@@ -817,7 +816,7 @@ pub(crate) fn collect_findings(
                 tier3.rules.clone(),
                 tier3.diff_base,
             )?;
-            let items = context.items();
+            let items = context.items()?;
             confine::require_documents_inside(root, &items)?;
             confine::require_own_cache(root)?;
             let run = semantic::execute(root, &tier3.setup, &tier3.client, &items, Rounds::Once);

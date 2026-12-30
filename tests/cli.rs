@@ -890,6 +890,220 @@ fn an_unresolved_link_is_selected_and_fails_only_the_runs_that_read_it() {
     unreadable(&["check", "--diff-base", "HEAD"]);
 }
 
+/// Runs `check` in `dir` while its directory `locked` cannot be read; `None` where the user
+/// can read it anyway, as root can.
+#[cfg(unix)]
+fn while_locked<T>(dir: &Path, check: impl FnOnce() -> T) -> Option<T> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let locked = dir.join("locked");
+    let set_mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode));
+    set_mode(0o000).expect("lock directory");
+    let observable = fs::read_dir(&locked).is_err();
+    let checked = check();
+    set_mode(0o755).expect("unlock directory");
+    observable.then_some(checked)
+}
+
+/// A Git repository whose `include` is `docs/**`, with `extra` config, one committed
+/// document, and an untracked file in the directory `locked`.
+#[cfg(unix)]
+fn narrow_repo(name: &str, extra: &str) -> PathBuf {
+    let dir = workdir(name);
+    git(&dir, &["init", "--quiet"]);
+    let config = format!("[settings]\ninclude = ['docs/**']\n{extra}");
+    fs::write(dir.join("doclint.toml"), config).expect("write config");
+    fs::create_dir(dir.join("docs")).expect("create directory");
+    fs::write(dir.join("docs/a.md"), "Fine.\n").expect("write document");
+    git(&dir, &["add", "--all"]);
+    git(&dir, &["commit", "--quiet", "-m", "base"]);
+    fs::create_dir(dir.join("locked")).expect("create directory");
+    fs::write(dir.join("locked/new.md"), "New.\n").expect("write file");
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_outside_include_fails_only_the_runs_that_need_every_file() {
+    let dir = narrow_repo("narrow-locked", "");
+    let run = |args: &[&str]| while_locked(&dir, || doclint(&dir, args));
+    let Some(plain) = run(&["check"]) else {
+        return;
+    };
+    let pass = "verdict: pass (1 file, 0 errors, 0 warnings)\n";
+    assert_eq!(report(&plain, 0), pass);
+    let unused = failure(&run(&["check", "--unused-config"]).expect("locked"));
+    assert!(unused.contains("locked"), "{unused}");
+
+    fs::write(dir.join("docs/a.md"), BROKEN_LINK).expect("break document");
+    let broken = failure(&run(&["check"]).expect("locked"));
+    assert!(
+        broken.starts_with("doclint: error: cannot walk the lint root: "),
+        "{broken}"
+    );
+    assert!(broken.contains("locked"), "{broken}");
+
+    // Git does not name the untracked source it cannot see, so the rule must not pass.
+    let registry =
+        "\n[[rules.registry]]\nid = 'r'\nindex = 'docs/a.md'\nsource_glob = 'locked/*.md'\n";
+    let dir = narrow_repo("narrow-locked-registry", registry);
+    let diff = || doclint(&dir, &["check", "--diff-base", "HEAD"]);
+    let err = failure(&while_locked(&dir, diff).expect("locked"));
+    assert!(err.contains("locked"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_diff_needs_the_git_evidence_of_changes_outside_include() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = narrow_repo("narrow-diff-evidence", "");
+    let diff = ["check", "--diff-base", "HEAD"];
+    let pass = |files| format!("verdict: pass ({files}, 0 errors, 0 warnings)\n");
+    assert_eq!(report(&doclint(&dir, &diff), 0), pass("0 files"));
+
+    let ignore = dir.join("locked/.gitignore");
+    fs::write(&ignore, "{a\n").expect("write malformed rules");
+    assert_eq!(report(&doclint(&dir, &["check"]), 0), pass("1 file"));
+    let err = failure(&doclint(&dir, &diff));
+    assert!(err.contains(".gitignore"), "{err}");
+    fs::remove_file(ignore).expect("remove rules");
+
+    let name = dir.join("locked").join(OsStr::from_bytes(b"\xff.txt"));
+    // Some file systems reject such a name.
+    if fs::write(name, "").is_ok() {
+        assert_eq!(report(&doclint(&dir, &["check"]), 0), pass("1 file"));
+        failure(&doclint(&dir, &diff));
+    }
+}
+
+#[cfg(all(unix, feature = "semantic"))]
+#[test]
+fn a_semantic_diff_that_follows_links_sends_nothing_when_the_tree_cannot_be_listed() {
+    let rule = "\n[settings.semantic]\nenabled = true\nmodel = 'local/free'\nmax_cost = '0'\n\n\
+         [[rules.semantic]]\nid = 'pair'\nmode = 'linked_pair'\n\
+         criteria = { true = 'Contradicts.', false = 'Consistent.' }\n";
+    let dir = narrow_repo("narrow-locked-pair", rule);
+    fs::write(dir.join("docs/b.md"), "[a](a.md)\n").expect("write document");
+    let (listener, origin) = listener();
+    let diff = || check_at(&dir, &origin, &["--diff-base", "HEAD"]);
+    let Some(checked) = while_locked(&dir, diff) else {
+        return;
+    };
+    let err = failure(&checked);
+    assert!(err.contains("locked"), "{err}");
+    assert_untouched(&listener);
+}
+
+#[cfg(all(unix, feature = "semantic"))]
+#[test]
+fn a_semantic_rule_that_does_not_run_never_needs_every_file() {
+    let config = |settings: &str, rule: &str| {
+        format!(
+            "{settings}\n[settings.semantic]\nenabled = true\nmodel = 'local/free'\nmax_cost = '0'\n\n\
+             [[rules.semantic]]\nid = 's'\n{rule}\n\
+             criteria = {{ true = 'Bad.', false = 'Good.' }}\n"
+        )
+    };
+    let changed = |name: &str, extra: &str| {
+        let dir = narrow_repo(name, extra);
+        fs::write(dir.join("docs/b.md"), "[x](../archive/x.md)\n").expect("write document");
+        fs::create_dir(dir.join("archive")).expect("create directory");
+        fs::write(dir.join("archive/x.md"), "Old.\n").expect("write document");
+        dir
+    };
+    let (listener, origin) = listener();
+    let diff = ["--diff-base", "HEAD"];
+
+    let dir = changed("narrow-pair", &config("", "mode = 'linked_pair'"));
+    let run = |flag: &str| while_locked(&dir, || check_at_diff(&dir, flag));
+    let Some(offline) = run("--no-semantic") else {
+        return;
+    };
+    assert_eq!(
+        report(&offline, 0),
+        "verdict: pass (1 file, 0 errors, 0 warnings, 1 semantic rule skipped)\n"
+    );
+    assert_eq!(stdout(&run("--list-files").expect("locked")), "docs/b.md\n");
+    let explained = stdout(&run("--explain").expect("locked"));
+    let row = explained.lines().find(|line| line.starts_with("  s "));
+    assert!(
+        row.is_some_and(|row| row.contains("2 file(s)")),
+        "{explained}"
+    );
+
+    let off = config("ignore_rules = ['s']\n", "mode = 'linked_pair'");
+    let unselected = config(
+        "",
+        "mode = 'shared_entity_pair'\nentity_field = 'topic'\nfiles = ['specs/**']",
+    );
+    for (name, extra) in [("narrow-pair-off", off), ("narrow-entity", unselected)] {
+        let dir = changed(name, &extra);
+        let checked = while_locked(&dir, || check_at(&dir, &origin, &diff)).expect("locked");
+        assert_eq!(
+            report(&checked, 0).lines().last(),
+            Some("verdict: pass (1 file, 0 errors, 0 warnings)"),
+            "{name}"
+        );
+    }
+    assert_untouched(&listener);
+}
+
+#[cfg(all(unix, feature = "semantic"))]
+#[test]
+fn lint_rubric_needs_every_file_only_when_a_check_would() {
+    let rules = "\n[[rules.semantic]]\nid = 'whole'\ncriteria = { true = 'Bad.', false = 'Good.' }\n\
+         [[rules.semantic]]\nid = 'hunk'\nmode = 'diff'\ncriteria = { true = 'Bad.', false = 'Good.' }\n";
+    let registry =
+        "\n[[rules.registry]]\nid = 'r'\nindex = 'docs/a.md'\nsource_glob = 'locked/*.md'\n";
+    let calibrate = |dir: &Path, origin: &str, extra: &[&str]| {
+        let args = ["lint-rubric", "--model", "local/free", "--max-cost", "0"];
+        let args = [&args[..], &["--endpoint", origin], extra].concat();
+        while_locked(dir, || doclint(dir, &args))
+    };
+    let whole = [
+        "--rule",
+        "whole",
+        "--pass",
+        "docs/a.md",
+        "--fail",
+        "docs/b.md",
+    ];
+    let hunk = ["--rule", "hunk", "--diff-base", "HEAD"];
+    let hunk = [&hunk[..], &["--pass", "docs/b.md", "--fail", "docs/c.md"]].concat();
+    let answers = || vec![Reply::json(DECIDERS), verdict("0.1"), verdict("0.9")];
+    let server = MockServer::start(answers());
+
+    let dir = narrow_repo("narrow-rubric", rules);
+    fs::write(dir.join("docs/b.md"), "Bad.\n").expect("write document");
+    let Some(calibrated) = calibrate(&dir, &server.origin(), &whole) else {
+        return;
+    };
+    report(&calibrated, 0);
+    let sent = server.requests().len();
+    // A wikilink of a case needs the list, before anything is sent.
+    fs::write(dir.join("docs/b.md"), "[[a]]\n").expect("write document");
+    let err = failure(&calibrate(&dir, &server.origin(), &whole).expect("locked"));
+    assert!(err.contains("cannot walk the lint root"), "{err}");
+    assert_eq!(server.requests().len(), sent);
+
+    // A registry rule whose index is no case plays no part, also under a diff base.
+    let dir = narrow_repo("narrow-rubric-registry", &format!("{rules}{registry}"));
+    for (file, text) in [("docs/b.md", "New.\n"), ("docs/c.md", "Newer.\n")] {
+        fs::write(dir.join(file), text).expect("write document");
+    }
+    let server = MockServer::start(answers());
+    let calibrated = calibrate(&dir, &server.origin(), &hunk).expect("locked");
+    report(&calibrated, 0);
+}
+
+/// Runs `check --diff-base HEAD` with one more `flag`.
+#[cfg(all(unix, feature = "semantic"))]
+fn check_at_diff(dir: &Path, flag: &str) -> Output {
+    doclint(dir, &["check", "--diff-base", "HEAD", flag])
+}
+
 #[test]
 fn explain_lists_every_index_a_registry_rule_runs_on() {
     let dir = workdir("explain-registry-indexes");

@@ -153,7 +153,7 @@ It reports:
 
 - a glob in the `files` of a kind or custom rule that matches no linted document
 - a kind or custom rule that no document is left for, because of `exclude`, an earlier kind, or a scope that is not `live`, and a `[[rules.registry]]` rule without an index to check
-- an `extend_ignore` glob that hides nothing, or only files no rule would read
+- an `extend_ignore` glob that hides nothing, or a file glob such as `data/*.csv` that hides only files no rule would read; a `dir/**` glob that hides any file counts as used, because it also keeps the check out of that directory
 - a `prefix_roots` entry whose directory does not exist
 - an `ignore_paths` glob that matches no reference its rule would check
 - an `ignore_rules` entry, in `[settings]` or on a kind, whose rules would report nothing
