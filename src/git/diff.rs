@@ -221,7 +221,7 @@ impl PrivateDir {
     /// Creates the directory exclusively, so an existing one is never used.
     pub(super) fn create() -> io::Result<Self> {
         const ATTEMPTS: u32 = 16;
-        // Git runs in the lint root, so a relative `TMPDIR` must not reach it.
+        // Git runs in another directory, so a relative `TMPDIR` must not reach it.
         let parent = std::path::absolute(std::env::temp_dir())?;
         #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
         let mut builder = fs::DirBuilder::new();

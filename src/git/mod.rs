@@ -1,6 +1,6 @@
 //! Git adapter: work-tree discovery, batched ignore queries, change sets, and diff hunks.
 //!
-//! Every query runs `git` in the lint root with root-relative, NUL-delimited paths, so a
+//! Every query about tracked paths runs `git` in the lint root with root-relative, NUL-delimited paths, so a
 //! lint root nested inside a work tree needs no prefix arithmetic here. A query either
 //! returns what Git reported or a [`GitError`]; a failed query never reads as "nothing
 //! changed" or "nothing ignored". The queries are separate observations of a live work
