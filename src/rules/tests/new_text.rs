@@ -180,6 +180,9 @@ fn a_finding_quotes_the_sentence_after_either_message() {
     );
 }
 
+/// `matched` of a finding, and the quote in its message.
+type Shown<'a> = (Option<&'a str>, &'a str);
+
 #[test]
 fn a_finding_shows_the_match_and_quotes_the_sentence_around_it() {
     let tree = repo("new-text-matched", &[("a.md", "Keep old.\n")]);
@@ -188,7 +191,7 @@ fn a_finding_shows_the_match_and_quotes_the_sentence_around_it() {
     let accents = |count| "é".repeat(count);
     let run = "N".repeat(200);
     // Pattern, new text, and the match and quote of each finding.
-    let cases: [(&str, String, &[(Option<&str>, &str)]); 8] = [
+    let cases: [(&str, String, &[Shown<'_>]); 8] = [
         (
             "was removed",
             format!("{words}was removed."),
