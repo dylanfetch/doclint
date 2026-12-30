@@ -62,6 +62,10 @@ fn command_words_are_checked_as_the_path_they_carry() {
     // `ignore_paths` sees the path alone.
     let ignored = config("ignore_paths = ['scripts/gone.*', 'configs/b.yaml']");
     assert_eq!(missing(&tree, &ignored), [files[0], files[4], files[5]]);
+    // A mapped directory that is missing hides nothing below an existing `scripts/`.
+    let generated = config("") + "'scripts/gen' = 'generated/run'\n";
+    tree.write("docs/a.md", "```bash\nrun @scripts/gen/x.json\n```\n");
+    assert_eq!(missing(&tree, &generated), ["2:6 scripts/gen/x.json"]);
 }
 
 const MAPPED: &str = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n";
@@ -173,20 +177,41 @@ fn the_entry_joins_the_remedy_without_replacing_it() {
     );
 }
 
-/// With `doc_relative`, a prefix can work beside one document and be missing at the root.
+/// A path that resolves beside another document must still do so with the entry added.
 #[test]
-fn a_prefix_that_may_work_beside_another_document_is_not_suggested() {
-    let tree = TempTree::new("rules-path-refs-mapping-beside");
+fn a_prefix_that_names_something_beside_a_document_is_not_suggested() {
+    let tree = TempTree::repo("rules-path-refs-mapping-beside");
+    tree.write(".gitignore", "/two/src/\n");
     tree.write("one/src/old/x.rs", "");
+    // Not indexed, but the label and the `doc_relative` reference find it on disk.
     tree.write("two/src/app.rs", "");
-    tree.write("two/README.md", "`src/app.rs`\n");
-    let beside = format!("{MAPPED}doc_relative = true\n");
-    assert_eq!(suggested(&tree, "src/old/x.rs", &beside), None);
-    // `old` is one directory, so nothing else can lose it.
+    tree.write("two/README.md", "[`src/app.rs`](src/app.rs)\n");
+    let config = format!("[settings]\nrespect_gitignore = true\n\n{MAPPED}");
+    for config in [config.clone(), format!("{config}doc_relative = true\n")] {
+        assert_eq!(suggested(&tree, "src/old/x.rs", &config), None);
+        // Nothing beside a document is called `old`.
+        assert_eq!(
+            suggested(&tree, "old/x.rs", &config).as_deref(),
+            Some(r#""old" = "one/src/old""#)
+        );
+    }
+    // The directory the entry names may lie beside a document itself.
+    tree.write("one/README.md", "# One\n");
+    std::fs::remove_dir_all(tree.path().join("two")).expect("remove directory");
     assert_eq!(
-        suggested(&tree, "old/x.rs", &beside).as_deref(),
-        Some(r#""old" = "one/src/old""#)
+        suggested(&tree, "src/old/x.rs", &config).as_deref(),
+        Some(r#""src" = "one/src""#)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_entry_is_valid_toml_for_a_directory_with_quotes() {
+    let tree = TempTree::new("rules-path-refs-mapping-quotes");
+    tree.write("run \"v3\"/data/x.csv", "");
+    let entry = suggested(&tree, "data/x.csv", MAPPED).expect("an entry");
+    let mapped = format!("{MAPPED}[rules.path_refs.prefix_roots]\n{entry}\n");
+    assert_eq!(lint(&tree, &mapped), NONE, "{entry}");
 }
 
 #[test]

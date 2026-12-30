@@ -90,7 +90,7 @@ pub(crate) fn check(
         findings.extend(doc_findings);
         sites.extend(doc_sites);
     }
-    path_refs::settle(index, &sites, &mut findings)?;
+    path_refs::settle(policy, index, &sites, &mut findings)?;
 
     for custom in &policy.custom_rules {
         let CustomRule::Registry(rule) = custom else {

@@ -9,9 +9,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use super::{Report, finding};
-#[cfg(feature = "native")]
-use crate::config::CompiledPolicy;
-use crate::config::PathRefsRule;
+use crate::config::{CompiledPolicy, PathRefsRule};
 use crate::diagnostic::{Finding, FindingIdentity, Position, RepoPath, RepoPathError, split_name};
 #[cfg(feature = "native")]
 use crate::git::{GitContext, IgnoreChecker, IgnoreQuery, IgnoreStatus};
@@ -55,9 +53,24 @@ struct NamedPath {
     /// directory of its document.
     beside: Option<RepoPath>,
     spelling: Spelling,
-    /// The text may be something else than a path, so it is a reference only when its
-    /// first component is an existing directory at a place it may start from.
-    needs_first_dir: bool,
+    /// For text that may be something else than a path: the first directories it may start
+    /// from, one of which must exist for it to be a reference. `None` when it surely is one.
+    first_dirs: Option<Vec<RepoPath>>,
+}
+
+impl NamedPath {
+    /// First directory of the target, and of the same path from the directory of the
+    /// document `file` when there is a `beside`.
+    fn possible_first_dirs(&self, file: &RepoPath) -> Vec<RepoPath> {
+        let first = self.target.as_str().split('/').next().unwrap_or_default();
+        let beside = self.beside.as_ref();
+        let beside = beside.and_then(|_| file.resolve_relative(first).ok());
+        RepoPath::parse(first)
+            .ok()
+            .into_iter()
+            .chain(beside)
+            .collect()
+    }
 }
 
 /// What the spelling of a reference says it names.
@@ -70,7 +83,7 @@ enum Spelling {
     Either,
     /// No extension, and only a `/` suggests a path, as in `bin/tool` but also `N/A`,
     /// `origin/main`, and `text/html`: a file or a directory, if it is a reference at all
-    /// (see [`NamedPath::needs_first_dir`]).
+    /// (see [`NamedPath::first_dirs`]).
     Unanchored,
     /// A trailing `/`, or a shorthand on its own: a directory.
     Directory,
@@ -155,8 +168,14 @@ fn references<'a>(ctx: &DocContext<'a>, rule: &'a PathRefsRule) -> Vec<Written<'
     let references = words.into_iter().filter_map(|word| {
         let text = without_location(word.text, rule);
         let mut reference = classify(text, ctx.path, rule)?;
-        if let Reference::Path(path) = &mut reference {
-            path.needs_first_dir |= word.maybe_package;
+        if let Reference::Path(path) = &mut reference
+            && word.maybe_package
+        {
+            let mut dirs = path.possible_first_dirs(ctx.path);
+            // Below a shorthand, the directory as written tells a file argument too.
+            let written = text.split('/').next().unwrap_or_default();
+            dirs.extend(RepoPath::parse(written));
+            path.first_dirs = Some(dirs);
         }
         let owned = labels.owns(word.offset, text, &reference, rule);
         (!owned).then_some(Written {
@@ -248,7 +267,7 @@ pub(crate) fn idle_exemptions<'a>(
                 continue;
             }
             let anchored = match &found.reference {
-                Reference::Path(named) => first_dirs.is_reference(index, path, named),
+                Reference::Path(named) => first_dirs.is_reference(index, named),
                 Reference::Escapes(_) => Ok(true),
             };
             match anchored {
@@ -441,12 +460,16 @@ fn classify<'a>(written: &str, file: &RepoPath, rule: &'a PathRefsRule) -> Optio
         (Err(RepoPathError::EscapesRoot(_)), None) => return Some(Reference::Escapes(root)),
         (Err(_), _) => return None,
     };
-    Some(Reference::Path(NamedPath {
+    let mut path = NamedPath {
         target,
         beside,
         spelling,
-        needs_first_dir: spelling == Spelling::Unanchored,
-    }))
+        first_dirs: None,
+    };
+    if spelling == Spelling::Unanchored {
+        path.first_dirs = Some(path.possible_first_dirs(file));
+    }
+    Some(Reference::Path(path))
 }
 
 /// Text of `written` below the shorthand `prefix`.
@@ -486,11 +509,13 @@ fn starts_at_lint_root(path: &str) -> bool {
 /// tree every path is checked and every candidate stands. Only a confirmed absence is a
 /// finding; a failed Git or disk query is an error.
 pub(super) fn settle(
+    policy: &CompiledPolicy,
     index: &PathIndex,
     sites: &[Site<'_>],
     findings: &mut Vec<Finding>,
 ) -> Result<(), WorkspaceError> {
     let survey = Survey::new(index, sites)?;
+    let mappings = Mappings::new(&policy.settings, index);
     #[cfg(feature = "native")]
     if let Some(root) = index.disk_root() {
         let mut survey = survey;
@@ -524,20 +549,19 @@ pub(super) fn settle(
             })
         };
 
-        return report_sites(index, survey, findings, is_ignored, offered);
+        return report_sites(mappings, survey, findings, is_ignored, offered);
     }
-    report_sites(index, survey, findings, |_, _| false, |_| true)
+    report_sites(mappings, survey, findings, |_, _| false, |_| true)
 }
 
 fn report_sites(
-    index: &PathIndex,
+    mut mappings: Mappings<'_>,
     mut survey: Survey<'_>,
     findings: &mut Vec<Finding>,
     is_ignored: impl Fn(&RepoPath, bool) -> bool,
     offered: impl Fn(&RepoPath) -> bool + Copy,
 ) -> Result<(), WorkspaceError> {
     let nowhere = MovedCandidates::default();
-    let mut mappings = Mappings::new(index);
     for site in &survey.sites {
         let (written, target, spelling) = (site.written, &site.path.target, site.path.spelling);
         let kind = survey.kinds.get(target).copied();
@@ -614,34 +638,28 @@ impl Site<'_> {
 struct FirstDirs(BTreeMap<RepoPath, bool>);
 
 impl FirstDirs {
-    /// `true` when `path`, named in the document `file`, is a reference: nothing depends
-    /// on its first directory, or that directory exists below the lint root, or below the
-    /// document's directory when there is a `beside`.
+    /// `true` when `path` is a reference: nothing depends on its first directory, or one
+    /// of the [`NamedPath::first_dirs`] exists.
     ///
-    /// Fails when the disk cannot say so for one place and the other has none.
+    /// Fails when the disk cannot say so for one of them and no other exists.
     fn is_reference(
         &mut self,
         index: &PathIndex,
-        file: &RepoPath,
         path: &NamedPath,
     ) -> Result<bool, WorkspaceError> {
-        if !path.needs_first_dir {
+        let Some(dirs) = &path.first_dirs else {
             return Ok(true);
-        }
-        let target = path.target.as_str();
-        let first = target.split('/').next().unwrap_or_default();
-        let beside = path.beside.as_ref();
-        let beside = beside.and_then(|_| file.resolve_relative(first).ok());
+        };
         // One confirmed directory is enough, whatever the other lookup says.
         let mut failed = None;
-        for dir in RepoPath::parse(first).ok().into_iter().chain(beside) {
-            let exists = if let Some(&known) = self.0.get(&dir) {
+        for dir in dirs {
+            let exists = if let Some(&known) = self.0.get(dir) {
                 known
             } else {
-                match index.kind(&dir) {
+                match index.kind(dir) {
                     Ok(kind) => {
                         let exists = kind == PathKind::Directory;
-                        self.0.insert(dir, exists);
+                        self.0.insert(dir.clone(), exists);
                         exists
                     }
                     Err(err) => {
@@ -683,7 +701,7 @@ impl<'a> Survey<'a> {
         let mut first_dirs = FirstDirs::default();
         let mut sites = Vec::with_capacity(gathered.len());
         for site in gathered {
-            if first_dirs.is_reference(index, site.file, &site.path)? {
+            if first_dirs.is_reference(index, &site.path)? {
                 sites.push(site);
             }
         }

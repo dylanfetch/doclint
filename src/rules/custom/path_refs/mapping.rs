@@ -1,29 +1,35 @@
 //! The `prefix_roots` entry that would resolve a missing reference.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{Site, shorthand};
+use crate::config::Settings;
 use crate::diagnostic::RepoPath;
-use crate::workspace::{PathIndex, PathKind, directories_of};
+use crate::workspace::{PathIndex, PathKind, directories_of, is_document};
 
 /// Finds the `prefix_roots` entries for the missing references of one run.
 ///
 /// Directories come from the index in memory. The disk is asked once about each distinct
 /// path, and only for a reference whose leading directories exist in one other place.
 pub(super) struct Mappings<'a> {
+    settings: &'a Settings,
     index: &'a PathIndex,
     /// Directory name → directories a remedy may suggest, gathered on first use.
     by_name: Option<HashMap<String, Vec<RepoPath>>>,
     /// What each path asked about names, or `None` when the lookup failed.
     kinds: BTreeMap<RepoPath, Option<PathKind>>,
+    /// Whether mapping a prefix to a directory leaves every document's own paths alone.
+    safe: BTreeMap<(RepoPath, RepoPath), bool>,
 }
 
 impl<'a> Mappings<'a> {
-    pub(super) const fn new(index: &'a PathIndex) -> Self {
+    pub(super) const fn new(settings: &'a Settings, index: &'a PathIndex) -> Self {
         Self {
+            settings,
             index,
             by_name: None,
             kinds: BTreeMap::new(),
+            safe: BTreeMap::new(),
         }
     }
 
@@ -54,20 +60,47 @@ impl<'a> Mappings<'a> {
                 return None;
             }
         };
-        // Beside another document, a second directory of that name may resolve references
-        // that a shorthand would take over.
-        if site.rule.doc_relative {
-            self.only_directory(&prefix)?;
-        }
         let there = found.join(site.path.target.file_name()).ok()?;
         let kind = self.kind(&there)?;
         if !site.path.spelling.accepts(kind) {
             return None;
         }
         let below_prefix = &leading.as_str()[prefix.as_str().len()..];
-        let root = found.as_str().strip_suffix(below_prefix)?;
+        let root = RepoPath::parse(found.as_str().strip_suffix(below_prefix)?).ok()?;
         let dot = &site.written[..site.written.len() - path.len()];
-        Some(format!("\"{dot}{prefix}\" = \"{root}\""))
+        // A JSON string is a TOML basic string too.
+        let key = serde_json::to_string(&format!("{dot}{prefix}")).ok()?;
+        let value = serde_json::to_string(root.as_str()).ok()?;
+        self.is_safe(prefix, root)
+            .then(|| format!("{key} = {value}"))
+    }
+
+    /// `false` when `prefix` also names something beside a document, other than `root`.
+    ///
+    /// A shorthand is never looked up beside its document, so the entry would take over
+    /// link labels and `doc_relative` references that resolve there today. The disk is
+    /// asked, since they may also name what the index leaves out.
+    fn is_safe(&mut self, prefix: RepoPath, root: RepoPath) -> bool {
+        let key = (prefix, root);
+        if let Some(&known) = self.safe.get(&key) {
+            return known;
+        }
+        let (prefix, root) = &key;
+        let documents = self.index.files_and_unresolved();
+        let documents = documents.filter(|path| is_document(self.settings, path));
+        let dirs: BTreeSet<&str> = documents.filter_map(RepoPath::parent_str).collect();
+        let safe = dirs.into_iter().all(|dir| {
+            let beside = RepoPath::parse(&format!("{dir}/{prefix}"));
+            beside.is_ok_and(|beside| {
+                beside == *root
+                    || self
+                        .index
+                        .kind(&beside)
+                        .is_ok_and(|kind| kind == PathKind::Missing)
+            })
+        });
+        self.safe.insert(key, safe);
+        safe
     }
 
     /// The directory that ends in the components of `path`, when there is exactly one.
