@@ -12,9 +12,11 @@ What each version changes for users of `doclint`. The 0.2.0 section lists only c
 - **Semantic findings show their score**, as a `score` line in text and a number in JSON. A score near `0.5` is a close call. Verdicts and baselines do not change.
 - **Rust API:** `Finding::matched` and `Finding::score`.
 - **`check --unused-config` reports stale `ignore_paths` globs.** It lists each glob of a `[[rules.path_refs]]` rule that matches no reference the rule would check, so an exemption cannot outlive the text it was written for. A CI step that runs `--unused-config` can start to exit `2`.
+- **A missing path's remedy can name a `prefix_roots` entry.** When a missing path exists below exactly one other directory, the remedy of a `[[rules.path_refs]]` finding gives the entry that resolves it, such as `"clean-v3" = "datasets/run/clean-v3"`. What is reported does not change.
 
 ### Fixed
 
+- **`fenced_flags` reads `--flag=path` and `@path`.** In a flagged code block, the missing file of `--config=<path>` is now reported, and an existing file written as `@<path>` no longer is. A package such as `npm install @org/socket.io` is no finding either. `ignore_paths` matches the path without `--flag=` and `@`, so a glob such as `@scripts/**` no longer has an effect; write `scripts/**` if you still need it.
 - **`check --semantic --diff-base` judges links to changed documents.** `linked_pair` and `claim_citation` rules used to skip a document that did not change itself, even when a document it links to did. They now judge those links and report in the unchanged document. A run may send more requests than before, under the same `--max-cost`; if that cap is too low, it exits `75`.
 - **The README recipe for removal notes reports fewer ordinary parentheses.** It still finds `(retired)`, `(removed in #28)`, and `(retired May 1, 2026)`, but no longer `(retired routes)` or `(metadata dropped; SVG refused)`. If you copied the `removal-note` rule, copy its `pattern` again from the [README](README.md#checks-for-new-text).
 - **`check --explain` names both missing flags** for a semantic `diff` rule: `not run without --semantic and --diff-base`.

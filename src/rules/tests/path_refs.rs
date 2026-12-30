@@ -1,0 +1,209 @@
+//! `[[rules.path_refs]]`: words of a command line, and remedies that name a
+//! `prefix_roots` entry.
+
+use super::{NONE, lint, memory_report};
+use crate::testutil::TempTree;
+
+/// `line:column path` of every finding, for a tree with one document `docs/a.md`.
+fn missing(tree: &TempTree, config: &str) -> Vec<String> {
+    let findings = lint(tree, config).into_iter();
+    let shown = findings.map(|line| {
+        let rest = line.strip_prefix("paths docs/a.md:").expect("path finding");
+        let (at, rest) = rest.split_once(" path_ref:").expect("path_ref identity");
+        format!("{at} {}", rest.split(" => ").next().unwrap_or(rest))
+    });
+    shown.collect()
+}
+
+#[test]
+fn command_words_are_checked_as_the_path_they_carry() {
+    let tree = TempTree::new("rules-path-refs-commands");
+    for file in [
+        "configs/a.yaml",
+        "scripts/real.sh",
+        "bin/tool",
+        "packages/app/main.rs",
+        "scope/a.md",
+    ] {
+        tree.write(file, "");
+    }
+    tree.write(
+        "docs/a.md",
+        "Inline `--config=configs/no.yaml` is no path.\n\n\
+         ```bash\n\
+         run --config configs/no.yaml --config=configs/b.yaml --config=configs/a.yaml\n\
+         run @scripts/real.sh --data=@scripts/real.sh:3 @app/main.rs @./bin/tool\n\
+         run @scripts/gone.sh --data=@scripts/gone.json @app/gone.rs @./gone.json\n\
+         add @scope/name @scope/name/sub @scope/name@1.2.3 @org/socket.io\n\
+         run @scripts/bin/tool @./bin/gone --out=bin/gone @/tmp/body.json\n\
+         ```\n",
+    );
+    let config = |keys: &str| {
+        format!(
+            "[[rules.path_refs]]\nid = 'paths'\nfenced_flags = ['bash']\n{keys}\n\
+             [rules.path_refs.prefix_roots]\n'@app' = 'packages/app'\n"
+        )
+    };
+    let files = [
+        "4:14 configs/no.yaml",
+        "4:39 configs/b.yaml",
+        "6:6 scripts/gone.sh",
+        "6:30 scripts/gone.json",
+        "6:48 @app/gone.rs",
+        "6:62 ./gone.json",
+    ];
+    assert_eq!(missing(&tree, &config("")), files);
+    // An existing `scope/` makes no reference of the packages in that scope.
+    let dirs = ["8:24 ./bin/gone", "8:41 bin/gone"];
+    assert_eq!(
+        missing(&tree, &config("check_dirs = true")),
+        [&files[..], &dirs].concat()
+    );
+    // `ignore_paths` sees the path alone.
+    let ignored = config("ignore_paths = ['scripts/gone.*', 'configs/b.yaml']");
+    assert_eq!(missing(&tree, &ignored), [files[0], files[4], files[5]]);
+}
+
+const MAPPED: &str = "[[rules.path_refs]]\nid = 'paths'\ncheck_dirs = true\n";
+
+/// The `prefix_roots` entry in the remedy for `written`, the only reference of
+/// `docs/a.md`.
+fn suggested(tree: &TempTree, written: &str, config: &str) -> Option<String> {
+    tree.write("docs/a.md", format!("See `{written}`.\n"));
+    let findings = lint(tree, config);
+    let [finding] = findings.as_slice() else {
+        panic!("one finding for `{written}`: {findings:?}");
+    };
+    assert!(
+        finding.contains(&format!(" path_ref:{written} => ")),
+        "{finding}"
+    );
+    let (_, entry) = finding.split_once("map it in `prefix_roots`: `")?;
+    Some(entry.trim_end_matches('`').to_owned())
+}
+
+#[test]
+fn a_missing_path_below_one_other_directory_names_the_entry_that_resolves_it() {
+    let tree = TempTree::repo("rules-path-refs-mapping");
+    // The data itself is not indexed; the directory is known by a file that is.
+    tree.write(".gitignore", "/datasets/**/*.h5\n");
+    for file in [
+        "datasets/run/clean-v3/README.md",
+        "datasets/run/clean-v3/train.h5",
+        "datasets/run/clean-v3/raw/a.csv",
+        "one/twice/x.csv",
+        "two/twice/x.csv",
+        "web/node_modules/dep/x.csv",
+        "src/lib.rs",
+        "legacy/src/old/x.rs",
+        "legacy/empty/x.csv",
+    ] {
+        tree.write(file, "");
+    }
+    std::fs::create_dir(tree.path().join("empty")).expect("create empty directory");
+    // `node_modules` is indexed here, and still never suggested.
+    let config = format!("[settings]\nrespect_gitignore = true\nignore = ['.git/**']\n\n{MAPPED}");
+    let clean = r#""clean-v3" = "datasets/run/clean-v3""#;
+    for (written, entry) in [
+        ("clean-v3/raw/a.csv", Some(clean)),
+        ("clean-v3/train.h5", Some(clean)),
+        ("clean-v3/raw/", Some(clean)),
+        (
+            "./clean-v3/raw/a.csv",
+            Some(r#""./clean-v3" = "datasets/run/clean-v3""#),
+        ),
+        ("run/clean-v3/raw/a.csv", Some(r#""run" = "datasets/run""#)),
+        // `src/` exists at the lint root, so only what is missing below it is mapped.
+        ("src/old/x.rs", Some(r#""src/old" = "legacy/src/old""#)),
+        // An empty directory exists there too, though the index does not hold it.
+        ("empty/x.csv", None),
+        ("twice/x.csv", None),
+        ("dep/x.csv", None),
+        // The directory is there, but not the file, or not as what the text spells.
+        ("clean-v3/gone.csv", None),
+        ("clean-v3/raw/a.csv/", None),
+        // No plain prefix to map.
+        ("clean-v3/../clean-v3/raw/a.csv", None),
+        ("../clean-v3/raw/a.csv", None),
+    ] {
+        assert_eq!(
+            suggested(&tree, written, &config).as_deref(),
+            entry,
+            "`{written}`"
+        );
+        // Pasted into the config, the entry resolves the reference.
+        if let Some(entry) = entry {
+            let mapped = format!("{config}[rules.path_refs.prefix_roots]\n{entry}\n");
+            assert_eq!(lint(&tree, &mapped), NONE, "`{written}`");
+        }
+    }
+
+    // A shorthand that leads nowhere is not mapped again, and a remedy of the rule wins.
+    let shorthand = format!("{config}[rules.path_refs.prefix_roots]\n'clean-v3' = 'src'\n");
+    assert_eq!(suggested(&tree, "clean-v3/raw/a.csv", &shorthand), None);
+    let own = format!("{config}remedy = 'Ask the data team.'\n");
+    assert_eq!(suggested(&tree, "clean-v3/raw/a.csv", &own), None);
+}
+
+#[test]
+fn the_entry_joins_the_remedy_without_replacing_it() {
+    let tree = TempTree::repo("rules-path-refs-mapping-remedy");
+    tree.write(".gitignore", "/data/**/*.h5\n");
+    tree.write("data/clean/train.h5", "");
+    tree.write("data/clean/index.csv", "");
+    tree.write("docs/a.md", "`clean/train.h5` `clean/index.csv`\n");
+    assert_eq!(
+        lint(&tree, MAPPED),
+        [
+            "paths docs/a.md:1:1 path_ref:clean/train.h5 => fix the reference path, or create \
+             `clean/train.h5`, or map it in `prefix_roots`: `\"clean\" = \"data/clean\"`",
+            "paths docs/a.md:1:18 path_ref:clean/index.csv => `index.csv` exists at \
+             `data/clean/index.csv`; update the reference to point there, or map it in \
+             `prefix_roots`: `\"clean\" = \"data/clean\"`",
+        ]
+    );
+    // After a question the entry starts a sentence of its own.
+    tree.write("other/trainz.h5", "");
+    let findings = lint(&tree, MAPPED);
+    assert!(
+        findings[0].ends_with(
+            "did you mean `other/trainz.h5`? Or map it in `prefix_roots`: `\"clean\" = \"data/clean\"`"
+        ),
+        "{findings:?}"
+    );
+}
+
+/// With `doc_relative`, a prefix can work beside one document and be missing at the root.
+#[test]
+fn a_prefix_that_may_work_beside_another_document_is_not_suggested() {
+    let tree = TempTree::new("rules-path-refs-mapping-beside");
+    tree.write("one/src/old/x.rs", "");
+    tree.write("two/src/app.rs", "");
+    tree.write("two/README.md", "`src/app.rs`\n");
+    let beside = format!("{MAPPED}doc_relative = true\n");
+    assert_eq!(suggested(&tree, "src/old/x.rs", &beside), None);
+    // `old` is one directory, so nothing else can lose it.
+    assert_eq!(
+        suggested(&tree, "old/x.rs", &beside).as_deref(),
+        Some(r#""old" = "one/src/old""#)
+    );
+}
+
+#[test]
+fn a_snapshot_names_the_entry_too() {
+    let config = "[[rules.path_refs]]\nid = 'paths'\n";
+    let report = memory_report(
+        &[("a.md", "`guide/x.md`\n"), ("docs/guide/x.md", "# X\n")],
+        config,
+    );
+    let remedies: Vec<&str> = report
+        .findings()
+        .iter()
+        .map(crate::diagnostic::Finding::remedy)
+        .collect();
+    assert_eq!(remedies.len(), 1, "{remedies:?}");
+    assert!(
+        remedies[0].ends_with("`\"guide\" = \"docs/guide\"`"),
+        "{remedies:?}"
+    );
+}
