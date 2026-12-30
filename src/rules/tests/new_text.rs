@@ -247,3 +247,38 @@ fn the_readme_recipes_flag_seeded_text_and_pass_ordinary_text() {
     );
     CompiledPolicy::compile(recipes[1], tree.path()).expect("semantic recipes");
 }
+
+#[test]
+fn the_removal_recipe_reads_a_parenthesis_only_when_it_is_about_the_removal() {
+    let notes = [
+        "Export (retired)",
+        "Export (retired in May)",
+        "Export (removed in #28)",
+        "Export (removed in [#28](a.md))",
+        "Export (retired February 19, 2026)",
+    ];
+    let ordinary = [
+        "Redirects (retired routes)",
+        "Checks (removed-page rule)",
+        "Uploads (dropped/pasted files)",
+        "Inputs (pages, redirect sources, retired routes)",
+        "Logo (metadata dropped; SVG refused)",
+        "Checks (links, anchors, and retired-term guards)",
+    ];
+    let tree = repo("new-text-removals", &[("a.md", "# Status\n")]);
+    let items: Vec<String> = notes
+        .iter()
+        .chain(&ordinary)
+        .map(|item| format!("- {item}\n"))
+        .collect();
+    tree.write("a.md", format!("# Status\n\n{}", items.concat()));
+    let expected: Vec<String> = notes
+        .iter()
+        .zip(3..)
+        .map(|(note, line)| {
+            let column = note.find('(').expect("parenthesis") + 3;
+            format!("removal-note a.md:{line}:{column} match:{note}")
+        })
+        .collect();
+    assert_eq!(found(&tree, recipes()[0]), expected);
+}
