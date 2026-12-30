@@ -397,16 +397,20 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         files: &options.files,
         diff_base,
     };
-    let selection = Selection::select(root, &policy, request)?;
+    let select = || Selection::select(root, &policy, request);
     let json = options.format == OutputFormat::Json;
     let success = |stdout| CheckOutput {
         stdout,
         exit: ExitCode::SUCCESS,
     };
 
-    let (summary, deny_warnings) = match &options.mode {
-        CheckMode::ListFiles => return Ok(success(list_files(&selection.targets, json)?)),
+    let (selection, summary, deny_warnings) = match &options.mode {
+        CheckMode::ListFiles => {
+            let targets = Selection::list_targets(root, &policy, request)?;
+            return Ok(success(list_files(&targets, json)?));
+        }
         CheckMode::Explain { list_files } => {
+            let selection = select()?;
             let gate = SemanticGate::of(&options.tier3, &policy);
             let explanation = Explanation::new(&policy, &selection, *list_files, gate);
             return Ok(success(if json {
@@ -416,6 +420,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
             }));
         }
         CheckMode::UnusedConfig => {
+            let selection = select()?;
             // The config is judged by the whole tree, whatever else is wrong.
             selection.inventory.full()?;
             selection.require_targets_on_disk(root, &policy)?;
@@ -432,7 +437,7 @@ pub fn run(options: &CheckOptions) -> Result<CheckOutput, CheckError> {
         CheckMode::Lint {
             summary,
             deny_warnings,
-        } => (*summary, *deny_warnings),
+        } => (select()?, *summary, *deny_warnings),
     };
 
     // A scoped run may have nothing to do; a run of the whole tree never should.

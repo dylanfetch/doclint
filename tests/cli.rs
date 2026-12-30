@@ -992,6 +992,66 @@ fn a_semantic_diff_that_follows_links_sends_nothing_when_the_tree_cannot_be_list
     assert_untouched(&listener);
 }
 
+#[cfg(all(unix, feature = "semantic"))]
+#[test]
+fn a_semantic_rule_that_does_not_run_never_needs_every_file() {
+    let config = |settings: &str, rule: &str| {
+        format!(
+            "{settings}\n[settings.semantic]\nenabled = true\nmodel = 'local/free'\nmax_cost = '0'\n\n\
+             [[rules.semantic]]\nid = 's'\n{rule}\n\
+             criteria = {{ true = 'Bad.', false = 'Good.' }}\n"
+        )
+    };
+    let changed = |name: &str, extra: &str| {
+        let dir = narrow_repo(name, extra);
+        fs::write(dir.join("docs/b.md"), "[x](../archive/x.md)\n").expect("write document");
+        fs::create_dir(dir.join("archive")).expect("create directory");
+        fs::write(dir.join("archive/x.md"), "Old.\n").expect("write document");
+        dir
+    };
+    let (listener, origin) = listener();
+    let diff = ["--diff-base", "HEAD"];
+
+    let dir = changed("narrow-pair", &config("", "mode = 'linked_pair'"));
+    let run = |flag: &str| while_locked(&dir, || check_at_diff(&dir, flag));
+    let Some(offline) = run("--no-semantic") else {
+        return;
+    };
+    assert_eq!(
+        report(&offline, 0),
+        "verdict: pass (1 file, 0 errors, 0 warnings, 1 semantic rule skipped)\n"
+    );
+    assert_eq!(stdout(&run("--list-files").expect("locked")), "docs/b.md\n");
+    let explained = stdout(&run("--explain").expect("locked"));
+    let row = explained.lines().find(|line| line.starts_with("  s "));
+    assert!(
+        row.is_some_and(|row| row.contains("2 file(s)")),
+        "{explained}"
+    );
+
+    let off = config("ignore_rules = ['s']\n", "mode = 'linked_pair'");
+    let unselected = config(
+        "",
+        "mode = 'shared_entity_pair'\nentity_field = 'topic'\nfiles = ['specs/**']",
+    );
+    for (name, extra) in [("narrow-pair-off", off), ("narrow-entity", unselected)] {
+        let dir = changed(name, &extra);
+        let checked = while_locked(&dir, || check_at(&dir, &origin, &diff)).expect("locked");
+        assert_eq!(
+            report(&checked, 0).lines().last(),
+            Some("verdict: pass (1 file, 0 errors, 0 warnings)"),
+            "{name}"
+        );
+    }
+    assert_untouched(&listener);
+}
+
+/// Runs `check --diff-base HEAD` with one more `flag`.
+#[cfg(all(unix, feature = "semantic"))]
+fn check_at_diff(dir: &Path, flag: &str) -> Output {
+    doclint(dir, &["check", "--diff-base", "HEAD", flag])
+}
+
 #[test]
 fn explain_lists_every_index_a_registry_rule_runs_on() {
     let dir = workdir("explain-registry-indexes");

@@ -282,11 +282,9 @@ impl<'a> Context<'a> {
         rules: Vec<ActiveRule<'a>>,
         diff_base: Option<&str>,
     ) -> Result<Self, WorkspaceError> {
-        let follows = |active: &ActiveRule<'_>| {
-            let mode = active.rule.context.mode();
-            matches!(mode, SemanticMode::LinkedPair | SemanticMode::ClaimCitation)
-        };
-        if diff_base.is_some() && rules.iter().any(follows) {
+        let may_link =
+            |active: &ActiveRule<'_>| selection.may_link.contains(&active.rule.header.id);
+        if rules.iter().any(may_link) {
             index.full()?;
         }
         let customs: Vec<&CustomRule> = rules.iter().map(|active| active.custom).collect();
@@ -438,6 +436,11 @@ impl<'a> Context<'a> {
         entity_field: &'a str,
         items: &mut Vec<Item<'a>>,
     ) -> Result<(), WorkspaceError> {
+        // Every pair touches a target, and `load` read no member without one.
+        let targets = self.selection.documents_of(self.policy, active.custom);
+        if targets.is_empty() {
+            return Ok(());
+        }
         let mut groups: BTreeMap<Entity<'a>, Vec<Document<'a>>> = BTreeMap::new();
         for path in entity_members(self.index.full()?, self.policy, active.custom) {
             let Some(doc) = self.docs.get(path) else {

@@ -194,7 +194,7 @@ impl LoadedDocs {
             );
             if let RegistryIndex::One(path) = &registry.index
                 && policy.for_doc(path).custom_applies(rule)
-                && !index.is_unresolved(path)?
+                && (index.kind(path).is_ok() || !index.is_unresolved(path)?)
             {
                 extras.insert(path.clone());
             }
@@ -327,7 +327,7 @@ pub(crate) fn semantic_peers<'a>(
     let mut peers = Vec::new();
     for (link, peer) in links_elsewhere(path, doc) {
         let wanted = context.follows_links_to(peer) && selection.judges_link(path, peer);
-        if !wanted || !is_document(&policy.settings, peer) || !index.contains(peer)? {
+        if !wanted || !is_document(&policy.settings, peer) {
             continue;
         }
         let unit = if cited {
@@ -343,7 +343,8 @@ pub(crate) fn semantic_peers<'a>(
         } else {
             None
         };
-        if seen.insert((unit, peer)) {
+        if !seen.contains(&(unit, peer)) && index.contains(peer)? {
+            seen.insert((unit, peer));
             peers.push(SemanticPeer {
                 link,
                 peer,

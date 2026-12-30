@@ -44,6 +44,9 @@ pub(super) struct Site<'a> {
     /// and from the `--flag=` or `@` before it in a command.
     written: &'a str,
     path: NamedPath,
+    /// Whether the remedy of a finding here is ever read: no inline exception hides the
+    /// finding, and the rule sets no `remedy` of its own.
+    shows_remedy: bool,
 }
 
 /// What [`collect`] gathers for [`settle`].
@@ -215,7 +218,8 @@ pub(super) fn collect<'a>(
         let written = found.text;
         let position = parsed.line_index.position(source, found.offset);
         let is_exempted = rule.ignore_paths.is_match_str(exemptible(written));
-        if is_exempted && ctx.doc.excuses(rule.header.id.as_str(), position) {
+        let is_excused = ctx.doc.excuses(rule.header.id.as_str(), position);
+        if is_exempted && is_excused {
             continue;
         }
         match found.reference {
@@ -231,6 +235,7 @@ pub(super) fn collect<'a>(
                     position,
                     written,
                     path,
+                    shows_remedy: !is_excused && rule.header.remedy.is_none(),
                 });
             }
             Reference::Escapes(_) if is_exempted => gathered.exempted_escapes += 1,
@@ -661,6 +666,7 @@ fn report_sites(
             ),
         };
         if defect == Defect::Missing
+            && site.shows_remedy
             && let Some(entry) = mappings.entry_for(site)?
         {
             let or = if remedy.ends_with('?') { " Or" } else { ", or" };
@@ -894,6 +900,7 @@ impl<'a> Survey<'a> {
             } = &site.path;
             if lookup.kinds.get(target) == Some(&PathKind::Missing)
                 && *spelling != Spelling::Directory
+                && site.shows_remedy
             {
                 missing_files.insert(target);
             }
@@ -1245,6 +1252,7 @@ mod tests {
                     position: Position::Document,
                     written,
                     path,
+                    shows_remedy: true,
                 }),
                 Reference::Escapes(_) => None,
             })

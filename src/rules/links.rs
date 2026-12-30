@@ -225,6 +225,12 @@ impl Site<'_> {
         }
     }
 
+    /// `true` when an inline exception hides a finding of `rule` at this link, so nobody
+    /// reads its remedy.
+    fn is_excused(&self, rule: BuiltinRule) -> bool {
+        self.ctx.doc.excuses(rule.code(), self.link.position())
+    }
+
     /// Reports a finding of `rule` at this link when the rule applies to the document;
     /// `describe` builds the message and remedy only then.
     fn report(
@@ -261,6 +267,8 @@ impl Site<'_> {
                 let message = format!("{} points at `{path}`, which does not exist", self.label());
                 let remedy = if self.evidence.ignored(path, trailing_slash) {
                     IGNORED_TARGET_REMEDY.to_owned()
+                } else if self.is_excused(BuiltinRule::Lnk001) {
+                    String::new()
                 } else {
                     self.missing_remedy(path, trailing_slash)?
                 };
@@ -380,18 +388,23 @@ impl Site<'_> {
         if !self.ctx.applies(BuiltinRule::Lnk004) {
             return Ok(());
         }
-        let files = self.ctx.index.full()?;
+        let target = target.filter(|_| !self.is_excused(BuiltinRule::Lnk004));
+        let moved = match target {
+            Some(target) => {
+                let kind = CandidateKind::MarkdownFriendly(&[]);
+                let files = self.ctx.index.full()?;
+                Some((target, unfiltered_candidates(files, target, kind, &[])))
+            }
+            None => None,
+        };
         self.report(BuiltinRule::Lnk004, findings, || {
             let reference = if self.link.kind == OccurrenceKind::Embed {
                 "embed"
             } else {
                 "wikilink"
             };
-            let remedy = target
-                .and_then(|target| {
-                    unfiltered_candidates(files, target, CandidateKind::MarkdownFriendly(&[]), &[])
-                        .suggestion(Some((target, reference)), |_| true)
-                })
+            let remedy = moved
+                .and_then(|(target, moved)| moved.suggestion(Some((target, reference)), |_| true))
                 .unwrap_or_else(|| "fix the target name, or create the note".to_owned());
             (format!("{} matches no file", self.label()), remedy)
         });

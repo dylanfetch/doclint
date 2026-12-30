@@ -5,8 +5,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 #[cfg(feature = "native")]
+use std::fs;
+#[cfg(feature = "native")]
 use std::sync::Arc;
 use std::sync::OnceLock;
+#[cfg(all(test, feature = "native"))]
+use std::sync::atomic::Ordering;
 
 use super::WorkspaceError;
 use super::index::{directories_of, is_markdown};
@@ -16,6 +20,8 @@ use super::selection::{Reach, WalkRoots, walk};
 use crate::config::Settings;
 use crate::config::UNSUGGESTED_DIRS;
 use crate::diagnostic::RepoPath;
+#[cfg(feature = "native")]
+use crate::git::is_absent;
 
 /// The files and unresolved links one walk found.
 ///
@@ -135,6 +141,45 @@ struct Rest {
     full: OnceLock<Result<Listing, Arc<WorkspaceError>>>,
 }
 
+#[cfg(feature = "native")]
+impl Rest {
+    /// Whether the first walk entered the directory of `path`, unless it is ignored.
+    fn entered(&self, path: &RepoPath) -> bool {
+        let include = &self.settings.include_set;
+        path.parent_str()
+            .is_none_or(|dir| include.may_match_below(dir))
+    }
+
+    /// Whether the full list may hold `path`, judged by the path alone: `false` when the
+    /// settings ignore it or nothing is there. Git's ignore rules play no part.
+    fn may_list(&self, path: &RepoPath) -> bool {
+        let on_disk = self.roots.walk_root.join(path.as_path());
+        !self.settings.ignore_set.is_match(path)
+            && !fs::symlink_metadata(on_disk).is_err_and(|err| is_absent(&err))
+    }
+
+    /// Whether `path` is a file the walk of its directory would list, when neither the
+    /// settings nor Git ignore it. A path that cannot be examined counts as one.
+    fn is_listed_file(&self, path: &RepoPath) -> bool {
+        let root = &self.roots.walk_root;
+        let mut dirs = std::iter::successors(path.parent(), RepoPath::parent);
+        // The walk follows no link to a directory.
+        let is_linked = |dir: RepoPath| {
+            let found = fs::symlink_metadata(root.join(dir.as_path()));
+            found.is_ok_and(|found| !found.is_dir())
+        };
+        if dirs.any(is_linked) {
+            return false;
+        }
+        let on_disk = root.join(path.as_path());
+        match fs::symlink_metadata(&on_disk) {
+            Ok(found) if found.is_symlink() => fs::metadata(&on_disk).is_ok_and(|to| to.is_file()),
+            Ok(found) => found.is_file(),
+            Err(err) => !is_absent(&err),
+        }
+    }
+}
+
 impl Inventory {
     /// An inventory whose `listing` holds the whole tree, so nothing is ever walked.
     pub(crate) fn complete(listing: Listing) -> Self {
@@ -199,8 +244,20 @@ impl Inventory {
         Ok(self.listing_of(path)?.unresolved.contains(path))
     }
 
-    /// The listing that is complete for the directory of `path`: the first walk when it
-    /// entered that directory.
+    /// Whether the changed `path`, which Git does not ignore, is a file of the inventory.
+    ///
+    /// Never walks: outside the directories of the first walk the disk answers for this one
+    /// path, and a path that cannot be examined counts as a file.
+    #[cfg(feature = "native")]
+    pub(super) fn holds_changed(&self, path: &RepoPath) -> bool {
+        self.near.files.contains(path)
+            || self.rest.as_ref().is_some_and(|rest| {
+                !rest.entered(path) && rest.may_list(path) && rest.is_listed_file(path)
+            })
+    }
+
+    /// A listing that answers for `path`: the first walk when it entered the directory of
+    /// `path`, or when no walk could list the path.
     #[cfg_attr(
         not(feature = "native"),
         expect(
@@ -210,8 +267,9 @@ impl Inventory {
     )]
     fn listing_of(&self, path: &RepoPath) -> Result<&Listing, WorkspaceError> {
         #[cfg(feature = "native")]
-        if let (Some(rest), Some(dir)) = (&self.rest, path.parent_str())
-            && !rest.settings.include_set.may_match_below(dir)
+        if let Some(rest) = &self.rest
+            && !rest.entered(path)
+            && rest.may_list(path)
         {
             return self.full();
         }
@@ -220,10 +278,10 @@ impl Inventory {
         Ok(&self.near)
     }
 
-    /// `true` once the whole tree was walked for something the first walk left out.
+    /// How often the whole tree was walked for something the first walk left out.
     #[cfg(all(test, feature = "native"))]
-    pub(super) fn walked_everything(&self) -> bool {
+    pub(super) fn full_walks(&self) -> usize {
         let rest = self.rest.as_ref();
-        rest.is_some_and(|rest| rest.full.get().is_some())
+        rest.map_or(0, |rest| rest.roots.full_walks.load(Ordering::Relaxed))
     }
 }

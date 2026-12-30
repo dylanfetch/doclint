@@ -10,6 +10,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "native")]
 use std::sync::Arc;
+#[cfg(all(test, feature = "native"))]
+use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "native")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,9 +23,7 @@ use super::WorkspaceError;
 use super::docs::is_document;
 use super::index::directories_of;
 use super::inventory::{Inventory, Listing};
-#[cfg(feature = "native")]
-use crate::config::Settings;
-use crate::config::{CompiledPolicy, CustomRule, DocScope, RegistrySource};
+use crate::config::{CompiledPolicy, CustomRule, DocScope, RegistrySource, Settings};
 use crate::diagnostic::RepoPath;
 #[cfg(feature = "native")]
 use crate::git::{ChangedPaths, GitContext, is_absent};
@@ -124,6 +124,25 @@ pub struct Selection {
     /// to. No document is read here, so whether one really links there is not known yet.
     #[cfg(feature = "native")]
     pub linking: BTreeMap<CustomRuleId, Vec<RepoPath>>,
+    /// Rules that `linking` would name if a further changed document exists that Git could
+    /// not see, because they apply to an unchanged document.
+    #[cfg(feature = "native")]
+    #[cfg_attr(
+        not(feature = "semantic"),
+        expect(dead_code, reason = "Only a Tier 3 run follows these links")
+    )]
+    pub may_link: BTreeSet<CustomRuleId>,
+}
+
+/// What a run gathers before any rule plays a part.
+#[cfg(feature = "native")]
+struct Gathered {
+    inventory: Inventory,
+    /// `None` without `--file`.
+    files: Option<BTreeSet<RepoPath>>,
+    diff: DiffScope,
+    /// Changed paths Git ignores.
+    gitignored: BTreeSet<RepoPath>,
 }
 
 impl Selection {
@@ -134,11 +153,27 @@ impl Selection {
         policy: &CompiledPolicy,
         request: SelectionRequest<'_>,
     ) -> Result<Self, WorkspaceError> {
-        let diff = match request.diff_base {
-            None => DiffScope::NotRequested,
-            Some(base) => DiffScope::Changed(GitContext::require(root)?.changed_files_since(base)?),
-        };
-        Self::with_diff(root, policy, request.files, diff)
+        Self::with_diff(root, policy, request.files, diff_scope(root, request)?)
+    }
+
+    /// The [`Selection::targets`] alone, which no rule decides, so the whole tree is never
+    /// needed for them.
+    #[cfg(feature = "native")]
+    pub fn list_targets(
+        root: &Path,
+        policy: &CompiledPolicy,
+        request: SelectionRequest<'_>,
+    ) -> Result<Vec<RepoPath>, WorkspaceError> {
+        let diff = diff_scope(root, request)?;
+        let gathered = Gathered::new(root, &policy.settings, request.files, diff)?;
+        let changed = gathered.diff.paths().map(|paths| paths.iter().collect());
+        let files = gathered.files.as_ref();
+        Ok(targets(
+            &policy.settings,
+            &gathered.inventory,
+            files,
+            changed.as_ref(),
+        ))
     }
 
     /// Walks `root` and scopes it by `files` and already gathered change evidence.
@@ -155,17 +190,9 @@ impl Selection {
         files: &[String],
         diff: DiffScope,
     ) -> Result<Self, WorkspaceError> {
-        let settings = &policy.settings;
-        let walk_roots = WalkRoots::resolve(root, settings)?;
-        let inventory = Inventory::walk(&walk_roots, settings)?;
-        let gitignored = match diff.paths() {
-            Some(paths) if walk_roots.git_root.is_some() => {
-                gitignored_changed(&walk_roots, settings, paths)?
-            }
-            _ => BTreeSet::new(),
-        };
-        let files = explicit_files(root, files, diff.paths())?;
-        Self::from_inventory(policy, inventory, files.as_ref(), diff, &gitignored)
+        let gathered = Gathered::new(root, &policy.settings, files, diff)?;
+        let (files, gitignored) = (gathered.files.as_ref(), &gathered.gitignored);
+        Self::from_inventory(policy, gathered.inventory, files, gathered.diff, gitignored)
     }
 
     /// Shared selection after gathering all source-specific evidence.
@@ -187,17 +214,7 @@ impl Selection {
             settings.is_included(path) && files.is_none_or(|files| files.contains(path))
         };
 
-        let targets = inventory
-            .near()
-            .files_and_unresolved()
-            .filter(|path| in_scope(path))
-            .filter(|path| {
-                changed
-                    .as_ref()
-                    .is_none_or(|changed| changed.contains(path))
-            })
-            .cloned()
-            .collect();
+        let targets = targets(settings, &inventory, files, changed.as_ref());
         let changed_documents = changed
             .iter()
             .flatten()
@@ -223,7 +240,7 @@ impl Selection {
         };
         let registries = candidates.registries(policy, in_scope)?;
         #[cfg(feature = "native")]
-        let linking = candidates.linking(policy, in_scope)?;
+        let (linking, may_link) = candidates.linking(policy, in_scope);
         Ok(Self {
             inventory,
             targets,
@@ -233,6 +250,8 @@ impl Selection {
             registries,
             #[cfg(feature = "native")]
             linking,
+            #[cfg(feature = "native")]
+            may_link,
         })
     }
 
@@ -300,6 +319,57 @@ impl Selection {
     }
 }
 
+#[cfg(feature = "native")]
+impl Gathered {
+    fn new(
+        root: &Path,
+        settings: &Settings,
+        files: &[String],
+        diff: DiffScope,
+    ) -> Result<Self, WorkspaceError> {
+        let walk_roots = WalkRoots::resolve(root, settings)?;
+        let inventory = Inventory::walk(&walk_roots, settings)?;
+        let gitignored = match diff.paths() {
+            Some(paths) if walk_roots.git_root.is_some() => {
+                gitignored_changed(&walk_roots, settings, paths)?
+            }
+            _ => BTreeSet::new(),
+        };
+        let files = explicit_files(root, files, diff.paths())?;
+        Ok(Self {
+            inventory,
+            files,
+            diff,
+            gitignored,
+        })
+    }
+}
+
+/// Asks Git for the changed paths when `request` has a diff base.
+#[cfg(feature = "native")]
+fn diff_scope(root: &Path, request: SelectionRequest<'_>) -> Result<DiffScope, WorkspaceError> {
+    Ok(match request.diff_base {
+        None => DiffScope::NotRequested,
+        Some(base) => DiffScope::Changed(GitContext::require(root)?.changed_files_since(base)?),
+    })
+}
+
+/// See [`Selection::targets`].
+fn targets(
+    settings: &Settings,
+    inventory: &Inventory,
+    files: Option<&BTreeSet<RepoPath>>,
+    changed: Option<&BTreeSet<&RepoPath>>,
+) -> Vec<RepoPath> {
+    let listed = inventory.near().files_and_unresolved();
+    listed
+        .filter(|path| settings.is_included(path))
+        .filter(|path| files.is_none_or(|files| files.contains(path)))
+        .filter(|path| changed.is_none_or(|changed| changed.contains(path)))
+        .cloned()
+        .collect()
+}
+
 /// Whether a walk without Git's ignore rules finds a document, for a walk with them that
 /// found none. `false` when Git's rules played no part or the second walk fails.
 #[cfg(feature = "native")]
@@ -332,17 +402,6 @@ impl Candidates<'_> {
         policy: &CompiledPolicy,
         in_scope: impl Fn(&RepoPath) -> bool,
     ) -> Result<BTreeMap<CustomRuleId, Vec<RepoPath>>, WorkspaceError> {
-        // Git leaves out untracked files in a directory it cannot open, so only the full
-        // list shows that the changed paths may be incomplete.
-        let mut rules = policy.custom_rules.iter();
-        let needs_all = self.changed.is_some()
-            && rules
-                .any(|rule| matches!(rule, CustomRule::Registry(_)) && policy.custom_can_run(rule));
-        let listing = if needs_all {
-            self.inventory.full()?
-        } else {
-            self.inventory.near()
-        };
         // Evidence is any changed path the settings and optional Git ignores do not
         // exclude: `include` and whether the path still exists play no part.
         let evidence: Option<Vec<&RepoPath>> = self.changed.map(|changed| {
@@ -359,18 +418,35 @@ impl Candidates<'_> {
             let kept = |path: &&RepoPath| evidence.iter().flatten().any(|found| found == path);
             self.submodules.iter().filter(kept)
         };
-        let touched = LazyCell::new(|| {
-            let paths = evidence.as_ref();
-            paths.map(|paths| self.touched_dirs(paths, listing))
-        });
 
         let mut registries = BTreeMap::new();
         for custom in &policy.custom_rules {
             let CustomRule::Registry(rule) = custom else {
                 continue;
             };
+            // An index is an included file, so the first walk found them all.
+            let near = self.inventory.near();
+            let mut indexes: Vec<RepoPath> = near
+                .files_and_unresolved()
+                .filter(|path| rule.is_index(path) && in_scope(path))
+                .filter(|path| policy.for_doc(path).custom_applies(custom))
+                .cloned()
+                .collect();
+            let is_settled =
+                |index: &RepoPath| self.changed.is_none_or(|changed| changed.contains(index));
+            // Git leaves out untracked files in a directory it cannot open, so only the full
+            // list shows that the changed paths may be incomplete.
+            let listing = if indexes.iter().all(is_settled) {
+                near
+            } else {
+                self.inventory.full()?
+            };
+            let touched = LazyCell::new(|| {
+                let paths = evidence.as_ref();
+                paths.map(|paths| self.touched_dirs(paths, listing))
+            });
             let triggered = |index: &RepoPath| {
-                if self.changed.is_none_or(|changed| changed.contains(index)) {
+                if is_settled(index) {
                     return true;
                 }
                 match rule.source {
@@ -387,12 +463,7 @@ impl Candidates<'_> {
                     }
                 }
             };
-            let indexes: Vec<RepoPath> = listing
-                .files_and_unresolved()
-                .filter(|path| rule.is_index(path) && in_scope(path))
-                .filter(|path| policy.for_doc(path).custom_applies(custom) && triggered(path))
-                .cloned()
-                .collect();
+            indexes.retain(triggered);
             if !indexes.is_empty() {
                 registries.insert(rule.header.id.clone(), indexes);
             }
@@ -400,32 +471,26 @@ impl Candidates<'_> {
         Ok(registries)
     }
 
-    /// See [`Selection::linking`].
+    /// See [`Selection::linking`] and [`Selection::may_link`]. Inspections read these too,
+    /// so nothing here walks the tree.
     #[cfg(feature = "native")]
     fn linking(
         &self,
         policy: &CompiledPolicy,
         in_scope: impl Fn(&RepoPath) -> bool,
-    ) -> Result<BTreeMap<CustomRuleId, Vec<RepoPath>>, WorkspaceError> {
-        let mut linking = BTreeMap::new();
+    ) -> (
+        BTreeMap<CustomRuleId, Vec<RepoPath>>,
+        BTreeSet<CustomRuleId>,
+    ) {
+        let (mut linking, mut may_link) = (BTreeMap::new(), BTreeSet::new());
         let Some(changed) = self.changed else {
-            return Ok(linking);
+            return (linking, may_link);
         };
         for custom in &policy.custom_rules {
             let CustomRule::Semantic(rule) = custom else {
                 continue;
             };
-            let followed = changed.iter().filter(|path| {
-                is_document(&policy.settings, path) && rule.context.follows_links_to(path)
-            });
-            let mut may_be_linked = false;
-            for path in followed {
-                if self.inventory.contains(path)? {
-                    may_be_linked = true;
-                    break;
-                }
-            }
-            if !may_be_linked {
+            if !rule.context.follows_links() {
                 continue;
             }
             let sources: Vec<RepoPath> = self
@@ -436,11 +501,21 @@ impl Candidates<'_> {
                 .filter(|path| policy.for_doc(path).custom_applies(custom))
                 .cloned()
                 .collect();
-            if !sources.is_empty() {
+            if sources.is_empty() {
+                continue;
+            }
+            may_link.insert(rule.header.id.clone());
+            let may_be_linked = |path: &&RepoPath| {
+                is_document(&policy.settings, path)
+                    && rule.context.follows_links_to(path)
+                    && !self.gitignored.contains(*path)
+                    && self.inventory.holds_changed(path)
+            };
+            if changed.iter().any(may_be_linked) {
                 linking.insert(rule.header.id.clone(), sources);
             }
         }
-        Ok(linking)
+        (linking, may_link)
     }
 
     /// Directories with a path of `evidence` below them and no unchanged indexed file:
@@ -521,8 +596,11 @@ pub(crate) fn files_without_extend_ignore(
 #[derive(Debug, Clone)]
 #[cfg(feature = "native")]
 pub(super) struct WalkRoots {
-    walk_root: PathBuf,
+    pub(super) walk_root: PathBuf,
     git_root: Option<PathBuf>,
+    /// How often [`walk`] listed the whole tree from these roots or a clone of them.
+    #[cfg(test)]
+    pub(super) full_walks: Arc<AtomicUsize>,
 }
 
 #[cfg(feature = "native")]
@@ -539,6 +617,8 @@ impl WalkRoots {
             return Ok(Self {
                 walk_root: root.to_path_buf(),
                 git_root: None,
+                #[cfg(test)]
+                full_walks: Arc::default(),
             });
         }
         let canonical = fs::canonicalize(root).map_err(root_error)?;
@@ -546,10 +626,14 @@ impl WalkRoots {
             Some(git_root) => Self {
                 walk_root: canonical,
                 git_root: Some(git_root),
+                #[cfg(test)]
+                full_walks: Arc::default(),
             },
             None => Self {
                 walk_root: root.to_path_buf(),
                 git_root: None,
+                #[cfg(test)]
+                full_walks: Arc::default(),
             },
         })
     }
@@ -641,6 +725,10 @@ pub(super) fn walk(
     settings: &Settings,
     reach: Reach,
 ) -> Result<(Listing, bool), WorkspaceError> {
+    #[cfg(test)]
+    if reach == Reach::All {
+        roots.full_walks.fetch_add(1, Ordering::Relaxed);
+    }
     let (globs, prunes) = match reach {
         Reach::Include | Reach::All => (None, None),
         Reach::WithoutExtend => (Some(settings.own_ignores), Some(settings.own_prunes)),

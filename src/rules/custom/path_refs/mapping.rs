@@ -10,7 +10,7 @@ use crate::workspace::{Listing, PathIndex, PathKind, WorkspaceError, directories
 /// Finds the `prefix_roots` entries for the missing references of one run.
 ///
 /// Directories come from the index in memory. The disk is asked once about each distinct
-/// path, and only for a reference whose leading directories exist in one other place.
+/// path.
 pub(super) struct Mappings<'a> {
     settings: &'a Settings,
     index: &'a PathIndex,
@@ -41,10 +41,16 @@ impl<'a> Mappings<'a> {
     /// exist there either, when a lookup fails, and when the entry could redirect a
     /// reference that resolves today. Fails when the whole tree cannot be listed.
     pub(super) fn entry_for(&mut self, site: &Site<'_>) -> Result<Option<String>, WorkspaceError> {
-        Ok(self.entry(site, self.index.full()?))
+        // Most references rule an entry out without the file list.
+        let Some((leading, prefix)) = self.unmapped(site) else {
+            return Ok(None);
+        };
+        Ok(self.entry(site, &leading, prefix, self.index.full()?))
     }
 
-    fn entry(&mut self, site: &Site<'_>, files: &Listing) -> Option<String> {
+    /// The leading directories of the missing `site`, and their shortest leading part that
+    /// is nothing at the lint root; `None` when there is none or no entry could name it.
+    fn unmapped(&mut self, site: &Site<'_>) -> Option<(RepoPath, RepoPath)> {
         let path = site.written.strip_prefix("./").unwrap_or(site.written);
         // Any other spelling that needs normalizing, `..` included, is no plain prefix.
         let plain = path.trim_end_matches('/') == site.path.target.as_str();
@@ -52,18 +58,28 @@ impl<'a> Mappings<'a> {
             return None;
         }
         let leading = site.path.target.parent()?;
-        let found = self.only_directory(&leading, files)?;
         let mut parts = leading.as_str().match_indices('/').map(|(at, _)| at);
-        let prefix = loop {
+        loop {
             let end = parts.next().unwrap_or(leading.as_str().len());
             let part = RepoPath::parse(&leading.as_str()[..end]).ok()?;
             if self.kind(&part)? == PathKind::Missing {
-                break part;
+                return Some((leading, part));
             }
             if part == leading {
                 return None;
             }
-        };
+        }
+    }
+
+    fn entry(
+        &mut self,
+        site: &Site<'_>,
+        leading: &RepoPath,
+        prefix: RepoPath,
+        files: &Listing,
+    ) -> Option<String> {
+        let path = site.written.strip_prefix("./").unwrap_or(site.written);
+        let found = self.only_directory(leading, files)?;
         let there = found.join(site.path.target.file_name()).ok()?;
         let kind = self.kind(&there)?;
         if !site.path.spelling.accepts(kind) {

@@ -152,10 +152,10 @@ impl PathIndex {
         Ok(dirs)
     }
 
-    /// See [`Inventory::walked_everything`].
+    /// See [`Inventory::full_walks`].
     #[cfg(all(test, feature = "native"))]
-    pub(super) fn walked_everything(&self) -> bool {
-        self.inventory.walked_everything()
+    pub(super) fn full_walks(&self) -> usize {
+        self.inventory.full_walks()
     }
 
     /// `true` for a link whose target the walk could not examine.
@@ -170,10 +170,10 @@ impl PathIndex {
             || (self.is_unresolved(path)? && self.kind(path)? == PathKind::File))
     }
 
-    /// First indexed spelling in declaration order. Speculative alternatives never
-    /// probe the filesystem, even for ignored paths. The one exception is an unresolved
-    /// link that comes before every indexed spelling: whether it wins must be known.
-    /// A spelling in a directory the first walk left out has the whole tree walked.
+    /// First indexed spelling in declaration order. An ignored path is none, though it
+    /// exists. An unresolved link that comes before every indexed spelling is examined
+    /// again: whether it wins must be known. A spelling that exists in a directory the
+    /// first walk left out has the whole tree walked.
     pub(super) fn first_indexed(
         &self,
         candidates: impl Iterator<Item = Result<RepoPath, RepoPathError>>,

@@ -91,11 +91,12 @@ impl GlobList {
             let mut segments = glob.split('/');
             for name in dir.split('/') {
                 match segments.next() {
-                    // Each may span several directories: a character class can hold a `/`.
-                    Some(segment) if segment == "**" || segment.contains(['{', '[']) => {
+                    // Each may span several directories: a character class can hold a `/`,
+                    // and the matcher reads `\` as one on Windows.
+                    Some(segment) if segment == "**" || segment.contains(['{', '[', '\\']) => {
                         return true;
                     }
-                    Some(segment) if segment.contains(['*', '?', '\\']) => {}
+                    Some(segment) if segment.contains(['*', '?']) => {}
                     Some(segment) if segment == name => {}
                     _ => return false,
                 }
@@ -329,6 +330,9 @@ mod tests {
             assert!(rules_out(glob, dir), "`{glob}` {dir}");
         }
         assert!(!rules_out("[!/]ocs/reference/*.md", "docs/reference"));
+        // Windows matches `docs/a.md` with this glob, so no platform may rule out `docs`.
+        assert!(!rules_out(r"docs\*.md", "docs"));
+        assert!(!rules_out(r"pkg/docs\*.md", "pkg/docs"));
         assert!(GlobList::compile::<&str>(&[], "ctx").is_ok_and(|none| !none.may_match_below("a")));
     }
 

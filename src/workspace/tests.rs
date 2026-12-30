@@ -1839,13 +1839,13 @@ fn an_unresolved_link_is_a_shared_entity_member_that_fails_to_load() {
 }
 
 /// Checks `tree` with every deterministic rule: how many findings there are, and whether
-/// the whole tree was walked for them.
-fn check_reach(tree: &TempTree, config: &str) -> Result<(usize, bool), crate::CheckError> {
+/// how often the whole tree was walked for them.
+fn check_reach(tree: &TempTree, config: &str) -> Result<(usize, usize), crate::CheckError> {
     let policy = policy(tree, config);
     let selection = select(tree, config, &[])?;
     let index = PathIndex::new(tree.path(), selection.inventory.clone());
     let checked = crate::deterministic(&policy, &selection, &index, None)?;
-    Ok((checked.findings.len(), index.walked_everything()))
+    Ok((checked.findings.len(), index.full_walks()))
 }
 
 #[cfg(unix)]
@@ -1856,7 +1856,12 @@ fn only_what_needs_every_file_walks_directories_outside_include() {
     let narrow = "[settings]\ninclude = ['docs/**']\n";
     let indexes = format!("{narrow}link_index_files = ['index.md']\n");
     let off = format!("{narrow}ignore_rules = ['LNK']\n");
-    let refs = format!("{narrow}\n[[rules.path_refs]]\nid = 'refs'\n");
+    let refs = format!("{narrow}\n[[rules.path_refs]]\nid = 'refs'\ncheck_dirs = true\n");
+    let own_remedy = format!("{refs}remedy = 'Ask the owner.'\n");
+    let elsewhere = format!(
+        "{narrow}\n[[rules.registry]]\nid = 'r'\nindex = 'pkg/index.md'\nsource_glob = 'src/*.rs'\n"
+    );
+    let excused = "<!-- doclint-disable-next-line LNK001 -- Planned. -->\n[gone](gone.md)";
     let registry = format!(
         "{narrow}\n[[rules.registry]]\nid = 'r'\nindex = 'docs/a.md'\nsource_glob = 'src/*.rs'\n"
     );
@@ -1881,7 +1886,17 @@ fn only_what_needs_every_file_walks_directories_outside_include() {
         (narrow, "[gone](gone.md)", 1, true),
         (&off, "[gone](gone.md) [[./gone]]", 0, false),
         (&indexes, "[docs](../docs/)", 0, false),
-        (&indexes, "[src](../src/)", 0, true),
+        (&indexes, "[pkg](../pkg/)", 0, true),
+        // An index file that does not exist needs no list, nor does a fixed remedy.
+        (&indexes, "[src](../src/)", 0, false),
+        (narrow, "[[/]]", 1, false),
+        (narrow, excused, 0, false),
+        (&refs, "`./missing/`", 1, false),
+        (&refs, "`docs/missing/`", 1, false),
+        (&refs, "`src/missing/`", 1, false),
+        (&refs, "`missing/src/`", 1, true),
+        (&own_remedy, "`src/gone.rs`", 1, false),
+        (&elsewhere, "Text.", 0, false),
         (&refs, "`src/a.rs`", 0, false),
         (&refs, "`src/gone.rs`", 1, true),
         (&registry, "[code](../src/a.rs)", 0, true),
@@ -1892,9 +1907,10 @@ fn only_what_needs_every_file_walks_directories_outside_include() {
         tree.write("docs/a.md", format!("{text}\n"));
         tree.write("docs/b.md", "");
         tree.write("src/a.rs", "");
+        tree.write("pkg/index.md", "");
         tree.write("locked/x.txt", "");
         let found = check_reach(&tree, config).expect("readable tree");
-        assert_eq!(found, (findings, walks), "{config}{text}");
+        assert_eq!(found, (findings, usize::from(walks)), "{config}{text}");
 
         let locked = tree.path().join("locked");
         let set_mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode));
@@ -1911,7 +1927,7 @@ fn only_what_needs_every_file_walks_directories_outside_include() {
             assert!(err.starts_with("cannot walk the lint root: "), "{err}");
             assert!(err.contains("locked"), "{err}");
         } else {
-            assert_eq!(checked, Ok((findings, false)), "{config}{text}");
+            assert_eq!(checked, Ok((findings, 0)), "{config}{text}");
         }
     }
 }
@@ -1938,5 +1954,35 @@ fn documents_checked_in_parallel_share_one_walk_of_the_whole_tree() {
     }
     let config = "[settings]\ninclude = ['docs/**']\n";
     let found = check_reach(&tree, config).expect("readable tree");
-    assert_eq!(found, (200, true));
+    assert_eq!(found, (200, 1));
+}
+
+#[test]
+fn a_changed_link_target_outside_include_is_judged_by_itself() {
+    let tree = TempTree::repo("ws-linking-evidence");
+    tree.write(".gitignore", "/old/\n");
+    for file in ["docs/a.md", "archive/x.md", "old/x.md", "dist/x.md"] {
+        tree.write(file, "");
+    }
+    let config = |settings: &str| {
+        format!(
+            "[settings]\ninclude = ['docs/**']\n{settings}\n[[rules.semantic]]\nid = 'pair'\n\
+             mode = 'linked_pair'\ncriteria = {{ true = 'Bad.', false = 'Good.' }}\n"
+        )
+    };
+    let linking = |settings: &str, changed: &[&str]| {
+        let policy = policy(&tree, &config(settings));
+        let selection = Selection::with_diff(tree.path(), &policy, &[], changed_scope(changed))
+            .expect("select");
+        assert_eq!(selection.inventory.full_walks(), 0);
+        !selection.linking.is_empty()
+    };
+    assert!(linking("", &["archive/x.md"]));
+    // Deleted, ignored by Git, and ignored by default.
+    for gone in ["archive/gone.md", "old/x.md", "dist/x.md"] {
+        assert!(!linking("", &[gone]), "{gone}");
+    }
+    // No unchanged document, and a rule that is off.
+    assert!(!linking("", &["archive/x.md", "docs/a.md"]));
+    assert!(!linking("ignore_rules = ['pair']", &["archive/x.md"]));
 }
